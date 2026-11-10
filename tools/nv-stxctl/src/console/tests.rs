@@ -25,6 +25,8 @@ use super::*;
 use crate::profile::{Env, parse, run as run_invocation};
 use crate::remote::process_owns;
 
+mod cache;
+
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn tmp(tag: &str) -> PathBuf {
@@ -295,6 +297,61 @@ fn a_console_profiles_token_goes_only_to_its_own_endpoint_and_pin() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Review HIGH on `console devices set`: a value-less switch (`--no-labels`, `--no-groups`) must not swallow a following
+/// `--pin` or `--endpoint`, or the retarget rule misses it and the profile's token goes to the other target.
+/// DENY: `--no-labels --pin X` / `--no-groups --endpoint E` send no token. ALLOW: `--no-labels` alone sends the profile's.
+#[test]
+fn a_valueless_switch_never_hides_a_retarget_from_the_profile_token_rule() {
+    let d = tmp("switch-retarget");
+    let (cfg, pin) = console_tls(&d);
+    let env = xdg(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let p = pin_text(&pin);
+    write_config(
+        &d,
+        &format!(
+            "version = 1\ndefault_profile = \"c\"\n\n[profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\npin = \"{p}\"\n"
+        ),
+    );
+    write_token(&d, "c");
+    let set = [
+        "console",
+        "devices",
+        "set",
+        "nd_00000000000000000000000001",
+        "--if-match",
+        "3",
+    ];
+    let cases: [(Vec<&str>, bool); 4] = [
+        (vec!["--no-labels", "--pin", &p], false),
+        (vec!["--no-groups", "--endpoint", &ep], false),
+        (vec!["--no-labels"], true),
+        (vec!["--no-labels", "--no-groups"], true),
+    ];
+    for (tail, token) in cases {
+        let mut argv = set.to_vec();
+        argv.extend(tail);
+        let head = serve_once(&l, &cfg);
+        let (_, _, err) = cli(&argv, &env);
+        let head = String::from_utf8(head.recv().unwrap()).unwrap();
+        assert!(
+            head.starts_with("PATCH /v1/system/registered-devices/nd_"),
+            "{argv:?}: {head} {err}"
+        );
+        let sent = head.contains("\r\nAuthorization: Bearer nvx1a_csecret\r\n");
+        assert_eq!(sent, token, "{argv:?}: {head}");
+        if !token {
+            assert!(
+                !head.to_ascii_lowercase().contains("authorization"),
+                "{head}"
+            );
+        }
+        assert!(!err.contains("secret"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// S7-R8: the authority takes only its own verbs and pin, decided before any connection (exit 2, nothing accepted).
 #[test]
 fn verbs_and_pins_of_the_other_authority_are_refused_before_any_connection() {
@@ -454,7 +511,8 @@ fn serve_script(
             if len > 0 && tls.read_exact(&mut rest).is_ok() {
                 got.extend_from_slice(&rest);
             }
-            if got.ends_with(b"\r\n\r\n") || len > 0 {
+            // status 0: read the request, then close with no answer (a lost answer)
+            if status != 0 && (got.ends_with(b"\r\n\r\n") || len > 0) {
                 let resp = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -865,4 +923,487 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_os_actions;
+
+const TRUST_VIEW: &str =
+    r#"{"generation":"3","policy_class":"pre-release","policy":{"generation":3}}"#;
+
+/// ALLOW: `console trust show` GETs `S/trust` with the bearer, prints the view and its ETag. DENY: a read-only
+/// administrator's `AUZ_DENIED` is exit 4 and prints no ETag.
+#[test]
+fn trust_show_gets_the_view_and_its_etag() {
+    let f = Fixture::new("tshow");
+    let got = serve_script(&f.l, &f.cfg, vec![(200, TRUST_VIEW), (403, DENIED)]);
+    let (code, out, err) = f.call(&f.pin, &["console", "trust", "show"]);
+    assert_eq!(code, 0, "{err}");
+    let head = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        head.starts_with("GET /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{head}"
+    );
+    assert_eq!(out, format!("{TRUST_VIEW}\n"));
+    assert!(err.contains("etag: \"3\"\n"), "{err}");
+    let (code, _, err) = f.call(&f.pin, &["console", "trust", "show"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(!err.contains("etag:"), "{err}");
+    let _ = got.recv().unwrap();
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// ALLOW: `console trust set --file --if-match` PUTs exactly the file's bytes with `If-Match: "<generation>"`. DENY: a
+/// missing option, a quoted or non-decimal generation, a directory, and `--file`/`--if-match` on another verb are usage
+/// errors before any connection; the console's refusal is its problem's exit, never 0.
+#[test]
+fn trust_set_puts_the_file_with_the_generation_as_if_match() {
+    let f = Fixture::new("tset");
+    let file = f.d.join("policy.json");
+    let bytes = br#"{"schema":"nv-stx.trust-policy.v1","generation":4}"#;
+    std::fs::write(&file, bytes).unwrap();
+    let path = file.to_str().unwrap();
+    let got = serve_script(&f.l, &f.cfg, vec![(200, TRUST_VIEW), (403, DENIED)]);
+    let verb = ["console", "trust", "set", "--file", path, "--if-match", "3"];
+    let (code, out, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 0, "{err}");
+    let sent = got.recv().unwrap();
+    let text = String::from_utf8(sent.clone()).unwrap();
+    assert!(
+        text.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("\r\nIf-Match: \"3\"\r\n"), "{text}");
+    assert!(
+        text.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{text}"
+    );
+    assert!(
+        sent.ends_with(&[&b"\r\n\r\n"[..], &bytes[..]].concat()),
+        "{text}"
+    );
+    assert_eq!(out, format!("{TRUST_VIEW}\n"));
+    assert!(err.contains("etag: \"3\"\n"), "{err}");
+    let (code, _, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 4, "{err}");
+    let _ = got.recv().unwrap();
+    let dir = f.d.to_str().unwrap();
+    for bad in [
+        &["console", "trust", "set", "--if-match", "3"][..],
+        &["console", "trust", "set", "--file", path],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "\"3\"",
+        ],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "r3",
+        ],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "-1",
+        ],
+        &["console", "trust", "set", "--file", dir, "--if-match", "3"],
+        &["console", "trust", "show", "--file", path],
+        &["console", "trust", "show", "--if-match", "3"],
+        &["console", "devices", "list", "--file", path],
+        &["console", "trust"],
+        &["console", "trust", "set", "-", "--if-match", "3"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+mod dev_sessions;
+mod devices_desired;
+mod devices_set;
+
+/// Serves one connection on `l`: reads the head and its `Content-Length` body, answers `status` with `body` (no body
+/// and no length for a 204), and sends (head, body) on the channel.
+fn serve_reply(
+    l: &TcpListener,
+    cfg: &Arc<ServerConfig>,
+    status: u16,
+    body: &'static str,
+) -> Receiver<(String, Vec<u8>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l = l.try_clone().unwrap();
+    let cfg = Arc::clone(cfg);
+    std::thread::spawn(move || {
+        let (tcp, _) = l.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tls.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(b[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let len = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(|n| n.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut got = vec![0u8; len];
+        tls.read_exact(&mut got).unwrap();
+        let resp = if status == 204 {
+            "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_owned()
+        } else {
+            let kind = if status < 300 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        let _ = tx.send((head, got));
+    });
+    rx
+}
+
+const PASSWORD: &str = "pw-console-fake-not-a-secret";
+const LOGIN_OK: &str = r#"{"access_token":"nvx1a_consolefake","refresh_token":"nvx1r_refreshfake","session":{"session_id":"cr_00000000000000000000000003","principal":{"principal_id":"pr_00000000000000000000000002","login":"root-admin"},"issuer":"nv-stx-mgmt:console:cs_00000000000000000000000001","audience":"nv-stx-mgmt:console:cs_00000000000000000000000001","mechanism":"local","assurance":["password"],"created_at":"2026-11-09T00:00:00.000Z","access_expires_at":"2026-11-09T00:15:00.000Z","refresh_expires_at":"2026-11-09T08:00:00.000Z","policy_generation":1,"restricted_host_maintenance":false}}"#;
+const LOGIN_FAILED: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"Unauthenticated\",\"status\":401,\
+\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_LOGIN_FAILED\",\"detail\":\"The login failed.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// WP-D1-14 task 2 at console authority (SEAM-17 §3.10.1, §3.24.1; INV-MGT-37).
+/// ALLOW: `login` sends `POST /v1/auth/sessions` with the `LoginRequest` and no `Authorization` over the pinned
+/// connection, writes exactly the access token to the 0600 token file and prints neither token nor password; the next
+/// console verb sends that token; `logout` sends `DELETE /v1/auth/sessions/current` with it and removes the file.
+/// DENY: a refused login (401) writes no token; `--password` on argv, and a password file others can read, are usage
+/// errors with no connection; a loose (0644) token file is refused by the next verb with no connection.
+#[test]
+fn console_login_writes_the_token_the_next_verb_sends_it_and_logout_removes_it() {
+    let d = tmp("login");
+    let (cfg, pin) = console_tls(&d);
+    let env = xdg(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let good = pin_text(&pin);
+    let tok = d.join("state/nv-stxctl/console.token");
+    let tok_s = tok.to_str().unwrap().to_owned();
+    let pw = d.join("pw");
+    std::fs::write(&pw, format!("{PASSWORD}\n")).unwrap();
+    std::fs::set_permissions(&pw, Permissions::from_mode(0o600)).unwrap();
+    let pw_s = pw.to_str().unwrap().to_owned();
+    let call = |rest: &[&str]| {
+        let mut a = vec![
+            "--authority",
+            "console",
+            "--endpoint",
+            &ep,
+            "--pin",
+            &good,
+            "--token-file",
+            &tok_s,
+        ];
+        a.extend(rest);
+        cli(&a, &env)
+    };
+    let login = [
+        "login",
+        "--username",
+        "root-admin",
+        "--password-file",
+        &pw_s,
+    ];
+    let quiet = |out: &str, err: &str| {
+        for s in ["consolefake", "refreshfake", PASSWORD] {
+            assert!(!out.contains(s) && !err.contains(s), "{out}\n{err}");
+        }
+    };
+
+    // ALLOW: login
+    let rx = serve_reply(&l, &cfg, 201, LOGIN_OK);
+    let (code, out, err) = call(&login);
+    assert_eq!(code, 0, "{err}");
+    let (head, body) = rx.recv().unwrap();
+    assert!(
+        head.starts_with("POST /v1/auth/sessions HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        !head.to_ascii_lowercase().contains("authorization"),
+        "{head}"
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"mechanism": "local", "username": "root-admin", "password": PASSWORD})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tok).unwrap(),
+        "nvx1a_consolefake\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&tok).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(err.contains("verified: console-tls-v1"), "{err}");
+    assert!(
+        out.contains("SESSION") && out.contains("cr_00000000000000000000000003"),
+        "{out}"
+    );
+    quiet(&out, &err);
+
+    // ALLOW: the next console verb presents the stored token
+    let head = serve_once(&l, &cfg);
+    let (code, _, err) = call(&LIST);
+    assert_eq!(code, 0, "{err}");
+    let head = String::from_utf8(head.recv().unwrap()).unwrap();
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_consolefake\r\n"),
+        "{head}"
+    );
+
+    // ALLOW: logout ends the session and removes the token file
+    let rx = serve_reply(&l, &cfg, 204, "");
+    let (code, out, err) = call(&["logout"]);
+    assert_eq!(code, 0, "{err}");
+    let (head, _) = rx.recv().unwrap();
+    assert!(
+        head.starts_with("DELETE /v1/auth/sessions/current HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_consolefake\r\n"),
+        "{head}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&tok).is_err(),
+        "the token file stayed"
+    );
+    quiet(&out, &err);
+
+    // DENY: a refused login writes no token
+    let rx = serve_reply(&l, &cfg, 401, LOGIN_FAILED);
+    let (code, out, err) = call(&login);
+    assert_eq!(code, 3, "{err}");
+    let _ = rx.recv().unwrap();
+    assert!(
+        std::fs::symlink_metadata(&tok).is_err(),
+        "a refused login wrote a token"
+    );
+    quiet(&out, &err);
+
+    // DENY: a password on argv, or in a file others can read, never connects
+    let (code, _, err) = call(&["login", "--username", "root-admin", "--password", PASSWORD]);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(!err.contains(PASSWORD), "{err}");
+    assert!(no_connection(&l));
+    std::fs::set_permissions(&pw, Permissions::from_mode(0o640)).unwrap();
+    let (code, _, err) = call(&login);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(no_connection(&l));
+
+    // DENY: a token file others can read is refused before any connection
+    std::fs::write(&tok, "nvx1a_consolefake\n").unwrap();
+    std::fs::set_permissions(&tok, Permissions::from_mode(0o644)).unwrap();
+    let (code, _, err) = call(&LIST);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(no_connection(&l));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+mod admins;
+mod devices_list;
+mod grant_writes;
 mod groups;
+mod import;
+mod jobs;
+mod sources;
+
+const EG: &str = "eg_00000000000000000000000001";
+const GRANTS: &str =
+    r#"{"items":[{"enrollment_grant_id":"eg_00000000000000000000000001","state":"active"}]}"#;
+const UNAUTHENTICATED: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"Unauthenticated\",\
+\"status\":401,\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_TOKEN_INVALID\",\"detail\":\"Log in again.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// ALLOW: `grants list` and `grants show <eg>` read the console's enrollment grants with the bearer, and print the
+/// body. DENY: the console's 401 (an expired or revoked session) is exit 3 with nothing on stdout; a request sent
+/// without a token carries no `Authorization` and gets the same; a malformed grant ID never connects.
+#[test]
+fn grants_list_and_show_read_the_enrollment_grants_with_the_bearer_only() {
+    let f = Fixture::new("grants");
+    for (verb, line) in [
+        (
+            vec!["console", "grants", "list"],
+            "GET /v1/system/enrollment-grants HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            vec!["console", "grants", "show", EG],
+            format!("GET /v1/system/enrollment-grants/{EG} HTTP/1.1\r\n"),
+        ),
+    ] {
+        // ALLOW
+        let got = serve_script(&f.l, &f.cfg, vec![(200, GRANTS)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(head.starts_with(&line), "{head}");
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+            "{head}"
+        );
+        assert_eq!(out, format!("{GRANTS}\n"));
+        // DENY: the console refuses the session
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let _ = got.recv().unwrap();
+        // DENY: no token, no Authorization header, and the console's 401
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let p = pin_text(&f.pin);
+        let mut a = vec!["--authority", "console", "--endpoint", &f.ep, "--pin", &p];
+        a.extend(&verb);
+        let (code, out, err) = cli(&a, &xdg(&f.d));
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\nauthorization:"),
+            "{head}"
+        );
+    }
+    for bad in [
+        "eg_x",
+        "../enrollment-grants",
+        "nd_00000000000000000000000001",
+        "eg_00000000000000000000000001/revoke",
+    ] {
+        let (code, _, err) = f.call(&f.pin, &["console", "grants", "show", bad]);
+        assert_eq!(code, EXIT_USAGE, "{bad}: {err}");
+        assert!(no_connection(&f.l), "{bad} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// `console devices revoke|remove <node_id>`. ALLOW: revoke posts `{reason}` to the item's `credentials/revoke`; remove
+/// is a `DELETE` of the item with no body. DENY: a read-only administrator's `AUZ_DENIED` is 4; a wrong pin is 13 with
+/// no request byte; a request sent whose answer never came is 12 (`outcome_unknown`, never "nothing done"); bad IDs
+/// and a `--reason` on remove are refused before any connection.
+#[test]
+fn devices_revoke_and_remove_end_the_consoles_management() {
+    let f = Fixture::new("dend");
+    let nd = "nd_00000000000000000000000001";
+    let revoke = ["console", "devices", "revoke", nd, "--reason", "lost card"];
+    let remove = ["console", "devices", "remove", nd];
+    let view = r#"{"node_id":"nd_00000000000000000000000001","state":"revoked"}"#;
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, out, err) = f.call(&f.pin, &revoke);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{view}\n"));
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "POST /v1/system/registered-devices/{nd}/credentials/revoke HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+    let (_, body) = req.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"reason": "lost card"})
+    );
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, _, err) = f.call(&f.pin, &remove);
+    assert_eq!(code, 0, "{err}");
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "DELETE /v1/system/registered-devices/{nd} HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+    assert!(
+        req.ends_with("\r\n\r\n") && !req.to_ascii_lowercase().contains("content-length"),
+        "{req}"
+    );
+
+    for verb in [&revoke[..], &remove[..]] {
+        let got = serve_script(&f.l, &f.cfg, vec![(403, DENIED)]);
+        let (code, _, err) = f.call(&f.pin, verb);
+        assert_eq!(code, 4, "{verb:?}: {err}");
+        let _ = got.recv().unwrap();
+
+        let got = serve_script(&f.l, &f.cfg, vec![(0, "")]);
+        let (code, _, err) = f.call(&f.pin, verb);
+        assert_eq!(
+            code, 12,
+            "{verb:?}: a lost answer to a mutation is outcome_unknown: {err}"
+        );
+        assert!(!got.recv().unwrap().is_empty());
+
+        let mut other = f.pin;
+        other[9] ^= 1;
+        let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+        let (code, _, err) = f.call(&other, verb);
+        assert_eq!(code, 13, "{verb:?}: {err}");
+        assert!(
+            got.recv().unwrap().is_empty(),
+            "a wrong pin must send no request byte"
+        );
+    }
+
+    for bad in [
+        vec!["console", "devices", "revoke", "nd_x"],
+        vec!["console", "devices", "remove", "../authorizations"],
+        vec!["console", "devices", "remove", nd, "--reason", "x"],
+        vec![
+            "console",
+            "devices",
+            "revoke",
+            nd,
+            "--fingerprint",
+            "nvfp1:x",
+        ],
+    ] {
+        let (code, _, err) = f.call(&f.pin, &bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}

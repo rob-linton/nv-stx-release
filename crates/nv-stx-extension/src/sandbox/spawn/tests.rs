@@ -84,6 +84,7 @@ fn plan(controls: &[Control], probe: Option<fn() -> i32>) -> SpawnPlan {
         },
         argv: vec![CString::new("worker").unwrap()],
         exec_deadline: EXEC_DEADLINE,
+        in_unit: false,
         probe,
         fault: None,
         stall: None,

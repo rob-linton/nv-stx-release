@@ -22,6 +22,7 @@ use nv_stx_console_proto::binding::{
 use nv_stx_identity::keystore::FileKeyStore;
 use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
+use nv_stx_mgmt_api::idempotency::RECORD_TYPE as IDEMPOTENCY_RECORD;
 use nv_stx_telemetry::audit::decode as decode_audit;
 use nv_stx_telemetry::audit::kinds::CON_BINDING_REQUESTED;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
@@ -92,6 +93,36 @@ impl Journal for FaultJournal {
             return Err(PersistError::Io(io::Error::other("injected")));
         }
         self.store.append_batch(records)
+    }
+    // the teardown and audit-only doors keep the store's own batch classes (SEAM-13 §3.3 item 8), behind the same faults
+    fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::Teardown>(records)
+    }
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::LocalOnlyMutation>(records)
+    }
+    fn append_audit_event(
+        &mut self,
+        ev: &nv_stx_telemetry::audit::DecodedAuditEvent,
+    ) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        self.store.append_audit_event(ev)
     }
     fn frames(&self) -> &[Frame] {
         self.store.frames()
@@ -192,6 +223,27 @@ fn card_timed(
     timing: PollTiming,
     wall_ms: u64,
 ) -> (Card, String, String) {
+    card_retained(
+        d,
+        last,
+        claim,
+        double,
+        timing,
+        wall_ms,
+        crate::mgmt::idempotency::Retention::unwired(),
+    )
+}
+
+/// [`card_timed`] whose console store stamps and expires its `0x0042` records on `retention`'s clock.
+fn card_retained(
+    d: &Path,
+    last: u8,
+    claim: bool,
+    double: Double,
+    timing: PollTiming,
+    wall_ms: u64,
+    retention: crate::mgmt::idempotency::Retention,
+) -> (Card, String, String) {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -199,8 +251,9 @@ fn card_timed(
     }));
     let j: Arc<Mutex<dyn Journal>> = fj.clone();
     let keys = keys_in(d);
-    let console =
-        open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), wall_ms, timing).unwrap();
+    let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), wall_ms, timing)
+        .unwrap()
+        .with_retention(retention);
     let host = Arc::new(
         ClaimHost::open(j, node(last), wall_ms)
             .unwrap()
@@ -444,7 +497,7 @@ fn register_journals_two_batches_and_answers_202() {
         .display();
     assert_eq!(v["fingerprint"], fp);
 
-    // the two batches: three frames, then one
+    // the two batches: three frames, then two (the authorized claim and the 202's 0x0042 IdempotencyRecord)
     let after = frames(&c);
     let batch = &after[before..];
     assert_eq!(
@@ -453,7 +506,8 @@ fn register_journals_two_batches_and_answers_202() {
             BINDING_RECORD_TYPE,
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD,
-            CLAIM_RECORD_TYPE
+            CLAIM_RECORD_TYPE,
+            IDEMPOTENCY_RECORD
         ]
     );
     assert_ne!(batch[0].1 & FLAG_BATCH_START, 0);
@@ -461,7 +515,9 @@ fn register_journals_two_batches_and_answers_202() {
     assert_eq!(batch[1].1 & (FLAG_BATCH_START | FLAG_BATCH_END), 0);
     assert_eq!(batch[0].1 & FLAG_BATCH_END, 0);
     assert_ne!(batch[3].1 & FLAG_BATCH_START, 0);
-    assert_ne!(batch[3].1 & FLAG_BATCH_END, 0);
+    assert_eq!(batch[3].1 & FLAG_BATCH_END, 0);
+    assert_eq!(batch[4].1 & FLAG_BATCH_START, 0);
+    assert_ne!(batch[4].1 & FLAG_BATCH_END, 0);
 
     // the create the console received
     let sent = c.double.request_json(0);
@@ -543,6 +599,38 @@ fn register_journals_two_batches_and_answers_202() {
     }
     let ev = decode_audit(&fs[2].payload).unwrap();
     assert_eq!(ev.event().kind_code, CON_BINDING_REQUESTED);
+    // SEAM-17 INV-MGT-07: the 202's idempotency record: this principal and key, the 202 body exactly as answered,
+    // the binding as its resource, the register's audit event (batch 1's) as its audit_ref
+    let idem = nv_stx_mgmt_api::idempotency::decode_idempotency_record(
+        &fs[4].payload,
+        fs[4].payload_version,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            idem.key.as_str(),
+            idem.operation.as_str(),
+            idem.http_status,
+            idem.resource_id,
+            idem.etag.as_deref()
+        ),
+        (
+            KEY,
+            "system.console_bindings.create",
+            202,
+            Some(*b.binding_id.as_bytes()),
+            None
+        )
+    );
+    assert_eq!(
+        idem.body,
+        nv_stx_mgmt_api::idempotency::ReplayBody::Inline(body.as_bytes().to_vec())
+    );
+    assert_eq!(
+        idem.audit_ref.as_bytes().as_slice(),
+        ev.event().event_id.as_slice()
+    );
+    assert!(!idem.time_qualified);
     let Some(Details::ConBindingRequested(det)) =
         ev.event().details.as_ref().and_then(|d| d.details.clone())
     else {
@@ -1040,6 +1128,59 @@ fn a_replay_answers_the_same_202_and_a_different_body_conflicts() {
     assert_eq!(bindings(&c).len(), 1);
 }
 
+/// CT-ERR-14 (SEAM-20 §3.16 binding digest): the record binds the canonical body, not its bytes. ALLOW: the same
+/// request with other whitespace and member order replays the first `202`, journalling and sending nothing; DENY: a
+/// body with no RFC 8785 form (a duplicate member, which serde_json alone would take) is malformed and runs nothing.
+#[test]
+fn the_binding_digest_replays_a_reordered_body_and_refuses_a_duplicate_member() {
+    let d = tmp("binding");
+    let (c, admin, _) = card(&d.0, 12, true);
+    let (status, _, first) = post(&c, &admin, KEY, &c.body());
+    assert_eq!(status, 202);
+    let after = frames(&c);
+    let reordered = format!(
+        "{{ \"expected_trust\" : {{ \"ca_sha256\" : \"{}\" }},\n  \"console_url\" : \"{}\" }}",
+        hex(&c.double.anchor_sha256()),
+        c.double.url()
+    );
+    assert_ne!(reordered, c.body());
+    let (status, head, again) = post(&c, &admin, KEY, &reordered);
+    assert_eq!((status, &again), (202, &first));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true")
+    );
+    assert_eq!(frames(&c), after);
+    assert_eq!(c.double.requests().len(), 1);
+    let duplicate = format!(
+        r#"{{"console_url":"{u}/other","console_url":"{u}","expected_trust":{{"ca_sha256":"{}"}}}}"#,
+        hex(&c.double.anchor_sha256()),
+        u = c.double.url()
+    );
+    let (_, _, body) = post(&c, &admin, "ik_console_register_0002", &duplicate);
+    assert_eq!(detail(&body), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(frames(&c), after);
+    assert_eq!(c.double.requests().len(), 1);
+}
+
+/// The binding digest's `operation_id` and `target` are the register route's row in the compiled registry.
+#[test]
+fn the_binding_names_the_register_route() {
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == super::REGISTER_OPERATION)
+        .expect("the register route");
+    assert_eq!(
+        row.path_template,
+        nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH
+    );
+    assert_eq!(row.method, nv_stx_mgmt_api::route::Method::Post);
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+}
+
 /// SEAM-17 INV-MGT-10 (review HIGH-1): the listener drops a request at `HEAD_TIMEOUT`, sooner than the console
 /// exchange's deadline. DENY: a register whose handler is dropped while the console delays its `201` neither leaves
 /// the key unremembered nor lets the retry journal a second batch 1 or call the console again; PRESERVE: the retry
@@ -1094,9 +1235,10 @@ fn a_cancelled_register_finishes_and_its_retry_replays_it() {
             BINDING_RECORD_TYPE,
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD,
-            CLAIM_RECORD_TYPE
+            CLAIM_RECORD_TYPE,
+            IDEMPOTENCY_RECORD
         ],
-        "exactly one batch 1, then batch 2"
+        "exactly one batch 1, then batch 2 with its idempotency record"
     );
     assert_eq!(bindings(&c).len(), 1);
     assert_eq!(c.host.console.as_ref().unwrap().floor(), 1);
@@ -1257,9 +1399,11 @@ fn a_floor_of_u64_max_is_dm_generation_overflow() {
 #[test]
 fn a_persist_failure_is_503_and_a_restart_continues_the_floor() {
     let d = tmp("persist");
-    {
+    let (first_body, first_202) = {
         let (c, admin, _) = card(&d.0, 14, true);
-        assert_eq!(post(&c, &admin, KEY, &c.body()).0, 202);
+        let first_body = c.body();
+        let (status, _, first_202) = post(&c, &admin, KEY, &first_body);
+        assert_eq!(status, 202, "{first_202}");
         let before = frames(&c);
         c.journal.lock().unwrap().force_read_only = true;
         let (status, _, body) = post(&c, &admin, "ik_console_register_0002", &c.body());
@@ -1296,7 +1440,8 @@ fn a_persist_failure_is_503_and_a_restart_continues_the_floor() {
         assert_eq!(json(&body)["binding_generation"], "3");
         // the process exits: its (quiet) redeem poller goes with it and releases the journal's lock
         c.host.console.as_ref().unwrap().stop_polling();
-    }
+        (first_body, first_202)
+    };
     // restart: a new store and console host over the same directory fold the durable maximum (3)
     let (c, _, _) = card(&d.0, 14, false);
     assert_eq!(c.host.console.as_ref().unwrap().floor(), 3);
@@ -1304,13 +1449,205 @@ fn a_persist_failure_is_503_and_a_restart_continues_the_floor() {
     let (status, _, body) = post(&c, &admin, "ik_console_register_0005", &c.body());
     assert_eq!(status, 202, "{body}");
     assert_eq!(json(&body)["binding_generation"], "4");
-    // the restart forgot the replays: the first key now reserves anew
+    // the restart kept the first key's 0x0042 record: its body replays the generation-1 202, sending nothing
+    let sent = c.double.requests().len();
+    let (status, head, body) = post(&c, &admin, KEY, &first_body);
+    assert_eq!((status, &body), (202, &first_202));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true")
+    );
+    // and the same key with this console's (other) body is a conflict, nothing journalled or sent
+    let before = frames(&c);
     let (status, _, body) = post(&c, &admin, KEY, &c.body());
     assert_eq!(
-        (status, json(&body)["binding_generation"].as_str()),
-        (202, Some("5"))
+        (status, detail(&body)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
     );
-    regression_reopen(&c, 14, 5);
+    assert_eq!(frames(&c), before);
+    assert_eq!(c.double.requests().len(), sent);
+    regression_reopen(&c, 14, 4);
+}
+
+/// SEAM-17 INV-MGT-07/-10 (CT-MGT-10), console register across a restart. DENY: a host rebuilt from the same journal
+/// directory answers the same key and body with the stored 202 (`Idempotent-Replayed`), sending nothing to the
+/// console and journalling nothing, where without the `0x0042` record it would register a second binding; the same
+/// key with another body is 409 and runs nothing. Binding (SEAM-20 INV-ERR-24): another principal retrying with the
+/// same key and body never receives the first principal's 202; its request is its own (a new binding generation).
+#[test]
+fn ct_mgt_10_console_register_replays_its_202_after_a_restart() {
+    let d = tmp("register-restart");
+    // the console outlives the card's restart: one double serves both card instances
+    let (first_body, first_202, double) = {
+        let (c, admin, _) = card(&d.0, 16, true);
+        let body = c.body();
+        let (status, _, answer) = post(&c, &admin, KEY, &body);
+        assert_eq!(status, 202, "{answer}");
+        assert_eq!(json(&answer)["binding_generation"], "1");
+        c.host.console.as_ref().unwrap().stop_polling();
+        let Card { double, .. } = c;
+        (body, answer, double)
+    };
+    assert_eq!(double.requests().len(), 1);
+    let (c, _, _) = card_with(&d.0, 16, false, double);
+    let admin = format!("Bearer {}", login(&c.host));
+    let before = frames(&c);
+    let (status, head, body) = post(&c, &admin, KEY, &first_body);
+    assert_eq!(
+        (status, &body),
+        (202, &first_202),
+        "the stored answer, byte for byte"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    assert_eq!(frames(&c), before, "a replay journals nothing");
+    assert_eq!(c.double.requests().len(), 1, "a replay sends nothing");
+    assert_eq!(c.host.console.as_ref().unwrap().floor(), 1);
+    // DENY: the same key with another body (the same console, another action-group ceiling)
+    let mut other_body: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+    other_body["requested_groups"] = serde_json::json!(["observe"]);
+    let other_body = other_body.to_string();
+    assert_ne!(other_body, first_body);
+    let (status, _, b) = post(&c, &admin, KEY, &other_body);
+    assert_eq!(
+        (status, detail(&b)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
+    );
+    assert_eq!(frames(&c), before);
+    assert_eq!(c.double.requests().len(), 1);
+    // Binding: another principal with the first principal's key and body is a fresh register of its own
+    let other = PrincipalId::from_bytes([0x5c; 16]).unwrap();
+    let console = Arc::clone(c.host.console.as_ref().unwrap());
+    let answer = rt().block_on(console.register(other, KEY, first_body.as_bytes()));
+    match answer {
+        Answer::Json(202, b) => {
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(
+                v["binding_generation"], "2",
+                "its own binding, not the replay"
+            );
+        }
+        Answer::Replayed(..) | Answer::ReplayedTagged(..) => {
+            panic!("another principal got the first principal's stored 202")
+        }
+        Answer::Refused(r) => panic!("another principal's register was refused: {r:?}"),
+        _ => panic!("another principal's register was not run"),
+    }
+    assert_eq!(
+        c.double.requests().len(),
+        2,
+        "the other principal's register was sent"
+    );
+    let recs: Vec<nv_stx_mgmt_api::idempotency::IdempotencyRecord> = c
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == IDEMPOTENCY_RECORD)
+        .map(|f| {
+            nv_stx_mgmt_api::idempotency::decode_idempotency_record(&f.payload, f.payload_version)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(recs.len(), 2);
+    assert_eq!((recs[0].key.as_str(), recs[1].key.as_str()), (KEY, KEY));
+    assert_eq!(recs[1].actor, other);
+    assert_ne!(recs[0].actor, recs[1].actor);
+    console.stop_polling();
+}
+
+/// The review's HIGH, pinned (register half; XO ruling, 10 November 2026, under SEAM-20 §3.16). DENY: 1,024
+/// `0x0042` records one nanosecond short of `R` fill the capacity, so the register is 503 `MGT_LOCAL_PERSIST_FAILED`
+/// with nothing journalled and nothing sent. ALLOW: once they have expired on the boot clock, a register succeeds
+/// again (202).
+#[test]
+fn ct_mgt_10_console_register_succeeds_after_1024_expired_records() {
+    use crate::mgmt::idempotency::{Binding, FakeBoot, Outcome, RETENTION_NS, Retention, record};
+    const LAST: u8 = 17;
+    const BOOT_A: [u8; 16] = [0xA1; 16];
+    let d = tmp("register-1024-expired");
+    {
+        let mut s = Store::open_settled(&jdir(&d.0), *node(LAST).as_bytes()).unwrap();
+        let actor = PrincipalId::from_bytes([0x5d; 16]).unwrap();
+        let audit = nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap();
+        let stamp = Some(nv_stx_mgmt_api::idempotency::BootStamp {
+            boot_id: BOOT_A,
+            boottime_ns: 0,
+        });
+        let recs: Vec<(u16, u16, Vec<u8>)> = (0..1024)
+            .map(|i| {
+                let key = format!("ik_seeded_{i:08}_xxxx");
+                let b = Binding::new(
+                    *node(LAST).as_bytes(),
+                    actor,
+                    &key,
+                    REGISTER_OPERATION,
+                    CONSOLE_BINDINGS_PATH,
+                    None,
+                    [0; 32],
+                )
+                .unwrap();
+                let o = Outcome {
+                    status: 202,
+                    body: b"{}",
+                    link: CONSOLE_BINDINGS_PATH,
+                    etag: None,
+                    resource_id: Some([0xC1; 16]),
+                };
+                record(&b, &o, audit, WALL_MS, stamp).unwrap()
+            })
+            .collect();
+        for batch in recs.chunks(64) {
+            s.append_batch(batch).unwrap();
+        }
+    }
+    let boot = FakeBoot::at(BOOT_A, RETENTION_NS - 1);
+    let (c, admin, _) = card_retained(
+        &d.0,
+        LAST,
+        true,
+        Double::localhost("card"),
+        QUIET,
+        WALL_MS,
+        Retention::new(boot.clone(), *node(LAST).as_bytes()),
+    );
+    let before = frames(&c);
+    let (status, _, body) = post(&c, &admin, KEY, &c.body());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "MGT_LOCAL_PERSIST_FAILED".to_owned()),
+        "{body}"
+    );
+    assert_eq!(frames(&c), before, "nothing journalled");
+    assert_eq!(c.double.requests().len(), 0, "nothing sent");
+    boot.advance(1);
+    let (status, _, body) = post(&c, &admin, "ik_console_register_0002", &c.body());
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(json(&body)["binding_generation"], "1");
+    // the 202's record is stamped with the boot clock at its outcome
+    let stamped = c
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == IDEMPOTENCY_RECORD)
+        .map(|f| {
+            nv_stx_mgmt_api::idempotency::decode_idempotency_record(&f.payload, f.payload_version)
+                .unwrap()
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(stamped.key, "ik_console_register_0002");
+    assert_eq!(
+        stamped.boot.map(|b| (b.boot_id, b.boottime_ns)),
+        Some((BOOT_A, RETENTION_NS))
+    );
+    c.host.console.as_ref().unwrap().stop_polling();
 }
 
 /// An `0x8021` frame that does not decode fails the store's open closed (no floor is guessed).
@@ -1374,5 +1711,11 @@ mod redeem;
 /// WP-D1-01 C3: the card's §3.12 checks and con.delegation.update, each authz check with both halves.
 mod delegation;
 
+/// WP-D1-01 T5: con.desired_state.put, the signed receipt's deny and allow halves.
+mod desired;
+
 /// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
 mod renew;
+
+/// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
+mod unbind;

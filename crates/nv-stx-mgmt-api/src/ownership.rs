@@ -29,12 +29,14 @@ pub const STATE_WORDS: [&str; 6] = [
 /// The delegated rights' wire words: one closed snake_case word, never parameterised.
 pub const RIGHTS_WORDS: [&str; 3] = ["observe", "use", "own"];
 
-/// The name of a well-known owner id: "nv-stx" for 1, "platform-os" for 2, otherwise none.
+/// The name of a well-known owner id, from SEAM-26 §3.4's catalogue: "nv-stx" for 1, "operator-manual" for 2,
+/// "platform-os" for 3, otherwise none.
 #[must_use]
 pub const fn owner_name(owner_id: u64) -> Option<&'static str> {
     match owner_id {
         1 => Some("nv-stx"),
-        2 => Some("platform-os"),
+        2 => Some("operator-manual"),
+        3 => Some("platform-os"),
         _ => None,
     }
 }
@@ -112,7 +114,7 @@ pub struct DelegationView {
 mod tests {
     use super::*;
 
-    const BASELINE: &str = r#"{"node_id":"nd_x","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"2","name":"platform-os"}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"2","delegations":[{"delegate_id":"1","rights":"observe","active":true}]}]}"#;
+    const BASELINE: &str = r#"{"node_id":"nd_x","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"3","name":"platform-os"}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"3","delegations":[{"delegate_id":"1","rights":"observe","active":true}]}]}"#;
 
     fn baseline() -> NodeOwnershipView {
         NodeOwnershipView {
@@ -124,7 +126,7 @@ mod tests {
                     name: Some("nv-stx".to_owned()),
                 },
                 OwnerView {
-                    owner_id: "2".to_owned(),
+                    owner_id: "3".to_owned(),
                     name: Some("platform-os".to_owned()),
                 },
             ],
@@ -133,7 +135,7 @@ mod tests {
                 resource: "system".to_owned(),
                 generation: "1".to_owned(),
                 state: "assigned".to_owned(),
-                owner_id: "2".to_owned(),
+                owner_id: "3".to_owned(),
                 delegations: vec![DelegationView {
                     delegate_id: "1".to_owned(),
                     rights: "observe".to_owned(),
@@ -224,7 +226,9 @@ mod tests {
         );
         assert_eq!(owner_name(0), None);
         assert_eq!(owner_name(1), Some("nv-stx"));
-        assert_eq!(owner_name(2), Some("platform-os"));
-        assert_eq!(owner_name(3), None);
+        // the owner catalogue of SEAM-26 §3.4, the same as nv_stx_types::platform::OwnerId's
+        assert_eq!(owner_name(2), Some("operator-manual"));
+        assert_eq!(owner_name(3), Some("platform-os"));
+        assert_eq!(owner_name(4), None);
     }
 }

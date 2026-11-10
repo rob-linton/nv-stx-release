@@ -456,3 +456,51 @@ fn policy_actions_are_decided_by_ownership_alone() {
         assert_eq!(e, DecisionEffect::Deny(DenyReason::NotMember), "{a}");
     }
 }
+
+/// WP-D2-05 task 2 (the XO's ruling (A): owner-only). DENY: a member granted `nvstx:*`, or the exact action, on every
+/// key of the bucket still cannot create or revoke a destination grant. ALLOW: the bucket owner can, under the same
+/// document and under a deny-everything document.
+#[test]
+fn destination_grant_writes_are_the_bucket_owners_even_under_a_policy() {
+    let bucket_t = || AuthzTarget::Bucket(bucket());
+    for a in [
+        "nvstx:CreateDestinationGrant",
+        "nvstx:RevokeDestinationGrant",
+    ] {
+        let plane = doc(&grant(
+            "allow",
+            &pr(READER),
+            r#""nvstx:*""#,
+            r#"{"prefix":""}"#,
+        ));
+        let exact = doc(&grant(
+            "allow",
+            &pr(READER),
+            &format!("\"{a}\""),
+            r#"{"prefix":""}"#,
+        ));
+        let deny_all = doc(&grant(
+            "deny",
+            &pr(OWNER),
+            r#""nvstx:*""#,
+            r#"{"prefix":""}"#,
+        ));
+        for d in [&plane, &exact] {
+            assert_eq!(
+                effect(READER, a, bucket_t(), Some(d)),
+                DecisionEffect::Deny(DenyReason::NotOwner),
+                "{a}"
+            );
+            assert_eq!(
+                effect(OWNER, a, bucket_t(), Some(d)),
+                DecisionEffect::Allow,
+                "{a}"
+            );
+        }
+        assert_eq!(
+            effect(OWNER, a, bucket_t(), Some(&deny_all)),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+    }
+}

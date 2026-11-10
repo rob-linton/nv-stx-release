@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[1].name","basis":"S7: a name is unique per document; the second occurrence is the ill-formed field"}

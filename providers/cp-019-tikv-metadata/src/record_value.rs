@@ -29,6 +29,20 @@ pub fn encode_owned<R: Record>(
     key: &[u8],
     body: &R,
 ) -> Result<Vec<u8>, MdError> {
+    encode_owned_at(owner, key, body, 1)
+}
+
+/// The stored value of `body` at `key`, owned by `owner`, at `record_revision` (a rewrite stamps the stored
+/// revision plus one, SEAM-03 §3.5).
+///
+/// # Errors
+/// As [`encode_owned`].
+pub fn encode_owned_at<R: Record>(
+    owner: &NamespaceScope,
+    key: &[u8],
+    body: &R,
+    record_revision: u64,
+) -> Result<Vec<u8>, MdError> {
     let (kh, _) = validate_key(key)?;
     let mut b = Vec::new();
     body.encode_body(&mut b)?;
@@ -41,7 +55,7 @@ pub fn encode_owned<R: Record>(
         flags: 0,
         owner_tenant: *owner.tenant.as_bytes(),
         owner_namespace: *owner.namespace.as_bytes(),
-        record_revision: 1,
+        record_revision,
         required_caps: Vec::new(),
         ext: Vec::new(),
     };

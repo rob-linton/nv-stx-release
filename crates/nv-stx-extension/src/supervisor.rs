@@ -1,0 +1,412 @@
+//! The host's worker supervisor (WP-D1-07 task 2, first slice; SEAM-16 §3.21, §6.2; INV-EXT-29, -59, -80).
+//!
+//! The supervisor owns the one worker process that serves a binding's hooks in this host, and it starts and replaces
+//! that process. It does not decide how a process is made: a [`WorkerLauncher`] does. The production route is the storage
+//! `nvstx-worker@<uid>` unit of OD-DEP-06 (SEAM-19 §3.5): storage's launcher starts the unit through systemd and
+//! [`crate::sandbox::unit_launch::start_in_unit`] serves it, so the worker is a
+//! [`crate::sandbox::unit_launch::UnitWorker`]. The local-development
+//! launcher ([`LocalDevLauncher`], feature `local-launch`) runs the real SDK worker under `SpawnPlan::local_dev`, which
+//! is development, never isolation evidence.
+//!
+//! Rules:
+//! - **One process per key.** A worker serves exactly one [`WorkerKey`] (binding, binding generation, release digest)
+//!   and no other. A different key ends the current worker and starts a fresh one (INV-EXT-29, INV-EXT-59).
+//! - **Only the pinned bytes run.** A launched worker whose executed digest is not the key's is killed before it is
+//!   asked anything, and the gate answers `EXT_PROVIDER_UNAVAILABLE`.
+//! - **A failed worker is never asked again.** A crash, a missed deadline or a broken session kills the worker at once
+//!   (SEAM-16 §6.2: an unresponsive worker is killed), and the gate answers the worker's error, so the caller refuses
+//!   the request (INV-EXT-18). The next dispatch starts a fresh process (INV-EXT-80). A typed author answer
+//!   (`EXT_HOOK_DENIED`, `EXT_HOOK_ERROR`), or an input the worker's wire cannot carry, leaves the worker in place.
+//! - **A failed launch backs off.** It answers `EXT_PROVIDER_UNAVAILABLE`, and no new launch is tried for
+//!   [`RESTART_BACKOFF_MIN`], doubling to [`RESTART_BACKOFF_MAX`]. SEAM-16 sets no restart policy for synchronous
+//!   workers; these are `nv-stx-plugin dev --serve`'s values.
+//! - **A crash loop backs off too.** A worker that fails before it has answered any call counts as a failed launch, so
+//!   a release that dies on every first call is not relaunched for every request. A worker that has answered is
+//!   replaced at once when it fails, and the backoff starts again from [`RESTART_BACKOFF_MIN`] only once a worker has
+//!   answered.
+//!
+//! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
+//! of §3.21 is later).
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+use nv_stx_types::context::RequestContext;
+
+/// The first wait before a failed launch is tried again.
+pub const RESTART_BACKOFF_MIN: Duration = Duration::from_millis(100);
+/// The longest wait between launch attempts.
+pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// What a worker process serves: one binding at one generation, from one release (SEAM-16 §3.21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerKey {
+    /// The binding.
+    pub binding: [u8; 16],
+    /// The binding's generation.
+    pub generation: u64,
+    /// The SHA-256 of the release the binding pins.
+    pub digest: [u8; 32],
+}
+
+/// A running worker process with its checked session.
+pub trait LiveWorker: Send {
+    /// The SHA-256 of the bytes the process was executed from.
+    fn digest(&self) -> [u8; 32];
+    /// The process id (diagnostics only).
+    fn pid(&self) -> i32;
+    /// Runs one metadata gate. An `Err` is a gate failure, never a pass.
+    fn gate(
+        &mut self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError>;
+    /// Kills and reaps the process now. Idempotent.
+    fn kill(&mut self);
+}
+
+/// Makes worker processes. Each call starts a fresh process; a launcher never hands out one it made before.
+pub trait WorkerLauncher: Send + Sync {
+    /// Starts a fresh worker for `key` and completes its session.
+    ///
+    /// # Errors
+    /// Why no worker runs; the supervisor answers `EXT_PROVIDER_UNAVAILABLE` and backs off.
+    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError>;
+}
+
+struct State {
+    key: Option<WorkerKey>,
+    worker: Option<Box<dyn LiveWorker>>,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    /// Whether the current worker has answered a call (the crash-loop rule).
+    served: bool,
+}
+
+impl State {
+    fn end_worker(&mut self) {
+        if let Some(mut w) = self.worker.take() {
+            w.kill();
+        }
+    }
+
+    fn launch_failed(&mut self, now: Instant) -> ExtError {
+        self.retry_at = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(RESTART_BACKOFF_MAX);
+        ExtError::ProviderUnavailable
+    }
+}
+
+/// Starts, serves and replaces the worker of one host (module docs).
+pub struct WorkerSupervisor<L> {
+    launcher: L,
+    state: Mutex<State>,
+}
+
+/// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, and the launcher's
+/// own refusal of an input it cannot carry (`ProviderUnavailable`; the session never answers it).
+fn worker_failed(e: &ExtError) -> bool {
+    !matches!(
+        e,
+        ExtError::HookDenied | ExtError::HookError | ExtError::ProviderUnavailable
+    )
+}
+
+impl<L: WorkerLauncher> WorkerSupervisor<L> {
+    /// A supervisor with no worker yet; the first dispatch launches one.
+    pub fn new(launcher: L) -> Self {
+        WorkerSupervisor {
+            launcher,
+            state: Mutex::new(State {
+                key: None,
+                worker: None,
+                retry_at: None,
+                backoff: RESTART_BACKOFF_MIN,
+                served: false,
+            }),
+        }
+    }
+
+    /// The running worker's pid, if one runs (diagnostics and tests).
+    pub fn worker_pid(&self) -> Option<i32> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.worker.as_ref().map(|w| w.pid()))
+    }
+
+    /// Runs `hook` on `input` within `deadline` on the worker for `key`, starting or replacing it first when needed.
+    ///
+    /// # Errors
+    /// `ProviderUnavailable` when no worker for `key` can run now; the worker's own error otherwise. Every `Err` is a
+    /// refusal for the caller, never a pass (INV-EXT-18).
+    pub fn gate(
+        &self,
+        key: &WorkerKey,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release); another key ends it
+        if s.key != Some(*key) {
+            s.end_worker();
+            s.key = Some(*key);
+            s.retry_at = None;
+            s.backoff = RESTART_BACKOFF_MIN;
+        }
+        if s.worker.is_none() {
+            let now = Instant::now();
+            if s.retry_at.is_some_and(|t| now < t) {
+                return Err(ExtError::ProviderUnavailable);
+            }
+            match self.launcher.launch(key) {
+                Ok(w) if w.digest() == key.digest => {
+                    s.worker = Some(w);
+                    s.retry_at = None;
+                    s.served = false;
+                }
+                // SEAM-16 INV-EXT-59: other bytes than the pinned release are never asked anything
+                Ok(mut w) => {
+                    w.kill();
+                    return Err(s.launch_failed(now));
+                }
+                Err(_) => return Err(s.launch_failed(now)),
+            }
+        }
+        let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
+        let out = w.gate(hook, input, deadline);
+        // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
+        match &out {
+            Err(e) if worker_failed(e) => {
+                s.end_worker();
+                // a worker that never answered is a crash loop: back off as for a failed launch
+                if !s.served {
+                    let _ = s.launch_failed(Instant::now());
+                }
+            }
+            _ => {
+                s.served = true;
+                s.backoff = RESTART_BACKOFF_MIN;
+            }
+        }
+        out
+    }
+
+    /// Kills the running worker, if any. The next dispatch starts a fresh one.
+    pub fn stop(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.end_worker();
+        }
+    }
+}
+
+impl<L> Drop for WorkerSupervisor<L> {
+    fn drop(&mut self) {
+        if let Ok(s) = self.state.get_mut()
+            && let Some(mut w) = s.worker.take()
+        {
+            w.kill();
+        }
+    }
+}
+
+/// The supervised metadata gate the object engine holds as its [`HookDispatcher`]: one bound worker key, the scope of
+/// this slice (the binding resolver, WP-D1-07 task 3, chooses keys per bucket later). [`SupervisedGate::rebind`] moves
+/// it to a new key, and the next dispatch replaces the worker.
+pub struct SupervisedGate<L> {
+    supervisor: WorkerSupervisor<L>,
+    key: Mutex<WorkerKey>,
+}
+
+impl<L: WorkerLauncher> SupervisedGate<L> {
+    /// A gate dispatching to the worker for `key`, launched on first use.
+    pub fn new(launcher: L, key: WorkerKey) -> Self {
+        SupervisedGate {
+            supervisor: WorkerSupervisor::new(launcher),
+            key: Mutex::new(key),
+        }
+    }
+
+    /// The supervisor (diagnostics and tests).
+    pub fn supervisor(&self) -> &WorkerSupervisor<L> {
+        &self.supervisor
+    }
+
+    /// Binds the gate to `key` (a new binding generation or release): the next dispatch runs on a fresh worker.
+    pub fn rebind(&self, key: WorkerKey) {
+        if let Ok(mut k) = self.key.lock() {
+            *k = key;
+        }
+    }
+
+    /// The gate without a kernel-minted context (a test or a bed tool); [`HookDispatcher::metadata_gate`] calls it.
+    ///
+    /// # Errors
+    /// As [`WorkerSupervisor::gate`].
+    pub fn gate(
+        &self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.gate(&key, hook, input, deadline)
+    }
+}
+
+impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
+    fn plan(&self, _ctx: &RequestContext, _op: PlanOperation) -> Result<PlanRef, ExtError> {
+        // a metadata gate the caller runs before Accepted, not a pipeline step (as the development gate)
+        Ok(PlanRef::Empty)
+    }
+
+    fn metadata_gate(
+        &self,
+        _ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.gate(hook, input, deadline)
+    }
+}
+
+/// The local-development launcher: `exe` under `SpawnPlan::local_dev` with `scratch` as its read-write directory,
+/// pinned to the key's digest (development, never isolation evidence; SEAM-16 §3.21 "Local development launch").
+///
+/// A worker's parent-death signal follows the thread that launched it, and a host dispatches from any thread (a
+/// storage session thread ends with its connection). So every launch runs on one thread of the launcher's own, which
+/// lives as long as the launcher: a dispatching thread that ends never takes the worker with it.
+#[cfg(feature = "local-launch")]
+pub struct LocalDevLauncher {
+    launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+}
+
+#[cfg(feature = "local-launch")]
+type LaunchJob = (
+    [u8; 32],
+    std::sync::mpsc::Sender<
+        Result<crate::sandbox::local_dev::LocalDevWorker, crate::sandbox::local_dev::LaunchError>,
+    >,
+);
+
+#[cfg(feature = "local-launch")]
+impl LocalDevLauncher {
+    /// A launcher of `exe` (its directory is the package tree) with `scratch` as the worker's read-write directory,
+    /// and its launching thread.
+    ///
+    /// # Errors
+    /// The launching thread could not be started.
+    pub fn new(exe: std::path::PathBuf, scratch: std::path::PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<LaunchJob>();
+        std::thread::Builder::new()
+            .name("nvstx-worker-launch".into())
+            .spawn(move || {
+                // ends when the launcher is dropped; its workers' parent-death signal then ends them too
+                for (digest, reply) in rx {
+                    let _ = reply.send(crate::sandbox::local_dev::launch_pinned(
+                        &exe,
+                        &scratch,
+                        Some(digest),
+                    ));
+                }
+            })?;
+        Ok(LocalDevLauncher {
+            launches: Mutex::new(tx),
+        })
+    }
+}
+
+#[cfg(feature = "local-launch")]
+impl WorkerLauncher for LocalDevLauncher {
+    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.launches
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?
+            .send((key.digest, reply))
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        answer
+            .recv()
+            .map_err(|_| ExtError::ProviderUnavailable)?
+            .map(|w| Box::new(w) as Box<dyn LiveWorker>)
+            .map_err(|_| ExtError::ProviderUnavailable)
+    }
+}
+
+#[cfg(feature = "local-launch")]
+impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
+    fn digest(&self) -> [u8; 32] {
+        crate::sandbox::local_dev::LocalDevWorker::digest(self)
+    }
+
+    fn pid(&self) -> i32 {
+        crate::sandbox::local_dev::LocalDevWorker::pid(self)
+    }
+
+    fn gate(
+        &mut self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        // the worker's wire carries text; metadata that is not UTF-8 is refused, never passed through altered
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+        let mut md = std::collections::BTreeMap::new();
+        for (k, v) in input.user_metadata {
+            md.insert(text(k)?, text(v)?);
+        }
+        let content_type = text(input.content_type)?;
+        self.invoke(hook, md, &content_type, deadline)
+    }
+
+    fn kill(&mut self) {
+        self.stop();
+    }
+}
+
+/// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
+/// started through systemd ([`crate::sandbox::unit_launch::start_in_unit`]). Killing it ends the unit.
+impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
+    fn digest(&self) -> [u8; 32] {
+        crate::sandbox::unit_launch::UnitWorker::digest(self)
+    }
+
+    fn pid(&self) -> i32 {
+        crate::sandbox::unit_launch::UnitWorker::pid(self)
+    }
+
+    fn gate(
+        &mut self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        // as for the local worker: metadata that is not UTF-8 is refused, never passed through altered
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+        let mut md = std::collections::BTreeMap::new();
+        for (k, v) in input.user_metadata {
+            md.insert(text(k)?, text(v)?);
+        }
+        let content_type = text(input.content_type)?;
+        self.invoke(hook, md, &content_type, deadline)
+    }
+
+    fn kill(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests;

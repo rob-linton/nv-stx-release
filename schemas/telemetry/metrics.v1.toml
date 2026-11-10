@@ -1,0 +1,1717 @@
+x-nv-stx-seam = "SEAM-18"
+x-nv-stx-seam-version = "1.0"
+
+# The single metric registry (SEAM-18 §3.11, §3.12). `metrics.v1.yaml` in any seam document means this file (TOML, owner
+# ruling S422-R1). Owning seams contribute rows here with `owner_seam`; there are no per-seam metric files. Histogram
+# sets live in schemas/telemetry/histogram-buckets.v1.toml.
+#
+# Rules (CT-TEL-20; `cargo xtask codegen`, generator `metrics-registry`, refuses a violation and writes
+# crates/nv-stx-telemetry/src/metric/generated/metrics.rs; never edit the generated file by hand). Emitting code names
+# the generated const or typed handle, so an unregistered name does not compile (INV-TEL-47); `codegen --check` also
+# fails on any `nvstx_<subsystem>_…` token in Rust sources that is not a registered name.
+# - `name` is `nvstx_<subsystem>_<name>[_<unit>][_total]`, the subsystem one §3.11 token, at most 96 bytes, unique,
+#   never reused or renamed. A counter ends in `_total`, nothing else does. The unit suffix agrees with `unit`
+#   (`_seconds` = seconds, `_bytes` = bytes, `_ratio` = ratio and only on gauges; no suffix = count or none); no
+#   milliseconds or percent anywhere.
+# - `type` counter | gauge | histogram | info; `unit` seconds | bytes | ratio | count | none; `histogram_set` is given
+#   if and only if `type` is histogram, names a registered set, and the set's unit is the row's unit.
+# - `labels` lists the row's label keys. A key is either a registry-wide `[[label]]` (used only on rows whose scope
+#   classes it allows) or a `[[metric.key]]` declared on the row; a row never redeclares a registry-wide key with other
+#   values (§3.11: a different domain takes a different key). Keys forbidden by INV-TEL-08 / §3.11 are refused
+#   (request, transfer, object, chunk and upload IDs, client IPs, key IDs, users; `tenant` and `namespace` are
+#   resource attributes, never labels). `le` is added by the histogram renderer, never listed.
+# - A domain is `enum` with `values`, or `interned:<what>` with an explicit `bound`; more than 32 values (or a bound
+#   above 32) needs a `justify` text (§3.11: `op` <= 64).
+# - `scope` is ns (S2, namespace-private) | sys (S1, system) | opq (S0, opaque), or a list where §3.12 gives `ns / sys`.
+# - `todo_domain = true` marks a row (or registry-wide key) where §3.12 / §3.11 states a label key but no value list:
+#   the key is declared `interned:<what>` with the default bound 32 and is owed a domain by the owning seam (S422-R2).
+# - `note` records what this file had to infer where §3.12 says `mixed`, gives no histogram set, or conflicts with
+#   §3.11; each such note is owed a seam row.
+#
+# Owner: rows declared by SEAM-18's own §3.12 table are `owner_seam = SEAM-18` unless the table names another owner
+# (the SEAM-03 §3.24 rows, the two SEAM-14 rows).
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Registry-wide label keys (§3.11 key table)
+
+[[label]]
+key = "service"
+domain = "interned:ServiceRole"
+bound = 10
+scopes = ["ns", "sys", "opq"]
+note = "SEAM-02 ServiceRole, 10 roles today (ServiceRole::ALL); the text form is the SEAM-02 wire name"
+
+[[label]]
+key = "node"
+domain = "interned:NodeId"
+bound = 32
+scopes = ["sys"]
+todo_domain = true
+note = "bounded by admitted nodes; S2 only in an authorized per-node drill-down, which is not a registry scope"
+
+[[label]]
+key = "site"
+domain = "interned:site"
+bound = 32
+scopes = ["sys", "ns"]
+todo_domain = true
+note = "bounded by admitted racks"
+
+[[label]]
+key = "rack"
+domain = "interned:RackId"
+bound = 32
+scopes = ["sys", "ns"]
+todo_domain = true
+note = "interned RackId text, bounded by admitted racks"
+
+[[label]]
+key = "op"
+domain = "interned:operation_class"
+bound = 64
+justify = "§3.11: the S3/MGT operation class enum is a closed registry of at most 64 values"
+scopes = ["ns", "sys", "opq"]
+todo_domain = true
+note = "§3.11 names the S3/MGT operation class enum but no value list"
+
+[[label]]
+key = "outcome"
+domain = "enum"
+values = ["ok", "denied", "failed", "cancelled", "ambiguous", "interrupted"]
+scopes = ["ns", "sys", "opq"]
+
+[[label]]
+key = "class"
+domain = "interned:TrafficClass"
+bound = 8
+scopes = ["sys", "ns"]
+note = "§3.16 TrafficClass, 8 classes today"
+
+[[label]]
+key = "purpose"
+domain = "interned:TransferPurpose"
+bound = 6
+scopes = ["sys", "ns"]
+
+[[label]]
+key = "transport"
+domain = "interned:TransportKind"
+bound = 9
+scopes = ["sys", "ns"]
+note = "SEAM-09 TransportKind, 9 kinds today"
+
+[[label]]
+key = "basis"
+domain = "interned:ByteBasis"
+bound = 3
+scopes = ["sys", "ns"]
+
+[[label]]
+key = "hook"
+domain = "interned:hook_catalogue"
+bound = 32
+scopes = ["ns"]
+todo_domain = true
+note = "the SEAM-16 hook catalogue enum"
+
+[[label]]
+key = "binding"
+domain = "interned:BindingId"
+bound = 32
+scopes = ["ns"]
+todo_domain = true
+note = "only in namespace scope, bounded by the namespace's binding limit"
+
+[[label]]
+key = "bucket"
+domain = "interned:BucketId"
+bound = 32
+scopes = ["ns"]
+todo_domain = true
+note = "only when the namespace observability config enables it, bounded by the bucket limit (OD-TEL-13)"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# §3.12 rows
+
+[[metric]]
+name = "nvstx_storage_logical_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["state"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Logical/physical bytes; physical published separately (MVP §16 L1093; MVP §6 L456; MVP §16 L1123)"
+[[metric.key]]
+key = "state"
+domain = "enum"
+values = ["committed", "staging", "migration", "reclaimable"]
+
+[[metric]]
+name = "nvstx_storage_physical_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["state"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Logical/physical bytes; physical published separately (MVP §16 L1093; MVP §6 L456; MVP §16 L1123)"
+[[metric.key]]
+key = "state"
+domain = "enum"
+values = ["committed", "staging", "migration", "reclaimable"]
+
+[[metric]]
+name = "nvstx_s3_request_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["op", "outcome"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "GET/PUT/list/search latency percentiles (MVP §16 L1093)"
+
+[[metric]]
+name = "nvstx_io_durable_ack_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["op"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Durable-write latency; time to durable acknowledgment (MVP §16 L1093, L1103)"
+note = "§3.12 says histogram without a set; latency_v1 inferred from the seconds unit"
+
+[[metric]]
+name = "nvstx_transport_errors_total"
+type = "counter"
+unit = "count"
+labels = ["transport", "reason"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "lb, storage, CP-015"
+basis = "Network/RDMA errors and congestion (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:transport_error_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_transport_congestion_events_total"
+type = "counter"
+unit = "count"
+labels = ["transport", "reason"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "lb, storage, CP-015"
+basis = "Network/RDMA errors and congestion (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:transport_congestion_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_stage_queue_depth"
+type = "gauge"
+unit = "count"
+labels = ["stage"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Queue depth; per-stage queues (MVP §16 L1093, L1099)"
+todo_domain = true
+[[metric.key]]
+key = "stage"
+domain = "interned:lb_stage"
+bound = 32
+
+[[metric]]
+name = "nvstx_storage_queue_depth"
+type = "gauge"
+unit = "count"
+labels = ["queue"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Queue depth; per-stage queues (MVP §16 L1093, L1099)"
+todo_domain = true
+[[metric.key]]
+key = "queue"
+domain = "interned:storage_queue"
+bound = 32
+
+[[metric]]
+name = "nvstx_transport_registered_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["service", "pool"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "Registered memory (MVP §16 L1093; SEAM-09 §3.17)"
+todo_domain = true
+[[metric.key]]
+key = "pool"
+domain = "interned:registered_pool"
+bound = 32
+
+[[metric]]
+name = "nvstx_core_cpu_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = ["service"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "every service"
+basis = "CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52)"
+
+[[metric]]
+name = "nvstx_core_memory_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["service", "kind"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "every service"
+basis = "CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52)"
+[[metric.key]]
+key = "kind"
+domain = "enum"
+values = ["rss", "pss", "cgroup", "anon", "file"]
+
+[[metric]]
+name = "nvstx_io_transform_mode"
+type = "info"
+unit = "none"
+labels = ["stage", "provider"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Active transform/provider modes with explicit none (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["dedup", "compression", "encryption"]
+[[metric.key]]
+key = "provider"
+domain = "interned:transform_provider"
+bound = 32
+
+[[metric]]
+name = "nvstx_io_reduction_input_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["stage"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Compression/dedup ratios when applicable (MVP §16 L1093)"
+note = "`stage` values taken from the basis text (compression, dedup); §3.12 lists none on this row"
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["dedup", "compression"]
+
+[[metric]]
+name = "nvstx_io_reduction_output_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["stage"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Compression/dedup ratios when applicable (MVP §16 L1093)"
+note = "`stage` values taken from the basis text (compression, dedup); §3.12 lists none on this row"
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["dedup", "compression"]
+
+[[metric]]
+name = "nvstx_io_ec_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["op"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "EC cost (MVP §16 L1093)"
+note = "§3.12 gives `op` (encode, decode, reconstruct), which conflicts with the §3.11 registry-wide `op` domain; registered on the registry-wide key until a seam row renames the key"
+
+[[metric]]
+name = "nvstx_io_ec_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["op"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "EC cost (MVP §16 L1093)"
+note = "set latency_v1 inferred; `op` (encode, decode, reconstruct) conflicts with the §3.11 registry-wide `op` domain"
+
+[[metric]]
+name = "nvstx_pf_disk_io_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["op"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Disk latency/wear (MVP §16 L1093)"
+note = "set latency_v1 inferred; a disk `op` is not an S3/MGT operation class (§3.11 registry-wide `op`)"
+
+[[metric]]
+name = "nvstx_pf_media_wear_ratio"
+type = "gauge"
+unit = "ratio"
+labels = ["media"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Disk latency/wear (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "media"
+domain = "interned:media"
+bound = 32
+
+# SEAM-03 §3.24 rows (owner SEAM-03)
+
+[[metric]]
+name = "nvstx_md_store_stall_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = ["store"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Database stalls/replication lag (MVP §16 L1093); SEAM-03 §3.24"
+todo_domain = true
+[[metric.key]]
+key = "store"
+domain = "interned:metadata_store"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_replication_lag_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["store"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Database stalls/replication lag (MVP §16 L1093); SEAM-03 §3.24"
+todo_domain = true
+[[metric.key]]
+key = "store"
+domain = "interned:metadata_store"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_safe_point_age_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "GC metrics: safe-point age (MVP §6 L407); SEAM-03 §3.24"
+
+[[metric]]
+name = "nvstx_md_protected_readers"
+type = "gauge"
+unit = "count"
+labels = ["kind"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "GC metrics: protected readers (MVP §6 L407); SEAM-03 §3.24"
+todo_domain = true
+[[metric.key]]
+key = "kind"
+domain = "interned:protected_reader_kind"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_lease_min_ttl_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["kind"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "GC metrics: lease expiry (MVP §6 L407); SEAM-03 §3.24"
+todo_domain = true
+[[metric.key]]
+key = "kind"
+domain = "interned:lease_kind"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_retained_mvcc_bytes"
+type = "gauge"
+unit = "bytes"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "GC metrics: retained metadata size (MVP §6 L407); only if the pinned stack exposes it (SEAM-03 §3.24)"
+
+[[metric]]
+name = "nvstx_md_txn_total"
+type = "counter"
+unit = "count"
+labels = ["outcome", "class"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+note = "SEAM-03 §3.24 gives `outcome` (committed, conflict, ambiguous, aborted) and a transaction `class`; both conflict with the §3.11 registry-wide domains (outcome, TrafficClass); registered on the registry-wide keys until a seam row renames them"
+
+[[metric]]
+name = "nvstx_md_txn_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["class"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+note = "set latency_v1 inferred; the transaction `class` conflicts with the §3.11 registry-wide `class` (TrafficClass)"
+
+[[metric]]
+name = "nvstx_md_list_page_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["cache", "acl"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+note = "set latency_v1 inferred"
+[[metric.key]]
+key = "cache"
+domain = "enum"
+values = ["cold", "warm"]
+[[metric.key]]
+key = "acl"
+domain = "enum"
+values = ["restricted", "open"]
+
+[[metric]]
+name = "nvstx_md_search_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["cache", "acl"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+note = "set latency_v1 inferred"
+[[metric.key]]
+key = "cache"
+domain = "enum"
+values = ["cold", "warm"]
+[[metric.key]]
+key = "acl"
+domain = "enum"
+values = ["restricted", "open"]
+
+[[metric]]
+name = "nvstx_md_scan_keys_total"
+type = "counter"
+unit = "count"
+labels = ["family"]
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+todo_domain = true
+[[metric.key]]
+key = "family"
+domain = "interned:record_family"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_outbox_lag_events"
+type = "gauge"
+unit = "count"
+labels = ["consumer"]
+scope = ["sys", "ns"]
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03; outbox lag namespace-scoped to authorized callers (SEAM-03 §3.24)"
+todo_domain = true
+[[metric.key]]
+key = "consumer"
+domain = "interned:outbox_consumer"
+bound = 32
+
+[[metric]]
+name = "nvstx_md_outbox_bytes"
+type = "gauge"
+unit = "bytes"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+
+[[metric]]
+name = "nvstx_md_quorum_available"
+type = "gauge"
+unit = "none"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule); SEAM-03 §3.24"
+
+[[metric]]
+name = "nvstx_md_member_placement"
+type = "gauge"
+unit = "none"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-03"
+source_service = "storage (CP-019)"
+basis = "Registered rows owned by SEAM-03 (§3.11 contribution rule)"
+note = "named in SEAM-18 §3.12 but absent from the SEAM-03 §3.24 table: type gauge and no labels inferred"
+
+[[metric]]
+name = "nvstx_storage_repair_backlog_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["rack"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Repair backlog, under-protection; fallback placement is reported under-protected (MVP §16 L1093; MVP §11 L808, L810)"
+
+[[metric]]
+name = "nvstx_storage_underprotected_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["rack"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Repair backlog, under-protection; fallback placement is reported under-protected (MVP §16 L1093; MVP §11 L808, L810)"
+
+[[metric]]
+name = "nvstx_storage_underprotected_stripes"
+type = "gauge"
+unit = "count"
+labels = ["rack"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Repair backlog, under-protection; fallback placement is reported under-protected (MVP §16 L1093; MVP §11 L808, L810)"
+
+[[metric]]
+name = "nvstx_backup_rpo_lag_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["policy"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "storage (CP-005)"
+basis = "Backup RPO, actual recovery lag (MVP §16 L1093; MVP §14 L1009)"
+todo_domain = true
+[[metric.key]]
+key = "policy"
+domain = "interned:backup_policy"
+bound = 32
+
+[[metric]]
+name = "nvstx_tel_audit_spool_lag_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["tier", "sink"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "kernel, CP-006"
+basis = "Audit spool lag (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:audit_reserve_tier"
+bound = 32
+[[metric.key]]
+key = "sink"
+domain = "interned:audit_sink"
+bound = 32
+
+[[metric]]
+name = "nvstx_tel_audit_reserve_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["tier", "sink"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "kernel, CP-006"
+basis = "Audit spool lag (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:audit_reserve_tier"
+bound = 32
+[[metric.key]]
+key = "sink"
+domain = "interned:audit_sink"
+bound = 32
+
+[[metric]]
+name = "nvstx_tel_audit_export_lag_batches"
+type = "gauge"
+unit = "count"
+labels = ["tier", "sink"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "kernel, CP-006"
+basis = "Audit spool lag (MVP §16 L1093)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:audit_reserve_tier"
+bound = 32
+[[metric.key]]
+key = "sink"
+domain = "interned:audit_sink"
+bound = 32
+
+# extension host (the §3.12 row's labels `hook`, `binding`, `transport` on each name)
+
+[[metric]]
+name = "nvstx_ext_hook_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Per-hook latency (MVP §16 L1087; MKT §12 L622)"
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+
+[[metric]]
+name = "nvstx_ext_worker_rss_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Per-hook RSS (MVP §16 L1087; MKT §12 L622)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_ext_worker_pinned_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Per-hook pinned memory (MVP §16 L1087; MKT §12 L622)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_ext_copies_total"
+type = "counter"
+unit = "count"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Copies; actual transport, copied bytes (MVP §16 L1087; MVP §20 L1520, L1526; MKT §12 L596)"
+
+[[metric]]
+name = "nvstx_ext_backlog_age_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Backlog age (MVP §16 L1087; MKT §12 L622)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_ext_retries_total"
+type = "counter"
+unit = "count"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Retries (MVP §16 L1087; MKT §12 L622)"
+
+[[metric]]
+name = "nvstx_ext_cancellations_total"
+type = "counter"
+unit = "count"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Cancellation (MVP §16 L1087; MKT §12 L622)"
+
+[[metric]]
+name = "nvstx_ext_output_expansion_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["hook", "binding", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "extension host"
+basis = "Output expansion; measured performance reported (MVP §18 L1333; MKT §17 L753)"
+
+# nv-stx-lb (MVP §16 L1099)
+
+[[metric]]
+name = "nvstx_lb_tls_handshakes_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+[[metric]]
+name = "nvstx_lb_tls_cpu_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+[[metric]]
+name = "nvstx_lb_relay_buffer_pressure_ratio"
+type = "gauge"
+unit = "ratio"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+[[metric]]
+name = "nvstx_lb_placement_cache_lookups_total"
+type = "counter"
+unit = "count"
+labels = ["result"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+todo_domain = true
+[[metric.key]]
+key = "result"
+domain = "interned:cache_lookup_result"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_placement_cache_staleness_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_lb_route_decision_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+
+[[metric]]
+name = "nvstx_lb_completion_prediction_error_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+note = "§3.12 says mixed; gauge inferred (a signed error does not fit the latency_v1 bounds)"
+
+[[metric]]
+name = "nvstx_lb_local_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099); locality preference observable (MVP §12 L895)"
+
+[[metric]]
+name = "nvstx_lb_worker_selections_total"
+type = "counter"
+unit = "count"
+labels = ["reason"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "PUT selection reason observable (MVP §12 L895, L910)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:worker_selection_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_compute_offload_total"
+type = "counter"
+unit = "count"
+labels = ["reason"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:compute_offload_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_backend_encoded_fetch_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Encoded backend fetch and expanded relay bytes both counted (MVP §12 L930; MVP §18 L1306)"
+
+[[metric]]
+name = "nvstx_lb_rdma_relay_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Encoded backend fetch and expanded relay bytes both counted (MVP §12 L930; MVP §18 L1306)"
+
+[[metric]]
+name = "nvstx_lb_direct_client_rdma_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+[[metric]]
+name = "nvstx_lb_transport_fallback_total"
+type = "counter"
+unit = "count"
+labels = ["reason"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Visible degraded-transport metrics (MVP §12 L958); actual transport and fallback reason (FUTURE-AI-DATA-CENTER-PLAN §4 L58)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:transport_fallback_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_worker_admission_refusals_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+[[metric]]
+name = "nvstx_lb_retries_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "LB metric list (MVP §16 L1099)"
+
+# pool and tier (MVP §16 L1101), labels `rack`, `tier`
+
+[[metric]]
+name = "nvstx_lb_pool_members"
+type = "gauge"
+unit = "count"
+labels = ["state", "rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "state"
+domain = "interned:pool_member_state"
+bound = 32
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_pool_topology_generation"
+type = "gauge"
+unit = "none"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_connection_skew_ratio"
+type = "gauge"
+unit = "ratio"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_byte_rate_skew_ratio"
+type = "gauge"
+unit = "ratio"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_surviving_capacity_bytes_per_second"
+type = "gauge"
+unit = "none"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+note = "a per-second rate is not a §3.11 base unit; registered with unit none"
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_reserve_shortfall_bytes_per_second"
+type = "gauge"
+unit = "none"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+note = "a per-second rate is not a §3.11 base unit; registered with unit none"
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_join_drain_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_cold_cache_recovery_seconds"
+type = "gauge"
+unit = "seconds"
+labels = ["rack", "tier"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, agent"
+basis = "Pool/tier metrics (MVP §16 L1101)"
+todo_domain = true
+note = "§3.12 says mixed; gauge inferred"
+[[metric.key]]
+key = "tier"
+domain = "interned:pool_tier"
+bound = 32
+
+# rack locality (MVP §16 L1101)
+
+[[metric]]
+name = "nvstx_lb_worker_choices_total"
+type = "counter"
+unit = "count"
+labels = ["locality", "rack"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Local versus remote-rack worker choices (MVP §16 L1101); ns view filtered to own traffic"
+[[metric.key]]
+key = "locality"
+domain = "enum"
+values = ["local_rack", "remote_rack"]
+
+[[metric]]
+name = "nvstx_lb_inter_rack_fetch_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["rack"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Encoded inter-rack fetch bytes (MVP §16 L1101); ns view filtered to own traffic"
+
+[[metric]]
+name = "nvstx_lb_inter_rack_relay_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["rack"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Expanded inter-rack relay bytes (MVP §16 L1101); ns view filtered to own traffic"
+
+[[metric]]
+name = "nvstx_transport_uplink_congestion_events_total"
+type = "counter"
+unit = "count"
+labels = ["rack"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb, CP-015"
+basis = "Uplink congestion (MVP §16 L1101); ns view filtered to own traffic"
+
+[[metric]]
+name = "nvstx_lb_rack_failure_events_total"
+type = "counter"
+unit = "count"
+labels = ["kind", "rack"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "lb"
+basis = "Rack/fabric failure effects (MVP §16 L1101); ns view filtered to own traffic"
+todo_domain = true
+[[metric.key]]
+key = "kind"
+domain = "interned:rack_failure_kind"
+bound = 32
+
+# HAProxy frontends (opaque)
+
+[[metric]]
+name = "nvstx_lb_frontend_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["frontend"]
+scope = "opq"
+owner_seam = "SEAM-18"
+source_service = "HAProxy integration (source qualified in M0)"
+basis = "Measured separately from nv-stx TLS/relay work (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "frontend"
+domain = "interned:frontend_instance"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_frontend_connections"
+type = "gauge"
+unit = "count"
+labels = ["frontend"]
+scope = "opq"
+owner_seam = "SEAM-18"
+source_service = "HAProxy integration (source qualified in M0)"
+basis = "Measured separately from nv-stx TLS/relay work (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "frontend"
+domain = "interned:frontend_instance"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_frontend_queue_depth"
+type = "gauge"
+unit = "count"
+labels = ["frontend"]
+scope = "opq"
+owner_seam = "SEAM-18"
+source_service = "HAProxy integration (source qualified in M0)"
+basis = "Measured separately from nv-stx TLS/relay work (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "frontend"
+domain = "interned:frontend_instance"
+bound = 32
+
+[[metric]]
+name = "nvstx_lb_frontend_failovers_total"
+type = "counter"
+unit = "count"
+labels = ["frontend"]
+scope = "opq"
+owner_seam = "SEAM-18"
+source_service = "HAProxy integration (source qualified in M0)"
+basis = "Measured separately from nv-stx TLS/relay work (MVP §16 L1101)"
+todo_domain = true
+[[metric.key]]
+key = "frontend"
+domain = "interned:frontend_instance"
+bound = 32
+
+# PUT split (MVP §16 L1103), label `transport`
+
+[[metric]]
+name = "nvstx_io_put_relay_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "PUT split (MVP §16 L1103; MVP §18 L1312)"
+
+[[metric]]
+name = "nvstx_io_put_protection_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "PUT split (MVP §16 L1103; MVP §18 L1312)"
+
+[[metric]]
+name = "nvstx_io_staging_admission_pressure_ratio"
+type = "gauge"
+unit = "ratio"
+labels = ["transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "PUT split (MVP §16 L1103; MVP §18 L1312)"
+
+[[metric]]
+name = "nvstx_io_transform_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "PUT split (MVP §16 L1103; MVP §18 L1312)"
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+
+[[metric]]
+name = "nvstx_io_put_selection_total"
+type = "counter"
+unit = "count"
+labels = ["reason", "transport"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "lb, storage"
+basis = "PUT split (MVP §16 L1103; MVP §18 L1312)"
+todo_domain = true
+[[metric.key]]
+key = "reason"
+domain = "interned:put_selection_reason"
+bound = 32
+
+# admission (MVP §16 L1095)
+
+[[metric]]
+name = "nvstx_id_admission_state"
+type = "gauge"
+unit = "none"
+labels = ["state"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+todo_domain = true
+[[metric.key]]
+key = "state"
+domain = "interned:admission_state"
+bound = 32
+
+[[metric]]
+name = "nvstx_id_refresh_lag_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_id_verifier_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = []
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+
+[[metric]]
+name = "nvstx_id_verifier_queue_depth"
+type = "gauge"
+unit = "count"
+labels = []
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+
+[[metric]]
+name = "nvstx_id_results_total"
+type = "counter"
+unit = "count"
+labels = ["result"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+[[metric.key]]
+key = "result"
+domain = "enum"
+values = ["failed", "stale", "unknown"]
+
+[[metric]]
+name = "nvstx_id_affected_capacity_bytes"
+type = "gauge"
+unit = "bytes"
+labels = []
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "verifier, agent"
+basis = "Admission telemetry (MVP §16 L1095)"
+
+# KMS (MVP §16 L1097), never key IDs
+
+[[metric]]
+name = "nvstx_kms_members"
+type = "gauge"
+unit = "count"
+labels = ["state"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+todo_domain = true
+[[metric.key]]
+key = "state"
+domain = "interned:kms_member_state"
+bound = 32
+
+[[metric]]
+name = "nvstx_kms_sealed"
+type = "gauge"
+unit = "none"
+labels = ["state"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+todo_domain = true
+[[metric.key]]
+key = "state"
+domain = "interned:kms_seal_state"
+bound = 32
+
+[[metric]]
+name = "nvstx_kms_recovery_ready"
+type = "gauge"
+unit = "none"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+
+[[metric]]
+name = "nvstx_kms_pq_profile"
+type = "info"
+unit = "none"
+labels = ["profile", "auth_class"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+todo_domain = true
+note = "§3.12 says mixed; info inferred (its labels name the active profile)"
+[[metric.key]]
+key = "profile"
+domain = "interned:kms_pq_profile"
+bound = 32
+[[metric.key]]
+key = "auth_class"
+domain = "interned:kms_auth_class"
+bound = 32
+
+[[metric]]
+name = "nvstx_kms_downgrades_rejected_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+
+[[metric]]
+name = "nvstx_kms_handshake_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+note = "§3.12 says mixed; histogram latency_v1 inferred from the name"
+
+[[metric]]
+name = "nvstx_kms_handshake_failures_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+
+[[metric]]
+name = "nvstx_kms_op_duration_seconds"
+type = "histogram"
+unit = "seconds"
+histogram_set = "latency_v1"
+labels = ["op"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+note = "§3.12 says mixed; histogram latency_v1 inferred; a KMS `op` is not an S3/MGT operation class (§3.11 registry-wide `op`)"
+
+[[metric]]
+name = "nvstx_kms_queue_saturation_ratio"
+type = "gauge"
+unit = "ratio"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+
+[[metric]]
+name = "nvstx_kms_cache_lookups_total"
+type = "counter"
+unit = "count"
+labels = ["result"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+todo_domain = true
+[[metric.key]]
+key = "result"
+domain = "interned:kms_cache_lookup_result"
+bound = 32
+
+[[metric]]
+name = "nvstx_kms_lease_revocation_lag_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+note = "§3.12 says mixed; gauge inferred"
+
+[[metric]]
+name = "nvstx_kms_rewrap_progress_ratio"
+type = "gauge"
+unit = "ratio"
+labels = []
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+
+[[metric]]
+name = "nvstx_kms_provider_available"
+type = "gauge"
+unit = "none"
+labels = ["provider"]
+scope = "ns"
+owner_seam = "SEAM-18"
+source_service = "kms"
+basis = "KMS/HSM metrics (MVP §16 L1097)"
+todo_domain = true
+[[metric.key]]
+key = "provider"
+domain = "interned:kms_provider"
+bound = 32
+
+# stage meters (§3.12.1, 0.9; D36). `dir` and `stage` are exactly nv_stx_telemetry::stage::Dir and Stage::ALL.
+
+[[metric]]
+name = "nvstx_io_stage_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+[[metric]]
+name = "nvstx_io_stage_ops_total"
+type = "counter"
+unit = "count"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+[[metric]]
+name = "nvstx_io_stage_busy_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+[[metric]]
+name = "nvstx_io_stage_wait_in_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+[[metric]]
+name = "nvstx_io_stage_blocked_out_seconds_total"
+type = "counter"
+unit = "seconds"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+[[metric]]
+name = "nvstx_io_stage_peak_depth"
+type = "gauge"
+unit = "count"
+labels = ["dir", "stage"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage (lb when it meters its own stages)"
+basis = "Where a queue builds, per stage (MVP §18 L1239); §3.12.1"
+[[metric.key]]
+key = "dir"
+domain = "enum"
+values = ["write", "read"]
+[[metric.key]]
+key = "stage"
+domain = "enum"
+values = ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"]
+
+# SEAM-14 rows (0.16)
+
+[[metric]]
+name = "nvstx_auth_credential_integrity_faults_total"
+type = "counter"
+unit = "count"
+labels = ["reason"]
+scope = "sys"
+owner_seam = "SEAM-14"
+source_service = "storage (CP-019)"
+basis = "Every per-record credential integrity fault, suppressed, folded and not-admitted included; system-only (MVP §16 L1107)"
+[[metric.key]]
+key = "reason"
+domain = "enum"
+values = ["aead", "malformed", "foreign_owner"]
+
+[[metric]]
+name = "nvstx_auth_peer_namespace_mismatch_total"
+type = "counter"
+unit = "count"
+labels = ["path"]
+scope = "sys"
+owner_seam = "SEAM-14"
+source_service = "lb"
+basis = "Every storage-peer answer for another namespace; namespaces agree (MVP §6 L448), system-only (MVP §16 L1107)"
+[[metric.key]]
+key = "path"
+domain = "enum"
+values = ["cache", "meta"]
+
+# TEL self-metrics named outside the §3.12 table (§3.4 L289, §3.11 budgets, §3.13 L1117); main emits the first two
+
+[[metric]]
+name = "nvstx_tel_log_dropped_total"
+type = "counter"
+unit = "count"
+labels = ["reason"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "every service"
+basis = "Loss is visible: a ring overwrite or sampler drop is counted and a log.gap record follows (PDE §5 L125; §3.4)"
+todo_domain = true
+note = "§3.4 names ring overwrite and sampler drop but no value list; services emit queue_full today"
+[[metric.key]]
+key = "reason"
+domain = "interned:log_drop_reason"
+bound = 32
+
+[[metric]]
+name = "nvstx_tel_spans_dropped_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "every service"
+basis = "Span ring overwrite is counted and reported as a coverage gap (PDE §5 L125; §3.13)"
+
+[[metric]]
+name = "nvstx_tel_label_overflow_total"
+type = "counter"
+unit = "count"
+labels = ["metric"]
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "every exporter (SeriesBudget)"
+basis = "Overflow maps the excess dimension value to __overflow__ and is counted; never drops the point or widens scope (§3.11)"
+[[metric.key]]
+key = "metric"
+domain = "interned:registered_metric_name"
+bound = 256
+justify = "one value per registered metric name; the registry is closed and generated"
+
+# SEAM-23 rows (nv-stx3 ruling K1, 10 November 2026)
+
+[[metric]]
+name = "nvstx_console_enrollment_polls_total"
+type = "counter"
+unit = "count"
+labels = ["answer"]
+scope = "sys"
+owner_seam = "SEAM-23"
+source_service = "console"
+basis = "Device-authorization redeem polls answered pending or slow_down (SEAM-23 §3.4.6)"
+[[metric.key]]
+key = "answer"
+domain = "enum"
+values = ["pending", "slow_down"]

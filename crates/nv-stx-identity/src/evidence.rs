@@ -293,6 +293,9 @@ pub enum IdCode {
     /// The caller's role may not make this request, or the requested service role is not admitted for the node
     /// (§6.1; raised by the development verifier's `RequestServiceAdmission`, WP-D3-17 slice 2).
     RoleMismatch,
+    /// The consumer holds no current verified revocation feed: a feed or delta that does not verify, does not extend
+    /// the held generation, or names a subject this build cannot apply (§6.1; raised by `revocation`, WP-D3-17 task 2).
+    RevocationFeedStale,
 }
 
 impl IdCode {
@@ -324,6 +327,7 @@ impl IdCode {
             IdCode::FloorRollback => "ID_FLOOR_ROLLBACK",
             IdCode::TimeUntrusted => "ID_TIME_UNTRUSTED",
             IdCode::RoleMismatch => "ID_ROLE_MISMATCH",
+            IdCode::RevocationFeedStale => "ID_REVOCATION_FEED_STALE",
         }
     }
 }

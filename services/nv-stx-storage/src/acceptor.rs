@@ -2,12 +2,16 @@
 //! `PLANS/implementation/notes/D36-D9-1b-storage-acceptor-plan.md` §1-§7; the operator's directive of 3 November 2026
 //! 22:1x: the lb's READY needs one completed nvrpc/1 session to storage).
 //!
-//! Only in a `bed-file-identity` build. A production build has no service identity source yet, so it keeps D9-1a's
-//! accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15 through `machine::Session`, never
-//! re-implemented; SEAM-13 0.23 §3.15a "Symmetric bed checks"):
+//! Built in every build (P3a of the product data path). Storage's [`Identity`] comes from the bed's `identity.files`
+//! (a `bed-file-identity` build) or from the product `identity.store` ([`Identity::load_product_with_source`]: the
+//! signed SEAM-13 §3.4 trust bundle). S1.23 P3b: a product start with `identity.store` runs this acceptor on that
+//! identity once `product_start::check` passed at the synchronised kernel clock (SEAM-06 OD-LK-25 widened); a product
+//! start without one keeps D9-1a's accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15
+//! through `machine::Session`, never re-implemented; SEAM-13 0.23 §3.15a "Symmetric bed checks"):
 //!
-//! 1. `SO_PEERCRED`: the peer runs as storage's own uid, else close with no bytes ([`admit_peer`]); at most
-//!    [`MAX_SESSIONS`] sessions, a further connection closed at once;
+//! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
+//!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
+//!    no bytes; at most [`MAX_SESSIONS`] sessions, a further connection closed at once;
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -36,13 +40,21 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
 use nv_stx_errors::{NvStxError, auz, err, id, registry};
 use nv_stx_identity::cert::{self, CertificateDer, KeyUsage, TrustAnchor, UnixTime};
-use nv_stx_identity::decision::signers::{AdmissionSigners, decode_admission_signers};
-use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::decision::signers::decode_admission_signers;
+use nv_stx_identity::decision::{
+    DecisionKind, MemberKey, VerifiedDecision, VerifyContext, verify_decision,
+};
 use nv_stx_identity::evidence::IdCode;
-use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::keystore::Pkcs8KeyStore;
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
+use nv_stx_identity::trust::{Capability, Plane, cert_spki_sha256};
 use nv_stx_rpc::exec::{ExecError, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
@@ -65,19 +77,28 @@ use prost::Message;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use zeroize::{Zeroize, Zeroizing};
 
-use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_net::proc_ids::OwnerRefusal;
+use nv_stx_net::proc_ids::{self, ProcessIds};
 
-use crate::config::{IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+#[cfg(feature = "bed-file-identity")]
+use crate::config::{FeedConfig, IdentityFiles};
+use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::own_admission::{self, FeedChecked, verify_with_feed};
+use nv_stx_identity::revocation::client::FeedClient;
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
 pub(crate) const MAX_SESSIONS: usize = 40;
 /// The key name of storage's file-backed service key in its one-key store.
-const KEY_NAME: &str = "storage-service";
+pub(crate) const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
+#[cfg(feature = "bed-file-identity")]
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The audience a service decision on the nvrpc/1 plane lists (SEAM-13 §3.15a).
-const PEER_AUDIENCE: &str = "peers";
+const PEER_AUDIENCE: &str = own_admission::PEER_AUDIENCE;
 /// How long a blocked wait sleeps before it re-checks the stop flag and the session timer.
 const POLL_SLICE_MS: i64 = 200;
 /// One blocking send slice (`SO_SNDTIMEO`): a send to a full socket wakes this often to check its idle bound.
@@ -111,9 +132,13 @@ fn refused(what: &str, why: impl core::fmt::Display) -> IdentityRefused {
     IdentityRefused(format!("{what}: {why}"))
 }
 
+/// The clock an identity checks validity against: Unix milliseconds and webpki's time. The bed's is
+/// [`bed_system_clock`]; a product identity takes SEAM-06 trusted time from its caller (P8), never the system clock.
+pub(crate) type Clock = fn() -> (u64, UnixTime);
+
 /// The bed's system clock (SEAM-13 0.23 §3.15a "Bed-only exception, the system clock"): Unix milliseconds and
-/// webpki's time. Only in a `bed-file-identity` build (this module exists only there); a production build uses SEAM-06
-/// `TrustedTime` with no fallback.
+/// webpki's time. Only in a `bed-file-identity` build; a production build uses SEAM-06 `TrustedTime` with no fallback.
+#[cfg(feature = "bed-file-identity")]
 #[allow(
     clippy::disallowed_methods,
     reason = "SEAM-13 §3.15a: the bed-only system clock; production uses TrustedTime"
@@ -188,40 +213,214 @@ pub(crate) fn read_identity_file(
 /// The service-plane CA certificates (`identity.files.trust_bundle`), DER: what storage's own service leaf and its
 /// nvrpc/1 peers verify to. Its own type, so it is never handed where the meta-plane CA is expected (Q8).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct ServiceAnchors(pub(crate) Vec<Vec<u8>>);
 
 /// The meta-plane CA certificates (`identity.files.metadata_trust_bundle`), DER: what storage's meta-plane leaf
 /// verifies to, and (by path) what CP-019's client verifies PD/TiKV against. Never the service-plane bundle (nv-stx
 /// ruling, 5 November 2026; SEAM-13 INV-ID-25).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct MetaAnchors(pub(crate) Vec<Vec<u8>>);
 
-/// Storage's verified bed identity, loaded once before READY (plan §2).
-pub(crate) struct BedIdentity {
+/// What storage trusts a peer's decision under: the trust domain and cluster, the verifier members' decision keys
+/// (uncompressed P-256 points), and whether a development decision is refused. From the bed's signers file
+/// (`identity.files`) or from the signed trust bundle (`identity.store`, P3a of the product data path).
+#[derive(Clone, Debug)]
+pub(crate) struct PeerTrust {
+    trust_domain: String,
+    cluster_id: [u8; 16],
+    members: Vec<([u8; 16], Vec<u8>)>,
+    require_production: bool,
+}
+
+impl PeerTrust {
+    /// The bed's signers file as peer trust: its domain, cluster and member keys, development decisions accepted.
+    #[cfg(feature = "bed-file-identity")]
+    fn bed(signers: &nv_stx_identity::decision::signers::AdmissionSigners) -> Self {
+        Self {
+            trust_domain: signers.trust_domain().to_owned(),
+            cluster_id: *signers.cluster_id(),
+            members: signers
+                .member_keys()
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-56: the bed's signers file is a dev-* trust root; its decisions are development ones
+            require_production: false,
+        }
+    }
+
+    fn member_keys(&self) -> Vec<MemberKey<'_>> {
+        self.members
+            .iter()
+            .map(|(id, point)| MemberKey {
+                member_id: *id,
+                public_key: point,
+            })
+            .collect()
+    }
+}
+
+/// Storage's verified identity, loaded once before READY (plan §2): from the bed's `identity.files` or, in every
+/// build, from the product `identity.store` (the signed trust bundle, P2/P3a of the product data path).
+pub(crate) struct Identity {
     chain: Vec<Vec<u8>>,
     anchors: Vec<TrustAnchor<'static>>,
     service_anchors: ServiceAnchors,
     meta_anchors: MetaAnchors,
     /// Shared with the T1 audit sealer (WP-D0-11 (e) slice 2c-2), which signs with the same `svc` leaf key.
-    keystore: Arc<Pkcs8KeyStore>,
-    signers: AdmissionSigners,
+    keystore: Arc<dyn ServiceKeyStore + Send + Sync>,
+    peers: PeerTrust,
+    /// The trust-bundle generation storage signs and sends (SEAM-08 HELLO key `trust_bundle_generation`).
+    bundle_generation: u64,
+    /// The time every validity check reads (§3.15a's bed clock, or the product's trusted time).
+    clock: Clock,
+    /// How the clock is named in logs.
+    clock_label: &'static str,
     admission_result: Vec<u8>,
     admission_id: [u8; 16],
     admission_generation: u64,
     node_id: [u8; 16],
     /// D9-4: key 30's device `AdmissionId` and key 33 of storage's own verified decision (the holder digest's input).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     device_admission: [u8; 16],
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
+    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
+    /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
+    feed: Option<Arc<BedFeed>>,
 }
 
-impl core::fmt::Debug for BedIdentity {
+/// The running feed client and its rule 3 bound.
+struct BedFeed {
+    client: FeedClient,
+    max_staleness_ms: u64,
+}
+
+/// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
+/// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
+#[cfg(feature = "bed-file-identity")]
+fn bed_feed_clock() -> u64 {
+    bed_system_clock().0
+}
+
+/// Storage's own admission "now" (SEAM-13 §3.10 rule 2 at its identity's clock), the wrapper over
+/// [`own_admission::admitted_at`]: the signed `admission_result` loaded at start, re-verified on EVERY call (never a
+/// cached answer), so a crash replay's recovery context (`exec::bench_replay`) is minted only while this instance is
+/// admitted. Built by [`Identity::own_admission`] after the feed started. P3a: the same probe over a product identity
+/// (the bundle's admission members, production outside `dev-*`, its injected clock) is #1745 M4's product probe.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+pub(crate) struct OwnAdmission {
+    admission_result: Vec<u8>,
+    /// The admission-signer trust (the bed's signers file, or the product bundle's members).
+    peers: PeerTrust,
+    /// The identity's clock: the bed's §3.15a stand-in, or the product's trusted time.
+    clock: Clock,
+    clock_label: &'static str,
+    /// SHA-256 of storage's own leaf SPKI: the key the decision binds (key 33).
+    presented_spki_sha256: Option<[u8; 32]>,
+    /// The generation verified at load, for the refusal log only (never the answer).
+    generation: u64,
+    feed: Option<Arc<BedFeed>>,
+}
+
+impl core::fmt::Debug for OwnAdmission {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never the decision bytes
+        f.debug_struct("OwnAdmission")
+            .field("generation", &self.generation)
+            .field("feed", &self.feed.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+impl OwnAdmission {
+    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
+    /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
+    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+        // SEAM-13 INV-ID-57: the identity's clock (the bed's §3.15a stand-in, or a product path's SEAM-06 time)
+        let (now_ms, _) = (self.clock)();
+        let keys = self.peers.member_keys();
+        let inputs = own_admission::OwnInputs {
+            trust_domain: &self.peers.trust_domain,
+            cluster_id: self.peers.cluster_id,
+            member_keys: &keys,
+            require_production: self.peers.require_production,
+            presented_spki_sha256: self.presented_spki_sha256,
+        };
+        let answer = match &self.feed {
+            // SEAM-13 INV-ID-56: no feed configured, expiry only
+            None => own_admission::admitted_at(
+                &self.admission_result,
+                &inputs,
+                now_ms,
+                own_admission::Revocation::NotConfigured,
+            ),
+            // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
+            Some(f) => f.client.with_view(|view| {
+                own_admission::admitted_at(
+                    &self.admission_result,
+                    &inputs,
+                    now_ms,
+                    own_admission::Revocation::Feed {
+                        view,
+                        max_staleness_ms: f.max_staleness_ms,
+                    },
+                )
+            }),
+        };
+        self.logged(answer)
+    }
+
+    /// `answer`, a refusal logged at warn (the generation and the reason, never the decision bytes).
+    fn logged(
+        &self,
+        answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        match answer {
+            Ok(a) => Some(a),
+            Err(why) => {
+                tracing::warn!(
+                    generation = self.generation,
+                    reason = why.reason(),
+                    clock = self.clock_label,
+                    "storage's own admission is not current; no recovery context is minted"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "bed-config-source"))]
+impl OwnAdmission {
+    /// A probe over a unit test's decision and signers, with no feed (the feed's paths are tested on
+    /// [`own_admission::admitted_at`] directly), on the bed clock.
+    pub(crate) fn unit_probe(
+        admission_result: Vec<u8>,
+        signers: nv_stx_identity::decision::signers::AdmissionSigners,
+        presented_spki_sha256: [u8; 32],
+        generation: u64,
+    ) -> Self {
+        Self {
+            admission_result,
+            peers: PeerTrust::bed(&signers),
+            clock: bed_system_clock,
+            clock_label: "system-bed",
+            presented_spki_sha256: Some(presented_spki_sha256),
+            generation,
+            feed: None,
+        }
+    }
+}
+
+impl core::fmt::Debug for Identity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // SEAM-13 INV-ID-14: no key material; the admission names only
-        f.debug_struct("BedIdentity")
+        f.debug_struct("Identity")
             .field("certificates", &self.chain.len())
             .field("anchors", &self.anchors.len())
             .field("admission_generation", &self.admission_generation)
@@ -229,10 +428,11 @@ impl core::fmt::Debug for BedIdentity {
     }
 }
 
-impl BedIdentity {
+impl Identity {
     /// Loads and checks storage's own bed identity (SEAM-13 0.23 §3.15a load-time check, refusal-only): the signers
     /// file decodes; the trust bundle gives anchors; the key's SPKI is the leaf's (A4); storage's own decision verifies
     /// bound to its own leaf with role `Storage`; the `admission_ref` is derived from it, never configured.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load(files: &IdentityFiles) -> Result<Self, IdentityRefused> {
         let signers_bytes = read_identity_file(
             &files.admission_signers,
@@ -364,25 +564,224 @@ impl BedIdentity {
             clock = "system-bed",
             "storage admission decision verified at load (refusal-only precheck)"
         );
+        let peers = PeerTrust::bed(&signers);
         Ok(Self {
             chain,
             anchors,
             service_anchors,
             meta_anchors,
             keystore: Arc::new(keystore),
-            signers,
+            peers,
+            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            clock: bed_system_clock,
+            clock_label: "system-bed",
             admission_result,
             admission_id,
             admission_generation,
             node_id,
             device_admission,
             service_key_spki_sha256,
+            feed: None,
         })
+    }
+
+    /// P3a of the product data path: loads and checks storage's own product identity from `[identity.store]` at `clock`'s
+    /// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root,
+    /// storage's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's
+    /// admission-sign members for role `Storage`. Peers are then checked against the same bundle: the svc plane minus
+    /// retired CAs, the admission-sign members, and production decisions outside a `dev-*` domain. `clock` is SEAM-06
+    /// trusted time (P8); until P8 only tests call this, and a start with `[identity.store]` refuses (`serve`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_product(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+    ) -> Result<Self, IdentityRefused> {
+        Self::load_product_with_source(store, clock, clock_label).map(|(ident, _)| ident)
+    }
+
+    /// [`Identity::load_product`], also returning the verified `ServiceIdentity` it was built from (P9: the secret rings
+    /// install against it, and the bootstrap statement verifies under its bundle).
+    pub(crate) fn load_product_with_source(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+    ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
+        let (now_ms, _) = clock();
+        let src = ServiceIdentitySource {
+            root_spki_sha256: store.root_spki_sha256,
+            trust_bundle: store.trust_bundle.clone(),
+            service_cert_chain: store.service_cert_chain.clone(),
+            key_store: store.key_store.clone(),
+            key_name: KEY_NAME.to_owned(),
+            admission_result: store.admission_result.clone(),
+            // a named residual: the held generation is not persisted yet (p3-plan "Config")
+            min_bundle_generation: 0,
+        };
+        // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
+        let si = service_identity::load(&src, ServiceRole::Storage, now_ms)
+            .map_err(|e| IdentityRefused(format!("identity.store.{}: {}", e.input, e.reason)))?;
+        let bundle = si.bundle();
+        let content = bundle.content();
+        // SEAM-13 INV-ID-12: a retired CA anchors no peer (plane_anchors drops it)
+        let anchors = bundle
+            .plane_anchors(Plane::Svc)
+            .map_err(|c| refused("identity.store.trust_bundle", c.as_str()))?;
+        let live = |plane: Plane| -> Vec<Vec<u8>> {
+            bundle
+                .plane(plane)
+                .iter()
+                .filter(|c| cert_spki_sha256(c).is_some_and(|d| !content.retired.contains(&d)))
+                .cloned()
+                .collect()
+        };
+        let chain = si.chain().to_vec();
+        let leaf = chain
+            .first()
+            .ok_or_else(|| refused("identity.store.service_cert_chain", "no certificate"))?;
+        // the store is reopened to share its key with the audit sealer; A4 is checked again on the reopened store
+        let keystore = FileKeyStore::open(&store.key_store)
+            .map_err(|e| refused("identity.store.key_store", e))?;
+        let key_spki = keystore
+            .public_key_spki(KEY_NAME)
+            .map_err(|e| refused("identity.store.key_store", e))?;
+        // SEAM-13 INV-ID-57: A4 on the store storage signs with
+        if peer_binding::leaf_spki(leaf).as_deref() != Some(key_spki.as_slice()) {
+            return Err(refused(
+                "identity.store.key_store",
+                "its public key is not the service certificate's",
+            ));
+        }
+        let peers = PeerTrust {
+            trust_domain: bundle.trust_domain().to_owned(),
+            cluster_id: bundle.cluster_id(),
+            members: bundle
+                .member_keys(Capability::AdmissionSign)
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-17: a development decision only in a dev-* domain
+            require_production: !names::is_dev_trust_domain(bundle.trust_domain()),
+        };
+        tracing::info!(
+            generation = si.admission_generation(),
+            bundle_generation = bundle.generation(),
+            clock = clock_label,
+            "storage product identity verified at load (refusal-only precheck)"
+        );
+        let ident = Self {
+            anchors,
+            service_anchors: ServiceAnchors(live(Plane::Svc)),
+            meta_anchors: MetaAnchors(live(Plane::Meta)),
+            keystore: Arc::new(keystore),
+            peers,
+            bundle_generation: bundle.generation(),
+            clock,
+            clock_label,
+            admission_result: si.admission_result().to_vec(),
+            admission_id: si.admission_id(),
+            admission_generation: si.admission_generation(),
+            node_id: *si.node_id().as_bytes(),
+            device_admission: si.device_admission(),
+            service_key_spki_sha256: si.service_key_spki_sha256(),
+            feed: None,
+            chain,
+        };
+        Ok((ident, si))
+    }
+
+    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) with storage's own `svc`
+    /// leaf and key and the trust bundle's anchors for each verifier's leaf. Its first snapshot is the SEAM-13 §3.3
+    /// item 8 restart read over `identity.feed.voters` (XO rulings D1-D3 of 9 Nov 2026): each voter is read at its own
+    /// address under a server check naming its node, and under its own key from the signers file. The voters must name
+    /// exactly the signers file's members, so n is the bundle's. From then on [`verify_lb`] refuses a revoked lb
+    /// decision and, while the feed is stale (until the read completes included), every new session. Time is
+    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
+        // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
+        let keys = &self.peers.members;
+        // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+        if cfg.voters.len() != keys.len()
+            || keys
+                .iter()
+                .any(|(id, _)| !cfg.voters.iter().any(|v| v.member_id == *id))
+        {
+            return Err(refused(
+                "identity.feed.voters",
+                "must name each admission_signers member exactly once",
+            ));
+        }
+        let mut voters = Vec::with_capacity(cfg.voters.len());
+        for v in &cfg.voters {
+            let (_, point) = keys
+                .iter()
+                .find(|(id, _)| *id == v.member_id)
+                .ok_or_else(|| {
+                    refused("identity.feed.voters", "a member the signers file lacks")
+                })?;
+            let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
+            let tls = client::svc_leaf_client_config(
+                store,
+                KEY_NAME,
+                &self.chain,
+                self.anchors.clone(),
+                &self.peers.trust_domain,
+                v.node,
+            )
+            .map_err(|e| refused("identity.feed", e))?;
+            voters.push(FeedVoter {
+                member_id: v.member_id,
+                node: v.node,
+                addr: v.addr,
+                public_key: point.clone(),
+                tls,
+            });
+        }
+        let client = FeedClient::spawn(FeedClientConfig {
+            voters,
+            trust_domain: self.peers.trust_domain.clone(),
+            cluster_id: cfg.cluster_id,
+            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            max_staleness_ms: cfg.max_staleness_ms,
+            max_skew_ms: cfg.max_skew_ms,
+            now_ms: bed_feed_clock,
+        })
+        .map_err(|e| refused("identity.feed", e))?;
+        tracing::info!(
+            voters = cfg.voters.len(),
+            max_staleness_ms = cfg.max_staleness_ms,
+            clock = "system-bed",
+            "storage revocation feed client started"
+        );
+        self.feed = Some(Arc::new(BedFeed {
+            client,
+            max_staleness_ms: cfg.max_staleness_ms,
+        }));
+        Ok(())
+    }
+
+    /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
+    /// build it after [`Self::start_feed`].
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    pub(crate) fn own_admission(&self) -> OwnAdmission {
+        OwnAdmission {
+            admission_result: self.admission_result.clone(),
+            peers: self.peers.clone(),
+            clock: self.clock,
+            clock_label: self.clock_label,
+            presented_spki_sha256: self
+                .chain
+                .first()
+                .and_then(|leaf| peer_binding::leaf_spki_sha256(leaf)),
+            generation: self.admission_generation,
+            feed: self.feed.clone(),
+        }
     }
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
     /// SEAM-14 holder digest over keys 7, 30 and 33. `None` when an ID is all zero.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn exec_service(
         &self,
     ) -> Option<(nv_stx_kernel::authority::LocalService, [u8; 16])> {
@@ -404,9 +803,16 @@ impl BedIdentity {
         )
     }
 
+    /// S4.6: the cluster of the admitted signers file, the cluster a writer-lock token is bound to; `None` for an
+    /// all-zero cluster id.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
+        nv_stx_types::id::ClusterId::from_bytes(self.peers.cluster_id).ok()
+    }
+
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
     /// leaf key and leaf, the registered T1 sealer role (SEAM-18 §3.8 Signers). `None` without a leaf.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn audit_seal_key(&self) -> Option<crate::exec::audit_sealer::SealSigner> {
         crate::exec::audit_sealer::SealSigner::new(
             Arc::clone(&self.keystore),
@@ -417,27 +823,69 @@ impl BedIdentity {
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn service_chain(&self) -> &[Vec<u8>] {
         &self.chain
     }
 
     /// The service-plane CA certificates.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn service_anchors(&self) -> &ServiceAnchors {
         &self.service_anchors
     }
 
     /// The meta-plane CA certificates.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn meta_anchors(&self) -> &MetaAnchors {
         &self.meta_anchors
     }
 
     /// Storage's own node, from its verified admission decision (the pool rows it may open name this node).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn node_id(&self) -> [u8; 16] {
         self.node_id
+    }
+
+    /// A service decision (`admission_result`) under this identity's peer trust at `now_ms`, bound to the leaf whose SPKI
+    /// digest is `presented_spki_sha256`: the members' signature, trust domain, cluster, audience, validity, production
+    /// outside `dev-*`, and, with a feed, not revoked while the feed is fresh on the same reading.
+    fn verify_service_decision(
+        &self,
+        admission_result: &[u8],
+        presented_spki_sha256: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<VerifiedDecision, IdCode> {
+        let keys = self.peers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let ctx = VerifyContext {
+            trust_domain: &self.peers.trust_domain,
+            cluster_id: self.peers.cluster_id,
+            audience: PEER_AUDIENCE,
+            expected_kind: DecisionKind::Service,
+            now_ms,
+            member_keys: &keys,
+            // SEAM-13 INV-ID-17: outside a dev-* domain a development decision is refused (the bed's is always dev-*)
+            require_production: self.peers.require_production,
+            // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` the feed's entries apply below
+            // (S4.17 (a1))
+            is_revoked: &never,
+            presented_spki_sha256,
+        };
+        match &self.feed {
+            None => verify_decision(admission_result, &ctx).map_err(|e| e.code()),
+            // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and
+            // only while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a
+            // session already Ready is never re-checked here, so it continues)
+            Some(f) => f
+                .client
+                .with_view(|view| {
+                    verify_with_feed(view, f.max_staleness_ms, now_ms, admission_result, &ctx)
+                })
+                .map_err(|e| match e {
+                    FeedChecked::Stale => IdCode::RevocationFeedStale,
+                    FeedChecked::Refused(e) => e.code(),
+                }),
+        }
     }
 
     fn admission_ref(&self) -> proto::AdmissionRef {
@@ -458,22 +906,72 @@ pub(crate) enum PeerRefusal {
     /// Storage's own uid is the overflow uid (an unmapped user namespace): an unmapped peer would read as the same
     /// uid, so no peer can be told apart from storage.
     Unmapped,
-    /// The peer runs as another uid.
+    /// The peer runs as another uid (the bed), or not as the `nvstx-lb` account (a product build).
     OtherUid,
+    /// A product build: the peer's uid is the overflow uid, an unmapped account that names no one.
+    UnmappedPeer,
+    /// A product build: the peer runs as storage's own uid (SEAM-09 OD-TR-05: lb and storage are distinct accounts),
+    /// even if the account lookup named that uid.
+    OwnUid,
     /// The peer's pid does not convert to `u32`.
     BadPid,
 }
 
-/// The bed's `SO_PEERCRED` rule: the peer must run as storage's own, mapped uid, judged by SEAM-13's one owner rule
-/// ([`proc_ids::owner_rule`]) with the peer's uid as the owner and `own` (this process's view, never chosen by a caller
-/// outside storage) as the ids; returns its pid as `u32`.
-pub(crate) fn admit_peer(own: ProcessIds, peer: PeerCred) -> Result<u32, PeerRefusal> {
-    // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): the bed runs lb and storage as one uid, not distinct service uids
-    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal closes the connection
-    match proc_ids::owner_rule(peer.uid, own) {
-        Ok(()) => {}
-        Err(OwnerRefusal::NotOwner) => return Err(PeerRefusal::OtherUid),
-        Err(_) => return Err(PeerRefusal::Unmapped),
+/// Whose `SO_PEERCRED` uid an nvrpc/1 peer must run as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerRule {
+    /// The bed's deviation (XO D-R3): the peer runs as storage's own, mapped uid. Only a `bed-file-identity` build has
+    /// it.
+    #[cfg(feature = "bed-file-identity")]
+    SameUid,
+    /// A product build (S1.23 P3b; SEAM-09 OD-TR-05 "distinct service uids", the lb's mirror rule): the peer runs as the
+    /// SEAM-19 `nvstx-lb` account's uid ([`LB_ACCOUNT`], read once at start), and never as storage's own.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(dead_code, reason = "a bed build never starts a product acceptor")
+    )]
+    Account {
+        /// The `nvstx-lb` account's uid.
+        lb: u32,
+    },
+}
+
+/// The SEAM-19 §3.3 service account a product storage's nvrpc/1 peer runs as.
+pub(crate) const LB_ACCOUNT: &str = "nvstx-lb";
+
+/// The `SO_PEERCRED` rule `rule`, judged with `own` (this process's view, never chosen by a caller outside storage):
+/// the bed's same-uid rule by SEAM-13's one owner rule ([`proc_ids::owner_rule`]) with the peer's uid as the owner, or
+/// the product's account rule by its allow-list form ([`proc_ids::peer_uid_allowed`]) plus the distinct-uid check.
+/// Returns the peer's pid as `u32`.
+pub(crate) fn admit_peer(
+    own: ProcessIds,
+    peer: PeerCred,
+    rule: PeerRule,
+) -> Result<u32, PeerRefusal> {
+    match rule {
+        #[cfg(feature = "bed-file-identity")]
+        PeerRule::SameUid => {
+            // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): the bed runs lb and storage as one uid
+            // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal closes the connection
+            match proc_ids::owner_rule(peer.uid, own) {
+                Ok(()) => {}
+                Err(OwnerRefusal::NotOwner) => return Err(PeerRefusal::OtherUid),
+                Err(_) => return Err(PeerRefusal::Unmapped),
+            }
+        }
+        PeerRule::Account { lb } => {
+            // SEAM-13 INV-ID-58: the allow-list rule, the unmapped view first, then an unmapped peer, then the list
+            match proc_ids::peer_uid_allowed(peer.uid, &[lb], own) {
+                Ok(()) => {}
+                Err(proc_ids::PeerRefusal::Unmapped) => return Err(PeerRefusal::Unmapped),
+                Err(proc_ids::PeerRefusal::UnmappedPeer) => return Err(PeerRefusal::UnmappedPeer),
+                Err(_) => return Err(PeerRefusal::OtherUid),
+            }
+            // SEAM-09 OD-TR-05: distinct service uids; storage's own uid is never the lb's, whatever the lookup said
+            if peer.uid == own.euid {
+                return Err(PeerRefusal::OwnUid);
+            }
+        }
     }
     u32::try_from(peer.pid).map_err(|_| PeerRefusal::BadPid)
 }
@@ -481,7 +979,7 @@ pub(crate) fn admit_peer(own: ProcessIds, peer: PeerCred) -> Result<u32, PeerRef
 /// Why a META host gave no answer (CP-019's `ServeMetaError`, mirrored so that this module names no provider type).
 #[derive(Debug)]
 #[cfg_attr(
-    not(feature = "bed-config-source"),
+    not(feature = "data-path"),
     allow(
         dead_code,
         reason = "only the bed-config-source META host constructs one"
@@ -530,11 +1028,13 @@ pub(crate) type MetaDone = Box<dyn FnOnce(Result<Zeroizing<Vec<u8>>, MetaFailure
 pub(crate) struct ProcessCtx {
     /// Q8: the META host, when this build and config have one.
     meta: Option<Arc<dyn MetaServe>>,
-    ident: BedIdentity,
+    ident: Identity,
     socket_path: Vec<u8>,
     /// This process's view of uids ([`uids`]), read once at start: `ids.euid` is the uid `SO_PEERCRED` reports to the
     /// lb, and [`admit_peer`] judges each peer against the whole view.
     ids: ProcessIds,
+    /// Whose uid a peer must run as ([`admit_peer`]).
+    rule: PeerRule,
     gid: u32,
     pid: u32,
     instance_id: [u8; 16],
@@ -544,7 +1044,7 @@ pub(crate) struct ProcessCtx {
     /// The sessions holding a [`SessionSlot`].
     active: Arc<AtomicUsize>,
     /// D9-4 PILOT: the exec server, when this build and config have one.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     exec: Option<Arc<dyn ExecServe>>,
 }
 
@@ -571,12 +1071,13 @@ impl Drop for SessionSlot {
 
 impl ProcessCtx {
     /// The context of the acceptor on `socket_path` (the exact bound path the lb dials), with the META host `meta` if
-    /// this build and config have one.
+    /// this build and config have one, admitting peers by `rule`.
     pub(crate) fn new(
-        ident: BedIdentity,
+        ident: Identity,
         socket_path: &Path,
         topology: TopologyValues,
         meta: Option<Arc<dyn MetaServe>>,
+        rule: PeerRule,
     ) -> Result<Self, IdentityRefused> {
         let mut instance_id = [0u8; 16];
         SystemRandom::new()
@@ -593,6 +1094,7 @@ impl ProcessCtx {
             socket_path: socket_path.as_os_str().as_bytes().to_vec(),
             // SO_PEERCRED reports these to the lb: the effective ids and the pid at listen()
             ids,
+            rule,
             gid: rustix::process::getegid().as_raw(),
             pid,
             instance_id,
@@ -600,13 +1102,13 @@ impl ProcessCtx {
             topology,
             epoch: AtomicU64::new(1),
             active: Arc::new(AtomicUsize::new(0)),
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             exec: None,
         })
     }
 
     /// D9-4 PILOT: serves EXEC requests through `exec`.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn with_exec(mut self, exec: Arc<dyn ExecServe>) -> Self {
         self.exec = Some(exec);
         self
@@ -614,7 +1116,7 @@ impl ProcessCtx {
 
     /// D9-4 (bed-config-source): this process is the instance the bed's `holders[]` row names for its node, so a
     /// `Dispatch` routed to ResolveRead's candidate passes exec check (a).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn with_instance(mut self, instance: nv_stx_types::topology::InstanceRef) -> Self {
         self.instance_id = *instance.id.as_bytes();
         self.instance_generation = instance.generation.get();
@@ -760,6 +1262,30 @@ fn relay_offered() -> bool {
     std::env::var_os("NVSTX_IPC_RELAY").is_none_or(|v| v != "0")
 }
 
+/// (D36 (c), feature bit 20) The most windows of one single-shot PutObject this worker holds before `Accepted`: the
+/// HELLO's `max_early_windows`. `NVSTX_STORAGE_EARLY_WINDOWS` (0 to the PUT arm's window credits); 0, unset or
+/// unparsable is off, and bit 20 is then not offered. Off by default until its A/B (nv-stx8 C7).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn early_windows_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("NVSTX_STORAGE_EARLY_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(0, |k| k.min(crate::exec::route_put::CREDITS));
+        // once per process: an A/B reads which arm offered bit 20 from storage's own log
+        tracing::info!(early_windows = cap, "storage: early-window cap");
+        cap
+    })
+}
+
+/// Every build but the bed's (P3b-2 S4, F5: a product build reads no `NVSTX_STORAGE_EARLY_WINDOWS`) offers no early
+/// windows, so bit 20 is never offered there (a product exec host's sessions hold none either, `exec::serve::Knobs`).
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn early_windows_cap() -> u32 {
+    0
+}
+
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
@@ -782,6 +1308,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
+    // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
+    if early_windows_cap() > 0 {
+        supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -835,13 +1365,13 @@ struct VerifiedLb {
     /// Q8: the lb's node as its verified admission decision names it: the META peer, never a HELLO field.
     node: NodeId,
     /// D9-4: what the exec arm needs of the verified lb.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     exec: LbExecPeer,
 }
 
 /// D9-4: the lb as the exec arm sees it, every field from the HELLO checks 1-4 (SEAM-13 §3.15a).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct LbExecPeer {
     /// Its service instance (node and role `Lb`), as the HELLO `admission_ref` names it and check 4 matched.
     pub(crate) service: nv_stx_types::topology::ServiceInstanceRef,
@@ -854,7 +1384,7 @@ pub(crate) struct LbExecPeer {
 }
 
 /// D9-4 PILOT: the exec server, when this build and config have one (`exec::serve::ExecHost`).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) trait ExecServe: Send + Sync {
     /// One Ready session's exec state, holding the session's keys; `None` when it cannot be built (logged).
     fn open(
@@ -864,10 +1394,15 @@ pub(crate) trait ExecServe: Send + Sync {
         permit_key: PermitKey,
         instance: ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>>;
+
+    /// R4: the span sink META calls write their spans to (`exec::spans` "META spans"); none by default.
+    fn spans(&self) -> Option<Arc<crate::exec::spans::ExecSpans>> {
+        None
+    }
 }
 
 /// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) trait ExecConn: Send {
     /// EXEC 1: the terminal answer.
     fn reserve(
@@ -885,11 +1420,17 @@ pub(crate) trait ExecConn: Send {
     ) -> proto::ResponseEnvelope;
 }
 
-/// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
-fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal> {
-    let (now_ms, now) = bed_system_clock();
-    let chain: Vec<CertificateDer<'_>> = vh
-        .service_cert_chain
+/// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
+/// product bundle's admission members): the chain to storage's svc anchors (clientAuth), the decision under the peer
+/// trust bound to that leaf (and, with a feed, not revoked while the feed is fresh), and the decision's role `Lb`. Gives
+/// the leaf's DER SPKI and the verified decision; first failure wins.
+fn verify_lb_credentials(
+    ident: &Identity,
+    service_cert_chain: &[Vec<u8>],
+    admission_result: &[u8],
+) -> Result<(Vec<u8>, VerifiedDecision), Refusal> {
+    let (now_ms, now) = (ident.clock)();
+    let chain: Vec<CertificateDer<'_>> = service_cert_chain
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
@@ -898,36 +1439,48 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
         .map_err(id_refusal)?;
     let spki = peer_binding::leaf_spki(leaf.as_ref())
         .ok_or_else(|| id_refusal(IdCode::CertChainInvalid))?;
-    let keys = ident.signers.member_keys();
-    let never = |_: &[u8; 16], _: u64| false;
-    let ctx = VerifyContext {
-        trust_domain: ident.signers.trust_domain(),
-        cluster_id: *ident.signers.cluster_id(),
-        audience: PEER_AUDIENCE,
-        expected_kind: DecisionKind::Service,
-        now_ms,
-        member_keys: &keys,
-        require_production: false,
-        // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a)
-        is_revoked: &never,
-        presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
-    };
     // SEAM-13 INV-ID-57: check 2, the lb's decision, bound to the leaf it presented (KeyHashMismatch otherwise)
-    let v = verify_decision(&vh.admission_result, &ctx).map_err(|e| id_refusal(e.code()))?;
+    let v = ident
+        .verify_service_decision(
+            admission_result,
+            peer_binding::leaf_spki_sha256(leaf.as_ref()),
+            now_ms,
+        )
+        .map_err(id_refusal)?;
+    let role = v
+        .decision
+        .service
+        .as_ref()
+        .ok_or_else(|| id_refusal(IdCode::AdmissionMissing))?
+        .role;
+    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is Lb, so a Storage key never obtains the lb's permit key
+    if role != u64::from(LB_ROLE) {
+        return Err(role_mismatch());
+    }
+    Ok((spki, v))
+}
+
+/// SEAM-13 `ID_ROLE_MISMATCH`, the registered code.
+fn role_mismatch() -> Refusal {
+    // nv-stx-identity's IdCode has no ID_ROLE_MISMATCH variant yet; the registered SEAM-13 code is used directly
+    (
+        RpcStatus::Failed,
+        NvStxError::builder(id::ID_ROLE_MISMATCH).build(),
+    )
+}
+
+/// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
+fn verify_lb(vh: &ValidHello, ident: &Identity) -> Result<VerifiedLb, Refusal> {
+    // SEAM-13 INV-ID-57: check 3's HELLO half, the HELLO role is Lb
+    if vh.role != ServiceRole::Lb {
+        return Err(role_mismatch());
+    }
+    let (spki, v) = verify_lb_credentials(ident, &vh.service_cert_chain, &vh.admission_result)?;
     let svc = v
         .decision
         .service
         .as_ref()
         .ok_or_else(|| id_refusal(IdCode::AdmissionMissing))?;
-    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is the HELLO role, and storage accepts only Lb, so a
-    // Storage key never obtains the lb's permit key
-    if vh.role != ServiceRole::Lb || svc.role != u64::from(LB_ROLE) {
-        // nv-stx-identity's IdCode has no ID_ROLE_MISMATCH variant yet; the registered SEAM-13 code is used directly
-        return Err((
-            RpcStatus::Failed,
-            NvStxError::builder(id::ID_ROLE_MISMATCH).build(),
-        ));
-    }
     let c = &v.decision.common;
     let r = &vh.admission_ref;
     // SEAM-13 INV-ID-57: check 4, the HELLO admission_ref names that decision
@@ -940,7 +1493,7 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
     let node = NodeId::from_bytes(c.node_id).map_err(|_| id_refusal(IdCode::AdmissionMissing))?;
     tracing::info!(
         generation = c.generation,
-        clock = "system-bed",
+        clock = ident.clock_label,
         "lb admission decision verified"
     );
     Ok(VerifiedLb {
@@ -1026,13 +1579,13 @@ struct Conn {
     reading_since: std::cell::Cell<Option<Instant>>,
     /// The one packet buffer of the GET `WindowPosted` frames ([`Conn::send_window`]), reused for every window and
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     send_buf: std::cell::RefCell<Zeroizing<Vec<u8>>>,
     /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     send_cap: usize,
     /// (operator q44 R-E) The session's bound GET relay pool, once `BindRelayPool` was accepted.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
@@ -1062,8 +1615,27 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 
 /// The most bytes a GET `WindowPosted` event adds around its window: the oneof key and length, `seq`, `logical_offset`,
 /// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
+
+thread_local! {
+    /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
+    static PLACEMENT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This session thread took a REQUEST: one unit of load, once until [`placement_release`].
+fn placement_hold() {
+    if !PLACEMENT_HELD.with(|h| h.replace(true)) {
+        nv_stx_runtime::placement::enter();
+    }
+}
+
+/// This session thread waits (or its session ends): the unit it held, if any, is given back.
+fn placement_release() {
+    if PLACEMENT_HELD.with(|h| h.replace(false)) {
+        nv_stx_runtime::placement::leave();
+    }
+}
 
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
 /// hold off the drain budget).
@@ -1109,7 +1681,7 @@ impl Conn {
     /// packet buffer were about 5.6% of storage's GET CPU). The reused buffer holds a frame header, offsets and a CRC
     /// only, so it is wiped once, when the connection drops. The bytes are those [`Conn::send_frame`] would send for the
     /// same header and event (`a_get_window_frame_is_prosts_encoding`).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     fn send_window(&self, header: &FrameHeader, w: &WindowRef<'_>) -> bool {
         let mut buf = self.send_buf.borrow_mut();
         buf.clear();
@@ -1231,11 +1803,22 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
-        self.recv_or_wake(stop, None)
+        // inside a Dispatch (its window and event waits) the thread still holds its REQUEST: no placement release
+        self.recv_inner(stop, None, false)
     }
 
-    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call). The Ready
+    /// loop's wait for the next frame: the thread holds no request while it waits, so its placement unit is released.
     fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
+        self.recv_inner(stop, wake, true)
+    }
+
+    fn recv_inner(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+    ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1258,6 +1841,10 @@ impl Conn {
                 let timer = self.session.poll(now);
                 if self.exec(timer) {
                     return Recv::Closed;
+                }
+                // nothing waiting in the Ready loop: this thread is about to wait, so it holds no load
+                if idle_wait && !waiting {
+                    placement_release();
                 }
                 match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
                     Ok((_, true)) => return Recv::Wake,
@@ -1299,6 +1886,13 @@ impl Conn {
             let limits = self.session.decode_limits();
             let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
                 .map(|(h, _)| h);
+            // Quiet placement (SEAM-19 §3.10): a REQUEST makes this session thread one unit of load until it next waits
+            if decoded
+                .as_ref()
+                .is_ok_and(|h| h.frame_type() == FrameType::Request)
+            {
+                placement_hold();
+            }
             match decoded {
                 Ok(h) => return Recv::Frame(h, n),
                 Err(e) => {
@@ -1339,6 +1933,8 @@ impl Drop for Conn {
     /// REQUEST behind HELLO_FINISH, SEAM-08 rule 15). So: shut our write side (the peer reads our last frame, then
     /// EOF), discard what is queued (bounded, non-blocking), and wipe the buffer.
     fn drop(&mut self) {
+        // a session that ends while holding a request gives its unit of quiet-placement load back
+        placement_release();
         let _ = rustix::net::shutdown(&self.sock, rustix::net::Shutdown::Write);
         for _ in 0..64 {
             match rustix::net::recv(
@@ -1358,12 +1954,12 @@ impl Drop for Conn {
 /// Q8 adds what the META arm needs: the negotiated features and the verified lb's node.
 struct ReadyKeys {
     /// Moved into the exec server's session state when this process has one (D9-4), else held until the end.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     cap_key: Option<SessionCapKey>,
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     permit_key: Option<PermitKey>,
     /// D9-4: the verified lb, for the exec server.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     lb: LbExecPeer,
     /// The session's negotiated feature set (`validate_meta_envelope` checks `required` and bit 15 against it).
     negotiated: FeatureSet,
@@ -1375,14 +1971,25 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
     let Ok(cred) = sock.peer_cred() else {
         return;
     };
-    // SEAM-09 OD-TR-05: bed-only same-uid rule; any other peer is closed with no bytes
-    let lb_pid = match admit_peer(ctx.ids, cred) {
+    // SEAM-09 OD-TR-05: the bed's same-uid rule or the product's account rule; any other peer is closed with no bytes
+    let lb_pid = match admit_peer(ctx.ids, cred, ctx.rule) {
         Ok(p) => p,
         Err(r) => {
             tracing::warn!(reason = ?r, "nvrpc/1 connection closed: peer refused");
             return;
         }
     };
+    serve_admitted(sock, cred, lb_pid, ctx, stop);
+}
+
+/// One connection whose peer [`admit_peer`] admitted (`cred`, its pid `lb_pid`): the handshake, then the session.
+fn serve_admitted(
+    sock: SeqpacketSocket,
+    cred: PeerCred,
+    lb_pid: u32,
+    ctx: &ProcessCtx,
+    stop: &AtomicBool,
+) {
     if rustix::net::sockopt::set_socket_timeout(
         &sock,
         rustix::net::sockopt::Timeout::Send,
@@ -1407,13 +2014,13 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         passed_fd: None,
     };
     conn.size_buffer();
-    #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
     let Some(mut keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
         return;
     };
     tracing::info!("nvrpc/1 session ready");
     // D9-4 PILOT: the session's keys move into its exec state, which zeroizes them on drop
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     let mut exec = match (&ctx.exec, keys.cap_key.take(), keys.permit_key.take()) {
         (Some(e), Some(cap), Some(permit)) => Arc::clone(e).open(
             keys.lb.clone(),
@@ -1423,22 +2030,22 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         ),
         _ => None,
     };
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     serve(&mut conn, ctx, &keys, exec.as_deref_mut(), stop);
-    #[cfg(not(feature = "bed-config-source"))]
+    #[cfg(not(feature = "data-path"))]
     serve(&mut conn, ctx, &keys, None, stop);
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     drop(exec);
     drop(keys);
 }
 
 /// A build with no exec server: EXEC is refused like every unserved service.
-#[cfg(not(feature = "bed-config-source"))]
+#[cfg(not(feature = "data-path"))]
 enum NoExec {}
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 type ExecArm<'a> = Option<&'a mut (dyn ExecConn + 'static)>;
-#[cfg(not(feature = "bed-config-source"))]
+#[cfg(not(feature = "data-path"))]
 type ExecArm<'a> = Option<&'a mut NoExec>;
 
 /// HELLO → HELLO_ACK → HELLO_FINISH (plan §3 steps 2-6). `None` after any refusal (already sent).
@@ -1545,7 +2152,7 @@ fn handshake(
         KEY_NAME,
         &ours_fields,
         SignerSide::Acceptor,
-        BED_TRUST_BUNDLE_GENERATION,
+        ident.bundle_generation,
     ) else {
         conn.refuse(internal(), "own proof");
         return None;
@@ -1610,9 +2217,15 @@ fn handshake(
             payload_transports: vec![1], // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
-            trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            trust_bundle_generation: ident.bundle_generation,
             service_cert_chain: ident.chain.clone(),
             cap_key_share: our_share.to_vec(),
+            // D36 (c): named with bit 20 offered (`local_hello`), else 0
+            max_early_windows: if ours.offer.supported().contains(Feature::EXEC_EARLY_WINDOWS) {
+                early_windows_cap()
+            } else {
+                0
+            },
         }),
         cap_key_id: cap_key_id.get(),
         permit_key_ref: Vec::new(),
@@ -1945,6 +2558,10 @@ struct MetaInflight {
     wake: std::os::unix::net::UnixStream,
     waker: Arc<std::os::unix::net::UnixStream>,
     pending: usize,
+    /// R4: the exec server's span sink, when this process has one; each call started here writes its META span there
+    /// (`exec::spans` "META spans") once the sink is attached.
+    #[cfg(feature = "data-path")]
+    spans: Option<Arc<crate::exec::spans::ExecSpans>>,
 }
 
 /// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
@@ -2008,6 +2625,8 @@ impl MetaInflight {
             wake,
             waker: Arc::new(waker),
             pending: 0,
+            #[cfg(feature = "data-path")]
+            spans: None,
         })
     }
 
@@ -2021,6 +2640,14 @@ impl MetaInflight {
         host: &Arc<dyn MetaServe>,
         keys: &ReadyKeys,
     ) -> bool {
+        // R4: the call's span, from the hand-off to the host to its answer (nothing is read while spans are off)
+        #[cfg(feature = "data-path")]
+        let span = self
+            .spans
+            .as_ref()
+            .filter(|s| s.attached())
+            .zip(env.as_ref().ok())
+            .map(|(s, e)| (Arc::clone(s), crate::exec::spans::MetaSpan::begin(e)));
         let call = match meta_call(env, keys.negotiated, keys.lb_node) {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
@@ -2036,7 +2663,13 @@ impl MetaInflight {
             call.method,
             call.body,
             call.budget,
-            Box::new(move |served| answer.send(served)),
+            Box::new(move |served| {
+                #[cfg(feature = "data-path")]
+                if let Some((sink, span)) = span {
+                    span.end(&sink, served.is_ok());
+                }
+                answer.send(served);
+            }),
         );
         true
     }
@@ -2076,7 +2709,7 @@ impl MetaInflight {
 }
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope) -> bool {
     let body = Zeroizing::new(resp.encode_to_vec());
     let Ok(len) = u32::try_from(body.len()) else {
@@ -2102,7 +2735,7 @@ fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope
 /// D9-4 PILOT: one EXEC request. `validate_envelope` first (a refusal keeps its `ExecError` status, as on the META
 /// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time. C2 META
 /// requests that arrive meanwhile are answered by `meta` inline (D9-4b).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn answer_exec(
     conn: &mut Conn,
     stream_id: u64,
@@ -2137,6 +2770,7 @@ fn answer_exec(
                 keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             exec.dispatch(env, d, kind, &mut io)
         }
@@ -2161,7 +2795,7 @@ fn answer_exec(
 /// that opens another stream meanwhile is answered inline by the META host, exactly as the Ready loop answers it
 /// (D9-4b: the lb's authentication and authorization of its next request never wait for this one); any other REQUEST
 /// is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 struct ConnStream<'a> {
     conn: &'a mut Conn,
     id: u64,
@@ -2173,9 +2807,34 @@ struct ConnStream<'a> {
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
     /// Credits for events received and not yet returned (fewer than the session's `credit_batch`).
     owed: u32,
+    /// The receive buffer's leading bytes a PUT window's frame left unwiped (the window's own bytes); wiped when the
+    /// stream ends (D36 (c), SEAM-09 INV-TR-05).
+    unwiped: usize,
 }
 
-#[cfg(feature = "bed-config-source")]
+/// (D36 (c), SEAM-09 INV-TR-05) Zeroes the bytes of every PUT window still held in `pending` (early windows of a PUT
+/// that ended before `Accepted`), in place, before they are freed.
+#[cfg(feature = "data-path")]
+fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>) {
+    for ev in pending.iter_mut() {
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &mut ev.event {
+            w.window.as_mut_slice().zeroize();
+        }
+    }
+}
+
+/// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
+#[cfg(feature = "data-path")]
+impl Drop for ConnStream<'_> {
+    fn drop(&mut self) {
+        wipe_held(&mut self.pending);
+        if self.unwiped > 0 {
+            self.conn.wipe(self.unwiped);
+        }
+    }
+}
+
+#[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
     fn pump(
@@ -2201,7 +2860,9 @@ impl ConnStream<'_> {
             let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
             // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
             // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
-            if !ev.as_ref().is_ok_and(payload_window) {
+            if ev.as_ref().is_ok_and(payload_window) {
+                self.unwiped = self.unwiped.max(n);
+            } else {
                 self.conn.wipe(n);
             }
             // the event is consumed: its credit goes back to the lb in batches of half the window
@@ -2282,7 +2943,7 @@ impl ConnStream<'_> {
 /// is wiped when its connection drops.
 /// A GET `WindowPosted` event whose `window` bytes are borrowed (the read lease's), so its frame is sent without a copy
 /// ([`Conn::send_window`]).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WindowRef<'a> {
     pub(crate) seq: u32,
@@ -2292,7 +2953,7 @@ pub(crate) struct WindowRef<'a> {
     pub(crate) crc32c: u32,
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl WindowRef<'_> {
     /// `StreamEvent.window_posted`'s field number (`exec.proto`).
     const EVENT_FIELD: u32 = 3;
@@ -2362,7 +3023,7 @@ impl WindowRef<'_> {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     matches!(
         ev.event,
@@ -2372,7 +3033,7 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     )
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     fn recv_event(
         &mut self,
@@ -2385,6 +3046,16 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
                 return Ok(ev);
             }
         }
+    }
+
+    fn held_windows(&self) -> Vec<u32> {
+        self.pending
+            .iter()
+            .filter_map(|ev| match &ev.event {
+                Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) => Some(w.seq),
+                _ => None,
+            })
+            .collect()
     }
 
     fn keepalive(&mut self, slice: Duration) -> Result<(), crate::exec::route_put::StreamClosed> {
@@ -2473,7 +3144,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl Conn {
     /// (operator q44 R-E) `BindRelayPool`: takes `fd`, the descriptor its packet carried, as the session's GET relay
     /// pool of `b.slots` slots (`RelayPool::adopt` checks it is a regular file sealed against shrink, grow and seal
@@ -2560,7 +3231,7 @@ impl Conn {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
     /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
@@ -2608,10 +3279,7 @@ impl ConnStream<'_> {
 }
 
 /// The Ready loop (plan §3 steps 7-8).
-#[cfg_attr(
-    not(feature = "bed-config-source"),
-    allow(unused_mut, unused_variables)
-)]
+#[cfg_attr(not(feature = "data-path"), allow(unused_mut, unused_variables))]
 fn serve(
     conn: &mut Conn,
     ctx: &ProcessCtx,
@@ -2628,6 +3296,11 @@ fn serve(
             })
             .ok()
     });
+    // R4: this session's META spans go to the exec server's span sink
+    #[cfg(feature = "data-path")]
+    if let Some(q) = inflight.as_mut() {
+        q.spans = ctx.exec.as_ref().and_then(|e| e.spans());
+    }
     loop {
         let wake = inflight.as_ref().map(|q| q.wake.as_fd());
         match conn.recv_or_wake(stop, wake) {
@@ -2675,7 +3348,7 @@ fn serve(
                         }
                     }
                     // D9-4 PILOT: EXEC, when this process has an exec server
-                    #[cfg(feature = "bed-config-source")]
+                    #[cfg(feature = "data-path")]
                     (Some(Ok(env)), _) if env.service == service::EXEC && exec.is_some() => {
                         match exec.as_deref_mut() {
                             Some(e) => {
@@ -2695,51 +3368,74 @@ fn serve(
     }
 }
 
+// P3a: the product identity and the lb checks on it, at an injected clock (P3b-2 S5: the crash replay's tests borrow
+// its product admission)
+#[cfg(test)]
+pub(crate) mod product_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "bed-file-identity")]
     const ME: u32 = 1001;
     /// The Linux default `/proc/sys/kernel/overflowuid`.
+    #[cfg(feature = "bed-file-identity")]
     const OVERFLOW: u32 = 65_534;
 
+    #[cfg(feature = "bed-file-identity")]
     fn cred(uid: u32, pid: i32) -> PeerCred {
         PeerCred { pid, uid, gid: 7 }
     }
 
     /// A simulated view of this process's ids (the test seam; product code takes its view from `proc_ids::current`).
+    #[cfg(feature = "bed-file-identity")]
     const fn ids(euid: u32, overflow: u32) -> ProcessIds {
         ProcessIds { euid, overflow }
     }
 
+    // S1.23 P3b: the same-uid rule exists only in a bed build; a product build's rule is `product_tests`'
+    // `the_product_peer_rule_admits_the_lb_account_only`
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn the_peer_must_run_as_storages_own_uid() {
         // PRESERVE: storage's own, mapped uid; its pid as u32
-        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
+        assert_eq!(
+            admit_peer(ids(ME, OVERFLOW), cred(ME, 4242), PeerRule::SameUid),
+            Ok(4242)
+        );
         // DENY: another uid (root included), whatever its gid or pid
         for uid in [0, ME + 1, OVERFLOW, u32::MAX] {
             assert_eq!(
-                admit_peer(ids(ME, OVERFLOW), cred(uid, 4242)),
+                admit_peer(ids(ME, OVERFLOW), cred(uid, 4242), PeerRule::SameUid),
                 Err(PeerRefusal::OtherUid)
             );
         }
         // DENY: a pid that does not convert
         assert_eq!(
-            admit_peer(ids(ME, OVERFLOW), cred(ME, -1)),
+            admit_peer(ids(ME, OVERFLOW), cred(ME, -1), PeerRule::SameUid),
             Err(PeerRefusal::BadPid)
         );
     }
 
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_unmapped_storage_admits_no_peer() {
         // DENY: storage's own uid is the overflow uid (an unmapped user namespace), so an unmapped peer, root's
         // included, reads as the same uid: refused even though peer uid == own uid
         assert_eq!(
-            admit_peer(ids(OVERFLOW, OVERFLOW), cred(OVERFLOW, 4242)),
+            admit_peer(
+                ids(OVERFLOW, OVERFLOW),
+                cred(OVERFLOW, 4242),
+                PeerRule::SameUid
+            ),
             Err(PeerRefusal::Unmapped)
         );
         // PRESERVE pair: the same peer and pid with a mapped uid view
-        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
+        assert_eq!(
+            admit_peer(ids(ME, OVERFLOW), cred(ME, 4242), PeerRule::SameUid),
+            Ok(4242)
+        );
     }
 
     #[test]
@@ -3379,6 +4075,92 @@ mod tests {
         }
     }
 
+    /// D36 (c), nv-stx8 (SEAM-09 INV-TR-05): an early window the session read before `Accepted` is held, and when the
+    /// stream ends without it (a refusal, a deadline, a cancel, a lost peer: the `ConnStream` drops) its slot reads zero:
+    /// the receive buffer's window bytes and the held decoded copy alike.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn an_early_windows_slot_reads_zero_after_a_refusal() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let (me, peer) = pair("early-wipe");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let window = px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 4096,
+                window: vec![0xA5; 4096],
+                crc32c: 1,
+            })),
+        };
+        let body = window.encode_to_vec();
+        let len = u32::try_from(body.len()).expect("len");
+        let eh =
+            FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO).expect("hdr");
+        peer.send(&[&eh.encode()[..], &body[..]].concat())
+            .expect("early window");
+        let n = HEADER_LEN + body.len();
+        {
+            let mut io = ConnStream {
+                conn: &mut conn,
+                id,
+                stop: &stop,
+                meta: None,
+                keys: &keys,
+                pending: std::collections::VecDeque::new(),
+                owed: 0,
+                unwiped: 0,
+            };
+            // the session reads the early window while the worker admits the PUT (keepalive keeps it in `pending`)
+            let ev = io.pump().ok().flatten().expect("the early window");
+            io.pending.push_back(ev);
+            assert_eq!(crate::exec::route_put::StreamIo::held_windows(&io), vec![0]);
+            assert!(
+                io.conn.buf[HEADER_LEN..n].iter().any(|b| *b != 0),
+                "held: its bytes are still in the slot"
+            );
+            // the PUT is refused before Accepted: the stream drops
+        }
+        assert!(
+            conn.buf[..n].iter().all(|b| *b == 0),
+            "the receive slot reads zero after the refusal"
+        );
+        // the held decoded copy is zeroed in place before it is freed
+        let mut held = std::collections::VecDeque::from([window]);
+        wipe_held(&mut held);
+        let Some(Event::WindowPosted(w)) = &held[0].event else {
+            panic!("the held window");
+        };
+        assert_eq!(w.window.len(), 4096);
+        assert!(w.window.iter().all(|b| *b == 0), "the held copy reads zero");
+    }
+
     /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame
     /// bytes are not wiped (the decode copied them out; the next frame overwrites them). DENY: every other event
     /// (`Accepted`, with its payload-channel token) and a frame that fails to decode are wiped after the decode.
@@ -3452,6 +4234,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         // PRESERVE
         let n = send(&window.encode_to_vec());
@@ -3519,6 +4302,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         let event = |seq: u32| px::StreamEvent {
             event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
@@ -3638,6 +4422,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             if serve {
                 assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));
@@ -3725,6 +4510,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             assert!(io.send_event(post(262_144, reference.clone())));
             assert!(io.send_event(post(5, b"bytes".to_vec())));
@@ -3925,6 +4711,175 @@ mod tests {
         assert_ne!(r.status, RpcStatus::Ok.to_wire());
         assert_eq!(code_of(&r), "ERR_INTERNAL");
         assert!(r.body.is_none());
+    }
+
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): each META call a session serves on its
+    /// concurrent path writes one span line, in the child form under the lb's root span, named by its method as the
+    /// lb's child class is, `calls` 1, with the host's time. PRESERVE: a forced `ResolveRead` answered OK is
+    /// `meta.resolve_read` `OK`; a forced `LookupCredential` the host fails is `meta.lookup_credential` `FAILED`
+    /// (`failed` 1). DENY: an unsampled, unforced success writes nothing (SEAM-18 §3.14 downstream of the root), and
+    /// no line holds a byte of a request body.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn each_served_meta_call_writes_one_span_line_under_the_lbs_root_span() {
+        use nv_stx_telemetry::trace::{TraceContext, TraceFlags, TraceScope};
+        struct Answers;
+        impl MetaServe for Answers {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                method: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                std::thread::sleep(Duration::from_millis(2));
+                if u32::from(method) == meta::method::LOOKUP_CREDENTIAL {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let trace = |dev_forced: bool| {
+            TraceContext {
+                flags: TraceFlags {
+                    dev_forced,
+                    ..TraceFlags::default()
+                },
+                scope: TraceScope::Namespace,
+                trace_id: [0xab; 16],
+                parent_span_id: [0x12; 8],
+                sample_rate_ppm: 0,
+            }
+            .encode()
+            .to_vec()
+        };
+        let mount = std::env::temp_dir().join(format!("nvstx-meta-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let sink = Arc::new(crate::exec::spans::ExecSpans::default());
+        sink.attach(&mount);
+        let (me, peer) = pair("meta-spans");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let calls = [
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-resolve".to_vec(),
+                true,
+            ),
+            (
+                meta::method::LOOKUP_CREDENTIAL,
+                b"canary-body-lookup".to_vec(),
+                true,
+            ),
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-unsampled".to_vec(),
+                false,
+            ),
+        ];
+        for (method, body, forced) in &calls {
+            let id = lb.open_stream().expect("open");
+            let mut e = envelope(*method, body.clone());
+            e.trace = trace(*forced);
+            let env = e.encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Answers);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        q.spans = Some(Arc::clone(&sink));
+        for _ in &calls {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        }
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        sink.sync();
+        let text = std::fs::read_to_string(
+            crate::pools::spool::spool_dir(&mount).join(crate::exec::spans::SPAN_FILE),
+        )
+        .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&mount);
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        lines.sort_by_key(|l| l["op"].as_str().unwrap_or_default().to_owned());
+        let summary: Vec<(&str, u64, u64, &str)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["op"].as_str().unwrap(),
+                    l["calls"].as_u64().unwrap(),
+                    l["failed"].as_u64().unwrap(),
+                    l["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("meta.lookup_credential", 1, 1, "FAILED"),
+                ("meta.resolve_read", 1, 0, "OK"),
+            ],
+            "{text}"
+        );
+        let request = nv_stx_types::id::RequestId::from_bytes([0x44; 16])
+            .map(|r| r.to_text())
+            .unwrap_or_else(|_| "invalid".to_owned());
+        for l in &lines {
+            assert_eq!(l["svc"], "storage", "{l}");
+            assert_eq!(l["request_id"], request.as_str(), "{l}");
+            assert_eq!(l["trace_id"], "ab".repeat(16), "{l}");
+            assert_eq!(
+                l["parent_span_id"],
+                "12".repeat(8),
+                "the lb's root span: {l}"
+            );
+            assert!(
+                l["duration_ns"].as_u64().unwrap() >= 2_000_000,
+                "the host's time: {l}"
+            );
+        }
+        assert!(!text.contains("canary"), "no body byte in a span: {text}");
     }
 
     /// A Ready-free connection for the send-path tests (no session state is read by a send).
