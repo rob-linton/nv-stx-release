@@ -72,36 +72,13 @@ fn unmapped() -> bool {
         .is_none()
 }
 
-/// A port for `lb.s3`, free when picked and outside the kernel's ephemeral range. A port-0 probe hands out an ephemeral
-/// port, and once the probe's listener closes, a parallel test's own port-0 bind or outbound connect can be given the
-/// same port before the lb binds it: the lb then exits 78 (train-20261107T043221Z, l10, hypothesis nv-stx5). Outside
-/// `ip_local_port_range` the kernel never hands a port out on its own, so only another explicit pick could collide, and
-/// picks are random over the whole span used.
+/// A port for `lb.s3`, claimed and held until this test binary exits (`nv_stx_testkit::ports`). The old random pick
+/// below the ephemeral range was not a reservation: a parallel pick could take the port before the lb bound it, and
+/// the lb then exited 78 (train run 0954, l10, testing #1554). No claimable port is NO DATA.
 fn free_port() -> u16 {
-    use std::hash::BuildHasher as _;
-    let range =
-        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
-    let mut bounds = range.split_whitespace().map(|v| v.parse::<u16>().ok());
-    let (first, last) = match (bounds.next().flatten(), bounds.next().flatten()) {
-        (Some(f), Some(l)) => (f, l),
-        _ => (32_768, 60_999),
-    };
-    // below the ephemeral range when it leaves room there (Linux's default 32768-60999), else above it
-    let (lo, hi) = if first > 11_000 {
-        (10_000u16, first)
-    } else {
-        (last.saturating_add(1).min(65_000), 65_535)
-    };
-    // RandomState is seeded from OS randomness per process, so parallel test processes pick independently
-    let seed = std::collections::hash_map::RandomState::new();
-    for i in 0u32..1_000 {
-        let pick = seed.hash_one(i) % u64::from(hi - lo);
-        let port = lo + u16::try_from(pick).expect("below the range width");
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("harness: no free port in {lo}..{hi}");
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for lb.s3 (NO DATA): {e}"))
+        .keep()
 }
 
 /// What storage does in a case.

@@ -110,7 +110,9 @@ impl LimitValue {
     }
 }
 
-/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range.
+/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range. Only the `serde`
+/// codec reads it, so a build without `serde` (as a dependency of nv-stx-agent) must not compile it as dead code.
+#[cfg(any(feature = "serde", test))]
 fn parse_decimal(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let canonical = match b {
