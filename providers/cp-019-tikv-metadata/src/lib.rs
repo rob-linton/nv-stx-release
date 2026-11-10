@@ -48,6 +48,12 @@ pub mod record_value;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
+/// SEAM-06 §3.15 infrastructure time state, TimePolicy and TimeFrontier: one-snapshot read and frontier CAS
+/// (TrustedTime T2b-2; nv-stx's SEAM-03 ruling (b), CP-019-internal, called only by nv-stx-storage).
+pub mod time_state;
+/// Ruling (b) condition 1: only nv-stx-storage and CP-019 name the time-state methods.
+#[cfg(test)]
+mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
 

@@ -13,8 +13,106 @@
 //! `key-layout.v1.toml` `schemas` entries are owed with the seam text (the daily docs PR, held by nv-stx); until then
 //! the `.proto` files and this file are the definition of the bytes.
 
-use super::publication::{Body, bad, id, required_enum};
+use super::publication::{Body, bad, decode_body, encode_body, id, required_enum};
 use crate::error::MdCodecError;
+use crate::key::{DomainClass, KeyBuf, KeyHeader, read_header};
+use crate::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+
+/// The infrastructure family tags (SEAM-03 §3.4.5).
+pub const FAMILY_TIME_POLICY: u8 = 0x0F;
+/// TimeFrontier's family tag.
+pub const FAMILY_TIME_FRONTIER: u8 = 0x16;
+
+/// A time-state body: the family it is stored under.
+pub trait TimeStateBody: Body {
+    /// The infrastructure family.
+    const FAMILY: u8;
+}
+
+impl TimeStateBody for TimePolicy {
+    const FAMILY: u8 = FAMILY_TIME_POLICY;
+}
+
+impl TimeStateBody for TimeFrontier {
+    const FAMILY: u8 = FAMILY_TIME_FRONTIER;
+}
+
+/// The TimePolicy key `<infrastructure> 0F` (empty tuple).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` only if the key codec refuses (never for these constants).
+pub fn time_policy_key() -> Result<Vec<u8>, MdCodecError> {
+    KeyBuf::infrastructure(FAMILY_TIME_POLICY).finish()
+}
+
+/// The TimeFrontier key `<infrastructure> 16` (empty tuple).
+///
+/// # Errors
+/// As [`time_policy_key`].
+pub fn time_frontier_key() -> Result<Vec<u8>, MdCodecError> {
+    KeyBuf::infrastructure(FAMILY_TIME_FRONTIER).finish()
+}
+
+fn time_header<B: TimeStateBody>(key: &[u8]) -> Result<KeyHeader, MdCodecError> {
+    let (kh, r) = read_header(key)?;
+    if kh.domain != DomainClass::Infrastructure
+        || kh.family != B::FAMILY
+        || !r.remaining().is_empty()
+    {
+        return Err(bad("a key outside the record's infrastructure time family"));
+    }
+    Ok(kh)
+}
+
+/// The stored value of `body` at `key` with `record_revision` `revision`: the §3.5 header (infrastructure domain, no
+/// owner stamp, no protection, no flags) and the checked body.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a key outside the body's family or a body that breaks its rules.
+pub fn encode_time_record<B: TimeStateBody>(
+    key: &[u8],
+    body: &B,
+    revision: u64,
+) -> Result<Vec<u8>, MdCodecError> {
+    let kh = time_header::<B>(key)?;
+    let h = ValueHeader {
+        domain: DomainClass::Infrastructure,
+        family: B::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: B::SCHEMA_ID,
+        schema_version: TIME_STATE_SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    encode_value(&kh, &h, &encode_body(body)?)
+}
+
+/// The body and `record_revision` of the stored `bytes` at `key` (header, schema, version, protection and flags
+/// checked, then the body rules). Production readers also call the body's `check_production`.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED`.
+pub fn decode_time_record<B: TimeStateBody>(
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<(B, u64), MdCodecError> {
+    let kh = time_header::<B>(key)?;
+    let v = decode_value(&kh, bytes, &[])?;
+    if v.header.schema_id != B::SCHEMA_ID
+        || v.header.schema_version != TIME_STATE_SCHEMA_VERSION
+        || v.header.protection != ValueProtection::None
+        || v.header.flags != 0
+    {
+        return Err(bad(
+            "a time-state record with another schema, protection or flags",
+        ));
+    }
+    Ok((decode_body(&v.body)?, v.header.record_revision))
+}
 
 /// `schema_version` of both bodies.
 pub const TIME_STATE_SCHEMA_VERSION: u16 = 1;
@@ -449,6 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn the_record_envelope_round_trips_and_refuses_another_family() {
+        let (pk, fk) = (time_policy_key().unwrap(), time_frontier_key().unwrap());
+        assert_ne!(pk, fk);
+        let p = TimePolicy::with_defaults(vec![nts("a"), nts("b")]);
+        let pv = encode_time_record(&pk, &p, 3).unwrap();
+        assert_eq!(
+            decode_time_record::<TimePolicy>(&pk, &pv).unwrap(),
+            (p.clone(), 3)
+        );
+        let f = frontier(9, 1);
+        let fv = encode_time_record(&fk, &f, 1).unwrap();
+        assert_eq!(
+            decode_time_record::<TimeFrontier>(&fk, &fv).unwrap(),
+            (f.clone(), 1)
+        );
+        // a body under the other family's key, or read as the other body, is refused
+        assert!(encode_time_record(&fk, &p, 1).is_err());
+        assert!(decode_time_record::<TimeFrontier>(&fk, &pv).is_err());
+        assert!(decode_time_record::<TimePolicy>(&pk, &fv).is_err());
+        // a broken body never gets written
+        assert!(encode_time_record(&fk, &frontier(0, 1), 1).is_err());
+    }
+
+    #[test]
     fn the_frontier_advance_rule() {
         let me = [7u8; 16];
         // ALLOW: the first write at generation 1, then a monotone advance at +1 (an equal hwm is allowed)
@@ -489,5 +611,22 @@ mod tests {
         };
         assert_eq!(r(None, &tc), Err(FrontierRefusal::TestClock));
         check_frontier_advance(None, &tc, &me, true).unwrap();
+    }
+
+    /// DENY (nv-stx's ruling (b) condition 1): no tenant namespace scope reaches either family; a scoped transaction
+    /// refuses the infrastructure keys as members. ALLOW: the keys are the infrastructure domain's 0x0F and 0x16.
+    #[test]
+    fn deny_a_tenant_scope_reaching_either_time_family() {
+        let scope = crate::key::ScopeHeader::namespace(&[1; 16], &[2; 16]).unwrap();
+        for k in [time_policy_key().unwrap(), time_frontier_key().unwrap()] {
+            assert!(
+                scope.check_member(&k).is_err(),
+                "a tenant scope reached {k:02x?}"
+            );
+        }
+        let infra = |f| KeyBuf::infrastructure(f).finish().unwrap();
+        assert_eq!(time_policy_key().unwrap(), infra(FAMILY_TIME_POLICY));
+        assert_eq!(time_frontier_key().unwrap(), infra(FAMILY_TIME_FRONTIER));
+        assert_ne!(time_policy_key().unwrap(), time_frontier_key().unwrap());
     }
 }
