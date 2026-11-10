@@ -525,7 +525,7 @@ impl ExecHost {
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
         spawn_gc(meta.clone(), rt.clone());
-        let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
+        let warm = super::warm::WarmWorker::from_env(&rt);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -1783,10 +1783,12 @@ impl SessionExec {
     ) -> Option<super::bed_authority::ExecView> {
         let peer = &self.session.peer;
         let t = super::spans::Timer::start();
+        let waiting = super::warm::awaiting();
         let v = self
             .host
             .rt
             .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket));
+        drop(waiting);
         t.end("cp019.view", v.is_ok());
         v.ok()
     }
@@ -1806,6 +1808,7 @@ impl SessionExec {
     ) {
         let peer = &self.session.peer;
         let t = super::spans::Timer::start();
+        let waiting = super::warm::awaiting();
         let v = self.host.rt.block_on(self.host.reads.view_held(
             peer,
             self.lb_admission,
@@ -1814,6 +1817,7 @@ impl SessionExec {
             object,
             guards,
         ));
+        drop(waiting);
         t.end("cp019.view", v.is_ok());
         match v {
             Ok((view, held)) => (Some(view), held),
@@ -3570,10 +3574,11 @@ impl ExecConn for SessionExec {
         // EX-D0-11: the provider calls it makes become child spans under its own span ID
         // the span start in ns, from the span clock its children use too (record times stay on `unix_ns`)
         let (start_ns, started) = (super::spans::now_unix_ns(), Instant::now());
-        // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B)
+        // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B);
+        // D36 (q66): only while one is awaited (`warm::awaiting` at the write's metadata waits), never for its whole life
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
-            .map(super::warm::WarmWorker::busy);
+            .map(super::warm::WarmWorker::arm);
         super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
@@ -3729,10 +3734,12 @@ impl SessionExec {
                 Some(match (h, &carried) {
                     (Some(h), Ok(set)) => {
                         let t = super::spans::Timer::start();
+                        let waiting = super::warm::awaiting();
                         let r = self
                             .host
                             .rt
                             .block_on(self.host.reads.guards_current(h, &scope, set));
+                        drop(waiting);
                         // in the view's snapshot, its own span class (D37 item C (b) step 2: the cost split from the view)
                         t.end("cp019.guards", r.is_ok());
                         r

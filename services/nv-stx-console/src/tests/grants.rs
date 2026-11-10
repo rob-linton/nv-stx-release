@@ -246,9 +246,17 @@ fn a_grant_enrols_its_card_once_and_never_leaves_its_one_reveal() {
 
         // AUDIT: one C1 record per create, revoke and consume, and one per create whose grant did not apply
         let all = held.store().read(c1_view).unwrap();
-        // the administrators' sign-ins are records of their own (mgt.session.created); the grants' are con.enrollment.*
-        assert!(all.iter().all(|a| a.kind.starts_with("con.enrollment.") || a.kind == "mgt.session.created"), "{all:?}");
-        let audit: Vec<_> = all.iter().filter(|a| a.kind.starts_with("con.enrollment.")).cloned().collect();
+        // the administrators' sign-ins are records of their own (mgt.session.created); the grants' are
+        // con.enrollment.grant_*; each create, approve and redeem of an authorization has its own con.enrollment.* record
+        // (nv-stx3's rulings, 9 November 2026)
+        let ceremony = ["con.enrollment.requested", "con.enrollment.approved", "con.enrollment.redeemed"];
+        assert!(
+            all.iter().all(|a| a.kind.starts_with("con.enrollment.grant_")
+                || ceremony.contains(&a.kind)
+                || a.kind == "mgt.session.created"),
+            "{all:?}"
+        );
+        let audit: Vec<_> = all.iter().filter(|a| a.kind.starts_with("con.enrollment.grant_")).cloned().collect();
         let name = |code: u32| nv_stx_telemetry::audit::kinds::lookup(code).unwrap().name;
         let of = |kind: u32| audit.iter().filter(|a| a.kind == name(kind)).collect::<Vec<_>>();
         let grant_text = |a: &C1View| {

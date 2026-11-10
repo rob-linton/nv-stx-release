@@ -10,8 +10,8 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
-    policy_drain, read_barrier, reader_only, starts_window, versioned_buckets,
+    BenchAck, MAX_PENDING, MetaRead, READ_BARRIER, Ticket, cluster_window, meta_bucket,
+    object_meta_gate, policy_drain, read_barrier, reader_only, starts_window, versioned_buckets,
     writer_lock_multi_node_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
@@ -376,6 +376,110 @@ fn the_async_barrier_waits_on_the_runtime() {
     assert!(rt.block_on(ack.wait_bucket_async(bucket(2), Duration::ZERO)));
 }
 
+/// S6.25 (q77, MASTER_PLAN §9.12.4 item 3): the META read barrier is per key. DENY: a `ResolveRead` (GET, HEAD) waits
+/// for its own key's earlier publication, a listing for a pending key under its prefix after its `start-after`, and a
+/// `ListUploads`/`ListParts` for the bucket's. PRESERVE: none waits for another key's (another key of the bucket, the
+/// same key in another bucket, a key outside the prefix or not after `start-after`), and a held read goes on at the
+/// finish.
+#[test]
+fn a_meta_read_waits_only_for_the_keys_it_reads() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let b = bucket(1);
+    let key = |k: &[u8]| MetaRead::Key((b, k.to_vec()));
+    let list = |prefix: &[u8], start_after: &[u8]| MetaRead::Listing {
+        bucket: b,
+        prefix: prefix.to_vec(),
+        start_after: start_after.to_vec(),
+    };
+    let ack = Arc::new(BenchAck::default());
+    let t = ack.admit(b, b"logs/b").unwrap();
+    for r in [
+        key(b"logs/a"),
+        key(b"logs/bb"),
+        MetaRead::Key((bucket(2), b"logs/b".to_vec())),
+        list(b"data/", b""),
+        list(b"logs/", b"logs/b"),
+        list(b"logs/", b"logs/c"),
+        list(b"logs/bb", b""),
+        MetaRead::Bucket(bucket(2)),
+    ] {
+        assert!(
+            rt.block_on(ack.wait_read_async(&r, Duration::ZERO)),
+            "held by another key's publication: {r:?}"
+        );
+    }
+    for r in [
+        key(b"logs/b"),
+        list(b"", b""),
+        list(b"logs/", b""),
+        list(b"logs/", b"logs/a"),
+        list(b"logs/b", b""),
+        MetaRead::Bucket(b),
+    ] {
+        assert!(
+            !rt.block_on(ack.wait_read_async(&r, Duration::from_millis(20))),
+            "went ahead of its key's publication: {r:?}"
+        );
+    }
+    let (a2, own) = (Arc::clone(&ack), key(b"logs/b"));
+    let waiter = rt.spawn(async move { a2.wait_read_async(&own, READ_BARRIER).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !waiter.is_finished(),
+        "the GET went ahead of its key's publication"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(waiter).unwrap());
+}
+
+/// S6.25 (q77): steady ingest never starves a LIST. DENY: a listing waits for the publication under its prefix answered
+/// before it. PRESERVE: once that finished it goes on, though PUTs under the same prefix answered after it arrived are
+/// still pending (E4).
+#[test]
+fn steady_ingest_never_starves_a_listing() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let b = bucket(1);
+    let ack = Arc::new(BenchAck::default());
+    let old = ack.admit(b, b"logs/old").unwrap();
+    let a2 = Arc::clone(&ack);
+    let waiter = rt.spawn(async move {
+        let r = MetaRead::Listing {
+            bucket: b,
+            prefix: b"logs/".to_vec(),
+            start_after: Vec::new(),
+        };
+        a2.wait_read_async(&r, READ_BARRIER).await
+    });
+    std::thread::sleep(STILL);
+    let newer: Vec<Ticket> = (0..32u8)
+        .map(|i| {
+            ack.admit(b, &[b"logs/n".as_slice(), &[i]].concat())
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        !waiter.is_finished(),
+        "the LIST went ahead of the earlier publication"
+    );
+    ack.finish(&old);
+    assert!(
+        rt.block_on(waiter).unwrap(),
+        "the LIST was held by PUTs answered after it"
+    );
+    assert_eq!(ack.pending(b), 32);
+    for t in &newer {
+        ack.finish(t);
+    }
+}
+
 /// G2 (XO, 9 November 2026): a one-sync PUT answered before a policy revoke, whose publication is still held, keeps
 /// the revoke from reporting a complete drain until the publication lands. DENY: its deadline running out answers
 /// `MD_DEADLINE` with effect `committed`, never "drained". PRESERVE: another bucket's publication, and no background
@@ -588,7 +692,7 @@ fn e4_the_meta_barrier_does_not_wait_for_later_puts() {
 
 /// `meta_bucket` has no bucket for a method that reads no object of one (ListBuckets, LookupCredential) or for a body
 /// that does not decode: those never wait. Its positive half (a ResolveRead's bucket, and the META host waiting on it)
-/// is `meta_host::tests::bench::a_resolve_read_waits_for_the_buckets_background_publication`.
+/// is `meta_host::tests::bench::a_resolve_read_waits_for_its_keys_background_publication_only`.
 #[test]
 fn the_meta_barrier_ignores_other_methods_and_garbage() {
     use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;

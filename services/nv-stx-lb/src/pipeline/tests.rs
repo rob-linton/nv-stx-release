@@ -274,6 +274,7 @@ fn pipeline_clocked(
         direct: None,
         direct_read: None,
         stage: super::stage::LbStage::default(),
+        metering: None,
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
     }
@@ -3190,6 +3191,136 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     let (a, d) = one("p-head-owner-ok", world().serving_plan(), own);
     assert_head_served(&a, "PRESERVE the owner's HEAD");
     assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+}
+
+/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026), through the pipeline.
+/// ALLOW: the owner's `HEAD ?versionId=null` is served (200, the plan's length and ETag), its ResolveRead naming `Null`
+/// (a plain HEAD names `Current`). DENY: a non-owner is 403 before any
+/// ResolveRead (decided as `s3:GetObjectVersion`); CP-019's answer for a versioned or suspended bucket
+/// (`ERR_FEATURE_DISABLED`) is the `501 S3_OPERATION_UNSUPPORTED` the request got before the fix; `Null`, `NULL` and an
+/// empty value are not the selector and keep the 501 at parse, with no ResolveRead.
+#[test]
+fn a_head_of_the_null_version_is_served_on_a_never_versioned_bucket_only() {
+    let null = |m, q, key, secret| signed_query_at(m, NAME, "/own/k", q, &[], key, secret, 0);
+    let (a, d) = one(
+        "p-head-null",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    // the header renders the plan's `public_version` (the double's golden plan is a Versioned version); CP-019 answers
+    // none for the null version (`a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket`)
+    assert_head_served(&a, "ALLOW the owner's HEAD of versionId=null");
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    let (_, d) = one(
+        "p-head-current",
+        world().serving_plan(),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Current],
+        "PRESERVE a plain HEAD names the current version"
+    );
+
+    let (a, d) = one(
+        "p-head-null-other",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OTHER_KEY, OTHER_SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY a non-owner's HEAD of versionId=null"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+
+    let mut versioned = world().serving_plan();
+    versioned.resolve_refusals = vec![(0, err::ERR_FEATURE_DISABLED)];
+    let (a, _) = one(
+        "p-head-null-versioned",
+        versioned,
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (
+            501,
+            nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED.into(),
+            true
+        ),
+        "DENY a versioned or suspended bucket: 501, never a 404"
+    );
+
+    for (m, q) in [
+        ("HEAD", "versionId=Null"),
+        ("GET", "versionId=NULL"),
+        ("GET", "versionId="),
+    ] {
+        let (a, d) = one(
+            "p-null-spelling",
+            world().serving_plan(),
+            null(m, q, OWNER_KEY, SECRET),
+        );
+        assert_eq!(
+            (a.response.status, a.code),
+            (501, nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED.into()),
+            "DENY {m} {q}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{m} {q}");
+    }
+}
+
+/// The action and the refusal mapping of the null version, and (b) the PUT answer's version header.
+/// - `versionId=null` on a GET or HEAD is `s3:GetObjectVersion` (AWS); without it, and on every other operation, the
+///   action is unchanged.
+/// - A `Null` resolve's `ERR_FEATURE_DISABLED` is `S3_OPERATION_UNSUPPORTED`; a `Current` resolve's, and every other
+///   code, is unchanged.
+/// - A PUT answer naming no version (storage's answer for a never-versioned bucket) has no `x-amz-version-id`; one
+///   naming `null` (a versioned or suspended bucket) still has it.
+#[test]
+fn the_null_versions_action_refusal_and_put_header() {
+    use nv_stx_s3::adapter::{S3ProtocolAdapter as _, SuccessOutcome};
+    use nv_stx_types::PublicVersionSelector as V;
+    for op in [S3OperationId::GetObject, S3OperationId::HeadObject] {
+        assert_eq!(authz::action_for(op, true), Some("s3:GetObjectVersion"));
+        assert_eq!(authz::action_for(op, false), Some("s3:GetObject"));
+    }
+    assert_eq!(
+        authz::action_for(S3OperationId::PutObject, true),
+        Some("s3:PutObject")
+    );
+    let s3 = nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED;
+    assert_eq!(
+        super::relay::null_refusal(V::Null, err::ERR_FEATURE_DISABLED),
+        s3
+    );
+    assert_eq!(
+        super::relay::null_refusal(V::Current, err::ERR_FEATURE_DISABLED),
+        err::ERR_FEATURE_DISABLED
+    );
+    for c in [err::ERR_CONCEALED_NOT_FOUND, auz::AUZ_POLICY_CHANGED] {
+        assert_eq!(super::relay::null_refusal(V::Null, c), c);
+    }
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let rid = mint();
+    let put = |v: &[u8]| {
+        adapter.render_success(
+            SuccessOutcome::PutObject {
+                etag: b"\"e\"",
+                version_id: Some(v),
+            },
+            &rid,
+        )
+    };
+    assert_eq!(put(b"").header("x-amz-version-id"), None, "never versioned");
+    assert_eq!(
+        put(b"null").header("x-amz-version-id"),
+        Some("null"),
+        "PRESERVE a versioned or suspended bucket"
+    );
 }
 
 /// D37 policy cache, PRESERVE: repeated GetObject/HeadObject decisions reuse read #2's answer. Three owner HEADs on
@@ -8761,6 +8892,40 @@ fn one_served_get(
     (a, d, written)
 }
 
+/// The warp-mixed fix, end to end through capability issuance and the EXEC read (pilot review HIGH-1: the kernel mints a
+/// resolved-generation read only under a `Current` context, so a `Null` context refused every such GET as 403).
+/// ALLOW: the owner's `GET ?versionId=null` resolves once with `Null`, gets its capability, and is served 200 with the
+/// object's bytes inline. PRESERVE: a plain GET takes the unresolved read (no ResolveRead).
+#[test]
+fn a_get_of_the_null_version_is_served_through_its_capability() {
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let head = signed_query_at(
+        "GET",
+        NAME,
+        "/own/k",
+        "versionId=null",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d, written) = one_served_get("get-null", w.clone(), head);
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the body inline: {written:?}"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    assert!(w.0.lock().unwrap().is_empty(), "no RDMA write");
+    let (a, d, _) = one_served_get("get-current", w, get_own());
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
 #[test]
 fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // WP RDMA R1 after B3 (main, 8 November 2026): the unresolved-GET branch ran before the cuObject check, so a signed
@@ -8821,4 +8986,181 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// WP-D3-20 task 1: `reqs` answered on one pipeline carrying `metering`, then one cut of it; the answers, the double
+/// and the sealed checkpoints' series as (bucket, principal, meter ordinal, delta), read back through
+/// `evidence::decode`.
+#[allow(clippy::type_complexity)]
+fn answers_metered(
+    tag: &str,
+    d: Double,
+    metering: Arc<super::metering::LbMetering>,
+    reqs: Vec<Vec<u8>>,
+) -> (
+    Vec<Answer>,
+    Arc<Double>,
+    Vec<(NamespaceId, Vec<(Vec<u8>, Vec<u8>, u32, u64)>)>,
+) {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let m = Arc::clone(&metering);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.metering = Some(m);
+        let mut out = Vec::new();
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        for head in reqs {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            out.push(
+                Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
+            );
+        }
+        out
+    });
+    let sealed = metering
+        .cut(false, true)
+        .into_iter()
+        .map(|s| {
+            let series = s
+                .parts
+                .iter()
+                .flat_map(
+                    |b| match nv_stx_billing::evidence::decode(b).expect("decodes").body {
+                        Some(nv_stx_billing::evidence::Body::Counter(c)) => c.series,
+                        other => panic!("{other:?}"),
+                    },
+                )
+                .map(|x| (x.bucket_id, x.principal_id, x.meter_ordinal, x.delta))
+                .collect();
+            (s.namespace, series)
+        })
+        .collect();
+    (out, d, sealed)
+}
+
+fn metered(tag: &str) -> Arc<super::metering::LbMetering> {
+    let dir = std::env::temp_dir().join(format!("nvstx-lb-pmeter-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = crate::config::MeteringConfig {
+        producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16]).unwrap(),
+        producer_index: 0,
+    };
+    Arc::new(super::metering::LbMetering::open(m, &dir, None).expect("producer"))
+}
+
+/// CT-BIL-25 (unit part, SEAM-25 §3.7) through `Pipeline::answer`: the owner's HeadBucket (200) and HeadBucket of an
+/// absent bucket (an authenticated 404) count once each under `requests.other`, attributed to namespace A, the owner and
+/// (for the 200) the bucket authorization resolved. DENY: a wrong signature (403 before SigV4 verified), another
+/// member's refused HeadBucket (403 at authorization) and an authorized GET answered 503 (no EXEC client) count nothing.
+/// One RequestId is one add although answering it took several META calls (an internal re-dispatch is never counted).
+#[test]
+fn ct_bil_25_requests_are_counted_once_at_the_terminal_response() {
+    let m = metered("rule");
+    let (a, d, sealed) = answers_metered(
+        "p-meter-rule",
+        world(),
+        Arc::clone(&m),
+        vec![
+            signed("HEAD", "/own", &[]),
+            signed_at("HEAD", NAME, "/own", &[], OWNER_KEY, "not-the-secret", 0),
+            signed_at("HEAD", NAME, "/own", &[], OTHER_KEY, OTHER_SECRET, 0),
+            signed("HEAD", "/nowhere", &[]),
+            signed("GET", "/own/k", &[]),
+        ],
+    );
+    assert_eq!((a[0].response.status, a[0].stage), (200, Stage::Served));
+    assert_eq!(a[1].response.status, 403);
+    assert_eq!((a[2].response.status, a[2].stage), (403, Stage::Authz));
+    assert_eq!((a[3].response.status, a[3].stage), (404, Stage::Authz));
+    assert_eq!(a[4].response.status, 503);
+    drop(d);
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    assert_eq!(sealed.len(), 1, "one checkpoint, namespace A's: {sealed:?}");
+    let (ns, mut series) = sealed.into_iter().next().unwrap();
+    assert_eq!(ns, ns_a);
+    series.sort();
+    let other = u32::from(nv_stx_billing::request_class::OTHER.0);
+    let mut want = vec![
+        (Vec::new(), OWNER.to_vec(), other, 1),
+        (
+            double::bucket_id(&A, b"own").to_vec(),
+            OWNER.to_vec(),
+            other,
+            1,
+        ),
+    ];
+    want.sort();
+    assert_eq!(series, want, "two counted responses, each once");
+
+    // one request, several internal META calls, one add
+    let m = metered("one");
+    let (a, d, sealed) = answers_metered(
+        "p-meter-one",
+        world(),
+        Arc::clone(&m),
+        vec![signed("HEAD", "/own", &[])],
+    );
+    assert_eq!(a[0].response.status, 200);
+    assert!(
+        d.seen.lock().unwrap().len() >= 2,
+        "harness: the request took several META calls"
+    );
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(
+        sealed[0].1.iter().map(|s| s.3).sum::<u64>(),
+        1,
+        "one add per RequestId"
+    );
+}
+
+/// B3 (SEAM-25 §3.22.1 row 2, §3.22.4) through `Pipeline::answer`: with namespace A's counter reserve full, the owner's
+/// HeadBucket is still served 200 (never refused while metering is disabled), and namespace A's existing series keep
+/// counting. B2: the same request on a pipeline with no producer is served alike and nothing exists to count it.
+#[test]
+fn b3_a_full_reserve_never_refuses_a_request() {
+    let m = metered("full");
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    let owner = PrincipalId::from_bytes(OWNER).unwrap();
+    for b in
+        0..u16::try_from(nv_stx_billing::producer::CounterLimits::DEFAULT.per_namespace).unwrap()
+    {
+        let [hi, lo] = b.to_be_bytes();
+        let mut id = [0x77u8; 16];
+        id[0] = hi;
+        id[1] = lo;
+        m.count(
+            &super::metering::MeterFacts {
+                namespace: Some(ns_a),
+                principal: Some(owner),
+                bucket: Some(nv_stx_types::id::BucketId::from_bytes(id).unwrap()),
+            },
+            Some(S3OperationId::GetObject),
+            Stage::Served,
+            200,
+        );
+    }
+    let (a, _, _) = answers_metered(
+        "p-meter-full",
+        world(),
+        Arc::clone(&m),
+        vec![signed("HEAD", "/own", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "PRESERVE: served although the reserve is full"
+    );
+    // B2: no producer, the same answer
+    let (b, _) = one("p-meter-none", world(), signed("HEAD", "/own", &[]));
+    assert_eq!((b.response.status, b.stage), (200, Stage::Served));
 }
