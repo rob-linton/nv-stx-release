@@ -122,7 +122,12 @@ required-features = ["bed-config-source"]
 name = "bed-seed-time-policy"
 path = "examples/bed-seed-time-policy/main.rs"
 required-features = ["bed-config-source"]
-test = true
+
+# the TimePolicy seed tool end to end over an in-memory writer: its arguments and its trust-domain gate
+[[test]]
+name = "bed_seed_time_policy_tool"
+path = "tests/bed_seed_time_policy_tool.rs"
+required-features = ["bed-config-source"]
 
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
 # packaged (SEAM-01 INV-WS-50)
