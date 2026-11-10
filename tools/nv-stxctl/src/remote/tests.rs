@@ -3526,3 +3526,66 @@ fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
     assert_ne!(code, 0);
     assert!(!String::from_utf8(out).unwrap().contains("FIELD"));
 }
+
+/// `index list`'s other answers. ALLOW: an empty list (no definition: the index is disabled for the namespace) is the
+/// header alone and exit 0; `failed` and `dropping` render by name; `--output json` parses on this verb and prints the
+/// body unchanged, with no table. DENY: the concealed 404 prints its problem document as is, never a table, and exits
+/// 5 (`not_found`), whatever `--output` says.
+#[test]
+fn the_index_list_verb_renders_an_empty_list_every_state_json_and_its_problem() {
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let mut argv = vec!["--endpoint", "https://h:1", "--ca-file", "/c"];
+    argv.extend(["--output", "json", "index", "list", "--tenant", &tn]);
+    argv.extend(["--namespace", &ns, "--bucket-id", &bk]);
+    let r = parse_argv(&argv).unwrap();
+    assert_eq!((r.command, r.output), (index_list_command(), Output::Json));
+    let header = "FIELD  STATE  GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n";
+    let empty = r#"{"indexes":[]}"#;
+    assert_eq!(index_table(empty.as_bytes()).unwrap(), header);
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, empty.to_owned())],
+        "index-list-empty",
+    );
+    let target =
+        format!("GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1");
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(String::from_utf8(out).unwrap(), header);
+    let states = r#"{"indexes":[{"field":"content_type","state":"failed","definition_generation":"3","required":true,"watermark":null},{"field":"size","state":"dropping","definition_generation":"18446744073709551615","required":false,"watermark":{"snapshot_ts":"9","frontier":["1"]}}]}"#;
+    assert_eq!(
+        index_table(states.as_bytes()).unwrap(),
+        "FIELD         STATE     GENERATION            REQUIRED  WATERMARK-TS  FRONTIER\n\
+         content_type  failed    3                     true      -             -\n\
+         size          dropping  18446744073709551615  false     9             1\n"
+    );
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Json,
+        vec![(200, states.to_owned())],
+        "index-list-json",
+    );
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(out, states.as_bytes(), "json is the body unchanged");
+    // DENY: the problem document, as search's, whatever --output says (a concealed not_found carries no detail_code:
+    // schemas/errors/fixtures/err/problem/invalid-concealed-detail-code.json)
+    let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+    for (output, tag) in [
+        (Output::Table, "index-list-404-t"),
+        (Output::Json, "index-list-404-j"),
+    ] {
+        let (code, out, lines, err) = run_seq_err(
+            index_list_command(),
+            output,
+            vec![(404, problem.to_owned())],
+            tag,
+        );
+        assert_eq!(lines, vec![target.clone()]);
+        // not_found with effect none exits 5 (the CLI exit table, nv_stx_errors::map::cli)
+        assert_eq!(code, 5, "{tag}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(problem), "{out}");
+        assert!(!out.contains("FIELD"), "{out}");
+        assert!(err.contains("HTTP 404"), "{err}");
+    }
+}
