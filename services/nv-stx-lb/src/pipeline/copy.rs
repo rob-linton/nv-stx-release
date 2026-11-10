@@ -703,8 +703,8 @@ fn copy_session<'a>(
     pool: &'a super::exec::ExecPool,
     plan: &nv_stx_metadata::lb_adapter::LbReadPlan,
 ) -> Result<super::exec::Picked<'a, super::exec::ExecClient>, S3Error> {
-    // a source with no candidate (inline, empty, or a multi-page manifest's page-0 hints) is read on any session, as
-    // SEAM-03 §3.16 says (E4b-1 review H1); a named holder no session of the pool is, 503
+    // a source with no candidate (inline, empty, or a multi-page manifest's page-0 hints) is read on any session (the
+    // read plan's candidates are hints, never authority; E4b-1 review H1); a named holder no session of the pool is, 503
     if pool.targets() <= 1 {
         return Ok(pool.pick());
     }
