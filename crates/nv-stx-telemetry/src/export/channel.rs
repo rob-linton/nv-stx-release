@@ -232,6 +232,13 @@ pub fn decode_request(body: &[u8]) -> Result<SnapshotRequest, BodyError> {
     Ok(r)
 }
 
+/// The `CONFIG_APPLY` body of no sink: what a host sends in place of a generation it cannot carry, so the provider
+/// keeps no grant of an earlier one (fail closed).
+#[must_use]
+pub fn empty_config() -> Vec<u8> {
+    ExportConfig { sinks: Vec::new() }.encode_to_vec()
+}
+
 /// The `CONFIG_APPLY` body of `set`: its sinks that carry no audit, in document order.
 #[must_use]
 pub fn encode_config(set: &SinkSet) -> Vec<u8> {
@@ -563,6 +570,15 @@ mod tests {
             ExportConfig::decode(encode_config(&set).as_slice()).unwrap()
         );
         assert!(!dbg.contains("10.0.0.5"), "{dbg}");
+        // the empty body a host sends in place of a generation it cannot carry configures no sink
+        assert!(empty_config().is_empty());
+        assert_eq!(
+            decode_config(&empty_config())
+                .unwrap()
+                .export_sinks()
+                .count(),
+            0
+        );
     }
 
     /// The status request's wire bytes, assembled by hand from the field numbers in

@@ -543,11 +543,18 @@ fn serve_export(session: &mut HostSession, ctx: &ExportContext, control: &Contro
                     "export configuration sent"
                 ),
                 Err(ChannelError::TooLarge(_)) => {
+                    // fail closed (XO ruling on S2b-2 review MED-3): the generation that does not fit may remove a
+                    // sink, so the provider gets an empty set pinned to it, which revokes every earlier grant
                     tracing::warn!(
                         provider = CP006.instance,
                         generation,
-                        "export configuration over max_body; not sent"
+                        "export configuration over max_body; an empty sink set is sent in its place"
                     );
+                    if let Err(e) =
+                        session.config_apply(family, generation, &export_channel::empty_config())
+                    {
+                        return format!("CONFIG_APPLY failed: {e:?}");
+                    }
                 }
                 Err(e) => return format!("CONFIG_APPLY failed: {e:?}"),
             }

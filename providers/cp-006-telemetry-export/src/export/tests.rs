@@ -261,8 +261,8 @@ fn test_env(
     }
 }
 
-/// An exporter at `generation` with one `otlp` metrics sink `otel` at `endpoint`.
-fn exporter(endpoint: &str, generation: u64) -> Mutex<Exporter> {
+/// The `CONFIG_APPLY` body of one `otlp` metrics sink `otel` at `endpoint`.
+fn config_body(endpoint: &str) -> Vec<u8> {
     let specs = [SinkSpec {
         name: "otel",
         kind: "otlp",
@@ -271,9 +271,14 @@ fn exporter(endpoint: &str, generation: u64) -> Mutex<Exporter> {
         audit_ack: "none",
     }];
     let set = SinkSet::configure(ScopeKind::System, &specs).unwrap();
+    channel::encode_config(&set)
+}
+
+/// An exporter at `generation` with one `otlp` metrics sink `otel` at `endpoint`.
+fn exporter(endpoint: &str, generation: u64) -> Mutex<Exporter> {
     let mut e = Exporter::default();
     assert_eq!(
-        e.apply(generation, &channel::encode_config(&set)),
+        e.apply(generation, &config_body(endpoint)),
         ApplyOutcome::Applied { sinks: 1 }
     );
     Mutex::new(e)
@@ -593,8 +598,10 @@ fn configuration_generations_and_grants() {
     assert_eq!(e.apply(4, b""), ApplyOutcome::Stale);
     assert_eq!(e.apply(5, b"\xff"), ApplyOutcome::Unchanged);
     assert_eq!((e.generation(), e.status()[0].exported_batches), (5, 9));
+    // a refused newer generation revokes every sink of the previous one (fail closed, XO ruling on MED-3)
     assert_eq!(e.apply(6, b"\xff\xff"), ApplyOutcome::Refused);
-    assert_eq!(e.generation(), 5);
+    assert_eq!(e.generation(), 6);
+    assert!(!e.has_sinks());
     let specs = [
         SinkSpec {
             name: "vendor",
@@ -634,6 +641,89 @@ fn configuration_generations_and_grants() {
         ApplyOutcome::Applied { sinks: 0 }
     );
     assert!(!e.has_sinks());
+}
+
+/// CT-NET-19 unit, DENY (S2b-2 review MED-3, XO ruling: fail closed): generation 4 has a sink; a newer generation 5
+/// that CP-006 refuses (it does not decode, as under version skew) revokes it. A batch of generation 4 already in
+/// flight is refused at its next dial (`egress_denied`, the `NET_EGRESS_DENIED` line) before any address is judged; a
+/// round has nothing to send and no host request is made; neither a re-send of 5 nor an older generation revives the
+/// grant. Zero permits, zero connections, no retry wait.
+#[test]
+fn ct_net_19_deny_a_refused_generation_revokes_the_old_grants() {
+    let pki = pki();
+    let (l, port) = counting_listener();
+    let policy = Arc::new(LoopbackOnly::default());
+    let t = test_env(policy.clone(), Arc::new(Stub(vec![])), &pki.ca);
+    let endpoint = format!("https://127.0.0.1:{port}");
+    let e = exporter(&endpoint, 4);
+    let in_flight = lock(&e).jobs();
+    assert_eq!(in_flight.len(), 1);
+    assert_eq!(lock(&e).apply(5, b"\xff\xff"), ApplyOutcome::Refused);
+    {
+        let st = lock(&e);
+        assert_eq!((st.generation(), st.has_sinks()), (5, false));
+    }
+    assert_eq!(
+        send(&e, &in_flight[0], &t.env, b"batch"),
+        Err("egress_denied")
+    );
+    assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
+    assert_eq!(
+        round(&e, &Requester::default(), &t.env),
+        Round::Idle,
+        "no sink, no host request"
+    );
+    assert_eq!(
+        lock(&e).apply(5, &config_body(&endpoint)),
+        ApplyOutcome::Unchanged
+    );
+    assert_eq!(
+        lock(&e).apply(4, &config_body(&endpoint)),
+        ApplyOutcome::Stale
+    );
+    assert!(!lock(&e).has_sinks());
+    assert_eq!(policy.permits.load(Ordering::SeqCst), 0);
+    assert_eq!(accepts(&l), 0, "no connection under a revoked grant");
+    assert!(t.waits.lock().unwrap().is_empty());
+}
+
+/// CT-NET-19 unit, ALLOW (paired with the deny above): a valid newer generation still grants and exports. Its grant
+/// is named `5/otel` and its collector receives the batch; the replaced generation's grant is never dialled under.
+#[test]
+fn ct_net_19_allow_a_valid_newer_generation_still_grants_and_exports() {
+    let pki = pki();
+    let c = collector(&pki, vec![ok()]);
+    let (l, port) = counting_listener();
+    let policy = Arc::new(LoopbackOnly::default());
+    let t = test_env(policy.clone(), Arc::new(Stub(vec![])), &pki.ca);
+    let e = exporter(&format!("https://127.0.0.1:{port}"), 4);
+    let replaced = lock(&e).jobs();
+    assert_eq!(
+        lock(&e).apply(5, &config_body(&format!("https://127.0.0.1:{}", c.port))),
+        ApplyOutcome::Applied { sinks: 1 }
+    );
+    assert_eq!(lock(&e).sinks[0].grant.log_id(), "5/otel");
+    assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
+    c.thread.join().unwrap();
+    assert_eq!(
+        c.seen.lock().unwrap().len(),
+        1,
+        "the collector got the batch"
+    );
+    assert_eq!(
+        (status(&e).exported_batches, status(&e).failed_batches),
+        (1, 0)
+    );
+    assert_eq!(
+        send(&e, &replaced[0], &t.env, b"batch"),
+        Err("egress_denied")
+    );
+    assert_eq!(
+        accepts(&l),
+        0,
+        "the replaced grant's collector was never dialled"
+    );
+    assert_eq!(policy.permits.load(Ordering::SeqCst), 1);
 }
 
 /// With no sink there is no request; with no session the request is refused before anything is sent.

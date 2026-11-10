@@ -202,7 +202,10 @@ pub enum ApplyOutcome {
     Unchanged,
     /// An older generation: refused, nothing changed.
     Stale,
-    /// The body was refused (it fails `configure`, or an endpoint has no grant form): nothing changed.
+    /// The body of a newer generation was refused (it fails `configure`, or an endpoint has no grant form). Fail
+    /// closed (XO ruling on S2b-2 review MED-3): the refused generation may be the operator removing a sink, so every
+    /// sink of the previous generation is dropped with its grant, and nothing is exported until a newer generation
+    /// applies.
     Refused,
 }
 
@@ -302,7 +305,7 @@ impl Exporter {
             channel::decode_config(body),
             ConfigGeneration::new(generation),
         ) else {
-            return ApplyOutcome::Refused;
+            return self.revoke(generation);
         };
         let mut sinks = Vec::new();
         for s in set
@@ -310,7 +313,7 @@ impl Exporter {
             .filter(|s| s.kind() == SinkKind::Otlp && s.planes().contains(Plane::Metrics))
         {
             let Some(p) = parse_endpoint(s.endpoint()) else {
-                return ApplyOutcome::Refused;
+                return self.revoke(generation);
             };
             // SEAM-12 INV-NET-28: one E-10 grant per sink, exactly its scheme, host and port, enabled by this generation
             let mut grant = EgressGrant::new(
@@ -344,6 +347,40 @@ impl Exporter {
         ApplyOutcome::Applied {
             sinks: self.sinks.len(),
         }
+    }
+
+    /// A newer `generation` was refused: every sink of the previous generation is dropped with its grant, and the
+    /// refused generation is recorded, so neither it nor an older one revives them (fail closed).
+    fn revoke(&mut self, generation: u64) -> ApplyOutcome {
+        // SEAM-12 INV-NET-28: a refused generation revokes the grants of the one before it; no egress under them again
+        let dropped = self.sinks.len();
+        self.generation = generation;
+        self.sinks.clear();
+        tracing::warn!(
+            generation,
+            dropped,
+            "otlp export: configuration refused; every sink and grant of the previous generation revoked"
+        );
+        ApplyOutcome::Refused
+    }
+
+    /// Whether `grant` is one of the generation applied now: the only grants anything may dial under.
+    fn admits(&self, grant: &EgressGrant) -> bool {
+        self.sinks.iter().any(|s| s.grant == *grant)
+    }
+
+    /// What one round sends: each sink of the generation applied now, with its grant.
+    fn jobs(&self) -> Vec<Job> {
+        self.sinks
+            .iter()
+            .map(|s| Job {
+                name: s.name.clone(),
+                grant: s.grant.clone(),
+                target: s.target.clone(),
+                authority: s.authority.clone(),
+                path: s.path.clone(),
+            })
+            .collect()
     }
 
     /// The generation applied (0 when none).
@@ -445,7 +482,19 @@ fn classify(r: &http::Response, grant: &EgressGrant) -> Attempt {
 }
 
 /// One `POST` of `body` to `job`'s sink: dial under the grant, TLS, then the exchange.
-fn attempt(job: &Job, env: &ExportEnv, body: &[u8]) -> Attempt {
+fn attempt(state: &Mutex<Exporter>, job: &Job, env: &ExportEnv, body: &[u8]) -> Attempt {
+    // SEAM-12 INV-NET-28: a grant a newer generation replaced or revoked is never dialled under again, even by a
+    // batch already in flight (each retry is checked)
+    let admitted = lock(state).admits(&job.grant);
+    if !admitted {
+        tracing::warn!(
+            grant = %job.grant.log_id(),
+            reason = "revoked",
+            code = "NET_EGRESS_DENIED",
+            "otlp export: dial refused"
+        );
+        return Attempt::Failed("egress_denied");
+    }
     let now_ms = (env.wall_ns)() / 1_000_000;
     // SEAM-12 INV-NET-28: the only dial is egress::connect under the sink's grant, every resolved address judged first
     let tcp = match egress::connect(
@@ -516,11 +565,16 @@ fn jitter(seed: u64, d: Duration) -> Duration {
 ///
 /// # Errors
 /// Why the batch was given up.
-fn send(job: &Job, env: &ExportEnv, body: &[u8]) -> Result<u64, &'static str> {
+fn send(
+    state: &Mutex<Exporter>,
+    job: &Job,
+    env: &ExportEnv,
+    body: &[u8],
+) -> Result<u64, &'static str> {
     let mut delay = env.backoff.initial;
     let mut spent = Duration::ZERO;
     loop {
-        match attempt(job, env, body) {
+        match attempt(state, job, env, body) {
             Attempt::Accepted(n) => return Ok(n),
             Attempt::Failed(why) => return Err(why),
             Attempt::Retry(after) => {
@@ -565,18 +619,7 @@ pub fn export_snapshot(state: &Mutex<Exporter>, env: &ExportEnv, body: &[u8]) ->
     let (generation, jobs, start) = {
         let mut st = lock(state);
         let start = st.anchor(snap.producer_instance, now);
-        let jobs: Vec<Job> = st
-            .sinks
-            .iter()
-            .map(|s| Job {
-                name: s.name.clone(),
-                grant: s.grant.clone(),
-                target: s.target.clone(),
-                authority: s.authority.clone(),
-                path: s.path.clone(),
-            })
-            .collect();
-        (st.generation, jobs, start)
+        (st.generation, st.jobs(), start)
     };
     let request = otlp::encode(&SystemSnapshot {
         service_name: &snap.service_name,
@@ -590,7 +633,7 @@ pub fn export_snapshot(state: &Mutex<Exporter>, env: &ExportEnv, body: &[u8]) ->
         return Round::NotEncoded;
     };
     for job in jobs {
-        let outcome = send(&job, env, &request);
+        let outcome = send(state, &job, env, &request);
         let done_ms = (env.wall_ns)() / 1_000_000;
         let mut st = lock(state);
         // a newer generation applied meanwhile owns the status from now on
