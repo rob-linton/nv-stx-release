@@ -42,7 +42,11 @@
 //!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
 //!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
 //! - `ring` (P9r 9r-2, SEAM-13 §3.19) makes the storage role's cluster ring of `--purpose` at `--generation`: one
-//!   fresh `Active` AES-256-GCM key `--key-id`, valid for `--ttl-s` (7 days by default, the §3.19 rotation). It
+//!   `Active` AES-256-GCM key `--key-id`, valid for `--ttl-s` (7 days by default, the §3.19 rotation). The key is fresh
+//!   from the system RNG, or (S1.23 R-E1) read from `--key-file`: 64 lowercase hex characters, one trailing newline
+//!   allowed, a regular file (never a symlink) of mode 0600 owned by this process, the format of CP-019's
+//!   `bed-seed-credential --seal-key-file`, so a bed's ring and its seeded credential share one seal key. The file is
+//!   read before anything is written and its bytes are never printed. It
 //!   generates the ring-recipient key `--ring-key-name` in the role's key store when absent; that key is never the
 //!   service key `--key-name` (INV-ID-50). It seals the ring to that key and the leaf serial of `--identity`'s
 //!   `chain.pem`, signs the envelope with the member key, and writes it to `--out-file`. Before it returns, it loads
@@ -126,7 +130,8 @@ fn usage(msg: &str) -> ExitCode {
          --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
          provision-identity sign-catalog --pki <dir> --catalog <json file> --generation <n> --out <new file>\n       \
          provision-identity ring --pki <dir> --identity <dir> --key-store <dir> --purpose <p> --generation <n> \
-         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]\n       \
+         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>] \
+         [--key-file <0600 file of 64 hex>]\n       \
          provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
          --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
          provision-identity endpoint-ca --ca <dir> --now-ms <ms>\n       \
@@ -699,7 +704,61 @@ fn sign_catalog(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// S1.23 R-E1: a ring secret from `path`, the format of CP-019's `bed-seed-credential --seal-key-file` (exactly 64
+/// lowercase hex characters, one trailing newline allowed), so the two tools can share one key. The file must be a
+/// regular file, not a symlink, of mode 0600 (no group or other bit) and owned by this process. Its bytes stay in
+/// wiped memory and no error names them: only the path and the rule.
+fn read_ring_key_file(path: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let refuse = |rule: &str| format!("--key-file {}: {rule}", path.display());
+    let lstat = fs::symlink_metadata(path).map_err(|e| refuse(&e.to_string()))?;
+    if !lstat.file_type().is_file() {
+        return Err(refuse("is not a regular file (a symlink is refused)"));
+    }
+    if lstat.permissions().mode() & 0o7777 != 0o600 {
+        return Err(refuse("is not mode 0600"));
+    }
+    // SEAM-13 INV-ID-58: the one owner rule, through the key store's check, never an own st_uid compare
+    nv_stx_identity::keystore::check_owned_by_process(&lstat)
+        .map_err(|e| refuse(&e.to_string()))?;
+    let file = fs::File::open(path).map_err(|e| refuse(&e.to_string()))?;
+    // the file opened is the one checked: a swap between the check and the open is refused
+    let opened = file.metadata().map_err(|e| refuse(&e.to_string()))?;
+    if (opened.dev(), opened.ino()) != (lstat.dev(), lstat.ino()) {
+        return Err(refuse("changed while it was read"));
+    }
+    let mut text = zeroize::Zeroizing::new(Vec::with_capacity(66));
+    file.take(66)
+        .read_to_end(&mut text)
+        .map_err(|e| refuse(&e.to_string()))?;
+    if text.last() == Some(&b'\n') {
+        text.pop();
+    }
+    let bad = || refuse("is not exactly 64 lowercase hex characters");
+    if text.len() != 64 {
+        return Err(bad());
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    // the length is exactly 64 (checked above), so there is no remainder
+    let (pairs, _) = text.as_chunks::<2>();
+    for (k, pair) in key.iter_mut().zip(pairs) {
+        *k = (nibble(pair[0]).ok_or_else(bad)? << 4) | nibble(pair[1]).ok_or_else(bad)?;
+    }
+    Ok(key)
+}
+
 fn ring(f: &[(String, String)]) -> Result<(), String> {
+    // S1.23 R-E1: a given key is read first, so a refused file leaves nothing written (no ring key, no envelope)
+    let given = match get(f, "--key-file") {
+        Ok(p) => Some(read_ring_key_file(Path::new(p))?),
+        Err(_) => None,
+    };
     let pki = PathBuf::from(get(f, "--pki")?);
     let ident = PathBuf::from(get(f, "--identity")?);
     let store_dir = PathBuf::from(get(f, "--key-store")?);
@@ -753,10 +812,16 @@ fn ring(f: &[(String, String)]) -> Result<(), String> {
             .map_err(|e| format!("key {ring_key_name}: {e}"))?,
         Err(e) => return Err(format!("key {ring_key_name}: {e}")),
     };
-    let mut secret = zeroize::Zeroizing::new([0u8; 32]);
     let rng = SystemRandom::new();
-    rng.fill(&mut secret[..])
-        .map_err(|_| "randomness".to_owned())?;
+    let secret = match given {
+        Some(key) => key,
+        None => {
+            let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+            rng.fill(&mut secret[..])
+                .map_err(|_| "randomness".to_owned())?;
+            secret
+        }
+    };
     let r = ServiceSecretRing {
         purpose,
         scope: RingScope::Cluster,
@@ -1367,6 +1432,60 @@ mod tests {
         assert!(install("absent.cose", "ring-recipient").is_err());
         std::os::unix::fs::symlink(dir.join("ring-2.cose"), dir.join("link.cose")).unwrap();
         assert!(install("link.cose", "ring-recipient").is_err());
+
+        // S1.23 R-E1: --key-file, bed-seed-credential's --seal-key-file format, so both tools share the seal key
+        let key_file = |name: &str, text: &[u8], mode: u32| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join(name);
+            fs::write(&p, text).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let hex = "00112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210";
+        let want: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let with_key = |generation: &str, file: &str, key: &Path| {
+            let mut a = ring_args(generation, file, "ring-recipient");
+            a.push(("--key-file".to_owned(), key.to_str().unwrap().to_owned()));
+            a
+        };
+        // ALLOW: the ring made from the file installs through storage's own open, holding exactly that secret
+        let good = key_file("seal.hex", format!("{hex}\n").as_bytes(), 0o600);
+        ring(&with_key("3", "ring-3.cose", &good)).unwrap();
+        let r = install("ring-3.cose", "ring-recipient").unwrap();
+        assert!(matches!(r, RingInstall::Advanced(_)));
+        assert_eq!(r.ring().keys[0].secret.as_slice(), want.as_slice());
+        // ALLOW: no trailing newline reads the same key
+        let bare = key_file("seal-bare.hex", hex.as_bytes(), 0o600);
+        assert_eq!(
+            read_ring_key_file(&bare).unwrap().as_slice(),
+            want.as_slice()
+        );
+        // DENY: each refused before anything is written, and no refusal names the key
+        std::os::unix::fs::symlink(&good, dir.join("seal-link.hex")).unwrap();
+        for (i, bad) in [
+            key_file("seal-0644.hex", format!("{hex}\n").as_bytes(), 0o644),
+            dir.join("seal-link.hex"),
+            key_file("seal-upper.hex", hex.to_uppercase().as_bytes(), 0o600),
+            key_file("seal-short.hex", &hex.as_bytes()[..62], 0o600),
+            key_file("seal-33.hex", format!("{hex}00").as_bytes(), 0o600),
+            key_file(
+                "seal-two-newlines.hex",
+                format!("{hex}\n\n").as_bytes(),
+                0o600,
+            ),
+            dir.join("seal-absent.hex"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = format!("ring-bad-{i}.cose");
+            let e = ring(&with_key("4", &out, &bad)).unwrap_err();
+            assert!(e.starts_with("--key-file "), "{e}");
+            assert!(!e.contains(hex) && !e.contains(&hex[..16]), "{e}");
+            assert!(!dir.join(&out).exists(), "{}", bad.display());
+        }
         // DENY: the lb identity's leaf is not the recipient (another serial and another store)
         let lb_src = ServiceIdentitySource {
             trust_bundle: dir.join("out-lb/trust-bundle.cbor"),

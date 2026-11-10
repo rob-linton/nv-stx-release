@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -600,6 +600,9 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000C `mgt.recovery.policy_set` (SEAM-17; WP-D1-18 slice 1a).
+        #[prost(message, tag = "458764")]
+        MgtRecoveryPolicySet(super::MgtRecoveryPolicySet),
         /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
         #[prost(message, tag = "458765")]
         MgtAccountCreated(super::MgtAccountChanged),
@@ -747,6 +750,23 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+}
+
+/// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryPolicySet {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced policy's generation; 0 when there was none.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation` + 1.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 1..=8 SHA-256 digests of 32 bytes each (the keys' `key_id`s), in policy order.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_ids: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
