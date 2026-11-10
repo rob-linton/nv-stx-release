@@ -349,6 +349,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::DELETE_OBJECT_TAGGING => "s3:DeleteObjectTagging",
         op::PUT_OBJECT_LEGAL_HOLD => "s3:PutObjectLegalHold",
         op::GET_OBJECT_LEGAL_HOLD => "s3:GetObjectLegalHold",
+        op::PUT_OBJECT_RETENTION => "s3:PutObjectRetention",
+        op::GET_OBJECT_RETENTION => "s3:GetObjectRetention",
         op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
@@ -511,6 +513,14 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         op::GET_OBJECT_LEGAL_HOLD.0,
         S3OperationId::GetObjectLegalHold.code()
     );
+    assert_eq!(
+        op::PUT_OBJECT_RETENTION.0,
+        S3OperationId::PutObjectRetention.code()
+    );
+    assert_eq!(
+        op::GET_OBJECT_RETENTION.0,
+        S3OperationId::GetObjectRetention.code()
+    );
     // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
     assert_eq!(
         op::CREATE_MULTIPART_UPLOAD.0,
@@ -582,6 +592,17 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         (
             CapKind::ObjectRead,
             S3OperationId::GetObjectLegalHold,
+            CapOps::READ,
+        ),
+        // S4.6 Object Lock slice 2: exactly RETENTION for the write (K2 widens to RETENTION_BYPASS), READ for the read
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectRetention,
+            CapOps::RETENTION,
+        ),
+        (
+            CapKind::ObjectRead,
+            S3OperationId::GetObjectRetention,
             CapOps::READ,
         ),
     ];
@@ -1629,6 +1650,86 @@ fn ct_auz_68_a_legal_hold_token_names_a_version_by_k1() {
     refused(
         &with(&tag, &g, CapOps::LEGAL_HOLD, generation()),
         "LEGAL_HOLD for PutObjectTagging",
+    );
+}
+
+/// S4.6 Object Lock slice 2 (route A). ALLOW: a PutObjectRetention context at `Current` and at `Id(t)` issues an
+/// `ObjectMetadata` token of `RETENTION`, and of `RETENTION | RETENTION_BYPASS`, bound to that version; the bypass token
+/// verifies at the holder for a bypass request, the plain one only for a plain request. DENY: the bypass bit alone,
+/// `LEGAL_HOLD | RETENTION`, `RETENTION` on the legal-hold operation and on PutObjectTagging, and a plain `RETENTION`
+/// token presented for a bypass.
+#[test]
+fn ct_auz_68_a_retention_token_carries_the_bypass_only_when_issued_with_it() {
+    let g = guards();
+    fn with<'a>(
+        ctx: &'a RequestContext,
+        g: &'a PolicyGuardSet,
+        ops: CapOps,
+        read: InternalGenerationId,
+    ) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(read),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let spec = |selector, operation| Spec {
+        selector,
+        ..Spec::new(operation, AccessClass::Write)
+    };
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = spec(selector, op::PUT_OBJECT_RETENTION).unresolved();
+        let at = |token: &[u8], ops: CapOps| {
+            at_holder(
+                token,
+                &session_key(),
+                3,
+                &object(NS),
+                generation(),
+                range(0, 0),
+                op::PUT_OBJECT_RETENTION,
+                ops,
+            )
+        };
+        let plain = issued(&with(&ctx, &g, CapOps::RETENTION, generation()));
+        let v = at(plain.token(), CapOps::RETENTION).unwrap();
+        assert_eq!(v.body().ops, CapOps::RETENTION, "{selector:?}");
+        assert!(
+            at(plain.token(), bypass).is_err(),
+            "a plain retention token presented for a bypass"
+        );
+        let b = issued(&with(&ctx, &g, bypass, generation()));
+        let v = at(b.token(), bypass).unwrap();
+        assert_eq!(v.body().ops, bypass, "{selector:?}");
+        assert_eq!(v.body().binding.generation, generation().into());
+    }
+    let ctx = spec(PublicVersionSelector::Current, op::PUT_OBJECT_RETENTION).unresolved();
+    refused(
+        &with(&ctx, &g, CapOps::RETENTION_BYPASS, generation()),
+        "the bypass bit alone",
+    );
+    refused(
+        &with(
+            &ctx,
+            &g,
+            CapOps::LEGAL_HOLD.with(CapOps::RETENTION),
+            generation(),
+        ),
+        "LEGAL_HOLD | RETENTION",
+    );
+    let hold = spec(PublicVersionSelector::Current, op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+    refused(
+        &with(&hold, &g, CapOps::RETENTION, generation()),
+        "RETENTION on the legal-hold operation",
+    );
+    refused(
+        &with(&hold, &g, bypass, generation()),
+        "a bypass token on the legal-hold operation",
+    );
+    let tag = spec(PublicVersionSelector::Current, op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag, &g, CapOps::RETENTION, generation()),
+        "RETENTION for PutObjectTagging",
     );
 }
 

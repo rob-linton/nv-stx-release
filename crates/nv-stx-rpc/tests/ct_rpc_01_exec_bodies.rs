@@ -433,6 +433,14 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Outcome", "legal_hold", 8),
     ("exec", "LegalHoldDone", "internal_generation", 1),
     ("exec", "LegalHoldDone", "status", 2),
+    // S4.6 Object Lock slice 2: PutObjectRetention / GetObjectRetention
+    ("exec", "MetadataTarget", "retention_mode", 7),
+    ("exec", "MetadataTarget", "retain_until_ms", 8),
+    ("exec", "MetadataTarget", "bypass_governance", 9),
+    ("exec", "Outcome", "retention", 9),
+    ("exec", "RetentionDone", "internal_generation", 1),
+    ("exec", "RetentionDone", "mode", 2),
+    ("exec", "RetentionDone", "retain_until_ms", 3),
     // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release
     ("exec", "TargetIdentity", "writer_lock", 11),
     ("exec", "WriterLockTarget", "op", 1),

@@ -2948,6 +2948,7 @@ fn tagging_with(n: u8, token: &str, op: u32, operation: u16, grant: u64) -> prot
             generation: raw(GEN).to_vec(),
             tags,
             legal_hold: 0,
+            ..Default::default()
         }),
         operation,
     );
@@ -3080,6 +3081,7 @@ fn hold_with(token: &str, op: u32, operation: u16, grant: u64) -> proto::Envelop
             generation: raw(GEN).to_vec(),
             tags: Vec::new(),
             legal_hold: if put { px::LEGAL_HOLD_ON } else { 0 },
+            ..Default::default()
         }),
         operation,
     );
@@ -3130,6 +3132,135 @@ fn legal_hold_admitted_only_with_its_own_token_and_grant() {
     let r = fx.reserve(A, 1, fx.t0);
     let a = admitted(fx.admit(&hold_with("token-hold-get-a", get, 45, r), fx.at(1)));
     assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+}
+
+// =====================================================================================================================
+// S4.6 Object Lock slice 2: PutObjectRetention (kind 14 RETENTION [| RETENTION_BYPASS], 42) and GetObjectRetention
+// (ObjectRead, 43)
+// =====================================================================================================================
+
+/// A retention write (`op` PUT_RETENTION, GOVERNANCE until 5,000 ms, asking for the bypass when `bypass`) or read
+/// (GET_RETENTION) of `raw(GEN)`, the claim naming `operation`.
+fn retention_with(
+    token: &str,
+    op: u32,
+    operation: u16,
+    grant: u64,
+    bypass: bool,
+) -> proto::Envelope {
+    let put = op == px::METADATA_OP_PUT_RETENTION;
+    let mut env = multipart_dispatch_as(
+        A,
+        token,
+        grant,
+        px::target_identity::Kind::Metadata(px::MetadataTarget {
+            op,
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            retention_mode: if put {
+                px::RETENTION_MODE_GOVERNANCE
+            } else {
+                0
+            },
+            retain_until_ms: if put { 5_000 } else { 0 },
+            bypass_governance: bypass,
+            ..Default::default()
+        }),
+        operation,
+    );
+    let wire_op: u16 = if put { 42 } else { 43 };
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => d.op = wire_op.to_be_bytes().to_vec(),
+        _ => panic!("a Dispatch"),
+    }
+    env
+}
+
+/// ALLOW: a PutObjectRetention with its kind 14 `RETENTION` token, a bypass write with its `RETENTION | RETENTION_BYPASS`
+/// token, a plain write with the bypass token (the bypass is only what the target asks for), each on a Write grant, and a
+/// GetObjectRetention with its `ObjectRead` token on a Read grant, are admitted as `Metadata` of that generation. DENY,
+/// each spending no grant: a bypass write with the plain `RETENTION` token (SEAM-06 §3.14.2: storage never takes the
+/// bypass from the target alone), a `LEGAL_HOLD` or `TAG` token on the retention write, the retention token on a
+/// legal-hold write and on the retention read, a GetObject token on the read, the claim of the other retention
+/// operation, a Read grant for the write and a Write grant for the read.
+#[test]
+fn retention_admitted_only_with_its_own_token_grant_and_bypass_bit() {
+    let put = px::METADATA_OP_PUT_RETENTION;
+    let get = px::METADATA_OP_GET_RETENTION;
+    let mut fx = Fx::std();
+    let w = reserve_write(&mut fx, A, 1);
+    let r = fx.reserve(A, 2, fx.t0);
+    let bound = InternalGenerationId::from_bytes(raw(GEN)).unwrap();
+    for (i, env) in [
+        retention_with("token-ret-put-a", put, 42, w, true),
+        retention_with("token-hold-put-a", put, 42, w, false),
+        retention_with("token-tag-put-a", put, 42, w, false),
+        hold_with("token-ret-put-a", px::METADATA_OP_PUT_LEGAL_HOLD, 44, w),
+        retention_with("token-ret-put-a", get, 43, r, false),
+        retention_with("token-get-a", get, 43, r, false),
+        retention_with("token-ret-put-a", put, 43, w, false),
+        retention_with("token-ret-get-a", get, 42, r, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match fx.admit(env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(e) => assert_eq!(e.status, RpcStatus::CapabilityInvalid, "case {i}"),
+            Ok(_) => panic!("DENY case {i}: admitted"),
+        }
+    }
+    deny_credit(fx.admit(
+        &retention_with("token-ret-put-a", put, 42, r, false),
+        fx.at(10),
+    ));
+    deny_credit(fx.admit(
+        &retention_with("token-ret-get-a", get, 43, w, false),
+        fx.at(11),
+    ));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let a = admitted(fx.admit(
+        &retention_with("token-ret-put-a", put, 42, w, false),
+        fx.at(12),
+    ));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+    // each further admission on a session of its own (one request ID per admitted dispatch)
+    for (token, op, operation, bypass, write) in [
+        ("token-ret-bypass-a", put, 42, true, true),
+        ("token-ret-bypass-a", put, 42, false, true),
+        ("token-ret-get-a", get, 43, false, false),
+    ] {
+        let mut fx = Fx::std();
+        let g = if write {
+            reserve_write(&mut fx, A, 1)
+        } else {
+            fx.reserve(A, 1, fx.t0)
+        };
+        let a = admitted(fx.admit(&retention_with(token, op, operation, g, bypass), fx.at(1)));
+        assert_eq!(
+            a.target,
+            AdmittedTarget::Metadata { generation: bound },
+            "{token}"
+        );
+    }
+}
+
+/// S4.6 Object Lock slice 2 (the XO's route A condition): the product wiring has no qualified time, so a retention
+/// change that needs it is refused `LK_TIME_UNQUALIFIED`, carried as FAILED (23) with that code, which the S3 front
+/// renders 503; a test build's injected time is the only qualified one (`ExecHost::test_now`, `cfg(test)` only).
+#[test]
+fn product_retention_time_is_unqualified_and_answers_503() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let now = super::serve::product_retention_now();
+    assert_eq!(
+        now,
+        Err(nv_stx_locks::time::TimeUnavailable {
+            state: nv_stx_locks::time::TimeState::Unqualified,
+        })
+    );
+    let e = NvStxError::builder(nv_stx_errors::lk::LK_TIME_UNQUALIFIED).build();
+    assert_eq!(super::put::engine_status(&e), RpcStatus::Failed);
+    assert_eq!(to_s3(&e, S3Resource::Object).http, 503);
 }
 
 // =====================================================================================================================

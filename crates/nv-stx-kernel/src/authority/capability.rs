@@ -169,7 +169,7 @@ pub struct IssueRow {
 /// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
 /// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 12] = [
+pub const ISSUE_TABLE: [IssueRow; 14] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -260,6 +260,23 @@ pub const ISSUE_TABLE: [IssueRow; 12] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT_LEGAL_HOLD,
+        ops: CapOps::READ,
+        access: AccessClass::Read,
+        target: TargetForm::Resolved,
+    },
+    // S4.6 Object Lock slice 2 (route A): PutObjectRetention binds the resolved version like a legal hold, exactly
+    // `RETENTION` (K2 also takes `RETENTION | RETENTION_BYPASS` when the caller authorized the bypass and the request
+    // carried the header); GetObjectRetention reads through `ObjectRead`
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_RETENTION,
+        ops: CapOps::RETENTION,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectRead,
+        operation: op::GET_OBJECT_RETENTION,
         ops: CapOps::READ,
         access: AccessClass::Read,
         target: TargetForm::Resolved,
@@ -454,7 +471,11 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     let Some(row) = issue_row(req.kind, ctx.operation()) else {
         return Err(refused("K2", "the context's operation is not the kind's"));
     };
-    if req.ops != row.ops {
+    // S4.6 Object Lock slice 2: the one widening, a `RETENTION` row's token may also carry `RETENTION_BYPASS`
+    if req.ops != row.ops
+        && !(row.ops == CapOps::RETENTION
+            && req.ops == CapOps::RETENTION.with(CapOps::RETENTION_BYPASS))
+    {
         return Err(refused("K2", "the ops are not the kind's"));
     }
     // K8: the access class matches the kind, and the context was minted by an lb kernel
@@ -974,7 +995,7 @@ fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refus
             // as the unresolved path refuses it; a `LEGAL_HOLD` row alone may name one (S4.6 Object Lock slice 1,
             // keyed on the row's ops, never the request's)
             if row.kind == CapKind::ObjectMetadata
-                && row.ops != CapOps::LEGAL_HOLD
+                && !names_versions(row)
                 && !matches!(
                     target,
                     ObjectTarget::Resolved {
@@ -1096,10 +1117,12 @@ fn read_from_unresolved(
 }
 
 /// Whether a row's token may bind a named version (`Id(t)` or `Null`): every kind but `ObjectMetadata`, and of that
-/// kind only the `LEGAL_HOLD` row (the SEAM-14 owner's conditions: tagging binds `Current` only, 8 November 2026;
+/// kind only the `LEGAL_HOLD` and (S4.6 Object Lock slice 2) `RETENTION` rows (the SEAM-14 owner's conditions: tagging binds `Current` only, 8 November 2026;
 /// legal hold names a version, 10 November 2026). Keyed on the row, never on the request.
 fn names_versions(row: &IssueRow) -> bool {
-    row.kind != CapKind::ObjectMetadata || row.ops == CapOps::LEGAL_HOLD
+    row.kind != CapKind::ObjectMetadata
+        || row.ops == CapOps::LEGAL_HOLD
+        || row.ops == CapOps::RETENTION
 }
 
 /// B3, K1: an unresolved `Current` GET binds no generation. Only `ObjectRead` with the context's operation `GetObject`
