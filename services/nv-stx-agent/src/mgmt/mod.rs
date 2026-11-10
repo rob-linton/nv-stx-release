@@ -15,6 +15,7 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;

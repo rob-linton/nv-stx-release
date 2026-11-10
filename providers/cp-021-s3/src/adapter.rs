@@ -1652,13 +1652,24 @@ impl S3ProtocolAdapter for Cp021Adapter {
             _ => Conditions::default(),
         };
         let (bucket, key) = target(req)?;
+        // SEAM-07 INV-S3-32: a GET's or HEAD's `versionId=null` (the only version ID `classify` admits) is the null
+        // version, which nv-stx-lb resolves to a generation before any capability exists; every other operation, and
+        // a GET or HEAD without it, names the current version
+        let version = match req.op() {
+            S3OperationId::GetObject | S3OperationId::HeadObject
+                if crate::op::null_version_selected(req.raw_query()) =>
+            {
+                PublicVersionSelector::Null
+            }
+            _ => PublicVersionSelector::Current,
+        };
         Ok(NormalizedOperation {
             op: req.op(),
             request_id: *req.request_id(),
             evidence: ev.clone(),
             bucket,
             key,
-            version: PublicVersionSelector::Current,
+            version,
             args,
             body,
             required_capabilities: Vec::new(),
