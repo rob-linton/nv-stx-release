@@ -25,6 +25,7 @@ use rustls::{
 };
 
 pub mod console;
+mod kms_uri;
 pub mod mgmt;
 pub mod verifier_api;
 
@@ -157,6 +158,51 @@ pub fn kms_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(TlsConfigError::Rustls)?
         .with_webpki_verifier(verifier)
+        .with_client_auth_cert(chain, key)
+        .map_err(TlsConfigError::Rustls)?;
+    // SEAM-13 INV-ID-21: the client never sends early data.
+    cfg.enable_early_data = false;
+    // SEAM-15 INV-KEY-16: no resumption without an asserted fresh hybrid exchange.
+    cfg.resumption = Resumption::disabled();
+    cfg.key_log = Arc::new(NoKeyLog);
+    Ok(cfg)
+}
+
+/// Client configuration of `kms-mtls-v1` that authenticates nv-stx-kms by its SEAM-13 §3.12 identity URI under one
+/// pinned root, not by DNS name (SEAM-15 §3.12.2 "Server authentication": role `kms`, chained to the pinned KMS trust
+/// anchor). The colocated development KMS presents a development-root leaf whose only SAN is
+/// `nvstx://<dev-domain>/<cluster>/node/<node>/role/kms` (`cert::dev_root::dev_svc_uri`), which the DNS-name check of
+/// [`kms_client_config`] refuses for `kms.local`.
+///
+/// * The server chain must verify to exactly `pinned_root` (the one trust anchor, for example the development root's
+///   `DevRoot::certificate()`), for serverAuth, at the handshake time, with the KMS profile's signature algorithms.
+/// * The leaf must carry exactly one SAN URI, equal byte for byte to `expected_uri` (built by the caller, for example
+///   with `dev_svc_uri(trust_domain, node, ServiceRole::Kms)`). The `ServerName` dialled is not compared, and a DNS
+///   SAN is never enough.
+/// * Everything else is [`kms_client_config`]'s: TLS 1.3 only on [`kms_crypto_provider`], the client presents
+///   `chain`/`key`, no early data, resumption disabled, no key log.
+///
+/// # Errors
+/// * [`TlsConfigError::Identity`]: `pinned_root` is not a usable trust anchor (`ID_CERT_CHAIN_INVALID`),
+///   `expected_uri` is not a §3.12 identity URI (`ID_TRUST_DOMAIN_MISMATCH`) or names a role other than `kms`
+///   (`ID_ROLE_MISMATCH`);
+/// * [`TlsConfigError::Rustls`]: rustls refuses the client certificate or key.
+pub fn kms_client_config_pinned_uri(
+    pinned_root: CertificateDer<'static>,
+    expected_uri: &str,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ClientConfig, TlsConfigError> {
+    let verifier = kms_uri::KmsUriVerifier::new(&pinned_root, expected_uri)
+        .map_err(TlsConfigError::Identity)?;
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(kms_crypto_provider()))
+        // SEAM-13 INV-ID-30: TLS 1.3 only.
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Rustls)?
+        // The custom verifier replaces the DNS-name check with the pinned root and the identity URI; verification is
+        // not disabled (SEAM-13 INV-ID-30).
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(chain, key)
         .map_err(TlsConfigError::Rustls)?;
     // SEAM-13 INV-ID-21: the client never sends early data.
@@ -381,6 +427,8 @@ pub enum TlsConfigError {
     ChainShape,
     /// The key store could not provide the profile's key.
     KeyStore(crate::keystore::KeyStoreError),
+    /// A pinned trust anchor or an expected peer identity is not usable (`kms_client_config_pinned_uri`).
+    Identity(crate::evidence::IdCode),
 }
 
 impl fmt::Display for TlsConfigError {
@@ -392,6 +440,7 @@ impl fmt::Display for TlsConfigError {
                 f.write_str("certificate chain does not have the profile's shape")
             }
             TlsConfigError::KeyStore(e) => write!(f, "key store: {e}"),
+            TlsConfigError::Identity(e) => write!(f, "pinned peer identity: {e}"),
         }
     }
 }
@@ -403,6 +452,7 @@ impl std::error::Error for TlsConfigError {
             TlsConfigError::Verifier(e) => Some(e),
             TlsConfigError::ChainShape => None,
             TlsConfigError::KeyStore(e) => Some(e),
+            TlsConfigError::Identity(e) => Some(e),
         }
     }
 }

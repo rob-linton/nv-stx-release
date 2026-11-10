@@ -9,6 +9,7 @@ struct Controls {
   int mmap_stop_fail = 0;    // doca_mmap_stop fails while nonzero
   int submit_fail = 0;       // doca_task_submit fails while nonzero
   int alloc_fail = 0;        // doca_ec_task_*_allocate_init fails with DOCA_ERROR_NO_MEMORY while nonzero
+  int batch = 0;             // while nonzero, one doca_pe_progress call completes every pending task (several callbacks)
 };
 
 Controls &controls() noexcept;

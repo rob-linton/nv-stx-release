@@ -42,20 +42,118 @@ const MGMT: BindPlan = BindPlan::Unix {
     path: "agent/mgmt.sock",
 };
 
-/// A fresh runtime directory with an `agent/` subdirectory, both 0755 and ours. Left in the temp directory after
-/// the run (each name carries the pid), for inspection when a case fails; CT-NET-49 removes its own.
-fn runtime() -> PathBuf {
+/// A runtime directory one test owns: created fresh, removed when dropped. A failing test keeps it for inspection; its
+/// random name means no later test can ever meet it.
+#[derive(Debug)]
+struct Runtime(PathBuf);
+
+impl std::ops::Deref for Runtime {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Runtime {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // a failed case keeps its directory (named nvstx-ct-net-48-<pid>-<n>-<random> in the temp dir) for inspection
+        if std::thread::panicking() {
+            return;
+        }
+        // a case may leave a subdirectory it made unsearchable or read-only; give every directory back its owner
+        // bits first, so the removal is never stopped by a mode the case set
+        fn writable(p: &Path) {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    for e in rd.flatten() {
+                        writable(&e.path());
+                    }
+                }
+            }
+        }
+        writable(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 16 random bytes as hex, from the kernel (no dependency, no clock): a runtime name no other run or process takes.
+fn random_suffix() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("HARNESS: /dev/urandom");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A fresh runtime directory with an `agent/` subdirectory, both 0755 and ours, removed when the [`Runtime`] drops.
+/// Its name is random (with the pid and a per-process counter for reading), never pid plus counter alone: under
+/// nextest every test runs in its own process, so the counter is always 0 and a reused pid would otherwise name a
+/// directory an earlier run left behind (the train 145206Z failure; that cause is a hypothesis, unproven). An
+/// existing directory is a harness fault, never reused.
+fn runtime() -> Runtime {
     static N: AtomicU32 = AtomicU32::new(0);
     let d = std::env::temp_dir().join(format!(
-        "nvstx-ct-net-48-{}-{}",
+        "nvstx-ct-net-48-{}-{}-{}",
         std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
+        N.fetch_add(1, Ordering::Relaxed),
+        random_suffix()
     ));
-    std::fs::create_dir_all(d.join("agent")).expect("mkdir");
-    for p in [d.clone(), d.join("agent")] {
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod dir");
+    runtime_in(d).expect("HARNESS: the runtime dir already exists or cannot be made")
+}
+
+/// The runtime directory at `d`, which must not exist yet.
+fn runtime_in(d: PathBuf) -> std::io::Result<Runtime> {
+    // create_dir, not create_dir_all: a directory already there is refused, never adopted
+    std::fs::create_dir(&d)?;
+    let rt = Runtime(d);
+    std::fs::create_dir(rt.join("agent"))?;
+    for p in [rt.0.clone(), rt.join("agent")] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
     }
-    d
+    Ok(rt)
+}
+
+/// HARNESS (the train 145206Z flake): two runtimes of one process never share a directory; a directory left behind
+/// with a socket file in it is never adopted, even at the very name a reused pid would give (it is refused
+/// `AlreadyExists`), and a runtime made after it starts empty; and a dropped runtime is gone.
+#[test]
+fn ct_net_48_harness_runtimes_never_collide() {
+    let a = runtime();
+    let b = runtime();
+    assert_ne!(*a, *b);
+    // a case that left its socket behind, and whose directory is never removed
+    std::fs::write(a.join("agent/mgmt.sock"), b"").expect("stale socket file");
+    let left = a.0.clone();
+    let _never_dropped = std::mem::ManuallyDrop::new(a);
+    assert_eq!(
+        runtime_in(left.clone())
+            .map(|r| r.0.clone())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(
+        left.join("agent/mgmt.sock").exists(),
+        "the refusal removed nothing"
+    );
+    let c = runtime();
+    assert_ne!(*c, left);
+    assert!(!c.join("agent/mgmt.sock").exists());
+    assert!(c.join("agent").is_dir());
+    let gone = b.0.clone();
+    drop(b);
+    assert!(!gone.exists());
+    // the forgotten one is the test's own to clean up
+    drop(Runtime(left.clone()));
+    assert!(!left.exists());
 }
 
 /// This process's effective gid, read from a file it creates (independent of the Binder and of SO_PEERCRED).

@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use nv_stx_errors::{err, md};
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, decode_answer,
-    decode_request, encode_answer, encode_request,
+    BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
+    decode_answer, decode_request, encode_answer, encode_request,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
@@ -83,6 +83,7 @@ fn request(
             key_prefix: prefix.to_vec(),
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
+            content_type: None,
         }),
     }
 }
@@ -92,6 +93,12 @@ fn expected_request(name: &str) -> BrokerRequest {
         "request-first-page" => request(None, b"a/", 1000, None),
         "request-traced-cursor" => request(Some([9; 32]), b"a/", 5, Some(vec![7; 40])),
         "request-empty-prefix" => request(None, b"", 1, None),
+        "request-content-type" => {
+            let mut r = request(None, b"a/", 10, None);
+            let BrokerOp::Search(s) = &mut r.op;
+            s.content_type = Some("text/plain".into());
+            r
+        }
         other => panic!("no expected value for {other}"),
     }
 }
@@ -106,6 +113,20 @@ fn expected_answer(name: &str) -> BrokerAnswer {
                 last_modified_ms: 1_700_000_000_000,
             }],
             next: Some(vec![3; 20]),
+            watermark: None,
+        }),
+        "answer-indexed-page" => BrokerAnswer::Page(SearchPage {
+            hits: vec![SearchHit {
+                key: b"a/1".to_vec(),
+                logical_length: 7,
+                etag: b"\"abc\"".to_vec(),
+                last_modified_ms: 1_700_000_000_000,
+            }],
+            next: None,
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![3, 0, 9],
+            }),
         }),
         "answer-empty-page" => BrokerAnswer::Page(SearchPage::default()),
         "answer-refused" => BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND),
@@ -125,7 +146,7 @@ fn md_broker_wire_golden() {
             count("answer", true),
             count("answer", false)
         ),
-        (3, 10, 4, 6),
+        (4, 12, 5, 9),
         "the fixture's case counts"
     );
     for c in &all {

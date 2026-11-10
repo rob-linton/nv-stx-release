@@ -723,6 +723,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         // nv-stx patch 0004: the unlocked Inserts are constraint-checked at prewrite
         committer.constraint_checked = self.buffer.constraint_checked();
         let res = committer.commit().await;
+        if let Err(e) = &res {
+            crate::nvstx_hooks::resolve_log(|| {
+                format!(
+                    "commit txn={} -> Err({})",
+                    self.timestamp.version(),
+                    crate::nvstx_hooks::error_label(e)
+                )
+            });
+        }
 
         if let Ok(commit_ts) = &res {
             self.set_status(TransactionStatus::Committed);
@@ -923,6 +932,15 @@ impl<PdC: PdClient> Transaction<PdC> {
             .buffer
             .get_primary_key()
             .unwrap_or_else(|| first_key.clone());
+        // #1521 kind-2 repro (test hooks only): name a primary this request does not lock
+        let primary_lock = match crate::nvstx_hooks::primary_override() {
+            Some(p) => {
+                let p = Key::from(p);
+                self.buffer.primary_key_or(&p);
+                p
+            }
+            None => primary_lock,
+        };
         // nv-stx patch 0005: the transaction's first lock request uses its start timestamp as for_update_ts (as TiDB
         // does for a pessimistic transaction's first statement), saving one PD timestamp round trip. A key written
         // after the start timestamp fails that request with a PessimisticRetry write conflict; the for_update_ts is
@@ -951,6 +969,16 @@ impl<PdC: PdClient> Transaction<PdC> {
             .merge(CollectWithShard)
             .plan();
         let pairs = plan.execute().await;
+        if let Err(e) = &pairs {
+            crate::nvstx_hooks::resolve_log(|| {
+                format!(
+                    "pessimistic_lock txn={} for_update_ts={} -> Err({})",
+                    self.timestamp.version(),
+                    for_update_ts.version(),
+                    crate::nvstx_hooks::error_label(e)
+                )
+            });
+        }
 
         if let Err(err) = pairs {
             match err {
@@ -1583,6 +1611,68 @@ impl<PdC: PdClient> Committer<PdC> {
             }
         }
 
+        let waves = crate::nvstx_hooks::prewrite_waves();
+        if !waves.is_empty() && !self.options.async_commit {
+            // test hook (patch 0007 review M1): the 2PC prewrite lands one listed key per wave, each when the test
+            // opens its gate, as if each key's region answered late; the commit follows only if every wave succeeded
+            request.try_one_pc = false;
+            self.options.try_one_pc = false;
+            let mut min_commit_ts = None;
+            for (i, key) in waves.iter().enumerate() {
+                if !crate::nvstx_hooks::prewrite_wave_gate(i as u64).await {
+                    return Err(Error::StringError(
+                        "test hook: prewrite wave gate never opened".to_owned(),
+                    ));
+                }
+                let last = i + 1 == waves.len();
+                let mut part = request.clone();
+                let keep: Vec<bool> = part
+                    .mutations
+                    .iter()
+                    .map(|m| &m.key == key || (last && !waves.contains(&m.key)))
+                    .collect();
+                let mut j = 0;
+                part.mutations.retain(|_| {
+                    j += 1;
+                    keep[j - 1]
+                });
+                if !part.pessimistic_actions.is_empty() {
+                    let mut j = 0;
+                    part.pessimistic_actions.retain(|_| {
+                        j += 1;
+                        keep[j - 1]
+                    });
+                }
+                let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, part)
+                    .resolve_lock(
+                        self.start_version.clone(),
+                        self.options.retry_options.lock_backoff.clone(),
+                        self.keyspace,
+                    )
+                    .retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan();
+                let response = plan.execute().await;
+                if let Err(e) = &response {
+                    crate::nvstx_hooks::resolve_log(|| {
+                        format!(
+                            "prewrite wave {i} txn={} -> Err({})",
+                            self.start_version.version(),
+                            crate::nvstx_hooks::error_label(e)
+                        )
+                    });
+                }
+                min_commit_ts = response?
+                    .iter()
+                    .map(|r| r.min_commit_ts)
+                    .chain(min_commit_ts)
+                    .max();
+                crate::nvstx_hooks::prewrite_wave_sent();
+            }
+            return Ok(min_commit_ts.map(Timestamp::from_version));
+        }
+
         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
             self.start_version.clone(),
             self.options.retry_options.lock_backoff.clone(),
@@ -1600,7 +1690,17 @@ impl<PdC: PdClient> Committer<PdC> {
             builder.retry_multi_region(self.options.retry_options.region_backoff.clone())
         };
         let plan = builder.merge(CollectError).extract_error().plan();
-        let response = plan.execute().await?;
+        let response = plan.execute().await;
+        if let Err(e) = &response {
+            crate::nvstx_hooks::resolve_log(|| {
+                format!(
+                    "prewrite txn={} -> Err({})",
+                    self.start_version.version(),
+                    crate::nvstx_hooks::error_label(e)
+                )
+            });
+        }
+        let response = response?;
 
         if self.options.try_one_pc && response.len() == 1 {
             if response[0].one_pc_commit_ts == 0 {

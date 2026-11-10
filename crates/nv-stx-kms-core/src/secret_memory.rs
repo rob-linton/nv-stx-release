@@ -288,6 +288,9 @@ impl fmt::Debug for SecretSlot {
     }
 }
 
+// SEAM-18 INV-TEL-07: arena key bytes have no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SecretSlot {}
+
 #[cfg(target_os = "linux")]
 impl SecretArena {
     /// Creates an arena of `capacity` bytes divided into slots of `slot_len` bytes (the mapping is rounded up to whole
@@ -349,9 +352,16 @@ impl SecretArena {
             .len())
     }
 
+    /// Test hook: the address range `[start, end)` of the arena's mapping (the crate's memory scans skip it and
+    /// attribute what they find inside it to the arena).
+    #[cfg(test)]
+    pub(crate) fn range(&self) -> (usize, usize) {
+        self.inner.region.range()
+    }
+
     /// Test hook: the raw bytes of slot `index` (only meaningful for a free slot).
     #[cfg(test)]
-    fn raw_slot(&self, index: usize) -> Vec<u8> {
+    pub(crate) fn raw_slot(&self, index: usize) -> Vec<u8> {
         let off = index.saturating_mul(self.inner.slot_len);
         self.inner
             .region
@@ -376,6 +386,20 @@ impl SecretArena {
 impl SecretSlot {
     fn offset(&self) -> usize {
         self.index.saturating_mul(self.inner.slot_len)
+    }
+
+    /// Test hook: the slot's index in its arena (for [`SecretArena::raw_slot`] after the slot is dropped).
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Test hook: a handle to the slot's arena (keeps the mapping alive after the slot drops).
+    #[cfg(test)]
+    pub(crate) fn arena(&self) -> SecretArena {
+        SecretArena {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     fn zeroize_in_place(&self) {
@@ -410,6 +434,147 @@ impl Drop for SecretSlot {
             free.push(self.index);
         }
     }
+}
+
+/// Why [`read_inherited_fd_into`] refused. None carries a secret byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FdReadError {
+    /// A negative descriptor, or 0, 1 or 2 (stdin, stdout, stderr): never a secret source.
+    Reserved,
+    /// The descriptor is not open in this process.
+    NotOpen,
+    /// The descriptor number was already claimed for a read in this process: it is borrowed at most once.
+    AlreadyClaimed,
+    /// The input is longer than `max` bytes; the slot is zeroized, nothing was kept.
+    TooLarge,
+    /// The read failed with this OS error number.
+    Io(i32),
+    /// The slot could not be reached, is shorter than `max + 1` bytes, or (off Linux) there is no locked memory.
+    Slot,
+}
+
+impl fmt::Display for FdReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FdReadError::Reserved => f.write_str("descriptor refused: 0-2 and negative values"),
+            FdReadError::NotOpen => f.write_str("descriptor is not open"),
+            FdReadError::AlreadyClaimed => f.write_str("descriptor already read in this process"),
+            FdReadError::TooLarge => f.write_str("input longer than allowed; nothing kept"),
+            FdReadError::Io(errno) => write!(f, "read failed (errno {errno})"),
+            FdReadError::Slot => f.write_str("secret slot unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for FdReadError {}
+
+/// The descriptor numbers [`read_inherited_fd_into`] has claimed in this process: each is borrowed at most once.
+#[cfg(target_os = "linux")]
+static CLAIMED_FDS: Mutex<std::collections::BTreeSet<i32>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Reads an inherited descriptor `fd` to its end straight into `slot` (SEAM-22 INV-KMS-13: a share comes from a
+/// descriptor into locked memory, with no heap copy): at most `max` bytes. The slot must be at least `max + 1` bytes,
+/// so the byte that shows an input is too long is read into locked memory too. Returns the number of bytes read, from
+/// the start of the slot.
+///
+/// The descriptor itself is read, never reopened: a reopen of `/dev/fd/N` re-checks the target's permissions, so a
+/// 0600 share file or pipe created under an officer's uid would be refused to the service uid (EACCES), and a socket
+/// would not open at all (ENXIO).
+///
+/// Crate-private: the exec protocol (see the SAFETY comment) is owned by the one public wrapper,
+/// `backup::export::read_share_fds`. Each descriptor number is claimed once per process ([`CLAIMED_FDS`]) before it
+/// is borrowed, so a number is never borrowed twice, whatever the callers do.
+///
+/// # Errors
+/// [`FdReadError::Reserved`] for `fd < 3`; [`FdReadError::Slot`] for a slot shorter than `max + 1`;
+/// [`FdReadError::NotOpen`] when `fd` is not open (checked in `/proc/self/fd` before the borrow, and again with
+/// `F_GETFD` on it); [`FdReadError::AlreadyClaimed`] for a number claimed before; [`FdReadError::TooLarge`] for more
+/// than `max` bytes and [`FdReadError::Io`] for a failed read (the slot is zeroized for both).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_inherited_fd_into(
+    fd: i32,
+    slot: &mut SecretSlot,
+    max: usize,
+) -> Result<usize, FdReadError> {
+    use std::os::fd::BorrowedFd;
+    use zeroize::Zeroize;
+    // SEAM-22 INV-KMS-13: a share never comes from stdin, stdout or stderr; -1 is never a descriptor.
+    if fd < 3 {
+        return Err(FdReadError::Reserved);
+    }
+    let cap = max.checked_add(1).ok_or(FdReadError::Slot)?;
+    if slot.expose(<[u8]>::len).ok_or(FdReadError::Slot)? < cap {
+        return Err(FdReadError::Slot);
+    }
+    // Before any borrow: the descriptor is open in this process. readlink of /proc/self/fd/N inspects this process's
+    // descriptor table and does not open the target.
+    if std::fs::read_link(format!("/proc/self/fd/{fd}")).is_err() {
+        return Err(FdReadError::NotOpen);
+    }
+    // Claimed once per process, before the borrow.
+    if !CLAIMED_FDS
+        .lock()
+        .map_err(|_| FdReadError::Slot)?
+        .insert(fd)
+    {
+        return Err(FdReadError::AlreadyClaimed);
+    }
+    // SAFETY: the exec protocol for argv-named share descriptors (SEAM-22 INV-KMS-13).
+    //   ownership: `fd` was named on argv and opened for this read by the invoking shell; such descriptors are
+    //     reserved for this read, nothing in this process owns them (no `File` or `OwnedFd`), and this borrow never
+    //     becomes one, so nothing here or elsewhere closes `fd`.
+    //   bounds: `fd >= 3` (not -1 and not stdio) and open in this process's descriptor table, checked just above.
+    //   aliasing: `CLAIMED_FDS` admits each number once per process, so no second borrow of `fd` is made through this
+    //     module; the only callers are the single-threaded `backup` CLI and `serve` start (before its runtime), each
+    //     before it holds any descriptor of its own or starts a thread, so no descriptor of its own can have been
+    //     given this number.
+    //   lifetime: the borrow is used only by the `F_GETFD` check and the read loop below and does not leave this
+    //     function; `fd` stays open meanwhile because nothing in the process owns or closes it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::fcntl_getfd(borrowed).map_err(|_| FdReadError::NotOpen)?;
+    slot.fill(|bytes| -> Result<usize, FdReadError> {
+        // The whole slot starts zeroed; the byte past `max` lands in the slot, so a too-long input never leaves
+        // locked memory.
+        bytes.zeroize();
+        let buf = bytes.get_mut(..cap).ok_or(FdReadError::Slot)?;
+        let mut got = 0usize;
+        let mut outcome = Ok(got);
+        while got < cap {
+            match rustix::io::read(borrowed, buf.get_mut(got..).unwrap_or_default()) {
+                Ok(0) => break,
+                Ok(n) => got = got.saturating_add(n),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    outcome = Err(FdReadError::Io(e.raw_os_error()));
+                    break;
+                }
+            }
+        }
+        if outcome.is_ok() {
+            outcome = if got > max {
+                Err(FdReadError::TooLarge)
+            } else {
+                Ok(got)
+            };
+        }
+        if outcome.is_err() {
+            // SEAM-22 INV-KMS-31: a refused input leaves nothing behind.
+            bytes.zeroize();
+        }
+        outcome
+    })
+    .ok_or(FdReadError::Slot)?
+}
+
+/// Unsupported off Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_inherited_fd_into(
+    _fd: i32,
+    _slot: &mut SecretSlot,
+    _max: usize,
+) -> Result<usize, FdReadError> {
+    Err(FdReadError::Slot)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -612,5 +777,141 @@ mod tests {
         let d = format!("{s:?} {arena:?}");
         assert!(d.contains("redacted"));
         assert!(!d.contains("42, 42") && !d.contains("0x42"));
+    }
+
+    /// The read end of a pipe holding `bytes`, its write end closed (end of input after them), as a bare descriptor
+    /// number no `OwnedFd` owns (the exec protocol). It is never closed, so a claimed number is never reused in the
+    /// test process.
+    fn pipe_with(bytes: &[u8]) -> std::io::Result<i32> {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let (r, mut w) = std::io::pipe()?;
+        w.write_all(bytes)?;
+        Ok(r.into_raw_fd())
+    }
+
+    /// ALLOW (SEAM-22 INV-KMS-13): a pipe descriptor is read to its end straight into the slot, with the exact bytes;
+    /// the whole slot is zeroed first, so nothing of an earlier value is left past the input; the slot's `Debug`
+    /// shows none of the bytes. A shorter input reads its own length (the caller judges it).
+    #[test]
+    fn inherited_fd_pipe_reads_into_the_slot_exactly() {
+        let arena = SecretArena::new(4096, 64).unwrap();
+        let share: Vec<u8> = (0..33u8).map(|i| 0xa0 ^ i).collect();
+        let fd = pipe_with(&share).unwrap();
+        let mut slot = arena.alloc().unwrap();
+        slot.fill(|b| b.fill(0xff)).unwrap();
+        assert_eq!(read_inherited_fd_into(fd, &mut slot, 33), Ok(33));
+        slot.expose(|b| {
+            assert_eq!(b.get(..33), Some(share.as_slice()));
+            assert!(b.iter().skip(33).all(|&x| x == 0), "nothing past the input");
+        })
+        .unwrap();
+        let d = format!("{slot:?}");
+        assert_eq!(d, "SecretSlot(<redacted>)");
+        assert!(!d.contains("160") && !d.contains("a0"));
+        // A slot of exactly `max + 1` bytes reads an input of `max`.
+        let arena34 = SecretArena::new(4096, 34).unwrap();
+        let mut s34 = arena34.alloc().unwrap();
+        assert_eq!(
+            read_inherited_fd_into(pipe_with(&share).unwrap(), &mut s34, 33),
+            Ok(33)
+        );
+        let mut short = arena.alloc().unwrap();
+        assert_eq!(
+            read_inherited_fd_into(pipe_with(&share[..20]).unwrap(), &mut short, 33),
+            Ok(20)
+        );
+    }
+
+    /// DENY: a descriptor number is claimed once per process; a second read of the same number is refused before
+    /// any borrow and leaves the slot untouched.
+    #[test]
+    fn inherited_fd_same_number_twice_is_refused() {
+        let arena = SecretArena::new(4096, 34).unwrap();
+        let fd = pipe_with(&[0x11; 33]).unwrap();
+        let mut first = arena.alloc().unwrap();
+        assert_eq!(read_inherited_fd_into(fd, &mut first, 33), Ok(33));
+        let mut second = arena.alloc().unwrap();
+        second.fill(|b| b.fill(0x22)).unwrap();
+        assert_eq!(
+            read_inherited_fd_into(fd, &mut second, 33),
+            Err(FdReadError::AlreadyClaimed)
+        );
+        second
+            .expose(|b| assert!(b.iter().all(|&x| x == 0x22), "no read"))
+            .unwrap();
+    }
+
+    /// ALLOW: a socket descriptor, which a reopen of `/dev/fd/N` cannot open (checked here as the oracle), is read as
+    /// it is, so the helper never reopens.
+    #[test]
+    fn inherited_fd_socket_reads_where_a_reopen_fails() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let (r, mut w) = std::os::unix::net::UnixStream::pair().unwrap();
+        w.write_all(&[0x7e; 33]).unwrap();
+        drop(w);
+        let fd = r.into_raw_fd();
+        assert!(std::fs::File::open(format!("/dev/fd/{fd}")).is_err());
+        let arena = SecretArena::new(4096, 34).unwrap();
+        let mut slot = arena.alloc().unwrap();
+        assert_eq!(read_inherited_fd_into(fd, &mut slot, 33), Ok(33));
+        slot.expose(|b| assert_eq!(b.get(..33), Some(&[0x7e; 33][..])))
+            .unwrap();
+    }
+
+    /// DENY: negative descriptors and 0-2 are refused before anything; a descriptor that is not open is refused
+    /// before any borrow. (A number above any descriptor limit stands for a closed descriptor: a just-closed number
+    /// could be reused by a parallel test.)
+    #[test]
+    fn inherited_fd_reserved_or_closed_is_refused() {
+        let arena = SecretArena::new(4096, 34).unwrap();
+        let mut slot = arena.alloc().unwrap();
+        for fd in [-1, 0, 1, 2, i32::MIN] {
+            assert_eq!(
+                read_inherited_fd_into(fd, &mut slot, 33),
+                Err(FdReadError::Reserved),
+                "{fd}"
+            );
+        }
+        for fd in [1_000_000, i32::MAX] {
+            assert_eq!(
+                read_inherited_fd_into(fd, &mut slot, 33),
+                Err(FdReadError::NotOpen),
+                "{fd}"
+            );
+        }
+    }
+
+    /// DENY: input longer than `max` is refused (its extra byte read into the slot, never outside locked memory) and
+    /// the whole slot is left zeroed. A slot shorter than `max + 1` is refused before the descriptor is claimed, so
+    /// the same number then reads into a slot of the right size.
+    #[test]
+    fn inherited_fd_oversized_input_is_refused_and_nothing_kept() {
+        for (slot_len, input) in [(34usize, 34usize), (64, 40)] {
+            let arena = SecretArena::new(4096, slot_len).unwrap();
+            let mut slot = arena.alloc().unwrap();
+            let fd = pipe_with(&vec![0x5c; input]).unwrap();
+            assert_eq!(
+                read_inherited_fd_into(fd, &mut slot, 33),
+                Err(FdReadError::TooLarge),
+                "slot {slot_len}"
+            );
+            slot.expose(|b| assert!(b.iter().all(|&x| x == 0), "slot {slot_len} zeroed"))
+                .unwrap();
+        }
+        let fd = pipe_with(&[1u8; 33]).unwrap();
+        for slot_len in [33usize, 16] {
+            let arena = SecretArena::new(4096, slot_len).unwrap();
+            let mut small = arena.alloc().unwrap();
+            assert_eq!(
+                read_inherited_fd_into(fd, &mut small, 33),
+                Err(FdReadError::Slot),
+                "slot {slot_len}"
+            );
+        }
+        let arena = SecretArena::new(4096, 34).unwrap();
+        let mut slot = arena.alloc().unwrap();
+        assert_eq!(read_inherited_fd_into(fd, &mut slot, 33), Ok(33));
     }
 }

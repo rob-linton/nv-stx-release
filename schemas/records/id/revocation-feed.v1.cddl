@@ -1,0 +1,39 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 1.0
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.16 RevocationFeed v1 (WP-D3-17 task 2): the payload of an untagged COSE_Sign1 (ES256, fixed r || s) by a
+; verifier member key, protected header content type "application/nvstx-revocation-feed+cbor;v=1" (distinct from a
+; decision's, §3.4 key 8), external_aad empty, the whole object at most 65536 bytes, a SEAM-02 §3.16b
+; `nvstx-dcbor-v1` map. Unknown keys are refused. A consumer verifies it with exactly one current member key and
+; applies a snapshot (base_generation 0) at or above its held generation, or a delta whose base is its held generation.
+; Codec: crates/nv-stx-identity/src/revocation.rs.
+
+revocation-feed = {
+  1 => 1,                      ; version
+  2 => bstr .size 16,          ; cluster_id
+  3 => tstr .size (1..64),     ; trust_domain
+  4 => uint .ge 1,             ; generation: RevocationFeedGeneration after applying this message
+  5 => uint,                   ; base_generation: the generation this delta extends; 0 for a snapshot
+  6 => uint,                   ; issued_at_ms
+  7 => [* entry] .size (0..256), ; entries
+  8 => uint,                   ; trust_bundle_generation
+  9 => bool,                   ; heartbeat: true exactly when entries is empty
+}
+
+entry = {
+  1 => bstr .size 16,          ; id: RevocationId (SEAM-02 kind 0x00E6)
+  2 => subject,
+  3 => uint,                   ; reason (1 = superseded by a newer admission)
+  4 => uint .ge 1,             ; effective_generation, at most the message's generation
+  5 => uint,                   ; effective_from_ms (0.8, rule 7)
+  6 => bstr .size 16,          ; issued_by: verifier member ID
+}
+
+; Codes 5-8 (ReferenceSet, Release, VerifierMember, ConsoleBinding) are reserved for the §3.16 kinds this version
+; does not carry; a consumer refuses them (fail closed), as it refuses any other code.
+subject = node-subject / device-decision-subject / service-subject / certificate-subject
+node-subject = [1, node_id: bstr .size 16, below_key_epoch: uint / null]
+device-decision-subject = [2, admission_id: bstr .size 16, below_generation: uint]
+service-subject = [3, node_id: bstr .size 16, role: uint, qualifier: tstr .size (1..256) / null, below_generation: uint]
+certificate-subject = [4, serial: bstr .size (1..20)]

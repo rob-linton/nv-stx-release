@@ -81,6 +81,10 @@ pub enum AuthError {
     /// `key_id` the held ring lacks is not this: it stays [`AuthError::DependencyUnavailable`] (the generation-skew
     /// residual, §3.8).
     SealIntegrity,
+    /// `AUZ_ESCALATION_REJECTED`: a grant outside the granter's delegable authority: a self-grant, a group holding the
+    /// granter, a non-delegable or narrower source, a tenant-home subject given a system role, an unknown field (§3.9
+    /// delegation rules; INV-AUZ-17). Always audited (`rbac::ESCALATION_AUDIT_KIND`); `rbac::Escalation` says which.
+    EscalationRejected,
 }
 
 impl AuthError {
@@ -107,11 +111,12 @@ impl AuthError {
             Self::OutcomeUnknown => None,
             // SEAM-14 INV-AUZ-41 OD-AUZ-29: a fault confined to one record answers exactly like an unknown key
             Self::SealIntegrity => Some("AUZ_CREDENTIAL_UNKNOWN"),
+            Self::EscalationRejected => Some("AUZ_ESCALATION_REJECTED"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 18] = [
+    pub const ALL: [AuthError; 19] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -130,6 +135,7 @@ impl AuthError {
         Self::DescriptorUnsupported,
         Self::OutcomeUnknown,
         Self::SealIntegrity,
+        Self::EscalationRejected,
     ];
 }
 

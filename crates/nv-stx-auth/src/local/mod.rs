@@ -115,6 +115,9 @@ impl fmt::Debug for SecretBytes {
     }
 }
 
+// SEAM-18 INV-TEL-07: a password has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SecretBytes {}
+
 /// The state of a local credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialState {

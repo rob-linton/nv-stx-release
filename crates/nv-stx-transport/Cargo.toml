@@ -20,6 +20,9 @@ rustix = { workspace = true, features = ["net"] }
 # nv-stx-buffer-seal (dependency-policy.toml [first-party.confined]); this crate never re-exports it or `issue`. The seal
 # replaces the former Cargo feature `mint`, which feature unification gave to every crate in a graph with the kernel.
 nv-stx-buffer-seal = { workspace = true }
+# SEAM-18 §3.2 (CT-TEL-03): `PayloadChannelBind` (its bind token) implements nv_stx_telemetry::scope::NeverEmit;
+# L2 -> L1, downward
+nv-stx-telemetry = { workspace = true }
 
 # Operator q44 R-E (7 Nov 2026; SEAM-09 TL-01 local): `local_ipc::relay`, the lb-owned GET relay pool, and its shared
 # mapping in `buffer::raw` (rustix `mm`: mmap and munmap, the module's only unsafe; `fs` is on through the workspace

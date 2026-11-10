@@ -109,6 +109,7 @@ pub(crate) fn event(
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {
