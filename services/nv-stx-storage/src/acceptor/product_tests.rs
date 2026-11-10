@@ -546,8 +546,19 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
         check(&s, None, at_now).is_ok(),
         "the restored statement starts"
     );
+    // an unsynchronised clock is the restartable refusal (75); every other refusal above is 78
     let e = check(&s, None, unsynced).err().unwrap();
     assert!(e.contains("unsynchronised"), "{e}");
+    assert!(
+        matches!(e, crate::product_start::Refused::Unsynced(_)),
+        "{e}"
+    );
+    let mut none = s.clone();
+    none.secret_rings = None;
+    assert!(matches!(
+        check(&none, None, at_now).err().unwrap(),
+        crate::product_start::Refused::Config(_)
+    ));
 }
 
 // ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------

@@ -4,8 +4,10 @@
 //!    operator's standing order, which the operator may reverse): the kernel clock through `nv-stx-kernel-clock`, only
 //!    while the kernel calls it synchronised and its maximum error is at most [`SYNC_MAX_ERROR_US`]; the checks read the
 //!    interval's upper bound (an expiry is refused up to the error early, never late). Unsynchronised: the start is
-//!    refused (78, never READY). It serves the certificate chain, the admission decision, the ring envelopes and the
-//!    bootstrap statement's validity windows, refuse-only. Retention, leases, locks and publication never read it.
+//!    refused with exit 75 (restartable, XO ruling of 10 November 2026, so a boot that beats NTP recovers), never
+//!    READY. It serves the certificate chain, the admission decision, the ring envelopes and the bootstrap statement's
+//!    validity windows: start-up ADMITS a product identity when those check against it. Retention, leases, locks and
+//!    publication never read it.
 //! 2. The product identity (`Identity::load_product_with_source`, P3a).
 //! 3. Ring delivery: both cluster rings (`s3-credential-seal`, `cp019-token-root`) installed from `identity.store.
 //!    secret_rings` with the ring-recipient key (`nv_stx_identity::service_identity::install_ring_file`: the envelope
@@ -85,21 +87,54 @@ pub(crate) struct ProductStart {
     pub(crate) catalog: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
 }
 
-/// Runs steps 1-5 at `clock` (the product's [`synced_clock`]; tests inject one). Every refusal is a 78 reason; step 5
-/// refuses nothing.
+/// Why a product start was refused; it reads as its reason.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// Step 1: no synchronised time yet. Exit 75: the unit is restarted until the clock syncs.
+    Unsynced(String),
+    /// Steps 2-4: exit 78, never restarted.
+    Config(String),
+}
+
+impl core::ops::Deref for Refused {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Refused::Unsynced(s) | Refused::Config(s) => s,
+        }
+    }
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+/// Runs steps 1-5 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
 pub(crate) fn check(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
     clock: Clock,
-) -> Result<ProductStart, String> {
+) -> Result<ProductStart, Refused> {
     let (now_ms, _) = clock();
     if now_ms == 0 {
-        return Err(
+        return Err(Refused::Unsynced(
             "identity.store: the kernel clock is unsynchronised or its maximum error is over 5 s \
-                    (SEAM-06 OD-LK-25 widened); storage is not started"
+             (SEAM-06 OD-LK-25 widened); storage is not started"
                 .into(),
-        );
+        ));
     }
+    check_at(store, catalog, clock, now_ms).map_err(Refused::Config)
+}
+
+/// Steps 2-5 at a synchronised `now_ms`.
+fn check_at(
+    store: &IdentityStore,
+    catalog: Option<&CatalogConfig>,
+    clock: Clock,
+    now_ms: u64,
+) -> Result<ProductStart, String> {
     let (identity, si) = Identity::load_product_with_source(store, clock, "kernel-synced")
         .map_err(|e| format!("product identity refused: {e}"))?;
     let Some(paths) = &store.secret_rings else {
