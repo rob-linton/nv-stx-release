@@ -22,8 +22,17 @@ mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
+// S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
+// `product_start`) for the pools' rows and P5b's product META host
+#[cfg(feature = "provider-cp-019")]
+mod catalog_source;
 mod config;
 mod engines;
+// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
+// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+#[cfg(feature = "provider-cp-019")]
+#[allow(dead_code, reason = "served by the product acceptor at P8")]
+mod product_meta;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -35,7 +44,7 @@ mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
-// pool rows are the bed's registration source, the P6 catalog's (a stub that refuses until q88) the product's
+// pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
@@ -138,6 +147,10 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             );
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request
+            if let Some(p) = &cfg.placement {
+                nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
+            }
             serve::run(&cfg)
         }
         Err(e) => {

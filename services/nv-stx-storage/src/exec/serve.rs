@@ -37,7 +37,7 @@ use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -672,7 +672,7 @@ impl ExecHost {
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
         upto: Option<u64>,
-        quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        quarantine: &super::bench_replay::Quarantine,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
@@ -722,7 +722,32 @@ impl ExecHost {
                     .map(|r| r.segment_id)
                     .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
             );
+            // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
+            // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
+            let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
+                .quarantined
+                .iter()
+                .map(|r| super::bench_replay::QuarantineAudit {
+                    at: (r.segment_id, r.offset),
+                    len: r.len,
+                    reason: quarantine
+                        .get(&(r.segment_id, r.offset))
+                        .copied()
+                        .unwrap_or(nv_stx_errors::pf::PF_CHECKSUM_MISMATCH),
+                    named: None,
+                })
+                .collect();
             if metas.is_empty() {
+                for q in &scan_quarantined {
+                    tracing::error!(
+                        namespace = %scope.namespace,
+                        segment = %segment_hex(&q.at.0),
+                        offset = q.at.1,
+                        reason = %q.reason,
+                        "BENCH REPLAY: no audit event for this quarantine: no meta of the namespace lends a scope \
+                         (interim: this ERROR is its only report)"
+                    );
+                }
                 settle_floor(store, &read, &scanned, "start");
                 if damaged > 0 || quarantined > 0 || tail_unverified > 0 {
                     tracing::warn!(
@@ -782,6 +807,7 @@ impl ExecHost {
                 },
                 &mut wait,
                 quarantine,
+                &scan_quarantined,
             )?;
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
@@ -1209,11 +1235,13 @@ pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
-    quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
 ) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, super::bench_replay::ReplayFailure> {
     use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
+    let at: std::collections::BTreeSet<super::bench_replay::RecordAt> =
+        quarantine.keys().copied().collect();
     let scan = store
-        .scan_object_meta_bounded_quarantining(read, quarantine)
+        .scan_object_meta_bounded_quarantining(read, &at)
         .map_err(|e| {
             if let Some(s) = e.stop {
                 tracing::error!(
@@ -2734,12 +2762,21 @@ impl SessionExec {
             document,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(put_bucket_policy(self.host.meta.authority(), &req))
-        {
-            Ok(_) => {
+        let authority = self.host.meta.authority();
+        let outcome = self.host.rt.block_on(async {
+            let CommitOutcome::Committed { commit_ts } = put_bucket_policy(authority, &req).await?;
+            // SEAM-05 OD-IO-05: G2 option 2, the change is answered only after every publication this process started
+            // before its commit has ended, so none that read the old document commits after the answer
+            authority
+                .drain_writers_before(commit_ts, md_scope.deadline())
+                .await?;
+            // option (A): PUTs answered under the old policy publish in the background, after their answer, where the
+            // drain above cannot see them; the change is answered only once they have finished
+            super::bench_ack::policy_drain(self.host.bench.as_deref(), bucket, md_scope.deadline())
+                .await
+        });
+        match outcome {
+            Ok(()) => {
                 tracing::info!("exec: bucket policy committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
@@ -2757,7 +2794,12 @@ impl SessionExec {
             }
             Err(e) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                if e.effect() == Effect::Committed {
+                    // SEAM-05 OD-IO-05: committed and in effect, but its G2 drain did not finish by the deadline
+                    tracing::warn!(status = status.name(), code = %e.code(), "exec: bucket policy committed; its drain is incomplete");
+                } else {
+                    tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                }
                 failure(status, &e)
             }
         }
@@ -3762,8 +3804,11 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
-                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. A bucket the
-                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
+                // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
+                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
+                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
+                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -3774,7 +3819,7 @@ impl SessionExec {
                 match super::put_admit::then_put(
                     &*gate,
                     package,
-                    list.as_deref().map(|l| (l, meta.authority())),
+                    package.map(|_| (list.as_deref(), meta.authority())),
                     |f| rt.block_on(f),
                     &ctx,
                     t,

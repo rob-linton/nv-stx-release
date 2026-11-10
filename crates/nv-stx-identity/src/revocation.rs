@@ -686,6 +686,25 @@ impl RevocationView {
         self.entries.iter().any(|e| e.subject.revokes(d))
     }
 
+    /// Whether an installed entry revokes a leaf presented without decision bytes (§3.13.1 rule 1, §3.19.1 signer
+    /// check): its certificate `serial` (DER INTEGER content octets), its `node` or one of its admission `lineage`s
+    /// (SAN URI 2).
+    ///
+    /// The leaf carries neither its decision's generation nor its `MK` key epoch, so a `Node` entry revokes the leaf
+    /// whatever its `below_key_epoch`, and a `DeviceDecision` entry naming one of the leaf's lineages revokes it whatever
+    /// its `below_generation` (fail closed). `Service` subjects are not consulted: §3.13.1 and §3.19.1 name the
+    /// serial, the lineage and the node, and a `Service` entry's generation bound cannot be compared without the
+    /// decision.
+    pub fn revokes_leaf(&self, serial: &[u8], node: &[u8; 16], lineage: &[[u8; 16]]) -> bool {
+        // SEAM-13 INV-ID-49: a revoked serial, lineage or node never signs an accepted assertion
+        self.entries.iter().any(|e| match &e.subject {
+            Subject::Certificate { serial: s } => !s.is_empty() && s.as_slice() == serial,
+            Subject::Node { node_id, .. } => node_id == node,
+            Subject::DeviceDecision { admission_id, .. } => lineage.contains(admission_id),
+            Subject::Service { .. } => false,
+        })
+    }
+
     /// `decision::verify_decision` with this view's entries applied at the §3.10 rule 2 revocation step (with
     /// `ctx.is_revoked` still consulted). A decision an installed entry covers is [`DecisionError::Revoked`]
     /// (`ID_ADMISSION_REVOKED`). A view that holds no snapshot yet refuses nothing by itself: a consumer that requires a

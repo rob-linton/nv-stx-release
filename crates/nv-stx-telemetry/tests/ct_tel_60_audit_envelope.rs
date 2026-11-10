@@ -483,6 +483,13 @@ impl Flat {
                     f.b(&format!("{p}claim_id"), &x.claim_id);
                     f.u(&format!("{p}binding_generation"), x.binding_generation);
                     f.u(&format!("{p}cause"), u64::from(x.cause));
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(
+                        &format!("{p}credential_generation"),
+                        x.credential_generation,
+                    );
+                    f.t(&format!("{p}unchanged"), x.unchanged);
+                    f.u(&format!("{p}initiator"), u64::from(x.initiator));
                 }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
@@ -527,6 +534,15 @@ impl Flat {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);
                 }
+                Some(Details::MgtRecoveryPolicySet(x)) => {
+                    let p = f.m("details.mgt_recovery_policy_set");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}key_ids"), &x.key_ids);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);
@@ -539,6 +555,15 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::IoReplayRecordQuarantined(x)) => {
+                    let p = f.m("details.io_replay_record_quarantined");
+                    f.b(&format!("{p}segment_id"), &x.segment_id);
+                    f.u(&format!("{p}offset"), x.offset);
+                    f.u(&format!("{p}len"), x.len);
+                    f.u(&format!("{p}reason_code"), u64::from(x.reason_code));
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
                 }
                 Some(Details::IoPublicationSuperseded(x)) => {
                     let p = f.m("details.io_publication_superseded");

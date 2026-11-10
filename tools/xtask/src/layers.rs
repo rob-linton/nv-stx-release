@@ -550,14 +550,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             }
         }
         if l6(layers, &p.name) {
-            for d in p.deps.iter().filter(|d| d.first_party) {
-                if d.name != "nv-stx-plugin-sdk" && d.name != "nv-stx-plugin-sdk-macros" {
-                    f.err(format!(
-                        "INV-WS-17: plugin {} depends on first-party {}",
-                        p.name, d.name
-                    ));
-                }
-            }
+            f.extend(check_plugin_purity(ws, p));
         }
     }
     // 3. cycles
@@ -628,6 +621,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in net_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                for e in catalog_door_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 let rel = Path::new(&path)
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
@@ -674,6 +670,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 for e in net_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in catalog_door_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -753,6 +752,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     for e in net_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    for e in catalog_door_violations(&p.name, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
@@ -835,6 +837,68 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
 
 fn l6(layers: &Layers, name: &str) -> bool {
     layers.layer_of(name) == Some("L6")
+}
+
+/// The only crates a plugin may name (INV-WS-17).
+const PLUGIN_DIRECT: [&str; 2] = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+/// The only first-party crates a plugin's graph may reach: the SDK and its runtime (the SDK depends on no internal
+/// crate, OD-WS-06's working assumption).
+const PLUGIN_REACHABLE: [&str; 3] = [
+    "nv-stx-plugin-sdk",
+    "nv-stx-plugin-sdk-macros",
+    "nv-stx-plugin-sdk-rt",
+];
+
+/// Plugin purity (CT-WS-12).
+/// - Every dependency of a plugin, of every kind (normal, build and dev; a proc macro is a normal edge), that is
+///   first-party or has an `nv-stx*` name from any source (a registry or git crate of that name included) is one of
+///   [`PLUGIN_DIRECT`], taken by path.
+/// - The first-party graph those reach over normal and build edges (what `cargo tree -e normal,build` prints; a
+///   dependency's dev edges are never linked) holds only [`PLUGIN_REACHABLE`]. A reached crate that is not a
+///   workspace package fails closed.
+fn check_plugin_purity(ws: &Workspace, p: &Pkg) -> Findings {
+    let mut f = Findings::default();
+    let internal = |d: &crate::workspace::Dep| d.first_party || d.name.starts_with("nv-stx");
+    let mut todo = Vec::new();
+    for d in p.deps.iter().filter(|d| internal(d)) {
+        if PLUGIN_DIRECT.contains(&d.name.as_str()) && d.first_party {
+            todo.push(d.name.clone());
+        } else {
+            f.err(format!(
+                "INV-WS-17: plugin {} depends on {} ({:?} edge); a plugin names only nv-stx-plugin-sdk and \
+                 nv-stx-plugin-sdk-macros, by path",
+                p.name, d.name, d.kind
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(q) = ws.pkgs.get(&n) else {
+            f.err(format!(
+                "INV-WS-17: plugin {} reaches {n}, which is not a workspace package, so its graph cannot be checked",
+                p.name
+            ));
+            continue;
+        };
+        for d in q
+            .deps
+            .iter()
+            .filter(|d| d.kind != DepKind::Dev && internal(d))
+        {
+            if PLUGIN_REACHABLE.contains(&d.name.as_str()) && d.first_party {
+                todo.push(d.name.clone());
+            } else {
+                f.err(format!(
+                    "INV-WS-17: plugin {} reaches {} through {n} ({:?} edge); the SDK depends on no internal crate",
+                    p.name, d.name, d.kind
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// One `include!` or `#[path]` site of a source file (SEAM-01 0.43, follow-up G).
@@ -5291,6 +5355,57 @@ pub fn net_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
+/// The metadata catalog's two doors that build a `Catalog` from bytes no signature was checked on (SEAM-03 OD-MD-36
+/// C1, S1.23 P11): `from_verified` (the product door, after `trust::verify_catalog`) and `parse_unsigned` (the bed's).
+pub const CATALOG_DOOR_CONSTRUCTORS: &[(&str, &str)] =
+    &[("Catalog", "from_verified"), ("Catalog", "parse_unsigned")];
+
+/// The packages [`CATALOG_DOOR_CONSTRUCTORS`] exempts: the parser's crate, CP-019 (storage's signed door and the bed
+/// source) and nv-stx-lb (its signed door).
+pub const CATALOG_DOOR_HOLDERS: &[&str] = &[
+    "nv-stx-metadata",
+    "nv-stx-cp-019-tikv-metadata",
+    "nv-stx-lb",
+];
+
+/// SEAM-03 OD-MD-36 C1 (S1.23 P11, nv-stx6's condition): no package outside [`CATALOG_DOOR_HOLDERS`] reaches
+/// [`CATALOG_DOOR_CONSTRUCTORS`], by the routes [`net_only_constructor_violations`] refuses (a path with or without a
+/// call, a qualified path, an `impl … for` the type, a rename of the type, the function on a macro metavariable), so a
+/// product catalog is built only behind the one signature verifier. Every other package loads one through CP-019's
+/// `SignedCatalog`.
+pub fn catalog_door_violations(pkg: &str, src: &str) -> Vec<String> {
+    if CATALOG_DOOR_HOLDERS.contains(&pkg) {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in CATALOG_DOOR_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its catalog doors (SEAM-03 OD-MD-36)"
+                )
+            } else {
+                format!(
+                    "{pkg} calls {ty}::{ctor} ({form}; only {CATALOG_DOOR_HOLDERS:?} may, SEAM-03 OD-MD-36)"
+                )
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its catalog doors are checked by name (SEAM-03 OD-MD-36)"
+            ));
+        }
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; a catalog door could hide behind it (SEAM-03 OD-MD-36)"
+            ));
+        }
+    }
+    v.into_iter().collect()
+}
+
 /// The seal `PeerCred::from_socket_peer` takes (SEAM-12 0.8 §3.19): no package outside [`NET_ONLY_HOLDERS`] may name
 /// it, so a package with a manifest edge to `nv-stx-peer-seal` for the `PeerCred` type (S4c-2b's nv-stx-auth) still
 /// cannot build one.
@@ -7074,23 +7189,95 @@ mod tests {
         }
     }
 
+    /// CT-WS-12 plugin purity (WP-D2-01 §3). DENY: a plugin's normal path edge to nv-stx-kernel, its build edge to
+    /// nv-stx-types, its dev edge to nv-stx-testkit, a registry crate named nv-stx-kernel (not a path), and an SDK
+    /// crate that itself reaches nv-stx-types (the `cargo tree | grep` check). PRESERVE: the SDK's real shape, the
+    /// plugin -> sdk + macros, sdk -> sdk-rt + macros, sdk-rt -> prost, with a dev edge of the SDK left unfollowed.
     #[test]
     fn ct_ws_12_plugin_purity() {
+        let plugin = |deps: &[&str], kind: DepKind| {
+            let mut p = test_pkg("nv-stx-cp-007-validator", meta(Some("process")), deps);
+            for d in &mut p.deps {
+                if !PLUGIN_DIRECT.contains(&d.name.as_str()) {
+                    d.kind = kind;
+                }
+            }
+            p
+        };
+        let sdk = |extra: &[&str]| {
+            let mut deps = vec!["nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"];
+            deps.extend_from_slice(extra);
+            test_pkg("nv-stx-plugin-sdk", json!({}), &deps)
+        };
+        let mut rt = test_pkg("nv-stx-plugin-sdk-rt", json!({}), &["prost"]);
+        rt.deps[0].first_party = false;
+        let macros = test_pkg("nv-stx-plugin-sdk-macros", json!({}), &[]);
+        let purity = |pkgs: Vec<Pkg>| {
+            let w = ws(pkgs);
+            check_plugin_purity(&w, &w.pkgs["nv-stx-cp-007-validator"])
+        };
+        let direct = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+        let base = || vec![sdk(&[]), rt.clone(), macros.clone()];
+        // PRESERVE: the real shape passes, and the SDK's own dev edge to an internal crate is not followed
+        let mut sdk_dev = sdk(&["nv-stx-testkit"]);
+        sdk_dev.deps[2].kind = DepKind::Dev;
+        let mut pkgs = vec![sdk_dev, rt.clone(), macros.clone()];
+        pkgs.push(plugin(&direct, DepKind::Normal));
+        let f = purity(pkgs);
+        assert!(f.ok(), "{f:?}");
+        // DENY: each direct kind
+        for (dep, kind) in [
+            ("nv-stx-kernel", DepKind::Normal),
+            ("nv-stx-types", DepKind::Build),
+            ("nv-stx-testkit", DepKind::Dev),
+        ] {
+            let mut pkgs = base();
+            pkgs.push(plugin(&[direct[0], direct[1], dep], kind));
+            let f = purity(pkgs);
+            assert!(
+                f.has(&format!("depends on {dep} ({kind:?} edge)")),
+                "{dep}: {f:?}"
+            );
+        }
+        // DENY: an nv-stx-* name from a registry, not a path, is still refused
+        let mut squat = plugin(&[direct[0], direct[1], "nv-stx-kernel"], DepKind::Normal);
+        squat.deps[2].first_party = false;
+        let mut pkgs = base();
+        pkgs.push(squat);
+        assert!(purity(pkgs).has("depends on nv-stx-kernel"));
+        // DENY: the SDK reaching an internal crate (normal or build edge) taints every plugin
+        for kind in [DepKind::Normal, DepKind::Build] {
+            let mut bad_sdk = sdk(&["nv-stx-types"]);
+            bad_sdk.deps[2].kind = kind;
+            let f = purity(vec![
+                bad_sdk,
+                rt.clone(),
+                macros.clone(),
+                plugin(&direct, DepKind::Normal),
+            ]);
+            assert!(
+                f.has("reaches nv-stx-types through nv-stx-plugin-sdk"),
+                "{f:?}"
+            );
+        }
+        // DENY: a reached crate that is not a workspace package fails closed
+        let f = purity(vec![
+            sdk(&[]),
+            macros.clone(),
+            plugin(&direct, DepKind::Normal),
+        ]);
+        assert!(f.has("reaches nv-stx-plugin-sdk-rt, which is not a workspace package"));
+        // and the rule is wired into check() for every L6 package
         let l = layers();
-        let bad = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-kernel"],
-        )]);
-        let mut f = only_edges(&bad, &l);
-        f.extend(check(&bad, &l));
-        assert!(f.has("nv-stx-kernel"));
-        let good = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-plugin-sdk"],
-        )]);
-        assert!(only_edges(&good, &l).ok());
+        let mut pkgs = base();
+        pkgs.push(plugin(
+            &[direct[0], direct[1], "nv-stx-kernel"],
+            DepKind::Normal,
+        ));
+        assert!(
+            check(&ws(pkgs), &l)
+                .has("INV-WS-17: plugin nv-stx-cp-007-validator depends on nv-stx-kernel")
+        );
     }
 
     #[test]
@@ -8414,6 +8601,50 @@ mod tests {
         ] {
             assert!(
                 net_only_constructor_violations("nv-stx-auth", src).is_empty(),
+                "{src}"
+            );
+        }
+    }
+
+    /// SEAM-03 OD-MD-36 C1 (S1.23 P11): the catalog's unsigned doors are refused outside nv-stx-metadata, CP-019 and
+    /// nv-stx-lb. DENY: each route in nv-stx-storage, nv-stx-agent and a plugin. PRESERVE: the holders, storage's
+    /// signed door (`SignedCatalog::load_signed`), the accessors, and the names in a comment or a string.
+    #[test]
+    fn catalog_unsigned_doors_refused_outside_their_holders() {
+        let deny = [
+            "let c = Catalog::from_verified(9, &doc, 1, \"prod\", &cluster)?;",
+            "let c = nv_stx_metadata::catalog::Catalog::from_verified(9, &doc, 1, td, &cl);",
+            "let (c, _) = Catalog::parse_unsigned(&bytes, |_| Ok(()))?;",
+            "let f = Catalog::from_verified;",
+            "use nv_stx_metadata::catalog::Catalog as C;\nlet c = C::from_verified(9, &d, 1, td, &cl);",
+            "type C = nv_stx_metadata::catalog::Catalog;",
+            "macro_rules! forge { ($t:ident) => { $t::parse_unsigned(&b, |_| Ok(())) } }",
+        ];
+        for src in deny {
+            for pkg in [
+                "nv-stx-storage",
+                "nv-stx-agent",
+                "nv-stx-cp-001-notifications",
+            ] {
+                let v = catalog_door_violations(pkg, src);
+                assert!(
+                    v.iter().any(|m| m.contains("OD-MD-36")),
+                    "{pkg}: {src}: {v:?}"
+                );
+            }
+            for pkg in CATALOG_DOOR_HOLDERS {
+                assert!(catalog_door_violations(pkg, src).is_empty(), "{pkg}: {src}");
+            }
+        }
+        for src in [
+            "use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, SignedCatalog};\nlet c = Catalog::load_signed(&p, &b, f)?;",
+            "fn rows(c: &Catalog) -> usize { c.pools().len() + c.front_endpoints().len() }",
+            "let g = catalog.generation();",
+            "// Catalog::from_verified is the lb's and CP-019's\nlet s = \"Catalog::parse_unsigned\";",
+            "let v = serde_json::from_slice::<V>(&b)?; let n: u64 = s.parse()?;",
+        ] {
+            assert!(
+                catalog_door_violations("nv-stx-storage", src).is_empty(),
                 "{src}"
             );
         }
