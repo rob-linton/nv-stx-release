@@ -71,6 +71,7 @@ const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
 const SOURCES_ADMIN: &str = "console:sources.admin";
+const AUDIT_READ: &str = "console:audit.read";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -143,6 +144,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
     row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
+    // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
+    row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -201,11 +204,22 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         JOBS_READ,
         true,
     ),
+    // §11 `S/audit` (`console:audit.read`), its `request_id` lookup only: a read (IDs, kind names and times, no details)
+    row("GET", "/v1/system/audit", AUDIT_READ, true),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/os-actions", DEV_SESSION, true),
+    // T6c/T6d card reads (nv-stx3's ruling, 10 November 2026): reads, so console.read-only holds them; `D/start` and
+    // `D/stop` have no row and stay console.admin
+    row(
+        "GET",
+        "/dev/v1/sessions/*/cards/*/capabilities",
+        DEV_SESSION,
+        true,
+    ),
+    row("GET", "/dev/v1/sessions/*/cards/*/state", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/builds", DEV_SESSION, false),
@@ -245,7 +259,7 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
 ];
 
 /// Whether `path` matches `pattern` segment by segment (`*` = one non-empty segment).
-fn matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     let (mut p, mut t) = (pattern.split('/'), path.split('/'));
     loop {
         match (p.next(), t.next()) {
@@ -417,6 +431,7 @@ mod tests {
             SOURCES_ADMIN,
             false,
         ),
+        ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",
@@ -440,6 +455,18 @@ mod tests {
             "/dev/v1/sessions/ds_x/os-actions",
             DEV_SESSION,
             false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/capabilities",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/state",
+            DEV_SESSION,
+            true,
         ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
@@ -539,6 +566,8 @@ mod tests {
             PACKAGES_ADMIN,
             false,
         ),
+        ("GET", "/v1/system/audit?request_id=rq_x", AUDIT_READ, true),
+        ("GET", "/v1/system/audit", AUDIT_READ, true),
     ];
 
     #[test]
@@ -555,13 +584,18 @@ mod tests {
             required("DELETE", "/v1/auth/sessions/current"),
             Required::OwnAccount
         );
-        // deny by default: an empty ID segment, an unknown path, a method no row names
+        // deny by default: an empty ID segment, an unknown path, a method no row names; D/start and D/stop stay
+        // console.admin, and a card read's write method or empty card segment has no row
         for (method, target) in [
             ("GET", "/v1/system/registered-devices/"),
             ("GET", "/v1/system/unknown"),
             ("POST", "/v1/system/registered-devices"),
             ("PUT", "/dev/v1/sessions"),
-            ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+            ("POST", "/v1/system/audit"),
+            ("POST", "/dev/v1/sessions/ds_x/start"),
+            ("POST", "/dev/v1/sessions/ds_x/stop"),
+            ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+            ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);
             assert_eq!(need, Required::Unlisted, "{method} {target}");

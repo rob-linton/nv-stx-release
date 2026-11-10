@@ -21,7 +21,8 @@
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
-//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
+//! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
@@ -157,7 +158,9 @@ pub(crate) enum SealFailpoint {
 }
 
 impl SealFailpoint {
-    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's. A bed build
+    /// only: a product host arms none.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Option<Self> {
         let spec = std::env::var(super::failpoint::ENV).ok()?;
         let fp = Self::parse(&spec);
@@ -399,6 +402,8 @@ pub(crate) struct AuditSealer {
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl AuditSealer {
@@ -406,6 +411,7 @@ impl AuditSealer {
         node: [u8; 16],
         signer: Option<SealSigner>,
         failpoint: Option<SealFailpoint>,
+        stamp: crate::stamp::StampClock,
     ) -> Self {
         if signer.is_none() {
             // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
@@ -416,6 +422,7 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
@@ -466,6 +473,10 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return SealRun::default();
+        }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
@@ -685,9 +696,7 @@ impl AuditSealer {
             return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
             tenant,

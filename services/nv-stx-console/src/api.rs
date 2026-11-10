@@ -71,6 +71,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
+pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
@@ -142,6 +143,8 @@ pub(crate) struct Console {
     /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
     change_failed: std::sync::Mutex<audit::RefusalFold>,
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
+    pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -158,6 +161,10 @@ pub(crate) struct Console {
     /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
     /// INV-CON-48; [`crate::release_keys`]).
     release_points: crate::release_keys::ConsolePoints,
+    /// The egress policy and resolver of [`import`]'s dial (WP-D3-29 task 2 slice 2, R6): always nv-stx-net's
+    /// production pair outside tests; no configuration selects another.
+    egress_policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+    resolver: Arc<dyn nv_stx_net::egress::Resolve>,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -233,6 +240,7 @@ impl Console {
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
+            enrollment_polls: crate::metrics::EnrollmentPolls::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -241,9 +249,28 @@ impl Console {
             reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
                 rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
             ),
-            state_dir,
+            // R8: a part file left by an interrupted import is never a staged artifact
+            state_dir: {
+                import::clean_staging(&state_dir);
+                state_dir
+            },
             release_points,
+            // SEAM-12 INV-NET-28: the production policy and resolver, the only pair main can reach
+            egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+            resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
+    }
+
+    /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
+    #[cfg(test)]
+    pub(crate) fn with_egress(
+        mut self,
+        policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+        resolver: Arc<dyn nv_stx_net::egress::Resolve>,
+    ) -> Self {
+        self.egress_policy = policy;
+        self.resolver = resolver;
+        self
     }
 
     /// The wall clock in Unix milliseconds (the console's system clock at start plus its monotonic time since).
@@ -805,6 +832,10 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // SEAM-17 INV-MGT-34: a planned D/… row answers unsupported_feature, past the session, action and owner checks
+    if dev::planned(&head.method, &head.target) {
+        return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
+    }
     // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
     if let Some(rest) = head
         .target
@@ -827,7 +858,16 @@ async fn route<S: AsyncRead + Unpin>(
     if let Some(p) = jobs::path(&head.target) {
         return match (head.method.as_str(), p) {
             ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
-                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Ok(key) => {
+                    jobs::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
                 Err(code) => Answer::Problem(code, None),
             },
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
@@ -909,8 +949,19 @@ async fn route<S: AsyncRead + Unpin>(
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
         .filter(|r| !r.is_empty());
+    // `S/audit`'s request_id lookup: the bare path (no query, refused by the handler) or the path and a query
+    let audit_query = head.target.strip_prefix(audit::AUDIT_PATH).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('?')
+        }
+    });
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("GET", _) if audit_query.is_some() => {
+            audit::lookup(audit_query.unwrap_or_default(), console)
+        }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
             change_password(&body, &session, source.clone(), console).await
@@ -1028,6 +1079,8 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
+        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
