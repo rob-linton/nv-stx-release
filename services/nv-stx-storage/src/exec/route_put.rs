@@ -608,7 +608,7 @@ where
     E: IdEntropy + Send,
 {
     use super::put::Early;
-    let (_, bucket) = put.read_scope();
+    let (scope, bucket) = put.read_scope();
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     #[cfg(feature = "bed-config-source")]
@@ -618,7 +618,7 @@ where
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
     let slot = if put.early_eligible() {
-        let slot = bench.start(bucket, put.key_bytes(), put.staging_lease());
+        let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
         if slot.is_none() {
             // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
             bench.ack.fell_back();
@@ -692,17 +692,31 @@ where
     }
     // SEAM-05 INV-IO-45: a PUT on the normal path is a key writer: it takes its commit time only after every earlier
     // answered PUT of its key settled, and no PUT of the key is answered early until its commit ended
-    match super::bench_ack::fence_key_writer(
+    let fence = match super::bench_ack::fence_key_writer(
         Some(&bench.ack),
         bucket,
         put.key_bytes(),
         put.deadline(),
     ) {
-        Ok(fence) => BenchStep::Normal(fence),
-        Err(e) => BenchStep::Done(Err(PutFailure {
-            status: RpcStatus::AuthorityUnavailable,
-            error: e,
-        })),
+        Ok(fence) => fence,
+        Err(e) => {
+            return BenchStep::Done(Err(PutFailure {
+                status: RpcStatus::AuthorityUnavailable,
+                error: e,
+            }));
+        }
+    };
+    // q90 Q3 review HIGH (#1830): and after the other nodes' answered PUTs of its bucket, so a conditional PUT decides
+    // on their heads (If-None-Match / If-Match on another node), never on a view missing them; the key's fence (above)
+    // is released if that barrier does not clear
+    if super::bench_ack::cross_node_barrier(&bench.ack, &scope, bucket) {
+        BenchStep::Normal(fence)
+    } else {
+        drop(fence);
+        BenchStep::Done(Err(failure(
+            RpcStatus::AuthorityUnavailable,
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        )))
     }
 }
 
@@ -1055,6 +1069,9 @@ pub(crate) fn tso_ns(ts: u64) -> i64 {
 pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
     let at = tso_ns(ts);
     COMMIT_CLOCK.observe(at);
+    // q90 Q2: every order stamp raises the floor of the places taken after it
+    #[cfg(feature = "bed-config-source")]
+    super::node_window::saw_tso(ts);
     at
 }
 
