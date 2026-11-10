@@ -1,0 +1,48 @@
+# Storage release: /usr/local/lib/systemd/system/nvstx-worker@.service (SEAM-19 §3.5; SEAM-16 §12.2 R-01 to R-23;
+# OD-DEP-06). One instance per running plugin or preview worker; the instance is the slot's uid in decimal
+# ([1000000, 1001023], §3.4). nv-stx-storage, which holds no capability, starts, kills and stops instances through
+# systemd under the polkit rule 50-nv-stx-worker.rules; nothing enables an instance and there is no [Install], so no
+# worker unit exists while storage is idle (§3.23). From the §3.5 sketch, with the settings kit wp-m0-15-tierp2
+# qualified on fsp01 (windows r1-r3); the 50-nv-stx-preset.conf drop-in (MemoryMax, CPUQuota, TasksMax, LimitNOFILE,
+# rendered from §3.8) is not yet rendered, so the per-worker values below are the §3.8 defaults.
+[Unit]
+Description=nv-stx plugin/preview worker, uid %i
+# stopping or restarting storage stops every worker
+PartOf=nv-stx-storage.service
+After=nv-stx-storage.service
+
+[Service]
+Type=exec
+# numeric; the slot's static userdb record resolves it (nv-stx-worker-slots.service)
+User=%i
+Group=%i
+Slice=nvstx-data-workers.slice
+# the worker's own leaf only (SEAM-16 §12.2)
+Delegate=yes
+# the trusted launcher (R-20): its first action checks uid = gid = --slot-uid, else exit 78 (never restarted)
+ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-worker-launch --slot-uid %i
+StandardInput=null
+Restart=no
+KillMode=control-group
+# R-13: no privilege, ever
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# R-11: loopback only, private IPC
+PrivateNetwork=yes
+PrivateIPC=yes
+# R-12: an empty root with the runtime-library set, the launcher itself and the slot's own broker socket; the
+# executable arrives as an fd (R-21), never by path
+TemporaryFileSystem=/
+BindReadOnlyPaths=/usr /usr/lib:/lib /usr/bin:/bin
+BindReadOnlyPaths=-/usr/lib64:/lib64
+BindReadOnlyPaths=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-worker-launch
+BindPaths=/run/nv-stx/workers/%i.sock
+# R-14, R-15 (§3.8 per-worker defaults until the preset drop-in exists)
+LimitMEMLOCK=0
+LimitCORE=0
+LimitNOFILE=64
+MemorySwapMax=0
+MemoryMax=256M
+TasksMax=16
+IPAccounting=yes

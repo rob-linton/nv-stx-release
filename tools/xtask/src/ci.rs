@@ -118,9 +118,23 @@ pub(crate) fn outside_root_tests(path: &str) -> bool {
 /// `nv-stx-pdk-mcp`'s real-binary parity test runs `nv-stxctl` (WP-D1-15, #1537).
 pub(crate) const TEST_BINARY_NEEDS: &[(&str, &str)] = &[("nv-stx-pdk-mcp", "nv-stxctl")];
 
+/// Root-workspace packages whose tests read files outside every root package: `(path prefix, package with the
+/// tests)`. A changed path under the prefix puts the package in scope, so a change there can never pass the train
+/// without those tests running. `nv-stx-plugin`'s `dev_pdk_probe` test builds the checked-in `plugins/pdk-probe`
+/// inside the nested `plugins/` workspace (WP-D1-08, #1672), so any `plugins/` change (the probe, a sibling plugin,
+/// the nested manifest, lockfile or toolchain pin) can break it. Three more root tests scan the real `plugins/` tree:
+/// `nv-stx-extension`'s CT-EXT-97 (`ct_ext_97_no_copying_dispatch`, no `run_batch` in `plugins/*/src`), CP-019's
+/// `cleanup_locks_guard` (no `cleanup_locks` under `plugins/`) and xtask's own allow-all and deps walks.
+pub(crate) const TESTS_READ_PATHS: &[(&str, &str)] = &[
+    ("plugins/", "nv-stx-plugin"),
+    ("plugins/", "nv-stx-extension"),
+    ("plugins/", "nv-stx-cp-019-tikv-metadata"),
+    ("plugins/", "xtask"),
+];
+
 /// PROCESS: pilot §7c item 1: the root-workspace packages whose tests a change can affect. Each package that owns a
-/// changed file, plus every root-workspace package that depends on one of them, transitively, through any dependency
-/// kind. `None` means test the whole workspace. That covers no change list (a one-commit tree such as the aarch64
+/// changed file, each package whose tests read a changed path ([`TESTS_READ_PATHS`]), plus every root-workspace
+/// package that depends on one of them, transitively, through any dependency kind. `None` means test the whole workspace. That covers no change list (a one-commit tree such as the aarch64
 /// leg's, where `origin/main` is HEAD) and any changed file outside every package and outside
 /// [`outside_root_tests`]: a root manifest, the lockfile, `.cargo/`, `schemas/`, or a seam document a test reads.
 pub(crate) fn affected_packages(
@@ -138,6 +152,11 @@ pub(crate) fn affected_packages(
         .collect();
     let mut hit = std::collections::BTreeSet::new();
     for f in changed {
+        for (prefix, tests) in TESTS_READ_PATHS {
+            if f.starts_with(prefix) && members.iter().any(|p| p.name == *tests) {
+                hit.insert((*tests).to_owned());
+            }
+        }
         let abs = ws.root.join(f);
         let owner = members
             .iter()
@@ -1752,6 +1771,142 @@ mod tests {
                     .iter()
                     .any(|t| t.name == *bin && t.kind.iter().any(|k| k == "bin")),
                 "{bin} builds a binary named {bin}"
+            );
+        }
+    }
+
+    /// WP-D1-08 (#1672 review MED-1): a change under `plugins/` selects `nv-stx-plugin`'s tests, which build the
+    /// checked-in `plugins/pdk-probe`; it never selects a package that reads nothing there, and a root change alone
+    /// still selects only its own crates.
+    #[test]
+    fn a_plugins_change_selects_the_tests_that_build_the_probe() {
+        use crate::workspace::{Pkg, Workspace};
+        let root = std::path::PathBuf::from("/repo");
+        let pkg = |name: &str, dir: &str| Pkg {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            dir: root.join(dir),
+            meta: None,
+            deps: Vec::new(),
+            features: Default::default(),
+            targets: Vec::new(),
+            links: None,
+        };
+        let mut ws = Workspace {
+            root: root.clone(),
+            ..Workspace::default()
+        };
+        let readers = [
+            ("nv-stx-plugin", "tools/nv-stx-plugin"),
+            ("nv-stx-extension", "crates/nv-stx-extension"),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "providers/cp-019-tikv-metadata",
+            ),
+            ("xtask", "tools/xtask"),
+        ];
+        let set = |v: &[&str]| -> Option<std::collections::BTreeSet<String>> {
+            Some(v.iter().map(|s| (*s).to_owned()).collect())
+        };
+        // one row per entry: a workspace holding only that reader selects exactly it for a plugins/ change
+        for (name, dir) in readers {
+            let mut one = Workspace {
+                root: root.clone(),
+                ..Workspace::default()
+            };
+            for p in [
+                pkg(name, dir),
+                pkg("other", "crates/other"),
+                pkg("nv-stx-pdk-probe", "plugins/pdk-probe"),
+            ] {
+                one.pkgs.insert(p.name.clone(), p);
+            }
+            assert!(
+                TESTS_READ_PATHS.contains(&("plugins/", name)),
+                "{name} has a row"
+            );
+            assert_eq!(
+                affected_packages(&one, &s(&["plugins/pdk-probe/src/main.rs"])),
+                set(&[name]),
+                "{name}"
+            );
+        }
+        for p in [
+            pkg("nv-stx-plugin", "tools/nv-stx-plugin"),
+            pkg("other", "crates/other"),
+            pkg("nv-stx-pdk-probe", "plugins/pdk-probe"),
+        ] {
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        for f in [
+            "plugins/pdk-probe/src/main.rs",
+            "plugins/pdk-probe/Cargo.toml",
+            "plugins/Cargo.toml",
+            "plugins/Cargo.lock",
+            "plugins/rust-toolchain.toml",
+            "plugins/cp-007-validator/src/main.rs",
+        ] {
+            assert_eq!(
+                affected_packages(&ws, &s(&[f])),
+                set(&["nv-stx-plugin"]),
+                "{f}"
+            );
+        }
+        assert_eq!(
+            affected_packages(
+                &ws,
+                &s(&["plugins/pdk-probe/src/main.rs", "crates/other/src/lib.rs"])
+            ),
+            set(&["nv-stx-plugin", "other"])
+        );
+        assert_eq!(
+            affected_packages(&ws, &s(&["crates/other/src/lib.rs"])),
+            set(&["other"]),
+            "a root change alone selects no plugin tests"
+        );
+        assert_eq!(
+            affected_packages(&ws, &s(&["fuzz/fuzz_targets/x.rs"])),
+            set(&[]),
+            "the fuzz workspace is read by no root test"
+        );
+        assert_eq!(
+            scoped_test_args(&affected_packages(
+                &ws,
+                &s(&["plugins/pdk-probe/src/main.rs"])
+            )),
+            s(&["test", "--locked", "--no-fail-fast", "-p", "nv-stx-plugin"])
+        );
+        // every reader at once
+        for (name, dir) in readers {
+            let p = pkg(name, dir);
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        assert_eq!(
+            affected_packages(&ws, &s(&["plugins/Cargo.lock"])),
+            set(&[
+                "nv-stx-plugin",
+                "nv-stx-extension",
+                "nv-stx-cp-019-tikv-metadata",
+                "xtask"
+            ])
+        );
+    }
+
+    /// Every `TESTS_READ_PATHS` row names a package of the real workspace and a directory of the real tree, so a
+    /// rename can never turn the rule into a silent no-op.
+    #[test]
+    fn tests_read_paths_name_real_packages_and_directories() {
+        let root = crate::root();
+        let ws =
+            crate::workspace::Workspace::load(&root).expect("workspace metadata loads (harness)");
+        for (prefix, tests) in TESTS_READ_PATHS {
+            assert!(
+                ws.pkgs.contains_key(*tests),
+                "{tests} is a workspace package"
+            );
+            assert!(
+                root.join(prefix).is_dir(),
+                "{prefix} is a directory of the tree"
             );
         }
     }

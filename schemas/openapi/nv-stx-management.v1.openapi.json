@@ -330,6 +330,40 @@
         "required": ["status"],
         "type": "object"
       },
+      "InstallationAccepted": {
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": ["installation_id", "operation", "warnings"],
+        "type": "object"
+      },
+      "InstallationCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "properties": {
+          "desired_state": { "type": "string" },
+          "expected_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "release": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "package_id": { "description": "Refused (unsupported_feature): registration is not served" },
+              "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
+            },
+            "required": ["artifact_digest"],
+            "type": "object"
+          },
+          "resources": { "description": "Refused (unsupported_feature)" },
+          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+        },
+        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -698,7 +732,7 @@
           "finished_at": { "format": "date-time", "type": "string" },
           "id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "initiated_by": { "type": "string" },
-          "kind": { "enum": ["upload_complete"], "type": "string" },
+          "kind": { "enum": ["upload_complete", "plugin_installation"], "type": "string" },
           "origin": {
             "enum": ["http_node", "http_cluster", "local_socket", "console_channel", "recovery"],
             "type": "string"
@@ -1006,6 +1040,80 @@
           "status": { "enum": ["pass", "fail"], "type": "string" }
         },
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
+        "type": "object"
+      },
+      "TelemetrySinksDocument": {
+        "additionalProperties": false,
+        "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "audit_ack": {
+                  "description": "durable only for nvstx_cluster, worm_s3 and siem",
+                  "enum": ["durable", "none"],
+                  "type": "string"
+                },
+                "endpoint": {
+                  "description": "Class S3: never echoed. Lowercase https://, a host, an optional port 1-65535 and path; printable ASCII; no userinfo, query or fragment",
+                  "maxLength": 2048,
+                  "pattern": "^https://[^/?#@]+(/[^?#]*)?$",
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"],
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Unique in the document",
+                  "pattern": "^[a-z][a-z0-9-]{0,62}$",
+                  "type": "string"
+                },
+                "planes": {
+                  "items": { "enum": ["logs", "metrics", "traces", "audit"], "type": "string" },
+                  "maxItems": 4,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": ["schema", "sinks"],
+        "type": "object"
+      },
+      "TelemetrySinksValidation": {
+        "description": "A valid nv-stx.telemetry-sinks.v1 document as this node read it (nv-stx-mgmt-api observability::SinksValidationView): each sink's name, kind and planes in document order, never its endpoint. audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7, ruling S8), and null for any other",
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "items": {
+              "properties": {
+                "audit_copy": { "enum": ["unavailable", null] },
+                "kind": {
+                  "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"],
+                  "type": "string"
+                },
+                "name": { "type": "string" },
+                "planes": {
+                  "items": { "enum": ["logs", "metrics", "traces", "audit"], "type": "string" },
+                  "type": "array"
+                }
+              },
+              "required": ["name", "kind", "planes", "audit_copy"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["schema", "sinks"],
         "type": "object"
       },
       "TrustPolicyDocument": {
@@ -1941,6 +2049,32 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/metrics": {
+      "get": {
+        "operationId": "system.metrics.get",
+        "responses": {
+          "200": {
+            "description": "The system-scope exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's system-scope metrics (SEAM-17 §3.12 M1 row; SEAM-18 §3.11, §3.12, §3.29 Prometheus mapping) in the Prometheus text exposition format 0.0.4, the system scope only: no namespace (ns) or opaque (opq) series, no sample of another scope, no tenant, namespace or bucket identifier. v1 serves what the agent measures at request time: nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"|\"pss\"} from its own smaps_rollup; a reading that cannot be taken omits its series (never 0), and every reading missing is 200 with an empty body. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); no metric source wired is 503 ERR_DEPENDENCY_UNAVAILABLE, a render refused is 500 ERR_INTERNAL, never a partial body",
+        "x-nv-stx-action": "mgmt:system.metrics.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/nodes/{node_id}": {
       "get": {
         "operationId": "system.nodes.get",
@@ -2159,6 +2293,98 @@
           "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/observability/config/validate": {
+      "post": {
+        "operationId": "system.observability.config.validate",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TelemetrySinksDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TelemetrySinksValidation" } }
+            },
+            "description": "The document is valid for this node's system scope"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "x-nv-stx-action": "mgmt:system.observability.config.validate",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 65536,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-installations": {
+      "post": {
+        "operationId": "system.plugin_installations.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/InstallationCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
+            },
+            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.create",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {
@@ -2413,7 +2639,8 @@
         "summary": "The package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): source operator, builtin or none, the generation, the roots, publishers and builders as key_id/alg/fingerprint (never the public key bytes), freshness and anti-rollback; ETag is the generation when a policy is present. Needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.trust.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",

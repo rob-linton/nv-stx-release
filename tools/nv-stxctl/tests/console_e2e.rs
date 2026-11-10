@@ -5,6 +5,8 @@
 //! - ALLOW: with the administrator's token, the CLI exits 0 and prints exactly the body the console gives the same
 //!   request over this test's own pinned client (an independent oracle, not the CLI's code).
 //! - DENY: another anchor pin refuses the handshake (13, nothing on stdout); no token is the console's 401 (3).
+//! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
+//!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -124,13 +126,13 @@ fn listens_on(pid: u32, port: u16) -> bool {
         .any(|t| sockets.iter().any(|s| t.as_os_str() == s.as_str()))
 }
 
-/// A free port, by binding port 0 and closing it (`serve` binds it next; a lost race is retried by the caller).
+/// A port for `serve --listen` on `NAME` (127.0.0.1), claimed and held until this test binary exits
+/// (`nv_stx_testkit::ports`): a `:0` probe's port could be handed to any parallel `:0` bind or connect once the probe
+/// closed. A port something that does not claim has taken is still retried by the caller.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((NAME, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for serve --listen (NO DATA): {e}"))
+        .keep()
 }
 
 /// A running `nv-stx-console serve`, killed and its directory removed on drop.
@@ -409,6 +411,66 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing denied"), "{stderr}");
+
+    // WP-D1-04, ALLOW: `console dev sessions list` is the real PDK console's own list of this administrator's
+    // sessions, byte for byte
+    let sessions = || {
+        console.ask(&format!(
+            "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let o = auth(&["console", "dev", "sessions", "list"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = sessions();
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+
+    // WP-D1-04, DENY: a session on a card the console has not registered is refused by session admission with the
+    // concealed 404 (exit 5), and the console created nothing
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        "nd_00000000000000000000000001",
+        "--workspace",
+        "ws-e2e",
+        "--operations",
+        "builds",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("HTTP 404"), "{stderr}");
+    let (st, after) = sessions();
+    assert_eq!(
+        (st, after.as_str()),
+        (200, oracle.as_str()),
+        "nothing created"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after).unwrap()["items"],
+        serde_json::json!([])
+    );
+
+    // WP-D1-04, DENY: show and stop of a session that is not the caller's (none here; another administrator's is
+    // answered alike by the router's owner rule) are the concealed 404, exit 5
+    for verb in ["show", "stop"] {
+        let o = auth(&[
+            "console",
+            "dev",
+            "sessions",
+            verb,
+            "ds_00000000000000000000000001",
+        ]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
 
     // the filters, ALLOW: the real console parses the query `devices list --label … --group …` sends (a malformed one
     // would be its 400 `ERR_MALFORMED_MESSAGE`), and stdout is its own filtered answer, byte for byte
