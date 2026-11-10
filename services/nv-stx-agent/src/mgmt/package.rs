@@ -169,7 +169,9 @@ pub(crate) fn open_for_node(
         effective_staging_budget(staging_budget),
     ) {
         Ok(p) => Some(Arc::new(
-            p.with_devmode(devmode).with_builtin_trust(builtin),
+            p.with_devmode(devmode)
+                .with_builtin_trust(builtin)
+                .with_card_sources(&dir),
         )),
         Err(e) => {
             tracing::warn!(
@@ -214,8 +216,9 @@ pub(crate) struct PackageHost {
     /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
     /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
     trust_updates: Mutex<Vec<TrustReplay>>,
-    /// The core upgrade's facts (WP-D1-03 T6a): the plan checks' sources and the restart reconciliation's. The product
-    /// has none yet ([`crate::upgrade::start::NoSources`]): every plan fails closed and no restart completes.
+    /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
+    /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
+    /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
     upgrade_sources: Arc<dyn crate::upgrade::reconcile::UpgradeSources>,
     /// Where an upgrade's start queues the updater's request (`UPDATER_QUEUE_DIR`; a test's own directory).
     updater_queue: PathBuf,
@@ -229,8 +232,25 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
+    /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
+    /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
+    helper: (PathBuf, PathBuf, std::time::Duration),
     inner: Mutex<Inner>,
 }
+
+/// What one installation step holds (S1.7 PR-2, `super::installations`): the operation store and served staged
+/// records (`inner`), the mode read under the development-mode read lock, and the host journal, taken in that order
+/// (`crate::devmode` "Lock order"), so no other change lands between the step's checks and its batch.
+pub(crate) struct InstallTxn<'a> {
+    pub(crate) journal: &'a mut (dyn Journal + 'static),
+    pub(crate) ops: &'a mut OperationStore,
+    pub(crate) staged: &'a HashMap<[u8; 32], StagedArtifactRecord>,
+    pub(crate) mode: ModeState,
+    pub(crate) now_unix_ms: u64,
+}
+
+/// How long an installation waits for one helper result in production.
+const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// What `GET /v1/system/config` needs besides the packages store (WP-D1-03 T6a, the channel's `observe` route).
 pub(crate) struct ChannelConfig {
@@ -304,7 +324,7 @@ struct Upload {
 
 /// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
 /// production-verified one always; a development-verified one only in `Development` at its own epoch.
-fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
+pub(crate) fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
     match mode {
         Mode::Production => true,
         Mode::Development => {
@@ -754,6 +774,11 @@ impl PackageHost {
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
+            helper: (
+                PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
+                PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
+                HELPER_WAIT,
+            ),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1411,6 +1436,11 @@ impl PackageHost {
         if rec.kind != ArtifactKind::Core {
             return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
         }
+        // WP-D1-03 task 1: the staged core's kept manifest (digest-checked), read at every plan and start before any
+        // lock; unusable, it fails the checks that read it
+        let manifest = staged_manifest::read(&self.staged, digest)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<nv_stx_package::ArtifactManifest>(&b).ok());
         let mut rng = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
         let upgrade_id = match &planned {
             Some(p) => p.upgrade_id,
@@ -1454,6 +1484,10 @@ impl PackageHost {
                 return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
             }
         }
+        let inputs = start::PlanInputs {
+            frames: j.frames(),
+            manifest: manifest.as_ref(),
+        };
         // the plan's expected values are the node's now (SEAM-17 §3.15 revision_conflict), at the plan and its start
         if let Some(p) = &planned {
             if p.expected_development_epoch != epoch {
@@ -1463,6 +1497,7 @@ impl PackageHost {
                 p.expected_core_generation,
                 p.expected_config_generation,
                 sources,
+                &inputs,
             )
             .map_err(CoreUpdateRefusal::Code)?;
         }
@@ -1492,7 +1527,7 @@ impl PackageHost {
             planned: planned.clone(),
             pass_state,
         };
-        let (record, failure) = start::plan(&target, sources);
+        let (record, failure) = start::plan(&target, sources, &inputs);
         // a plan with a failing check creates no operation, so the POST journals nothing (SEAM-17 §3.15)
         let Some(queue) = queue else {
             if let Some(code) = failure {
@@ -1570,8 +1605,25 @@ impl PackageHost {
         }
     }
 
-    /// The core upgrade's sources and the updater queue (a test's double and directory; the product's are `NoSources`
-    /// and `UPDATER_QUEUE_DIR`).
+    /// The card's core-upgrade sources (WP-D1-03 task 1, `crate::upgrade::sources`): this store's admitted platform
+    /// facts and kept manifests, free space on the filesystem holding `root` (the packages store, on the state
+    /// filesystem), the core updater's step journal, systemd, and the running executable's SHA-256, hashed here once at
+    /// agent start.
+    pub(crate) fn with_card_sources(mut self, root: &Path) -> Self {
+        use crate::upgrade::sources::{CardSources, SELF_EXE, exe_digest};
+        self.upgrade_sources = Arc::new(CardSources::new(
+            self.platform.clone(),
+            self.staged.clone(),
+            root.to_path_buf(),
+            nv_stx_config::updater_journal::JOURNAL_DIR,
+            exe_digest(Path::new(SELF_EXE)),
+            Box::new(crate::footprint::HostSources),
+        ));
+        self
+    }
+
+    /// The core upgrade's sources and the updater queue (a test's double and directory; the product's are
+    /// [`Self::with_card_sources`] and `UPDATER_QUEUE_DIR`).
     #[cfg(test)]
     pub(crate) fn with_upgrade_sources(
         mut self,
@@ -1581,6 +1633,55 @@ impl PackageHost {
         self.upgrade_sources = sources;
         self.updater_queue = queue;
         self
+    }
+
+    /// An installation's helper queue, results directory and wait for one result (a test's own; S1.7 PR-2).
+    #[cfg(test)]
+    pub(crate) fn with_helper(
+        mut self,
+        queue: PathBuf,
+        results: PathBuf,
+        wait: std::time::Duration,
+    ) -> Self {
+        self.helper = (queue, results, wait);
+        self
+    }
+
+    /// Where an installation queues its helper requests, where it reads their results, and how long it waits.
+    pub(crate) fn helper(&self) -> (&Path, &Path, std::time::Duration) {
+        (&self.helper.0, &self.helper.1, self.helper.2)
+    }
+
+    /// Runs one installation step `f` over [`InstallTxn`]: `inner`, then the development-mode read lock (a store
+    /// without one reads the journal's persisted mode under the journal's lock), then the journal.
+    ///
+    /// # Errors
+    /// `ERR_DEPENDENCY_UNAVAILABLE` when the journal or its mode cannot be read; otherwise `f`'s.
+    pub(crate) fn install_txn<T>(
+        &self,
+        f: impl FnOnce(InstallTxn<'_>) -> Result<T, ErrorCode>,
+    ) -> Result<T, ErrorCode> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let held = self.devmode.as_ref().map(|d| d.read());
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let mode = match held.as_deref() {
+            Some(s) => *s,
+            None => crate::identity_floors::persisted_mode(j.frames())
+                .map(|(mode, epoch)| ModeState { mode, epoch })
+                .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?,
+        };
+        let now_unix_ms = self.wall_now_ms();
+        f(InstallTxn {
+            journal: &mut *j,
+            ops: &mut inner.ops,
+            staged: &inner.staged,
+            mode,
+            now_unix_ms,
+        })
     }
 
     /// The core upgrade's sources (the plan checks' and the restart reconciliation's).

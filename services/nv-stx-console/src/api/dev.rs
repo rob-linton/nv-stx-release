@@ -257,7 +257,7 @@ pub(crate) async fn create(
         expires_unix_ms: expires,
     };
     let c = Arc::clone(console);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             // session admission (the SEAM-23 §3.20.1 row): registered to this console, `dev` delegated
             for n in &rec.cards {
@@ -361,7 +361,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
     let caller = session.principal_id.to_text();
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| x.created_by == caller) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -479,7 +479,7 @@ pub(crate) async fn report_os_action(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -544,7 +544,7 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
         principal: *session.principal_id.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             // the owner check first: another administrator's session is as unknown as a dead one
             let Some(x) = e
@@ -992,7 +992,7 @@ pub(crate) async fn create_build(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1083,7 +1083,7 @@ pub(crate) async fn cancel_build(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.session(&ds).filter(|x| live(x, now)).is_none() {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1236,7 +1236,7 @@ pub(crate) async fn create_artifact(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1444,7 +1444,7 @@ pub(crate) async fn create_bundle(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1644,7 +1644,7 @@ pub(crate) async fn create_core_bootstrap(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);

@@ -41,8 +41,9 @@ const PAGE_SIZE_DEFAULT: u32 = 100;
 
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
-/// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today).
-const NODE_ROLES: [&str; 1] = ["node.admin"];
+/// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today): `node.admin`, and
+/// the two a node administrator grants to node-local accounts (`system.accounts.create`).
+const NODE_ROLES: [&str; 3] = ["node.admin", "node.operator", "node.read-only"];
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
 const CHANNEL_GROUPS: [(&str, &str); 8] = [
     ("observe", "Observe"),
@@ -600,6 +601,11 @@ fn openapi_operation(row: &Row) -> Value {
         );
     }
     op.insert("x-nv-stx-dev-only".into(), json!(row.dev_only));
+    // S0.7 WP-M0-07 task 7 (the API's limit schema): the request-body bound the host enforces (413 above it), on every
+    // row that takes a body; a bodiless row has none
+    if let Some(n) = row.body.max_bytes {
+        op.insert("x-nv-stx-max-body-bytes".into(), json!(n));
+    }
     let security = if row.class.kind == "local_only" {
         json!([{ "localRoot": [] }])
     } else if (row.method.as_str(), row.path_template.as_str()) == AUTH_ENTRY {
@@ -905,6 +911,8 @@ mod tests {
         assert_eq!(op["x-nv-stx-action"], "mgmt:things.get");
         assert_eq!(op["x-nv-stx-roles"], json!(["node.admin"]));
         assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+        // a bodiless row publishes no body bound
+        assert!(op.get("x-nv-stx-max-body-bytes").is_none(), "{op}");
         assert_eq!(op["security"], json!([{ "session": [] }]));
         assert_eq!(op["responses"]["404"]["description"], "gone");
         assert_eq!(
@@ -1055,11 +1063,53 @@ mod tests {
         );
         let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.admin\",\"node.admin\"]")]);
         assert!(e.contains("role \"node.admin\" is listed twice"), "{e}");
+        // a role no route may require: node.kms-officer is granted only on a KMS card (SEAM-14 §3.19)
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
+        assert!(
+            e.contains("role \"node.kms-officer\" is not a node role"),
+            "{e}"
+        );
+        let mut rows = good();
+        rows[0] = rows[0].replace(
+            "[\"node.admin\"]",
+            "[\"node.admin\",\"node.operator\",\"node.read-only\"]",
+        );
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0]
+                .1
+                .contains("roles: &[\"node.admin\", \"node.operator\", \"node.read-only\"],"),
+            "{}",
+            out[0].1
+        );
         let mut rows = good();
         rows[0] = rows[0].replace("[\"node.admin\"]", "[]");
         let out = generate_from(&reg(&rows), FRAME).unwrap();
         assert!(out[0].1.contains("roles: &[],"), "{}", out[0].1);
         assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+    }
+
+    /// S0.7 WP-M0-07 task 7: a JSON or chunk row publishes its request-body bound as `x-nv-stx-max-body-bytes`, the
+    /// registry's `max_bytes` exactly; a bodiless row publishes none (checked in the generation test).
+    #[test]
+    fn a_body_row_publishes_its_body_bound() {
+        let json_row = row("things.create", "POST", "/v1/things")
+            .replace(
+                r#""body":{"kind":"none"}"#,
+                r#""body":{"kind":"json","max_bytes":4096}"#,
+            )
+            .replace(
+                r#""response_schema":"MeView""#,
+                r#""request_schema":"MeView","response_schema":"MeView""#,
+            );
+        let mut rows = good();
+        rows.push(json_row);
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/things"]["post"]["x-nv-stx-max-body-bytes"],
+            json!(4096)
+        );
     }
 
     /// DENY: templates whose parameter is not {snake_case}, has no schema, repeats, or whose literal is malformed.
