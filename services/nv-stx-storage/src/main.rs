@@ -59,9 +59,16 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
-// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
-// wired with the extension host's worker pool, unit-tested here
-#[allow(dead_code, reason = "wired with the worker pool")]
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule,
+// and the systemd worker launcher; wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
+// extension host's worker pool later
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "wired by [dev_worker] slot_uid in dev-worker builds"
+    )
+)]
 mod workers;
 
 use std::process::ExitCode;
@@ -279,13 +286,24 @@ mod bed_config_source_feature_is_bed_only {
         // bench ceiling `bench-ack-before-publish`, each itself a bed feature built on it; and no other entry names
         // either of those, so none of the three reaches a release set (the bench one: `bench_ack_feature_is_never_in_a_
         // release_set` below)
-        const BUILT_ON_IT: [&str; 2] = ["dev-gate", "bench-ack-before-publish"];
+        // `dev-worker` (WP-D1-07 task 2 t2b) is built on `dev-gate`, so it is bed only too, and no entry names it
+        const BUILT_ON_IT: [&str; 3] = ["dev-gate", "bench-ack-before-publish", "dev-worker"];
         for (k, v) in &f {
             if k != "bed-config-source" && !BUILT_ON_IT.contains(&k.as_str()) {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
                 assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
+            assert!(!v.contains("\"dev-worker\""), "{k} = {v}");
         }
+        let dev_worker = f
+            .iter()
+            .find(|(k, _)| k == "dev-worker")
+            .unwrap_or_else(|| panic!("harness: no dev-worker entry: {f:?}"));
+        assert!(
+            dev_worker.1.contains("\"dev-gate\""),
+            "dev-worker is bed only: {}",
+            dev_worker.1
+        );
         let dev_gate = f
             .iter()
             .find(|(k, _)| k == "dev-gate")
