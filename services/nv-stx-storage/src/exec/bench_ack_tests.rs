@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, lock_window, meta_bucket,
-    object_meta_gate, read_barrier, reader_only, starts_window, versioned_buckets,
+    object_meta_gate, policy_drain, read_barrier, reader_only, starts_window, versioned_buckets,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -432,6 +432,47 @@ fn the_async_barrier_waits_on_the_runtime() {
     assert!(rt.block_on(waiter).unwrap());
     // PRESERVE: another bucket never waits
     assert!(rt.block_on(ack.wait_bucket_async(bucket(2), Duration::ZERO)));
+}
+
+/// G2 (XO, 9 November 2026): a one-sync PUT answered before a policy revoke, whose publication is still held, keeps
+/// the revoke from reporting a complete drain until the publication lands. DENY: its deadline running out answers
+/// `MD_DEADLINE` with effect `committed`, never "drained". PRESERVE: another bucket's publication, and no background
+/// publications at all, do not hold it.
+#[test]
+fn a_policy_revoke_waits_for_puts_answered_under_the_old_policy() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(20));
+    let later = || nv_stx_errors::Deadline::after(Instant::now(), READ_BARRIER);
+    let ack = Arc::new(BenchAck::default());
+    // the PUT was answered (its ticket admitted); its background publication has not landed
+    let t = ack.admit(bucket(3), b"k").unwrap();
+    // DENY: the revoke's deadline runs out first: committed, not drained
+    let e = rt
+        .block_on(policy_drain(Some(&ack), bucket(3), soon()))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_DEADLINE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::Committed);
+    // the revoke waits while the publication is held, and completes once it lands
+    let a2 = Arc::clone(&ack);
+    let revoke = rt.spawn(async move { policy_drain(Some(&a2), bucket(3), later()).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !revoke.is_finished(),
+        "the revoke reported a complete drain while a PUT answered under the old policy was unpublished"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(revoke).unwrap().is_ok());
+    // PRESERVE: another bucket's pending publication does not hold it, nor does a build with no background publication
+    let _other = ack.admit(bucket(4), b"k").unwrap();
+    assert!(
+        rt.block_on(policy_drain(Some(&ack), bucket(3), soon()))
+            .is_ok()
+    );
+    assert!(rt.block_on(policy_drain(None, bucket(3), soon())).is_ok());
 }
 
 /// Whether `read_barrier` held a Dispatch of kind `k` back while its bucket had a pending publication (it is released

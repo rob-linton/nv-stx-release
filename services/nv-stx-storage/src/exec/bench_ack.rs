@@ -775,6 +775,36 @@ impl Drop for DeleteFence {
     }
 }
 
+/// G2 (SEAM-05 OD-IO-05 option 2) for option (A): a bucket policy change is answered only once every background
+/// publication of `bucket` answered before this call has finished. Such a PUT was answered under the old policy, and
+/// its publication transaction starts after its answer, so CP-019's writer drain (`drain_writers_before`, which waits
+/// only for transactions started before the policy commit) cannot see it. The caller runs this after the policy
+/// commit and that drain, under the same deadline. No background publications (`None`) waits for nothing.
+///
+/// # Errors
+/// `MD_DEADLINE` with effect `committed` when one is still pending at `deadline`: the change is committed and in
+/// effect, but not answered as drained (never a false "drained").
+pub(crate) async fn policy_drain(
+    ack: Option<&BenchAck>,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    let Some(ack) = ack else {
+        return Ok(());
+    };
+    let bound = deadline.remaining(Instant::now()).unwrap_or(Duration::ZERO);
+    if ack.wait_bucket_async(bucket, bound).await {
+        return Ok(());
+    }
+    tracing::warn!(
+        pending = ack.pending(bucket),
+        "exec: a bucket policy change committed, but PUTs answered under the old policy are still publishing at its deadline"
+    );
+    Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
+        .effect(Effect::Committed)
+        .build())
+}
+
 /// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published
 /// heads only, so a bucket whose objects are all answered but not yet published would look empty and become `Deleting`;
 /// their publications would then be refused (the bucket no longer `Active`), the process would stop, and the next
@@ -1258,11 +1288,11 @@ pub(crate) fn seed_commit_clock(
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
-        &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        &super::bench_replay::Quarantine,
     ) -> Result<T, super::bench_replay::ReplayFailure>,
     pause: impl Fn(u32) -> Duration,
 ) -> T {
-    let mut quarantine = std::collections::BTreeSet::new();
+    let mut quarantine = super::bench_replay::Quarantine::new();
     let mut streak: Option<(super::bench_replay::RecordAt, u32)> = None;
     let mut n = 0u32;
     loop {
@@ -1287,7 +1317,7 @@ pub(crate) fn replay_until_done<T>(
                 if let Some((at, k)) = streak
                     && k >= POISON_ATTEMPTS
                 {
-                    quarantine.insert(at);
+                    quarantine.insert(at, f.error.code());
                     streak = None;
                     tracing::error!(
                         code = %f.error.code(),

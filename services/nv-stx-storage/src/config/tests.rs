@@ -418,6 +418,98 @@ fn a_production_build_takes_the_identity_store() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S1.23 P5b, `identity.store`'s meta-plane keys (#1834's names). ALLOW: all three parse to [`MetaStore`]; absent,
+/// there is none. DENY: each key alone, each pair, and a relative path are refused (78), never half a credential.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn the_identity_store_takes_the_three_meta_keys_together() {
+    let meta = [
+        ("metadata_trust_bundle", "/etc/nv-stx/identity/meta-ca.pem"),
+        ("metadata_cert_chain", "/etc/nv-stx/identity/meta-chain.pem"),
+        ("metadata_key", "/var/lib/nv-stx/storage/meta-key.pem"),
+    ];
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    let mut v = values("meta");
+    v["identity"] = json!({ "store": st });
+    let s = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .identity_store
+        .expect("store");
+    assert_eq!(
+        s.meta,
+        Some(MetaStore {
+            ca: PathBuf::from(meta[0].1),
+            cert_chain: PathBuf::from(meta[1].1),
+            key: PathBuf::from(meta[2].1),
+        })
+    );
+    let mut v = values("meta-none");
+    v["identity"] = json!({ "store": store_values() });
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .identity_store
+            .expect("store")
+            .meta,
+        None
+    );
+    for keep in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]] {
+        let mut st = store_values();
+        for i in keep {
+            st[meta[*i].0] = json!(meta[*i].1);
+        }
+        let mut v = values("meta-part");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{keep:?}");
+    }
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    st["metadata_key"] = json!("meta-key.pem");
+    let mut v = values("meta-rel");
+    v["identity"] = json!({ "store": st });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
+/// S1.23 P5b (#1837 review MED-1), DENY: a catalog floor under `/run` or under `runtime_dir` is refused (78), since a
+/// reboot would reset it to the minimum. PRESERVE pair: a floor on persistent storage, and a `/runx` sibling, load.
+#[test]
+fn a_catalog_floor_on_the_runtime_tmpfs_is_refused() {
+    for bad in [
+        "/run/nv-stx/storage/catalog.floor",
+        "/run/catalog.floor",
+        "/run/nvstx-bed/catalog.floor",
+    ] {
+        assert_eq!(
+            refused(with_catalog("floor-run", json!(1), bad)),
+            StorageConfigError::Field {
+                key: CATALOG_FLOOR_KEY,
+                rule: "must be on persistent storage, never under /run or runtime_dir",
+            },
+            "{bad}"
+        );
+    }
+    let mut v = with_catalog("floor-rt", json!(1), "/srv/rt/catalog.floor");
+    v["runtime_dir"] = json!("/srv/rt");
+    assert!(matches!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            ..
+        }
+    ));
+    for ok in ["/var/lib/nv-stx/catalog.floor", "/runx/catalog.floor"] {
+        assert!(
+            parse_t(&file(with_catalog("floor-ok", json!(1), ok), ROLE)).is_ok(),
+            "{ok}"
+        );
+    }
+}
+
 /// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
 /// config without it ([`valid_config`]).
 #[cfg(feature = "bed-file-identity")]
@@ -1118,6 +1210,124 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     assert!(on, "q76: absent is on");
     assert!(crate::exec::bench_ack::cluster_window(on, 2));
     assert!(!crate::exec::bench_ack::cluster_window(on, 1));
+}
+
+fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {
+    let mut v = values(tag);
+    v["metadata"]["catalog"] = json!("/etc/nv-stx/metadata-catalog.cbor");
+    v["metadata"]["catalog_min_generation"] = min;
+    v["metadata"]["catalog_floor"] = json!(floor);
+    v
+}
+
+/// S1.23 P6 slice 2, ALLOW: every build takes the three catalog keys together; absent, there is no catalog.
+#[test]
+fn the_three_catalog_keys_load_together() {
+    let c = parse_t(&file(
+        with_catalog("cat", json!(3), "/var/lib/nv-stx/storage/catalog.floor"),
+        ROLE,
+    ))
+    .expect("valid");
+    assert_eq!(
+        c.catalog,
+        Some(CatalogConfig {
+            path: PathBuf::from("/etc/nv-stx/metadata-catalog.cbor"),
+            min_generation: std::num::NonZeroU64::new(3).expect("non-zero"),
+            floor: PathBuf::from("/var/lib/nv-stx/storage/catalog.floor"),
+        })
+    );
+    assert_eq!(
+        parse_t(&file(values("no-cat"), ROLE))
+            .expect("valid")
+            .catalog,
+        None
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a partial set (each key alone and each pair), a minimum of 0 or a negative one, a relative
+/// or dotted path, and a floor file equal to the catalog file are refused (exit 78); never defaulted.
+#[test]
+fn a_partial_or_bad_catalog_key_set_is_refused() {
+    for drop in [
+        &["catalog"][..],
+        &["catalog_min_generation"],
+        &["catalog_floor"],
+        &["catalog", "catalog_min_generation"],
+        &["catalog", "catalog_floor"],
+        &["catalog_min_generation", "catalog_floor"],
+    ] {
+        let mut v = with_catalog("cat-part", json!(1), "/var/lib/nv-stx/catalog.floor");
+        for k in drop {
+            v["metadata"].as_object_mut().expect("metadata").remove(*k);
+        }
+        assert_eq!(
+            refused(v),
+            StorageConfigError::Field {
+                key: CATALOG_KEY,
+                rule: "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+            },
+            "{drop:?}"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-0",
+            json!(0),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_MIN_GENERATION_KEY,
+            rule: "must be at least 1",
+        }
+    );
+    assert!(matches!(
+        refused(with_catalog(
+            "cat-neg",
+            json!(-1),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Effective(_)
+    ));
+    for bad in ["catalog.floor", "/var/lib/../catalog.floor"] {
+        assert_eq!(
+            refused(with_catalog("cat-rel", json!(1), bad)).rule(),
+            "DEP_CONFIG_INVALID"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-same",
+            json!(1),
+            "/etc/nv-stx/metadata-catalog.cbor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            rule: "must not be the catalog file",
+        }
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a bed build refuses a catalog together with `[metadata] bed_source` (one stand-in source,
+/// never merged). PRESERVE pair: either alone loads.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_catalog_with_a_bed_source_is_refused() {
+    let mut v = with_catalog("cat-bed", json!(1), "/var/lib/nv-stx/catalog.floor");
+    v["metadata"]["bed_source"] = json!("/etc/nvstx-bed/bed-metadata-source.json");
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_KEY,
+            rule: "must not be set with metadata.bed_source",
+        }
+    );
+    assert!(
+        parse_t(&file(
+            with_catalog("cat-bed-ok", json!(1), "/var/lib/nv-stx/catalog.floor"),
+            ROLE
+        ))
+        .is_ok()
+    );
 }
 
 /// WP-D1-07 task 2 t2b: `[dev_worker]` (bed `dev-worker` builds). ALLOW: absolute paths and a 64-digit lower-case hex

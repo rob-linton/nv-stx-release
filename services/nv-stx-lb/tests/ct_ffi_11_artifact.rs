@@ -29,8 +29,8 @@ type Storage = ();
 
 // WP-D0-16 P5-3a: the binary takes `--config <path>`, so the test gives it a valid one. P5-3c-2: after the
 // configuration a bed build dials storage, so the test also serves storage's socket with an in-process acceptor that
-// completes the handshake and then closes (the documented session-lost exit, 75); a production build refuses to start
-// the client (78, XO D-R3). The run goes further along the real start path (configuration, admission files, the whole
+// completes the handshake and then closes (the documented session-lost exit, 75); a production build given no
+// `[identity.store]` refuses to start the client (78, S1.23). The run goes further along the real start path (configuration, admission files, the whole
 // nvrpc/1 handshake) than before, and the assertion that nothing native was loaded is unchanged.
 fn valid_config() -> (PathBuf, Storage) {
     let dir = std::env::temp_dir().join(format!("nvstx-ct-ffi-11-{}", std::process::id()));
@@ -38,11 +38,11 @@ fn valid_config() -> (PathBuf, Storage) {
     std::fs::create_dir_all(&dir).expect("scratch");
     // P5-3d-0: after the session a bed build binds lb.s3, so the test gives it a free loopback port (a harness input:
     // the default 443 needs a privilege the builder does not grant); the binary then sends READY, the acceptor closes
-    // and the session is lost after READY: still 75
-    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .and_then(|l| l.local_addr())
-        .expect("harness: a free port")
-        .port();
+    // and the session is lost after READY: still 75. The port is claimed and held until this binary exits
+    // (nv_stx_testkit::ports): a `:0` probe's port could go to a parallel `:0` bind or connect before the lb binds it
+    let port = nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for lb.s3 (NO DATA): {e}"))
+        .keep();
     #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
         "net": {
@@ -123,8 +123,8 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
     );
     // The expected exit is plan §0's (P5-3c-2 changed only this, from 0; P5-3d-0 leaves it): a bed build completes the
     // nvrpc/1 handshake with the in-process storage, binds lb.s3 and sends READY (unsupervised here), then storage
-    // closes, so the session is lost: 75. A production build refuses to start
-    // the client: 78 (XO D-R3, plan §5 M8). A bed build in a user namespace that does not map this uid (the aarch64 ci
+    // closes, so the session is lost: 75. A production build, given no `[identity.store]` here, refuses to start
+    // the client: 78 (plan §5 M8, S1.23). A bed build in a user namespace that does not map this uid (the aarch64 ci
     // leg) refuses its own keys, since their owner cannot be told apart from any other: 78, fail closed, before it
     // dials. The oracle is /proc/self/uid_map, which the product does not read. The native-absence assertion below
     // holds in every case.

@@ -632,6 +632,10 @@ where
         // E3b-2 HIGH-2 fix: the order is place (above), then the view (its TSO, read with no lock held), then the
         // commit time issued from that TSO under the BenchAck lock (`Slot::issue`); every exit without an answer drops
         // the slot, which releases the place
+        // D36 (q66): the permit's re-run is this write's metadata wait on the early-ack path too (option (A) 1-sync is
+        // on by default in every bed-config-source build, q76), as `permit_over_reads` is on the normal path; the
+        // background publication runs on its own unarmed thread and is never counted
+        let waiting = super::warm::awaiting();
         let early = a.rt.block_on(put.permit_early_with(
             a.session,
             a.reads,
@@ -641,6 +645,7 @@ where
             Instant::now(),
             |order_ts| slot.issue(order_ts),
         ));
+        drop(waiting);
         match early {
             Early::Acked(c, job) => {
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
@@ -859,7 +864,9 @@ where
                         return Err(PutFailure { status, error });
                     }
                 };
-                match a.rt.block_on(put.permit_over_reads(
+                // D36 (q66): the permit's re-run and the publication are the write's other metadata wait
+                let waiting = super::warm::awaiting();
+                let answer = a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
@@ -868,7 +875,9 @@ where
                     at_ns,
                     a.publisher,
                     Instant::now(),
-                )) {
+                ));
+                drop(waiting);
+                match answer {
                     PutAnswer::Completed(c) => {
                         a.meters.publish.record(body_bytes, permit_at.elapsed());
                         return Ok(*c);

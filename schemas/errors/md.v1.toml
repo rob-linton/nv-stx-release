@@ -266,11 +266,12 @@ kind           = "deadline_exceeded"
 retry          = "backoff"
 retry_allowed  = ["backoff"]
 effect         = "none"
+effect_allowed = ["committed"]
 message_id     = "md.deadline"
 message        = "The metadata operation deadline expired."
 status         = "active"
 since          = "0.1"
-source         = "SEAM-03 §6 (after the commit request was sent, MD_AMBIGUOUS_COMMIT is raised instead); SEAM-20 §3.6"
+source         = "SEAM-03 §6 (after the commit request was sent, MD_AMBIGUOUS_COMMIT is raised instead; effect committed: a policy change committed but its SEAM-05 OD-IO-05 G2 drain ran out); SEAM-20 §3.6"
 
 [[code]]
 name           = "MD_GUARD_KEY_UNKNOWN"
