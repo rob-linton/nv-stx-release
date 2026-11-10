@@ -1099,8 +1099,9 @@ fn parse_inner(
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
     let optimistic_put_publication = match v.metadata.put_publication_txn.as_deref() {
-        None | Some("pessimistic") => false,
-        Some("optimistic") => true,
+        // KIT ONLY (card A/B arm "opt"; never merged): absent means optimistic in this build
+        Some("pessimistic") => false,
+        None | Some("optimistic") => true,
         Some(_) => {
             return Err(field(
                 PUT_PUBLICATION_TXN_KEY,
