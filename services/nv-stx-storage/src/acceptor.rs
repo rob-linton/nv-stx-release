@@ -3,13 +3,15 @@
 //! 22:1x: the lb's READY needs one completed nvrpc/1 session to storage).
 //!
 //! Built in every build (P3a of the product data path). Storage's [`Identity`] comes from the bed's `identity.files`
-//! (a `bed-file-identity` build) or from the product `identity.store` ([`Identity::load_product`]: the signed SEAM-13
-//! §3.4 trust bundle). A product start runs no acceptor until SEAM-06 trusted time exists (P8): `serve` refuses a
-//! configured store (78, OD-LK-25) and otherwise keeps D9-1a's accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15 through `machine::Session`, never
-//! re-implemented; SEAM-13 0.23 §3.15a "Symmetric bed checks"):
+//! (a `bed-file-identity` build) or from the product `identity.store` ([`Identity::load_product_with_source`]: the
+//! signed SEAM-13 §3.4 trust bundle). S1.23 P3b: a product start with `identity.store` runs this acceptor on that
+//! identity once `product_start::check` passed at the synchronised kernel clock (SEAM-06 OD-LK-25 widened); a product
+//! start without one keeps D9-1a's accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15
+//! through `machine::Session`, never re-implemented; SEAM-13 0.23 §3.15a "Symmetric bed checks"):
 //!
-//! 1. `SO_PEERCRED`: the peer runs as storage's own uid, else close with no bytes ([`admit_peer`]); at most
-//!    [`MAX_SESSIONS`] sessions, a further connection closed at once;
+//! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
+//!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
+//!    no bytes; at most [`MAX_SESSIONS`] sessions, a further connection closed at once;
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -75,7 +77,9 @@ use prost::Message;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use zeroize::{Zeroize, Zeroizing};
 
-use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_net::proc_ids::OwnerRefusal;
+use nv_stx_net::proc_ids::{self, ProcessIds};
 
 #[cfg(feature = "bed-file-identity")]
 use crate::config::{FeedConfig, IdentityFiles};
@@ -89,7 +93,7 @@ use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedMember};
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
 pub(crate) const MAX_SESSIONS: usize = 40;
 /// The key name of storage's file-backed service key in its one-key store.
-const KEY_NAME: &str = "storage-service";
+pub(crate) const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
 #[cfg(feature = "bed-file-identity")]
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
@@ -879,22 +883,72 @@ pub(crate) enum PeerRefusal {
     /// Storage's own uid is the overflow uid (an unmapped user namespace): an unmapped peer would read as the same
     /// uid, so no peer can be told apart from storage.
     Unmapped,
-    /// The peer runs as another uid.
+    /// The peer runs as another uid (the bed), or not as the `nvstx-lb` account (a product build).
     OtherUid,
+    /// A product build: the peer's uid is the overflow uid, an unmapped account that names no one.
+    UnmappedPeer,
+    /// A product build: the peer runs as storage's own uid (SEAM-09 OD-TR-05: lb and storage are distinct accounts),
+    /// even if the account lookup named that uid.
+    OwnUid,
     /// The peer's pid does not convert to `u32`.
     BadPid,
 }
 
-/// The bed's `SO_PEERCRED` rule: the peer must run as storage's own, mapped uid, judged by SEAM-13's one owner rule
-/// ([`proc_ids::owner_rule`]) with the peer's uid as the owner and `own` (this process's view, never chosen by a caller
-/// outside storage) as the ids; returns its pid as `u32`.
-pub(crate) fn admit_peer(own: ProcessIds, peer: PeerCred) -> Result<u32, PeerRefusal> {
-    // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): the bed runs lb and storage as one uid, not distinct service uids
-    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal closes the connection
-    match proc_ids::owner_rule(peer.uid, own) {
-        Ok(()) => {}
-        Err(OwnerRefusal::NotOwner) => return Err(PeerRefusal::OtherUid),
-        Err(_) => return Err(PeerRefusal::Unmapped),
+/// Whose `SO_PEERCRED` uid an nvrpc/1 peer must run as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerRule {
+    /// The bed's deviation (XO D-R3): the peer runs as storage's own, mapped uid. Only a `bed-file-identity` build has
+    /// it.
+    #[cfg(feature = "bed-file-identity")]
+    SameUid,
+    /// A product build (S1.23 P3b; SEAM-09 OD-TR-05 "distinct service uids", the lb's mirror rule): the peer runs as the
+    /// SEAM-19 `nvstx-lb` account's uid ([`LB_ACCOUNT`], read once at start), and never as storage's own.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(dead_code, reason = "a bed build never starts a product acceptor")
+    )]
+    Account {
+        /// The `nvstx-lb` account's uid.
+        lb: u32,
+    },
+}
+
+/// The SEAM-19 §3.3 service account a product storage's nvrpc/1 peer runs as.
+pub(crate) const LB_ACCOUNT: &str = "nvstx-lb";
+
+/// The `SO_PEERCRED` rule `rule`, judged with `own` (this process's view, never chosen by a caller outside storage):
+/// the bed's same-uid rule by SEAM-13's one owner rule ([`proc_ids::owner_rule`]) with the peer's uid as the owner, or
+/// the product's account rule by its allow-list form ([`proc_ids::peer_uid_allowed`]) plus the distinct-uid check.
+/// Returns the peer's pid as `u32`.
+pub(crate) fn admit_peer(
+    own: ProcessIds,
+    peer: PeerCred,
+    rule: PeerRule,
+) -> Result<u32, PeerRefusal> {
+    match rule {
+        #[cfg(feature = "bed-file-identity")]
+        PeerRule::SameUid => {
+            // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): the bed runs lb and storage as one uid
+            // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal closes the connection
+            match proc_ids::owner_rule(peer.uid, own) {
+                Ok(()) => {}
+                Err(OwnerRefusal::NotOwner) => return Err(PeerRefusal::OtherUid),
+                Err(_) => return Err(PeerRefusal::Unmapped),
+            }
+        }
+        PeerRule::Account { lb } => {
+            // SEAM-13 INV-ID-58: the allow-list rule, the unmapped view first, then an unmapped peer, then the list
+            match proc_ids::peer_uid_allowed(peer.uid, &[lb], own) {
+                Ok(()) => {}
+                Err(proc_ids::PeerRefusal::Unmapped) => return Err(PeerRefusal::Unmapped),
+                Err(proc_ids::PeerRefusal::UnmappedPeer) => return Err(PeerRefusal::UnmappedPeer),
+                Err(_) => return Err(PeerRefusal::OtherUid),
+            }
+            // SEAM-09 OD-TR-05: distinct service uids; storage's own uid is never the lb's, whatever the lookup said
+            if peer.uid == own.euid {
+                return Err(PeerRefusal::OwnUid);
+            }
+        }
     }
     u32::try_from(peer.pid).map_err(|_| PeerRefusal::BadPid)
 }
@@ -956,6 +1010,8 @@ pub(crate) struct ProcessCtx {
     /// This process's view of uids ([`uids`]), read once at start: `ids.euid` is the uid `SO_PEERCRED` reports to the
     /// lb, and [`admit_peer`] judges each peer against the whole view.
     ids: ProcessIds,
+    /// Whose uid a peer must run as ([`admit_peer`]).
+    rule: PeerRule,
     gid: u32,
     pid: u32,
     instance_id: [u8; 16],
@@ -992,12 +1048,13 @@ impl Drop for SessionSlot {
 
 impl ProcessCtx {
     /// The context of the acceptor on `socket_path` (the exact bound path the lb dials), with the META host `meta` if
-    /// this build and config have one.
+    /// this build and config have one, admitting peers by `rule`.
     pub(crate) fn new(
         ident: Identity,
         socket_path: &Path,
         topology: TopologyValues,
         meta: Option<Arc<dyn MetaServe>>,
+        rule: PeerRule,
     ) -> Result<Self, IdentityRefused> {
         let mut instance_id = [0u8; 16];
         SystemRandom::new()
@@ -1014,6 +1071,7 @@ impl ProcessCtx {
             socket_path: socket_path.as_os_str().as_bytes().to_vec(),
             // SO_PEERCRED reports these to the lb: the effective ids and the pid at listen()
             ids,
+            rule,
             gid: rustix::process::getegid().as_raw(),
             pid,
             instance_id,
@@ -1846,14 +1904,25 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
     let Ok(cred) = sock.peer_cred() else {
         return;
     };
-    // SEAM-09 OD-TR-05: bed-only same-uid rule; any other peer is closed with no bytes
-    let lb_pid = match admit_peer(ctx.ids, cred) {
+    // SEAM-09 OD-TR-05: the bed's same-uid rule or the product's account rule; any other peer is closed with no bytes
+    let lb_pid = match admit_peer(ctx.ids, cred, ctx.rule) {
         Ok(p) => p,
         Err(r) => {
             tracing::warn!(reason = ?r, "nvrpc/1 connection closed: peer refused");
             return;
         }
     };
+    serve_admitted(sock, cred, lb_pid, ctx, stop);
+}
+
+/// One connection whose peer [`admit_peer`] admitted (`cred`, its pid `lb_pid`): the handshake, then the session.
+fn serve_admitted(
+    sock: SeqpacketSocket,
+    cred: PeerCred,
+    lb_pid: u32,
+    ctx: &ProcessCtx,
+    stop: &AtomicBool,
+) {
     if rustix::net::sockopt::set_socket_timeout(
         &sock,
         rustix::net::sockopt::Timeout::Send,
@@ -3243,47 +3312,65 @@ mod product_tests;
 mod tests {
     use super::*;
 
+    #[cfg(feature = "bed-file-identity")]
     const ME: u32 = 1001;
     /// The Linux default `/proc/sys/kernel/overflowuid`.
+    #[cfg(feature = "bed-file-identity")]
     const OVERFLOW: u32 = 65_534;
 
+    #[cfg(feature = "bed-file-identity")]
     fn cred(uid: u32, pid: i32) -> PeerCred {
         PeerCred { pid, uid, gid: 7 }
     }
 
     /// A simulated view of this process's ids (the test seam; product code takes its view from `proc_ids::current`).
+    #[cfg(feature = "bed-file-identity")]
     const fn ids(euid: u32, overflow: u32) -> ProcessIds {
         ProcessIds { euid, overflow }
     }
 
+    // S1.23 P3b: the same-uid rule exists only in a bed build; a product build's rule is `product_tests`'
+    // `the_product_peer_rule_admits_the_lb_account_only`
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn the_peer_must_run_as_storages_own_uid() {
         // PRESERVE: storage's own, mapped uid; its pid as u32
-        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
+        assert_eq!(
+            admit_peer(ids(ME, OVERFLOW), cred(ME, 4242), PeerRule::SameUid),
+            Ok(4242)
+        );
         // DENY: another uid (root included), whatever its gid or pid
         for uid in [0, ME + 1, OVERFLOW, u32::MAX] {
             assert_eq!(
-                admit_peer(ids(ME, OVERFLOW), cred(uid, 4242)),
+                admit_peer(ids(ME, OVERFLOW), cred(uid, 4242), PeerRule::SameUid),
                 Err(PeerRefusal::OtherUid)
             );
         }
         // DENY: a pid that does not convert
         assert_eq!(
-            admit_peer(ids(ME, OVERFLOW), cred(ME, -1)),
+            admit_peer(ids(ME, OVERFLOW), cred(ME, -1), PeerRule::SameUid),
             Err(PeerRefusal::BadPid)
         );
     }
 
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_unmapped_storage_admits_no_peer() {
         // DENY: storage's own uid is the overflow uid (an unmapped user namespace), so an unmapped peer, root's
         // included, reads as the same uid: refused even though peer uid == own uid
         assert_eq!(
-            admit_peer(ids(OVERFLOW, OVERFLOW), cred(OVERFLOW, 4242)),
+            admit_peer(
+                ids(OVERFLOW, OVERFLOW),
+                cred(OVERFLOW, 4242),
+                PeerRule::SameUid
+            ),
             Err(PeerRefusal::Unmapped)
         );
         // PRESERVE pair: the same peer and pid with a mapped uid view
-        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
+        assert_eq!(
+            admit_peer(ids(ME, OVERFLOW), cred(ME, 4242), PeerRule::SameUid),
+            Ok(4242)
+        );
     }
 
     #[test]

@@ -11,8 +11,10 @@
 //!
 //! `rpc.sock` (SEAM-12 0x0021) is opened through the shared SEQPACKET helper (`nv_stx_transport::local_ipc::seqpacket`,
 //! D9-1b). In a `bed-file-identity` build its connections go to the nvrpc/1 acceptor ([`crate::acceptor`]), after storage
-//! verified its own bed identity before READY; a production build has no identity source yet, so an accepted connection
-//! is closed at once with no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
+//! verified its own bed identity before READY. S1.23 P3b: a product build with `[identity.store]` runs the same acceptor
+//! on its product identity after [`product_prestart`] (identity, lb account, META host) passed; a product build
+//! without one has no identity, so an accepted connection is closed at once with no bytes: fail closed, never a fake
+//! `HELLO_ACK` (XO D2).
 //!
 //! D9 EXEC E2a: before the runtime is built, [`run`] installs `nv_stx_runtime::Policy::Service`, so a panic inside a
 //! fail-stop scope (an engine's publish, [`crate::engines::fail_stop_opener`]) aborts the process and any other panic
@@ -437,6 +439,158 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
+/// S1.23 P3b: what a product start verified and built before anything is written, in [`product_prestart`]'s order.
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(
+        dead_code,
+        reason = "a bed build refuses identity.store, so it never starts a product acceptor"
+    )
+)]
+pub(crate) struct ProductReady {
+    /// Steps 1-6 (`product_start::check`).
+    pub(crate) start: crate::product_start::ProductStart,
+    /// The `nvstx-lb` account's uid, the one peer uid the acceptor admits.
+    pub(crate) lb_uid: u32,
+    /// The HELLO_ACK topology labels.
+    topology: crate::config::TopologyValues,
+    /// The product META host (`None` without a meta-plane credential: META is refused, 8, and bit 15 never offered).
+    meta: Option<Arc<dyn crate::acceptor::MetaServe>>,
+}
+
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(
+        dead_code,
+        reason = "a bed build refuses identity.store, so it never starts a product acceptor"
+    )
+)]
+impl ProductReady {
+    /// Whether the acceptor serves C2 META.
+    pub(crate) fn serves_meta(&self) -> bool {
+        self.meta.is_some()
+    }
+
+    /// The nvrpc/1 acceptor on `listener` (bound at `path`) over the product identity, admitting only the lb account.
+    fn into_acceptor(
+        self,
+        path: &Path,
+        listener: Arc<SeqpacketListener>,
+    ) -> Result<Box<dyn std::any::Any + Send>, StartError> {
+        let ctx = crate::acceptor::ProcessCtx::new(
+            self.start.identity,
+            path,
+            self.topology,
+            self.meta,
+            crate::acceptor::PeerRule::Account { lb: self.lb_uid },
+        )
+        .map_err(|e| internal("nvrpc/1 acceptor", e))?;
+        crate::acceptor::Acceptor::spawn(listener, Arc::new(ctx))
+            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
+            .map_err(|e| internal("nvrpc/1 acceptor", e))
+    }
+}
+
+/// The 78 of a product start (SEAM-19 INV-DEP-30: never restarted, never READY), logged once.
+fn product_refused(e: String) -> StartError {
+    tracing::error!(
+        rule = "DEP_CONFIG_INVALID",
+        reason = %e,
+        "the product start was refused; storage is not started"
+    );
+    StartError::Config(e)
+}
+
+/// S1.23 P3b, a product start's steps before anything is written, in order; each refusal returns before the next step,
+/// so a refused start never binds, writes a socket file or reports READY:
+/// 1. `product_start::check` at `clock` (an unsynchronised clock is 75, every other refusal 78);
+/// 2. `[topology]` present (78): the acceptor's HELLO_ACK carries it;
+/// 3. the `nvstx-lb` account's uid through `lb_account` (`/etc/passwd`; a missing, malformed or ambiguous account, or
+///    one whose uid is storage's own, is 78);
+/// 4. with a meta-plane credential, the product META host (`product_meta::build`: an identity refusal is 78, PD
+///    unreachable or of another layout 70), served over the process runtime with its lease keeper.
+pub(crate) async fn product_prestart(
+    cfg: &StorageConfig,
+    store: &crate::config::IdentityStore,
+    clock: crate::acceptor::Clock,
+    lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+) -> Result<ProductReady, StartError> {
+    let start = crate::product_start::check(store, cfg.catalog.as_ref(), clock).map_err(|e| {
+        match e {
+            crate::product_start::Refused::Unsynced(e) => {
+                tracing::error!(
+                    od = "OD-LK-25",
+                    reason = %e,
+                    "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
+                );
+                StartError::Temporary(e)
+            }
+            // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+            crate::product_start::Refused::Config(e) => product_refused(e),
+        }
+    })?;
+    tracing::info!(
+        rings = start.rings.len(),
+        bootstrap = start.bootstrap.is_some(),
+        clock = "kernel-synced",
+        "storage: product identity, secret rings and bootstrap statement verified at start (P9)"
+    );
+    #[cfg(feature = "bed-file-identity")]
+    let topology = cfg.topology.clone();
+    #[cfg(not(feature = "bed-file-identity"))]
+    let Some(topology) = cfg.topology.clone() else {
+        return Err(product_refused(
+            "topology: required with identity.store (the nvrpc/1 HELLO_ACK carries it)".into(),
+        ));
+    };
+    // SEAM-09 OD-TR-05: distinct service uids; the lb account is read once, fail closed, and is never storage's own
+    let own = nv_stx_net::proc_ids::current().map_err(|_| {
+        product_refused("uid view: /proc/self/status or overflowuid unreadable".into())
+    })?;
+    let lb_uid = lb_account(crate::acceptor::LB_ACCOUNT)
+        .map_err(|e| product_refused(format!("account {}: {e}", crate::acceptor::LB_ACCOUNT)))?;
+    if lb_uid == own.euid {
+        return Err(product_refused(format!(
+            "account {}: its uid is storage's own (lb and storage run as distinct accounts)",
+            crate::acceptor::LB_ACCOUNT
+        )));
+    }
+    #[cfg(feature = "provider-cp-019")]
+    let meta = match &start.meta {
+        None => {
+            tracing::warn!(
+                "identity.store names no meta-plane credential: no product META host (C2 META is refused)"
+            );
+            None
+        }
+        Some(id) => {
+            let adapter = crate::product_meta::build(cfg, id, start.catalog.clone())
+                .await
+                .map_err(|e| match e {
+                    crate::product_meta::ProductRefused::Config(s) => {
+                        product_refused(format!("META host refused: {s}"))
+                    }
+                    crate::product_meta::ProductRefused::Internal(s) => {
+                        tracing::error!(reason = %s, "product META host: no metadata connection");
+                        StartError::Internal(format!("META host: {s}"))
+                    }
+                })?;
+            Some(
+                crate::product_meta::serve(adapter, tokio::runtime::Handle::current())
+                    as Arc<dyn crate::acceptor::MetaServe>,
+            )
+        }
+    };
+    #[cfg(not(feature = "provider-cp-019"))]
+    let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = None;
+    Ok(ProductReady {
+        start,
+        lb_uid,
+        topology,
+        meta,
+    })
+}
+
 async fn start_and_serve(
     cfg: &StorageConfig,
     read: Option<tokio::runtime::Handle>,
@@ -480,47 +634,29 @@ async fn start_and_serve(
         time = %time.status_text(),
         "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
     );
-    // S1.23 P9: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06 OD-LK-25
-    // widened to storage's start-up identity checks), its two secret rings installed and its bootstrap statement
-    // verified, before anything is written; an unsynchronised clock is 75 (restarted until it syncs, XO ruling of 10
-    // November 2026) and any other refusal 78, never on the system clock and never READY
-    let _product = match &cfg.identity_store {
+    // S1.23 P9/P3b: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06
+    // OD-LK-25 widened to storage's start-up identity checks), its rings installed, its bootstrap statement and catalog
+    // verified and its META identity half checked; then the lb account is read and the product META host built, all
+    // before anything is written ([`product_prestart`]); never on the system clock and never READY on a refusal
+    let product = match &cfg.identity_store {
         None => None,
-        Some(store) => {
-            let p = crate::product_start::check(
+        Some(store) => Some(
+            product_prestart(
+                cfg,
                 store,
-                cfg.catalog.as_ref(),
                 crate::product_start::synced_clock,
+                nv_stx_net::proc_ids::read_account_uid,
             )
-            .map_err(|e| match e {
-                    crate::product_start::Refused::Unsynced(e) => {
-                        tracing::error!(
-                            od = "OD-LK-25",
-                            reason = %e,
-                            "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
-                        );
-                        StartError::Temporary(e)
-                    }
-                    crate::product_start::Refused::Config(e) => {
-                        // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-                        tracing::error!(
-                            rule = "DEP_CONFIG_INVALID",
-                            od = "OD-LK-25",
-                            reason = %e,
-                            "identity.store: the product start was refused; storage is not started"
-                        );
-                        StartError::Config(e)
-                    }
-                })?;
-            tracing::info!(
-                rings = p.rings.len(),
-                bootstrap = p.bootstrap.is_some(),
-                clock = "kernel-synced",
-                "storage: product identity, secret rings and bootstrap statement verified at start (P9)"
-            );
-            Some(p)
-        }
+            .await?,
+        ),
     };
+    // a bed build's config parse refuses `[identity.store]` beside `identity.files`, so this never holds there
+    #[cfg(feature = "bed-file-identity")]
+    if product.is_some() {
+        return Err(StartError::Config(
+            "identity.store: a bed build runs on identity.files only".into(),
+        ));
+    }
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
@@ -648,32 +784,67 @@ async fn start_and_serve(
         }
         (None, _) => None,
     };
+    // the pools' rows and node, taken before the product identity moves into the acceptor (P7/P7b)
+    #[cfg(all(
+        not(feature = "bed-config-source"),
+        feature = "provider-cp-014",
+        feature = "provider-cp-019"
+    ))]
+    let product_rows = product
+        .as_ref()
+        .map_or(crate::pools::CatalogPoolRows::NONE, |p| {
+            crate::pools::CatalogPoolRows::of(&p.start.catalog)
+        });
+    #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
+    let product_node = product.as_ref().map(|p| p.start.identity.node_id());
+    // a READY storage that serves nothing must say so (plan §9.1 M9)
+    #[cfg(not(feature = "bed-file-identity"))]
+    let base = match &product {
+        Some(p) if p.serves_meta() => {
+            "product nvrpc/1 acceptor; C2 META served from the signed catalog; no exec server (S1.23 P3b exec pending)"
+        }
+        Some(_) => {
+            "product nvrpc/1 acceptor (no META host: no meta-plane credential); no exec server"
+        }
+        None => "local startup only: no identity.store, so no nvrpc/1 acceptor (D9-1a)",
+    };
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
-    let rpc_acceptor =
-        crate::acceptor::ProcessCtx::new(ident, &cfg.rpc_socket(), cfg.topology.clone(), meta)
+    let rpc_acceptor = crate::acceptor::ProcessCtx::new(
+        ident,
+        &cfg.rpc_socket(),
+        cfg.topology.clone(),
+        meta,
+        crate::acceptor::PeerRule::SameUid,
+    )
+    .map_err(|e| internal("nvrpc/1 acceptor", e))
+    .map(|ctx| {
+        #[cfg(feature = "bed-config-source")]
+        let ctx = match bed_instance {
+            Some(i) => ctx.with_instance(i),
+            None => ctx,
+        };
+        #[cfg(feature = "bed-config-source")]
+        let ctx = match &exec_host {
+            Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
+            None => ctx,
+        };
+        ctx
+    })
+    .and_then(|ctx| {
+        crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
+            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
             .map_err(|e| internal("nvrpc/1 acceptor", e))
-            .map(|ctx| {
-                #[cfg(feature = "bed-config-source")]
-                let ctx = match bed_instance {
-                    Some(i) => ctx.with_instance(i),
-                    None => ctx,
-                };
-                #[cfg(feature = "bed-config-source")]
-                let ctx = match &exec_host {
-                    Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
-                    None => ctx,
-                };
-                ctx
-            })
-            .and_then(|ctx| {
-                crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
-                    .map_err(|e| internal("nvrpc/1 acceptor", e))
-            });
-    // a production build has no identity source yet: accept and close (XO D2, fail closed)
+    });
+    // S1.23 P3b: a product build with `[identity.store]` runs the nvrpc/1 acceptor on its product identity, admitting
+    // only the nvstx-lb account's uid; without one it has no identity, so it accepts and closes (XO D2, fail closed)
     #[cfg(not(feature = "bed-file-identity"))]
-    let rpc_acceptor = CloseAcceptor::spawn("rpc", rpc_listener);
+    let rpc_acceptor: Result<Box<dyn std::any::Any + Send>, StartError> = match product {
+        Some(p) => p.into_acceptor(&cfg.rpc_socket(), rpc_listener),
+        None => CloseAcceptor::spawn("rpc", rpc_listener)
+            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>),
+    };
     let acceptors = match (
         rpc_acceptor,
         CloseAcceptor::spawn("payload", Arc::clone(&payload.fd)),
@@ -733,8 +904,6 @@ async fn start_and_serve(
     } else {
         "bed nvrpc/1 acceptor (no method served before D9-1)"
     };
-    #[cfg(not(feature = "bed-file-identity"))]
-    let base = "local startup only: no nvrpc/1 acceptor in this build (D9-1a)";
     // the node mode storage runs under is visible in STATUS (pilot shortcut 7b.3 (1))
     let base = format!("{base}; {}; {}", node.status_text(), time.status_text());
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
@@ -760,18 +929,14 @@ async fn start_and_serve(
     let mut open = {
         drop(read);
         #[cfg(feature = "provider-cp-019")]
-        let rows = _product
-            .as_ref()
-            .map_or(crate::pools::CatalogPoolRows::NONE, |p| {
-                crate::pools::CatalogPoolRows::of(&p.catalog)
-            });
+        let rows = product_rows;
         #[cfg(not(feature = "provider-cp-019"))]
         let rows = crate::pools::CatalogPoolRows::NONE;
         Some(crate::pools::product_opening(
             &cfg.pools,
             tokio::runtime::Handle::current(),
             rows,
-            _product.as_ref().map(|p| p.identity.node_id()),
+            product_node,
         ))
     };
     #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]

@@ -52,7 +52,8 @@ use nv_stx_types::id::{
 use nv_stx_types::{CredentialRef, PolicyGuardKey, ServiceInstanceRef};
 
 use super::*;
-use crate::config::{CatalogConfig, MetaStore};
+use crate::acceptor::KEY_NAME;
+use crate::config::{CatalogConfig, IdentityStore, MetaStore};
 
 const NOW_S: u64 = 1_800_000_000;
 const NOW_MS: u64 = NOW_S * 1000;
@@ -373,7 +374,25 @@ fn source(
     store: &IdentityStore,
     now_ms: u64,
 ) -> Result<ProductSource, ProductRefused> {
-    let id = identity(store, now_ms)?;
+    // the start's step 2 (`product_start::check`): the one ServiceIdentity, whose refusal names its key
+    let at = || {
+        (
+            NOW_MS,
+            nv_stx_identity::cert::UnixTime::since_unix_epoch(core::time::Duration::from_millis(
+                NOW_MS,
+            )),
+        )
+    };
+    let (_, service) = crate::acceptor::Identity::load_product_with_source(store, at, "test")
+        .map_err(|e| ProductRefused::Config(e.0))?;
+    // step 6 needs the credential; a store without one builds no host
+    let meta = store.meta.as_ref().ok_or_else(|| {
+        ProductRefused::Config(
+            "identity.store.metadata_trust_bundle: no meta-plane credential, so no META host"
+                .to_owned(),
+        )
+    })?;
+    let id = identity(service, meta, now_ms)?;
     let stand_ins = crate::catalog_source::stand_ins(cfg.catalog.as_ref(), id.service.bundle());
     Ok(ProductSource {
         meta: id.meta,
@@ -478,4 +497,193 @@ fn deny_a_wrong_meta_plane() {
     // PRESERVE pair: the same world's own meta plane loads
     assert!(source(&cfg, &w.store("ok", true, &w.meta_ca), NOW_MS).is_ok());
     let _ = fs::remove_dir_all(&w.dir);
+}
+
+// ---- S1.23 P3b: the product start's order (`serve::product_prestart`) -------------------------------------------------
+
+#[cfg(not(feature = "bed-file-identity"))]
+mod start_order {
+    use super::*;
+    use crate::serve::{StartError, product_prestart};
+    use nv_stx_identity::keystore::Zeroizing;
+    use nv_stx_identity::secrets::{
+        RingKey, RingKeyState, RingPurpose, RingScope, ServiceSecretRing, seal_ring,
+    };
+
+    fn at_now() -> (u64, nv_stx_identity::cert::UnixTime) {
+        (
+            NOW_MS,
+            nv_stx_identity::cert::UnixTime::since_unix_epoch(core::time::Duration::from_millis(
+                NOW_MS,
+            )),
+        )
+    }
+
+    /// An lb account uid that is never this process's own.
+    fn lb_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Ok(u32::MAX - 7)
+    }
+
+    fn no_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Err(nv_stx_net::proc_ids::AccountRefusal::Absent)
+    }
+
+    /// This process's own uid as the lb account's (the distinct-uid rule refuses it).
+    fn own_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Ok(nv_stx_net::proc_ids::current().unwrap().euid)
+    }
+
+    /// `store` with both cluster rings sealed to its ring-recipient key by the admission member (P9's step 3).
+    fn with_rings(w: &World, mut s: IdentityStore, tag: &str) -> IdentityStore {
+        let spki = FileKeyStore::open(&s.key_store)
+            .unwrap()
+            .generate(crate::config::DEFAULT_RING_KEY)
+            .unwrap();
+        let (_, si) =
+            crate::acceptor::Identity::load_product_with_source(&s, at_now, "test").unwrap();
+        let serial = si.leaf_serial().to_vec();
+        let mut paths = Vec::new();
+        for (purpose, name) in [
+            (RingPurpose::S3CredentialSeal, "ring-s3"),
+            (RingPurpose::Cp019TokenRoot, "ring-cp019"),
+        ] {
+            let ring = ServiceSecretRing {
+                purpose,
+                scope: RingScope::Cluster,
+                generation: 1,
+                keys: vec![RingKey {
+                    key_id: 1,
+                    state: RingKeyState::Active,
+                    not_after_ms: NOW_MS + 7 * 86_400_000,
+                    secret: Zeroizing::new([0x11; 32]),
+                }],
+            };
+            let p = w.dir.join(format!("{name}-{tag}"));
+            let sealed = seal_ring(&ring, &spki, &serial, |tbs: &[u8]| {
+                w.member
+                    .sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            })
+            .unwrap();
+            fs::write(&p, sealed).unwrap();
+            paths.push(p);
+        }
+        s.secret_rings = Some(crate::config::SecretRings {
+            s3_credential_seal: paths[0].clone(),
+            cp019_token_root: paths[1].clone(),
+        });
+        s
+    }
+
+    /// A start configuration of `w` whose runtime directory is its own scratch (it must stay empty), with topology
+    /// labels, a signed catalog, and PD on a loopback port where nothing listens.
+    fn start_cfg(w: &World, tag: &str) -> StorageConfig {
+        let mut cfg = w.config(tag, Some(w.root.sign_catalog(1, &doc()).unwrap()));
+        cfg.runtime_dir = w.dir.join(format!("run-{tag}"));
+        fs::create_dir_all(&cfg.runtime_dir).unwrap();
+        cfg.topology = Some(crate::config::TopologyValues {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "storage-0".into(),
+        });
+        // 127.0.0.1 port 9 (discard): nothing listens on a CI host; plaintext is allowed for a loopback PD only
+        cfg.pd_endpoints = vec!["127.0.0.1:9".parse().unwrap()];
+        cfg.tikv_loopback_plaintext = true;
+        cfg
+    }
+
+    fn prestart(
+        cfg: &StorageConfig,
+        store: &IdentityStore,
+        account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    ) -> Result<crate::serve::ProductReady, StartError> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(product_prestart(cfg, store, at_now, account))
+    }
+
+    fn empty(dir: &std::path::Path) -> bool {
+        fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// S1.23 P3b, DENY: an identity refusal is 78 and writes nothing: storage's admission decision replaced by garbage
+    /// refuses at `product_start::check` step 2, before the catalog (its floor file is never created) and before any
+    /// socket file (the runtime directory stays empty); a refused start never reaches READY, which follows the bind.
+    /// The same holds for a missing `[topology]`, a missing lb account and an lb account that is storage's own uid,
+    /// each refused (78) after the identity check and before the META host is dialled.
+    #[test]
+    fn p3b_an_identity_refusal_is_78_and_writes_nothing() {
+        let w = World::new("p3b-id");
+        let store = with_rings(&w, w.store("id", true, &w.meta_ca), "id");
+        let cfg = start_cfg(&w, "id");
+        let floor = cfg.catalog.as_ref().unwrap().floor.clone();
+        let mut bad = store.clone();
+        bad.admission_result = w.dir.join("garbage-decision");
+        fs::write(&bad.admission_result, b"not a decision").unwrap();
+        let e = prestart(&cfg, &bad, lb_account).err().expect("refused");
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(e.to_string().contains("product identity refused"), "{e}");
+        assert!(!floor.exists(), "the catalog floor was written");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        let mut no_topology = cfg.clone();
+        no_topology.topology = None;
+        for (what, c, account) in [
+            ("topology", &no_topology, lb_account as fn(&str) -> _),
+            ("no account", &cfg, no_account),
+            ("own uid", &cfg, own_account),
+        ] {
+            let e = prestart(c, &store, account).err().expect(what);
+            assert_eq!(e.exit_code(), 78, "{what}: {e}");
+            assert!(empty(&c.runtime_dir), "{what}: something was written");
+        }
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b: an unreachable PD is 70 (a restart may fix it), never READY: the identity, rings, catalog, META
+    /// identity, topology and lb account all pass, and the META host's dial to a loopback port where nothing listens
+    /// fails within the connect bound; nothing is bound, so the runtime directory stays empty. PRESERVE pair: the same
+    /// store's identity half passes `product_start::check` (step 6 holds the META identity).
+    #[test]
+    fn p3b_an_unreachable_pd_is_70_and_never_ready() {
+        let w = World::new("p3b-pd");
+        let store = with_rings(&w, w.store("pd", true, &w.meta_ca), "pd");
+        let cfg = start_cfg(&w, "pd");
+        let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
+        assert!(p.meta.is_some(), "step 6 holds the META identity");
+        let e = prestart(&cfg, &store, lb_account).err().expect("refused");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b, #1845 review MED-3: the META credential is checked again immediately before the dial. DENY: a CA file
+    /// that gained a second CA after step 6 refuses (78), never a dial. PRESERVE pair: `p3b_an_unreachable_pd_...`, where
+    /// the unchanged file passes the re-check and the dial is reached (70).
+    #[test]
+    fn p3b_a_meta_ca_file_changed_after_the_check_refuses_before_the_dial() {
+        let w = World::new("p3b-med3");
+        let store = with_rings(&w, w.store("m3", true, &w.meta_ca), "m3");
+        let cfg = start_cfg(&w, "m3");
+        let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
+        let id = p.meta.expect("META identity");
+        let m = store.meta.as_ref().unwrap();
+        let extra = pki::new_root(NOW_S - 3600, NOW_S + 86_400).unwrap();
+        let mut pem = fs::read_to_string(&m.ca).unwrap();
+        pem.push_str(&pki::cert_pem(extra.cert_der()));
+        fs::write(&m.ca, pem).unwrap();
+        let r = block(build(&cfg, &id, p.catalog));
+        match r {
+            Err(ProductRefused::Config(why)) => {
+                assert!(why.starts_with("identity.store.metadata"), "{why}");
+            }
+            Err(other) => panic!("not the re-check's refusal: {other}"),
+            Ok(_) => panic!("built over a changed CA file"),
+        }
+        let _ = fs::remove_dir_all(&w.dir);
+    }
 }

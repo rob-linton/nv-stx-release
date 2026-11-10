@@ -734,13 +734,41 @@ fn the_bed_admission_files_and_topology_are_required_and_checked() {
     assert!(parse_t(&file(v, ROLE)).is_ok());
 }
 
-/// A production build refuses the bed-only topology table as an unknown key (it is sent only in the bed's HELLO_ACK).
+/// S1.23 P3b (replaces D9-1b's "a production build refuses the topology table": the product acceptor's HELLO_ACK now
+/// carries it). ALLOW: a production build takes `[topology]` with its three labels; absent, there is none (the start
+/// refuses a product identity without it). DENY: an unknown topology key, an empty and a 64-byte label.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
-fn a_production_build_refuses_the_topology_table() {
+fn a_production_build_takes_the_topology_table_under_the_label_rules() {
     let mut v = values("prod-topo");
-    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "s" });
-    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    assert_eq!(
+        c.topology.as_ref().map(|t| t.server.as_str()),
+        Some("storage-0")
+    );
+    assert!(valid_config("prod-topo-none").topology.is_none());
+    let mut bad = v.clone();
+    bad["topology"]["power_domain"] = json!("pd-1");
+    assert_eq!(refused(bad).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut bad = v.clone();
+    bad["topology"]["rack"] = json!("");
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.rack",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    let mut bad = v;
+    bad["topology"]["site"] = json!("s".repeat(64));
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.site",
+            rule: "must be 1-63 bytes"
+        }
+    );
 }
 
 /// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
