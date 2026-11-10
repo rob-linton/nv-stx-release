@@ -12,7 +12,7 @@ use nv_stx_dcbor::DValue;
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
 use nv_stx_identity::bootstrap::{
     BootstrapError, CONTENT_TYPE, MAX_LIFETIME_MS, TenantBootstrap, sign_bootstrap,
-    verify_bootstrap,
+    verify_bootstrap, verify_bootstrap_digest,
 };
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::trust::{
@@ -329,6 +329,41 @@ fn deny_outside_the_window_or_too_long() {
     );
     verify_bootstrap(&bytes, &b, s.not_after_ms - 1).unwrap();
     verify_bootstrap(&bytes, &b, s.issued_at_ms).unwrap();
+}
+
+/// (P9 9b-2) ALLOW: an expired statement's digest still comes back from `verify_bootstrap_digest`, equal to the
+/// in-window digest (the latch it may match). DENY: every other check still holds there: another signer, another
+/// domain and a changed byte refuse.
+#[test]
+fn the_window_free_digest_keeps_every_other_check() {
+    let w = World::new();
+    let b = w.bundle();
+    let s = statement();
+    let bytes = sign_bootstrap(&s, signer(&w.boot)).unwrap();
+    let in_window = verify_bootstrap(&bytes, &b, NOW_MS)
+        .unwrap()
+        .payload_digest();
+    assert_eq!(
+        verify_bootstrap(&bytes, &b, s.not_after_ms).unwrap_err(),
+        BootstrapError::Expired
+    );
+    assert_eq!(verify_bootstrap_digest(&bytes, &b).unwrap(), in_window);
+
+    let by_adm = sign_bootstrap(&s, signer(&w.adm)).unwrap();
+    assert_eq!(
+        verify_bootstrap_digest(&by_adm, &b).unwrap_err(),
+        BootstrapError::UnknownSigner
+    );
+    let mut dev = statement();
+    dev.trust_domain = "dev-lab".to_owned();
+    assert_eq!(
+        verify_bootstrap_digest(&sign_bootstrap(&dev, signer(&w.boot)).unwrap(), &b).unwrap_err(),
+        BootstrapError::TrustDomainMismatch
+    );
+    let mut flipped = bytes.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    assert!(verify_bootstrap_digest(&flipped, &b).is_err());
 }
 
 /// DENY: the same payload and key under an admission decision's content type (a decision's bytes are never a

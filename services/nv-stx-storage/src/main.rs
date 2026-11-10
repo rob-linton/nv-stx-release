@@ -32,6 +32,9 @@ mod engines;
 // (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
 mod product_meta;
+// P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
+#[cfg(feature = "first-tenant")]
+mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;

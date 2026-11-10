@@ -11,14 +11,15 @@ use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
-/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, relative to the runtime directory.
-pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
-/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
-pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_RPC: ListenerId = ListenerId(0x0021);
+/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_PAYLOAD: ListenerId = ListenerId(0x0022);
 /// SEAM-12 §3.3 listener 0x0026 `storage.broker.local` (SEAM-19 §3.9: in `mdbroker/`, never under `storage/`),
 /// relative to the runtime directory.
 pub(crate) const STORAGE_BROKER_SOCKET: &str = "mdbroker/broker.sock";
@@ -34,6 +35,23 @@ pub(crate) enum LocalKind {
 pub(crate) const STORAGE_RPC_KIND: LocalKind = LocalKind::Seqpacket;
 /// 0x0022's socket type.
 pub(crate) const STORAGE_PAYLOAD_KIND: LocalKind = LocalKind::Stream;
+
+/// A storage local listener's socket path, relative to the runtime directory, from nv-stx-net's generated `LISTENERS`
+/// table (SEAM-12 §3.3, WP-D0-16 P4a-2). `None` unless the row exists, nv-stx-storage binds it and its transport is
+/// the socket type `kind` this binder opens: a registry row storage cannot serve refuses the configuration.
+pub(crate) fn registry_socket(id: ListenerId, kind: LocalKind) -> Option<&'static str> {
+    let l = nv_stx_net::registry::listener(id)?;
+    let same_kind = matches!(
+        (l.transport, kind),
+        (ListenerTransport::UnixSeqpacket, LocalKind::Seqpacket)
+            | (ListenerTransport::UnixStream, LocalKind::Stream)
+    );
+    if same_kind && l.service == ServiceKind::Storage {
+        l.default_socket
+    } else {
+        None
+    }
+}
 /// The longest Unix socket path `bind` takes: `sun_path` is 108 bytes on Linux, one of them the NUL.
 pub(crate) const MAX_SOCKET_PATH: usize = 107;
 /// The pool root inside each configured mount (SEAM-04 §3.4: `<mount_ref>/nv-stx/`, owner storage, mode 0700, holding
@@ -87,8 +105,8 @@ pub(crate) struct Values {
     bench_ack_before_publish: bool,
     /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
     /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
-    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
+    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
@@ -337,6 +355,13 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
+    #[serde(default)]
+    metadata_trust_bundle: Option<String>,
+    #[serde(default)]
+    metadata_cert_chain: Option<String>,
+    #[serde(default)]
+    metadata_key: Option<String>,
     /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
     #[serde(default)]
     secret_rings: Option<SecretRingValues>,
@@ -346,13 +371,6 @@ struct StoreValues {
     /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
     #[serde(default)]
     bootstrap_statement: Option<String>,
-    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
-    #[serde(default)]
-    metadata_trust_bundle: Option<String>,
-    #[serde(default)]
-    metadata_cert_chain: Option<String>,
-    #[serde(default)]
-    metadata_key: Option<String>,
 }
 
 /// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
@@ -413,14 +431,14 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
+    pub(crate) meta: Option<MetaStore>,
     /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
     pub(crate) secret_rings: Option<SecretRings>,
     /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
     pub(crate) ring_key: String,
     /// `identity.store.bootstrap_statement` (P9): verified at start when present, held for the T1 writer.
     pub(crate) bootstrap_statement: Option<PathBuf>,
-    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
-    pub(crate) meta: Option<MetaStore>,
 }
 
 #[cfg_attr(
@@ -453,6 +471,25 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        meta: match (
+            v.metadata_trust_bundle.as_deref(),
+            v.metadata_cert_chain.as_deref(),
+            v.metadata_key.as_deref(),
+        ) {
+            (None, None, None) => None,
+            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
+                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
+                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
+                key: normalized_absolute(key, "identity.store.metadata_key")?,
+            }),
+            _ => {
+                return Err(field(
+                    "identity.store.metadata_trust_bundle",
+                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
+                     not at all",
+                ));
+            }
+        },
         secret_rings: match &v.secret_rings {
             None => None,
             Some(r) => Some(SecretRings {
@@ -478,25 +515,6 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             .as_deref()
             .map(|p| normalized_absolute(p, "identity.store.bootstrap_statement"))
             .transpose()?,
-        meta: match (
-            v.metadata_trust_bundle.as_deref(),
-            v.metadata_cert_chain.as_deref(),
-            v.metadata_key.as_deref(),
-        ) {
-            (None, None, None) => None,
-            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
-                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
-                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
-                key: normalized_absolute(key, "identity.store.metadata_key")?,
-            }),
-            _ => {
-                return Err(field(
-                    "identity.store.metadata_trust_bundle",
-                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
-                     not at all",
-                ));
-            }
-        },
     })
 }
 
@@ -641,6 +659,10 @@ pub(crate) struct StorageConfig {
     pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) rpc_rel: &'static str,
+    /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) payload_rel: &'static str,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
@@ -718,14 +740,14 @@ pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_genera
 pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
 
 impl StorageConfig {
-    /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
+    /// `<runtime_dir>/<0x0021's registry socket>` (SEAM-12 0x0021, `storage/rpc.sock`).
     pub(crate) fn rpc_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_RPC_SOCKET)
+        self.runtime_dir.join(self.rpc_rel)
     }
 
-    /// `<runtime_dir>/storage/payload.sock` (SEAM-12 0x0022).
+    /// `<runtime_dir>/<0x0022's registry socket>` (SEAM-12 0x0022, `storage/payload.sock`).
     pub(crate) fn payload_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
+        self.runtime_dir.join(self.payload_rel)
     }
 
     /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root, written only after `PoolLifecycle::open` verified the pool;
@@ -979,12 +1001,17 @@ fn parse_inner(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // SEAM-12 INV-NET-05: storage binds only its registry rows, at the registry's socket paths
+    let rpc_rel = registry_socket(STORAGE_RPC, STORAGE_RPC_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage seqpacket socket 0x0021",
+    ))?;
+    let payload_rel = registry_socket(STORAGE_PAYLOAD, STORAGE_PAYLOAD_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage stream socket 0x0022",
+    ))?;
     // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
-    for rel in [
-        STORAGE_RPC_SOCKET,
-        STORAGE_PAYLOAD_SOCKET,
-        STORAGE_BROKER_SOCKET,
-    ] {
+    for rel in [rpc_rel, payload_rel, STORAGE_BROKER_SOCKET] {
         if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
             return Err(field(
                 "runtime_dir",
@@ -1116,6 +1143,8 @@ fn parse_inner(
         tikv_connections_per_store,
         tikv_loopback_plaintext,
         runtime_dir,
+        rpc_rel,
+        payload_rel,
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
