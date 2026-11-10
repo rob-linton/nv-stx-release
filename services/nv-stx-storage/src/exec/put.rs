@@ -1589,6 +1589,10 @@ pub(crate) enum Early {
     /// with this PUT's; nothing was prepared or published, and the PUT takes the two-sync path once (no head-age guard),
     /// whose publication writes a TSO-ordered head.
     Normal,
+    /// S6.25 slice 1 item 1: the permit view (at this PUT's `T`) holds a writer-lock record on the key that the
+    /// publication's `Guard::NoWriterLock` refuses (its code), or one that does not read: nothing was prepared or
+    /// published, and the PUT takes the two-sync path, whose publication guard answers it before any answer.
+    Locked(nv_stx_errors::ErrorCode),
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -1869,11 +1873,27 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .await;
         t.end("cp019.permit_view", view.is_ok());
         let (view, order_ts) = match view {
+            // SEAM-06 INV-LK-04: S6.25 slice 1 item 1, the key's writer lock read at this PUT's T (the snapshot its
+            // guards and order stamp are decided at): a record the publication guard refuses, or one that does not
+            // read, makes the PUT ineligible, so it is answered only after its own publication's in-transaction check
+            Ok((
+                _,
+                _,
+                _,
+                nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::KeyLock::Refuses(code),
+            )) => {
+                return Early::Locked(code);
+            }
             // S6.22 slice A2: a head stamped before raw TSO ordering is replaced by one two-sync write, never compared
-            Ok((_, _, nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder::PreTso)) => {
+            Ok((
+                _,
+                _,
+                nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder::PreTso,
+                _,
+            )) => {
                 return Early::Normal;
             }
-            Ok((v, ts, _)) => (Some(v), ts),
+            Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
         // TEST ONLY: the E3b-2 HIGH-2 DENY tests hold the PUT here, between its view read and its issue

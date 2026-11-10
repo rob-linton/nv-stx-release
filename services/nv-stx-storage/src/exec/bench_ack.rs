@@ -175,6 +175,13 @@ pub(crate) struct BenchAck {
     answered_publications_superseded: AtomicU64,
     /// S6.22 slice A2: eligible PUTs over a head with no raw TSO stamp (`HeadOrder::PreTso`), taken two-sync once.
     pre_tso: AtomicU64,
+    /// S6.25 slice 1 item 1: eligible PUTs whose permit view held a writer lock on the key (`KeyLock::Refuses`),
+    /// taken two-sync.
+    locked: AtomicU64,
+    /// S6.25 slice 1 (note 1, S6.22 v5 §8): answered PUTs whose publication a writer lock refused after the answer;
+    /// each is an integrity alarm ([`publish_answered`]), unreachable while every writer of the key's lock record fences
+    /// the key first ([`fence_key_writer`]) and the permit view reads the lock.
+    answered_publications_lock_refused: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -222,16 +229,6 @@ pub(crate) fn object_meta_gate(
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
-}
-
-/// S6.25 interim (XO ruling, 9 November 2026; MASTER_PLAN §9.12.4 items 1 and 2): one-sync acks a PUT before its
-/// publication and only the publication checks the key's writer lock, so with writer-lock acquire on
-/// (`namespace_profiles.writer_lock_acquire`) every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]):
-/// no acknowledged write can meet a lock, and the start is never refused. `true` means that fallback applies. S6.25
-/// slice 1 (the pre-ack lock read) narrows it to the locked keys.
-#[cfg(feature = "bed-config-source")]
-pub(crate) fn writer_lock_fallback(one_sync: bool, writer_lock_acquire: bool) -> bool {
-    one_sync && writer_lock_acquire
 }
 
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
@@ -466,8 +463,35 @@ impl BenchAck {
         self.pre_tso.load(Ordering::Relaxed)
     }
 
+    /// S6.25 slice 1 item 1: an eligible PUT's permit view held a writer lock on its key that the publication guard
+    /// refuses (`code`), so it took two-sync.
+    pub(crate) fn locked_two_sync(&self, code: nv_stx_errors::ErrorCode) {
+        let n = self
+            .locked
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, code = %code, "S6.25: a writer lock on the key; this PUT takes two-sync");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::locked_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn locked_count(&self) -> u64 {
+        self.locked.load(Ordering::Relaxed)
+    }
+
+    /// S6.25 slice 1 (note 1): the answered PUTs whose publication a writer lock refused after the answer (each an
+    /// integrity alarm, [`publish_answered`]; tests).
+    #[cfg(test)]
+    pub(crate) fn answered_publications_lock_refused(&self) -> u64 {
+        self.answered_publications_lock_refused
+            .load(Ordering::Relaxed)
+    }
+
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path, superseded
-    /// after the answer, pre-TSO).
+    /// after the answer, pre-TSO, locked keys taken two-sync, lock-refused after the answer).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
@@ -477,6 +501,10 @@ impl BenchAck {
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
             pre_tso = self.pre_tso.load(Ordering::Relaxed),
+            locked = self.locked.load(Ordering::Relaxed),
+            answered_publications_lock_refused = self
+                .answered_publications_lock_refused
+                .load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }
@@ -803,8 +831,10 @@ impl Drop for KeyWriterFence {
 /// the mark is refused. No place exists between a view read and its issue that this
 /// gate cannot see.
 ///
-/// Callers today: the normal-path PUT (`route_put::bench_permit`) and CompleteMultipartUpload (`ExecHost`'s Complete
-/// arm). Every future key writer that takes a commit time must call it too: a DELETE once S6.23 gives it one (its
+/// Callers today: the normal-path PUT (`route_put::bench_permit`), CompleteMultipartUpload (`ExecHost`'s Complete
+/// arm) and, S6.25 slice 1, every writer-lock transaction of the key (`serve::fenced_lock_txn`: acquire, heartbeat and
+/// release, the only writers of its WriterLock `0x12` record; it takes no commit time, so never calls
+/// [`KeyWriterFence::issue`]). Every future key writer that takes a commit time must call it too: a DELETE once S6.23 gives it one (its
 /// `Deleted{order_ts}` tombstone; DELETE takes none today, so it is out of this race), a CopyObject destination, a
 /// WP-D2-05 derived-output publication, and a restore promotion.
 ///
@@ -1190,6 +1220,23 @@ enum Settled {
     Committed,
     /// A newer version of the key was current: nothing was written.
     Superseded,
+    /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code). Retrying can
+    /// never land it, so it is settled as superseded: its marker is `Abandoned` (written by this settle's reconcile, or
+    /// found), nothing else was written and the head is untouched.
+    LockRefused(nv_stx_errors::ErrorCode),
+}
+
+/// S6.25 slice 1 (note 1): whether `e` is a refusal of the publication's `Guard::NoWriterLock` (SEAM-06 §3.9 rows 9-13,
+/// `WriterLock::publish_refusal`'s codes). `LK_LOCK_HELD` and `LK_LOCK_ORPHANED` are `backoff`, so without this an
+/// answered PUT under a lock would be retried without end ([`transient`]).
+#[cfg(feature = "bed-config-source")]
+fn writer_lock_refusal(e: &NvStxError) -> bool {
+    use nv_stx_errors::lk;
+    let c = e.code();
+    c == lk::LK_LOCK_HELD
+        || c == lk::LK_LOCK_ORPHANED
+        || c == lk::LK_LOCK_RECOVERY_BLOCKED
+        || c == lk::LK_UNSUPPORTED_RECORD
 }
 
 /// [`publish_settled_with`], answering whether the job committed or was superseded.
@@ -1241,6 +1288,41 @@ fn settle_with(
                 );
                 settled(stalled, attempt);
                 return Ok(Settled::Superseded);
+            }
+            // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
+            // transaction; every retry would meet the same lock, so it is settled as superseded, never retried without
+            // end. SEAM-05 INV-IO-44: the candidate's marker is written Abandoned by CAS (the exclusion key the commit
+            // also writes), so an earlier attempt that did land is found Committed instead, and neither this arm nor
+            // the next start's replay ever publishes it. This is the one place an answered PUT's marker is CASed:
+            // the lock makes the commit impossible, so nothing that could still land is withdrawn (C1's reason).
+            Err(e) if writer_lock_refusal(&e) => {
+                match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
+                    Ok(Reconciled::Committed {
+                        version_commit,
+                        generation,
+                        ..
+                    }) if version_commit == job.commit_id && generation == job.put.generation => {
+                        settled(stalled, attempt);
+                        return Ok(Settled::Committed);
+                    }
+                    Ok(Reconciled::Committed { .. }) => {
+                        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+                    }
+                    Ok(Reconciled::Abandoned | Reconciled::Withdrawn) => {
+                        tracing::error!(
+                            code = %e.code(),
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            committed_at_ns = job.committed_at_ns,
+                            "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
+                             answer; settled as superseded (marker Abandoned, head untouched, never retried)"
+                        );
+                        return Ok(Settled::LockRefused(e.code()));
+                    }
+                    // the marker write did not settle (the store): published again after the pause, as below
+                    Ok(Reconciled::Absent) => last = e,
+                    Err(r) => last = r,
+                }
             }
             Err(e) => last = e,
         }
@@ -1304,6 +1386,13 @@ pub(crate) fn publish_answered(
             Settled::Committed => Ok(()),
             Settled::Superseded => {
                 superseded_alarm(ack, job);
+                Ok(())
+            }
+            // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Terminal, and `Ok` for the same reason
+            // as a superseded one (the client has its answer; an `Err` would stop the process)
+            Settled::LockRefused(_) => {
+                ack.answered_publications_lock_refused
+                    .fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
         };

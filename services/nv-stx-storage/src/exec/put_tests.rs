@@ -6279,6 +6279,618 @@ mod bed_rerun {
                 assert_eq!(ack.pre_tso_count(), 1, "two-sync once");
             }
 
+            /// S6.25: the WriterLock `0x12` key of (`BUCKET`, `KEY`) in namespace `A`.
+            fn s625_lock_key() -> Vec<u8> {
+                use nv_stx_metadata::authority::{NamespaceKey as _, WriterLockKey};
+                WriterLockKey {
+                    bucket: tid(BUCKET),
+                    key: nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                }
+                .encode_in(&ns(A))
+                .unwrap()
+            }
+
+            /// S6.25: a decodable lock record in SEAM-06 §3.6 `state` (1 active, 2 orphaned, 3 recovery-blocked,
+            /// 4 released, another a newer format), encoded at [`s625_lock_key`] as CP-019 stores it.
+            fn s625_lock_row(state: u32) -> Vec<u8> {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::records::writer_lock::WriterLock;
+                let lock = WriterLock {
+                    format_version: 1,
+                    kind: 1,
+                    state,
+                    owner_principal: vec![8; 16],
+                    owner_session: vec![9; 16],
+                    fencing_counter: 1,
+                    acquired_epoch: 1,
+                    lock_policy_generation: 1,
+                    token_key_generation: 1,
+                    heartbeat_interval_ms: 10_000,
+                    orphan_after_ms: 60_000,
+                    ..Default::default()
+                };
+                encode_owned(&ns(A), &s625_lock_key(), &lock).unwrap()
+            }
+
+            /// S6.25: one eligible 3-byte PUT whose permit view holds `row` at the key's lock key (none: no row), with
+            /// the normal path's port answering `then`. Answers the PUT's result, the background publications, the
+            /// normal-path publications and the start's locked count.
+            fn s625_put_over(
+                row: Option<Vec<u8>>,
+                then: Then,
+            ) -> (Result<px::Completed, PutFailure>, usize, usize, u64) {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(then);
+                let mut policy = bed_view::store(BucketState::Active);
+                if let Some(v) = row {
+                    policy.insert(s625_lock_key(), v);
+                }
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let r = serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    policy,
+                    |_| {},
+                );
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                (r, held.seen().len(), sync.count(), ack.locked_count())
+            }
+
+            /// S6.25 slice 1 item 1, H1 (SEAM-06 §3.9 rows 9-13, INV-LK-04, INV-LK-47). DENY: a one-sync-eligible PUT
+            /// of a key whose permit view (at its `T`) holds an `active`, `orphaned`, `recovery-blocked` or newer-format
+            /// writer lock, or a lock row that does not decode, is never answered before its publication: it takes
+            /// the two-sync path once (counted), the normal port's refusal is its answer (here the code CP-019's
+            /// `Guard::NoWriterLock` answers for that row: `LK_LOCK_HELD`, `LK_LOCK_ORPHANED`,
+            /// `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`, and the row's own MD class), and nothing is
+            /// published in the background. Before item 1 every case was answered `Completed` early and its background
+            /// publication then met the lock: an acked write lost (H1). PRESERVE: no lock row and a `released` one stay
+            /// one-sync: answered early, published in the background, the normal port untouched, nothing counted.
+            #[test]
+            fn s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync() {
+                use nv_stx_errors::{lk, md};
+                for (row, code, what) in [
+                    (s625_lock_row(1), lk::LK_LOCK_HELD, "active"),
+                    (s625_lock_row(2), lk::LK_LOCK_ORPHANED, "orphaned"),
+                    (
+                        s625_lock_row(3),
+                        lk::LK_LOCK_RECOVERY_BLOCKED,
+                        "recovery-blocked",
+                    ),
+                    (
+                        s625_lock_row(9),
+                        lk::LK_UNSUPPORTED_RECORD,
+                        "a newer format",
+                    ),
+                    (
+                        vec![0xFF; 9],
+                        md::MD_VALUE_MALFORMED,
+                        "a row that does not decode",
+                    ),
+                ] {
+                    let (r, background, normal, locked) =
+                        s625_put_over(Some(row), Then::Fail(code));
+                    let f = r.expect_err(what);
+                    assert_eq!(
+                        f.error.code(),
+                        code,
+                        "{what}: the publication guard's answer"
+                    );
+                    assert_eq!(
+                        background, 0,
+                        "{what}: never answered before its publication"
+                    );
+                    assert_eq!(normal, 1, "{what}: published two-sync, once");
+                    assert_eq!(locked, 1, "{what}: counted");
+                }
+                // PRESERVE: lock-free and released keys stay one-sync (eligibility unchanged)
+                for (row, what) in [
+                    (None, "no lock row"),
+                    (Some(s625_lock_row(4)), "a released lock"),
+                ] {
+                    let (r, background, normal, locked) = s625_put_over(row, Then::Commit);
+                    r.expect(what);
+                    assert_eq!(
+                        background, 1,
+                        "{what}: answered early, published in the background"
+                    );
+                    assert_eq!(normal, 0, "{what}: the normal port untouched");
+                    assert_eq!(locked, 0, "{what}: not counted");
+                }
+            }
+
+            /// S6.25: the BucketRecord the lock transaction reads (fenced), written to `mem` under `ctx`'s scope as a
+            /// bucket create commits it (with its own marker).
+            fn s625_seed_bucket(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                rt: &tokio::runtime::Runtime,
+            ) {
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn as _, MarkerPut, MetadataAuthority as _,
+                    MetadataScope, ScopePurpose, TxnOptions,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+                rt.block_on(async {
+                    let mut txn = mem
+                        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+                        .await
+                        .unwrap();
+                    txn.put(
+                        &BucketRecordKey {
+                            bucket: tid(BUCKET),
+                        },
+                        &bed_view::bucket_record(BucketState::Active),
+                    )
+                    .unwrap();
+                    let marker = MarkerPut::standalone(PublicationMarker {
+                        commit_id: vec![0x5E; 16],
+                        outcome: MarkerOutcome::Committed as i32,
+                        bucket_id: raw(BUCKET).to_vec(),
+                        key: Vec::new(),
+                        generation: vec![0x5F; 16],
+                        expires_after_ns: 0,
+                    })
+                    .unwrap();
+                    txn.commit(Some(marker)).await.unwrap();
+                });
+            }
+
+            /// S6.25: the REAL object-io acquire (`pipeline::writer_lock`) of (`BUCKET`, `KEY`) over `mem`, under
+            /// `ctx` (the PUT's: its bucket and key), its BucketRecord seeded first.
+            fn s625_acquire(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+            ) -> Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>
+            {
+                use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+                let rt = timed_runtime();
+                s625_seed_bucket(mem, ctx, &rt);
+                let req = LockRequest {
+                    ctx,
+                    bucket: tid(BUCKET),
+                    key,
+                    caller: ctx.principal().principal,
+                    now: nv_stx_locks::time::UnixMillis::from_millis(0),
+                    commit_id: tid(0x5A),
+                    marker_generation: tid(0x5B),
+                };
+                let op = LockOp::Acquire {
+                    session: tid(0x5C),
+                    idempotency_key_digest: [0x5D; 32],
+                    token_key_generation: nv_stx_types::generation::LockTokenKeyGeneration::new(1)
+                        .unwrap(),
+                };
+                rt.block_on(writer_lock(mem, &req, &op))
+            }
+
+            /// S6.25 slice 1 item 2, H2 (plan DENY: "an acquire with a pending ticket on the key returns only after
+            /// that publication landed, and the lock's record shows it"; SEAM-06 INV-LK-04). A one-sync PUT A of the
+            /// key is answered and its background publication (the REAL one over the in-memory store) is held. An
+            /// acquire of the same key, through the storage handler's step (`serve::fenced_lock_txn`, then the REAL
+            /// object-io acquire transaction over the same store), does not run its transaction while A is unpublished;
+            /// once A is released, A lands first, then the transaction runs, and the lock record's `base_generation`
+            /// (read from the head inside the lock transaction, an oracle independent of the fence) is A's generation.
+            /// No post-ack lock refusal was raised, and A's marker is Committed. Falsification: without the fence the
+            /// transaction runs at once and its `base_generation` is `None` (A not yet published under the lock).
+            #[test]
+            fn s625_h2_an_acquire_waits_for_the_keys_answered_put_and_its_record_shows_it() {
+                use crate::exec::serve::fenced_lock_txn;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_, a) = answered_and_held(&ack, &gate, &rt);
+                let done = AtomicBool::new(false);
+                let (out, began, waited) = std::thread::scope(|sc| {
+                    let acquire = sc.spawn(|| {
+                        let began = Mutex::new(None);
+                        let out = fenced_lock_txn(
+                            Some(&ack),
+                            tid(BUCKET),
+                            &a.put.key,
+                            nv_stx_errors::Deadline::after(
+                                std::time::Instant::now(),
+                                Duration::from_secs(30),
+                            ),
+                            || {
+                                *began.lock().unwrap() = Some(std::time::Instant::now());
+                                s625_acquire(&md.mem, &a.ctx, &a.put.key)
+                            },
+                        );
+                        done.store(true, AtomicOrdering::SeqCst);
+                        (out, began.into_inner().unwrap())
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    let waited = !done.load(AtomicOrdering::SeqCst);
+                    gate.release();
+                    let (out, began) = acquire.join().unwrap();
+                    (out, began, waited)
+                });
+                assert!(
+                    waited,
+                    "the acquire ran while the answered PUT was unpublished"
+                );
+                let lock = out.expect("the fence granted").expect("acquired");
+                assert_eq!(
+                    lock.record.base_generation,
+                    Some(a.put.generation),
+                    "the lock was taken over the answered PUT's published version"
+                );
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                assert!(
+                    landed <= began.expect("the lock transaction ran"),
+                    "A landed before the lock transaction began"
+                );
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), 0);
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            /// S6.25 slice 1 (plan DENY: "io.w7.after_ack failpoint plus an acquire: the acked PUT is visible, never
+            /// refused"). With `io.w7.after_ack` armed the one-sync PUT is answered and its publication held, as if the
+            /// process died right after the answer. An acquire of the key in that process is refused
+            /// `MD_AUTHORITY_UNAVAILABLE` (the answered PUT never settles; a short deadline bounds the wait) and its
+            /// transaction never runs: no lock is taken over an unpublished acknowledged write. After the crash the
+            /// start's replay publishes the acked PUT (the REAL publication over the in-memory store; acquires answer
+            /// 503 until it has, `serve::writer_lock_switch`), and the acquire that follows is granted at once and
+            /// its record's `base_generation` is the acked generation: the acked PUT is visible, never refused.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn s625_an_acquire_over_an_after_ack_hold_is_refused_and_the_acked_put_stays_visible() {
+                use crate::exec::bench_replay::{RecoveryLive, replay_namespace};
+                use crate::exec::failpoint::Failpoints;
+                use crate::exec::serve::fenced_lock_txn;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse(&format!(
+                    "io.w7.after_ack={}",
+                    String::from_utf8(KEY.to_vec()).unwrap()
+                )));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                let mut kept = fp.take_held();
+                let (slot, job) = kept.pop().expect("the publication is held");
+                let ctx = Arc::clone(&job.ctx);
+                let key = job.put.key.clone();
+                let ran = AtomicBool::new(false);
+                let refused = fenced_lock_txn(
+                    Some(&ack),
+                    tid(BUCKET),
+                    &key,
+                    nv_stx_errors::Deadline::after(
+                        std::time::Instant::now(),
+                        Duration::from_millis(300),
+                    ),
+                    || {
+                        ran.store(true, AtomicOrdering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .expect_err("refused while the acked PUT is unpublished");
+                assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                assert!(!ran.load(AtomicOrdering::SeqCst), "no lock transaction ran");
+                // the crash: the process state is gone; only the record and its OBJECT_META survive
+                drop((slot, job, fp, ack, kept));
+                assert!(held.seen().is_empty());
+                let metas: Vec<_> = store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| (ObjectMetaV1::decode(v).unwrap(), r.clone()))
+                    .collect();
+                assert_eq!(metas.len(), 1);
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
+                    },
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let live = RecoveryLive {
+                    local,
+                    admission: Some(local.admission),
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                };
+                let md = Outbox::default();
+                let mut n = 0u8;
+                let replayed = replay_namespace(
+                    &md,
+                    &live,
+                    metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n += 1;
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xF0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xD0 + n; 16]).unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                )
+                .unwrap();
+                assert_eq!(
+                    replayed.published, 1,
+                    "the acked PUT is published by the replay"
+                );
+                // the restarted process: no answered PUT pending, so the acquire is granted at once
+                let fresh = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let lock = fenced_lock_txn(
+                    Some(&fresh),
+                    tid(BUCKET),
+                    &key,
+                    nv_stx_errors::Deadline::after(
+                        std::time::Instant::now(),
+                        Duration::from_secs(30),
+                    ),
+                    || s625_acquire(&md.mem, &ctx, &key),
+                )
+                .expect("granted")
+                .expect("acquired");
+                assert_eq!(
+                    lock.record.base_generation.map(|g| g.as_bytes().to_vec()),
+                    Some(answered.internal_generation.clone()),
+                    "the lock was taken over the acked PUT's version: visible, never refused"
+                );
+            }
+
+            /// S6.25 note 1 (nv-stx5 and the XO; S6.22 v5 §8): a background port over the REAL marker path of
+            /// `md` whose publication is FORCED to meet a writer lock: every publication answers `code` (what CP-019's
+            /// `Guard::NoWriterLock` answers from inside the transaction) and writes nothing; reconcile and marker
+            /// reads are the real ones (`MdPublisher` over `md`'s in-memory store: reconcile's Abandoned CAS lands in
+            /// the store's markers). With `landed`, reconcile answers what the real one answers over a `Committed`
+            /// marker (an earlier attempt of the job committed), forced: this double keeps commit markers apart from
+            /// its rows, so its reconcile cannot read one back.
+            struct LockRefusing {
+                md: Outbox,
+                code: ErrorCode,
+                entered: Mutex<Vec<Entered>>,
+                reconciles: std::sync::atomic::AtomicUsize,
+                landed: bool,
+            }
+
+            impl LockRefusing {
+                fn new(code: ErrorCode) -> Self {
+                    Self {
+                        md: Outbox::default(),
+                        code,
+                        entered: Mutex::new(Vec::new()),
+                        reconciles: std::sync::atomic::AtomicUsize::new(0),
+                        landed: false,
+                    }
+                }
+
+                /// The `outcome` codes of the markers the store holds for `commit_id`.
+                fn markers_of(&self, commit_id: CommitId) -> Vec<i32> {
+                    self.md
+                        .mem
+                        .markers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|m| m.key().commit() == commit_id)
+                        .map(|m| m.body().outcome)
+                        .collect()
+                }
+
+                /// (version rows, head rows, E11 rows) the store holds: nothing a publication writes.
+                fn published_rows(&self) -> (usize, usize, usize) {
+                    use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                    (
+                        self.md.mem.rows_of::<ObjectVersion>().len(),
+                        self.md.mem.rows_of::<ObjectHead>().len(),
+                        self.md.e11_rows().len(),
+                    )
+                }
+            }
+
+            impl Publish for LockRefusing {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    self.entered.lock().unwrap().push(Entered::of(req));
+                    Err(NvStxError::builder(self.code).build())
+                }
+
+                async fn reconcile(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    if self.landed {
+                        return Ok(Reconciled::Committed {
+                            version_commit: commit_id,
+                            generation: put.generation,
+                            version_seq: 1,
+                            commit_ts: 0,
+                        });
+                    }
+                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
+                        .reconcile(ctx, put, commit_id)
+                        .await
+                }
+
+                async fn marker(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
+                        .marker(ctx, put, commit_id)
+                        .await
+                }
+            }
+
+            /// S6.25 note 1 (nv-stx5 and the XO, required): a post-ack `Guard::NoWriterLock` refusal is "superseded"
+            /// (S6.22 v5 §8), FORCED here (the port answers the guard's code; items 1 and 2 make it unreachable in the
+            /// product). A one-sync PUT is answered early; its background publication meets the lock. Then, on its
+            /// thread and again on this one (whose log is captured):
+            /// - it is published exactly once per settle: never retried (before note 1 `LK_LOCK_HELD`, a `backoff`
+            ///   code, was retried without end);
+            /// - its marker is written `Abandoned` by the REAL reconcile CAS (one marker, under its CommitId), so the next
+            ///   start's replay never publishes it either;
+            /// - the head is untouched: no version, head or E11 row in the store;
+            /// - one ERROR naming the code and `INTEGRITY ALARM`, and the counter; the thread still ends `Ok` (the
+            ///   client has its answer; the process does not stop).
+            ///
+            /// Each of the four guard codes settles the same way, and the crash replay's entry (`publish_settled`)
+            /// settles it once too. DENY of a false settle: when an earlier attempt of the job did commit (its marker
+            /// `Committed`), the lock refusal settles it Committed, with no alarm and no count.
+            #[test]
+            fn s625_a_post_ack_lock_refusal_is_settled_as_superseded_never_retried() {
+                use crate::exec::bench_ack::{publish_answered, publish_settled};
+                use nv_stx_errors::lk;
+                use nv_stx_metadata::records::publication::MarkerOutcome;
+                let abandoned = MarkerOutcome::Abandoned as i32;
+                let rt = runtime();
+                let port = Arc::new(LockRefusing::new(lk::LK_LOCK_HELD));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered early");
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "settled, its place released"
+                );
+                assert_eq!(
+                    port.entered.lock().unwrap().len(),
+                    1,
+                    "published once, never retried"
+                );
+                assert_eq!(port.reconciles.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(ack.answered_publications_lock_refused(), 1, "counted");
+                assert_eq!(ack.counts(), (1, 0), "Ok on its thread: not lost, no stop");
+                let a = port.entered.lock().unwrap()[0].clone();
+                assert_eq!(
+                    port.markers_of(a.commit_id),
+                    vec![abandoned],
+                    "one Abandoned marker"
+                );
+                assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
+                // the same job settled again on this thread: the alarm's line, still no retry. (This double keeps commit
+                // markers apart from its rows, so a second reconcile reads no marker and CASes again; CP-019 queues the
+                // CAS expected absent (SEAM-03 INV-MD-60), where it conflicts and reads the first one: not shown here.)
+                let mrt = timed_runtime();
+                let job = a.own_job();
+                let (out, log) =
+                    captured_log(|| publish_answered(&*port, mrt.handle(), &job, &ack));
+                out.expect("Ok: the client already has its answer");
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("LK_LOCK_HELD")
+                        && log.contains("INTEGRITY ALARM"),
+                    "the alarm: {log}"
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), 2);
+                assert_eq!(
+                    port.entered.lock().unwrap().len(),
+                    2,
+                    "one more publication, not a loop"
+                );
+                assert!(
+                    port.markers_of(a.commit_id).iter().all(|o| *o == abandoned),
+                    "only Abandoned, never Committed"
+                );
+                assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
+                // every guard code settles the same way, on the live arm and the replay's entry
+                for code in [
+                    lk::LK_LOCK_HELD,
+                    lk::LK_LOCK_ORPHANED,
+                    lk::LK_LOCK_RECOVERY_BLOCKED,
+                    lk::LK_UNSUPPORTED_RECORD,
+                ] {
+                    for replay in [false, true] {
+                        let p = LockRefusing::new(code);
+                        let before = ack.answered_publications_lock_refused();
+                        if replay {
+                            publish_settled(&p, mrt.handle(), &job).expect("settled");
+                        } else {
+                            publish_answered(&p, mrt.handle(), &job, &ack).expect("settled");
+                        }
+                        assert_eq!(p.entered.lock().unwrap().len(), 1, "{code}: never retried");
+                        assert_eq!(
+                            p.markers_of(a.commit_id),
+                            vec![abandoned],
+                            "{code}: Abandoned"
+                        );
+                        assert_eq!(p.published_rows(), (0, 0, 0), "{code}: the head untouched");
+                        assert_eq!(
+                            ack.answered_publications_lock_refused(),
+                            before + u64::from(!replay),
+                            "{code}: counted on the live arm only"
+                        );
+                    }
+                }
+                // DENY of a false settle: an earlier attempt of the job committed (its marker Committed), then a lock
+                let landed = LockRefusing {
+                    landed: true,
+                    ..LockRefusing::new(lk::LK_LOCK_HELD)
+                };
+                let before = ack.answered_publications_lock_refused();
+                let (out, log) =
+                    captured_log(|| publish_answered(&landed, mrt.handle(), &job, &ack));
+                out.expect("Committed");
+                assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+                assert_eq!(ack.answered_publications_lock_refused(), before, "no count");
+                assert_eq!(landed.entered.lock().unwrap().len(), 1, "never retried");
+                assert!(landed.markers_of(a.commit_id).is_empty(), "never withdrawn");
+            }
+
             /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is
             /// not eligible, and `permit_early` refuses it rather than answer it. PRESERVE: its unconditional twin is
             /// eligible and is answered with a job holding its one record.

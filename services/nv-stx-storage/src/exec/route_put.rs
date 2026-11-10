@@ -677,6 +677,13 @@ where
                 drop(slot);
                 bench.ack.pre_tso_two_sync();
             }
+            // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
+            // its place released), then the PUT is a key writer on the normal path below, whose publication guard
+            // answers it (SEAM-06 §3.9) before any answer is sent
+            Early::Locked(code) => {
+                drop(slot);
+                bench.ack.locked_two_sync(code);
+            }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
             Early::Answer(PutAnswer::Refused(r)) => return BenchStep::Done(Err(r.into())),
