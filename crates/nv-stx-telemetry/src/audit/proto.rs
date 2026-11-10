@@ -1012,9 +1012,21 @@ pub struct ConBindingRemoved {
     /// At least 1 (`0x8021` key 6).
     #[prost(uint64, tag = "3")]
     pub binding_generation: u64,
-    /// 1-8, the `0x8023` key 11 claim-cause code.
+    /// 1-8, the `0x8023` key 11 claim-cause code; 0 in the unregister form.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+    /// The unregister form (SEAM-23 §3.7.3): 1 active, 3 revoked or 4 removed (`0x8021` key 14 before); else 0.
+    #[prost(uint32, tag = "5")]
+    pub from_state: u32,
+    /// The unregister form: `0x8021` key 7, 0 when never established; else 0.
+    #[prost(uint64, tag = "6")]
+    pub credential_generation: u64,
+    /// The unregister form: true exactly when `from_state` is 4 (a no-op, SEAM-13 §3.3 item 8).
+    #[prost(bool, tag = "7")]
+    pub unchanged: bool,
+    /// The unregister form: 1 local; else 0.
+    #[prost(uint32, tag = "8")]
+    pub initiator: u32,
 }
 
 /// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
