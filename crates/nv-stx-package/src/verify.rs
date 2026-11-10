@@ -147,6 +147,136 @@ pub(crate) fn version_le(a: &[u64], b: &[u64]) -> bool {
         .is_none_or(|(x, y)| x < y)
 }
 
+/// What step 5's target half gives its ELF half: the manifest triple, the node's glibc, the target's `glibc_max` and
+/// the facts matched.
+type Step5Target = (TargetTriple, Vec<u64>, Vec<u64>, Vec<&'static str>);
+
+/// Step 5's target half (the manifest's `target` against the node's facts, before the entrypoints' ELF bytes).
+fn step5_target(m: &ArtifactManifest, pf: &PlatformFacts) -> Result<Step5Target, Rejection> {
+    let t = &m.target;
+    // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
+    // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
+    let profile = t.deployment_profile.unwrap_or_default();
+    let Some(triple) = TargetTriple::parse(&t.triple).filter(|tr| tr.pair_allowed(profile)) else {
+        return reject(
+            DepCode::TargetMismatch,
+            format!(
+                "target pair ({}, {}) is not allowed",
+                profile.as_str(),
+                t.triple
+            ),
+        );
+    };
+    if !platform_consistent(pf) {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's platform facts are inconsistent",
+        );
+    }
+    if profile != pf.deployment_profile {
+        return reject(
+            DepCode::TargetMismatch,
+            format!(
+                "deployment profile {} does not match the node ({})",
+                profile.as_str(),
+                pf.deployment_profile.as_str()
+            ),
+        );
+    }
+    if profile == DeploymentProfile::GenericHost && (!t.cards.is_empty() || t.doca.is_some()) {
+        return reject(
+            DepCode::TargetMismatch,
+            "a generic-host target names cards or doca",
+        );
+    }
+    let mut matched = vec![
+        "deployment_profile",
+        "triple",
+        "cpu_features",
+        "glibc",
+        "kernel",
+        "os",
+        "bsp",
+    ];
+    matched.push(match profile {
+        DeploymentProfile::Bluefield => "card",
+        DeploymentProfile::GenericHost => "host_class",
+    });
+    // SEAM-19 INV-DEP-12: every version is read strictly before it is compared (0.32 §3.15 "Version facts"); an
+    // unparsable node fact or target value is refused, never read as a number that passes every target
+    let Some(node_kernel) = node_kernel_version(&pf.kernel) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's kernel fact is not a kernel release",
+        );
+    };
+    let Some(node_glibc) = node_glibc_version(&pf.glibc) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's glibc fact is not a release version",
+        );
+    };
+    let (Some(glibc_max), Some(kernel_min)) = (
+        release_version(&t.glibc_max, 3),
+        release_version(&t.kernel_min, 4),
+    ) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the target's glibc_max or kernel_min is not a release version",
+        );
+    };
+    if t.triple != pf.triple
+        || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
+        || !version_le(&glibc_max, &node_glibc)
+        || !version_le(&kernel_min, &node_kernel)
+        || (!t.os.is_empty() && !t.os.contains(&pf.os))
+        || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
+        || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
+        || t.doca.as_ref().is_some_and(|d| Some(d) != pf.doca.as_ref())
+    {
+        return reject(DepCode::TargetMismatch, "target does not match the card");
+    }
+    if t.doca.is_some() {
+        matched.push("doca");
+    }
+    Ok((triple, node_glibc, glibc_max, matched))
+}
+
+/// Step 6: every declared `abi` key is in the inventory `basis` names (ruling R2).
+fn step6_abis(
+    m: &ArtifactManifest,
+    pf: &PlatformFacts,
+    basis: AbiBasis<'_>,
+) -> Result<(), Rejection> {
+    let abis = match basis {
+        AbiBasis::PlatformRelease(release) => release,
+        AbiBasis::InstalledHost => &pf.installed_abis,
+    };
+    for (k, v) in m.abi.declared() {
+        if !abis.get(k).is_some_and(|vs| vs.iter().any(|x| x == v)) {
+            return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
+        }
+    }
+    Ok(())
+}
+
+/// SEAM-19 §3.15 step 5's target half and step 6 over an already verified manifest (WP-D1-03 task 1: a core upgrade's
+/// plan re-checks the staged core's CPU, BSP and ABI targets against the node's facts now). The same functions the
+/// streaming verifier runs, in the same order, with the same codes; the entrypoints' ELF half of step 5 needs the
+/// artifact's bytes and is not re-run here.
+///
+/// # Errors
+/// The [`Rejection`] the verifier would give: `DEP_TARGET_MISMATCH` (an unprobed or unparsable fact included) or
+/// `DEP_ABI_INCOMPATIBLE`.
+pub fn check_target(
+    m: &ArtifactManifest,
+    pf: &PlatformFacts,
+    basis: AbiBasis<'_>,
+) -> Result<(), Rejection> {
+    step5_target(m, pf)?;
+    step6_abis(m, pf, basis)
+}
+
 /// Which ABI inventory step 6 checks an artifact's declared `abi` keys against (nv-stx ruling R2, 7 November 2026; ADMIN
 /// §5.2 L196, L200: verified staging is separate from separately authorised installation). Every caller states it;
 /// there is no default.
@@ -1109,93 +1239,9 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
     // steps 5-8 read the node's facts: a target-independent precheck skips them (SEAM-23 §3.16.3)
     if target {
         // ---- step 5
-        let (t, pf) = (&m.target, p.platform);
-        // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
-        // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
-        let profile = t.deployment_profile.unwrap_or_default();
-        let Some(triple) = TargetTriple::parse(&t.triple).filter(|tr| tr.pair_allowed(profile))
-        else {
-            return reject(
-                DepCode::TargetMismatch,
-                format!(
-                    "target pair ({}, {}) is not allowed",
-                    profile.as_str(),
-                    t.triple
-                ),
-            );
-        };
-        if !platform_consistent(pf) {
-            return reject(
-                DepCode::TargetMismatch,
-                "the node's platform facts are inconsistent",
-            );
-        }
-        if profile != pf.deployment_profile {
-            return reject(
-                DepCode::TargetMismatch,
-                format!(
-                    "deployment profile {} does not match the node ({})",
-                    profile.as_str(),
-                    pf.deployment_profile.as_str()
-                ),
-            );
-        }
-        if profile == DeploymentProfile::GenericHost && (!t.cards.is_empty() || t.doca.is_some()) {
-            return reject(
-                DepCode::TargetMismatch,
-                "a generic-host target names cards or doca",
-            );
-        }
-        matched = vec![
-            "deployment_profile",
-            "triple",
-            "cpu_features",
-            "glibc",
-            "kernel",
-            "os",
-            "bsp",
-        ];
-        matched.push(match profile {
-            DeploymentProfile::Bluefield => "card",
-            DeploymentProfile::GenericHost => "host_class",
-        });
-        // SEAM-19 INV-DEP-12: every version is read strictly before it is compared (0.32 §3.15 "Version facts"); an
-        // unparsable node fact or target value is refused, never read as a number that passes every target
-        let Some(node_kernel) = node_kernel_version(&pf.kernel) else {
-            return reject(
-                DepCode::TargetMismatch,
-                "the node's kernel fact is not a kernel release",
-            );
-        };
-        let Some(node_glibc) = node_glibc_version(&pf.glibc) else {
-            return reject(
-                DepCode::TargetMismatch,
-                "the node's glibc fact is not a release version",
-            );
-        };
-        let (Some(glibc_max), Some(kernel_min)) = (
-            release_version(&t.glibc_max, 3),
-            release_version(&t.kernel_min, 4),
-        ) else {
-            return reject(
-                DepCode::TargetMismatch,
-                "the target's glibc_max or kernel_min is not a release version",
-            );
-        };
-        if t.triple != pf.triple
-            || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
-            || !version_le(&glibc_max, &node_glibc)
-            || !version_le(&kernel_min, &node_kernel)
-            || (!t.os.is_empty() && !t.os.contains(&pf.os))
-            || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
-            || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
-            || t.doca.as_ref().is_some_and(|d| Some(d) != pf.doca.as_ref())
-        {
-            return reject(DepCode::TargetMismatch, "target does not match the card");
-        }
-        if t.doca.is_some() {
-            matched.push("doca");
-        }
+        let pf = p.platform;
+        let (triple, node_glibc, glibc_max, facts) = step5_target(&m, pf)?;
+        matched = facts;
         for e in &m.entrypoints {
             let head = seen(&e.path).map(FileSeen::head).unwrap_or(&[]);
             if head.starts_with(b"\x7fELF") && head.len() >= 20 {
@@ -1267,15 +1313,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         // ---- steps 6, 7
         // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
         // host's; the policy names which, and a key the selected inventory lacks refuses either way
-        let abis = match p.abi_basis {
-            AbiBasis::PlatformRelease(release) => release,
-            AbiBasis::InstalledHost => &pf.installed_abis,
-        };
-        for (k, v) in m.abi.declared() {
-            if !abis.get(k).is_some_and(|vs| vs.iter().any(|x| x == v)) {
-                return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
-            }
-        }
+        step6_abis(&m, pf, p.abi_basis)?;
         for d in &m.dependencies {
             if !parse_artifact_digest(&d.artifact_digest)
                 .is_some_and(|x| pf.installed_dependencies.contains(&x))

@@ -418,6 +418,98 @@ fn a_production_build_takes_the_identity_store() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S1.23 P5b, `identity.store`'s meta-plane keys (#1834's names). ALLOW: all three parse to [`MetaStore`]; absent,
+/// there is none. DENY: each key alone, each pair, and a relative path are refused (78), never half a credential.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn the_identity_store_takes_the_three_meta_keys_together() {
+    let meta = [
+        ("metadata_trust_bundle", "/etc/nv-stx/identity/meta-ca.pem"),
+        ("metadata_cert_chain", "/etc/nv-stx/identity/meta-chain.pem"),
+        ("metadata_key", "/var/lib/nv-stx/storage/meta-key.pem"),
+    ];
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    let mut v = values("meta");
+    v["identity"] = json!({ "store": st });
+    let s = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .identity_store
+        .expect("store");
+    assert_eq!(
+        s.meta,
+        Some(MetaStore {
+            ca: PathBuf::from(meta[0].1),
+            cert_chain: PathBuf::from(meta[1].1),
+            key: PathBuf::from(meta[2].1),
+        })
+    );
+    let mut v = values("meta-none");
+    v["identity"] = json!({ "store": store_values() });
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .identity_store
+            .expect("store")
+            .meta,
+        None
+    );
+    for keep in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]] {
+        let mut st = store_values();
+        for i in keep {
+            st[meta[*i].0] = json!(meta[*i].1);
+        }
+        let mut v = values("meta-part");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{keep:?}");
+    }
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    st["metadata_key"] = json!("meta-key.pem");
+    let mut v = values("meta-rel");
+    v["identity"] = json!({ "store": st });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
+/// S1.23 P5b (#1837 review MED-1), DENY: a catalog floor under `/run` or under `runtime_dir` is refused (78), since a
+/// reboot would reset it to the minimum. PRESERVE pair: a floor on persistent storage, and a `/runx` sibling, load.
+#[test]
+fn a_catalog_floor_on_the_runtime_tmpfs_is_refused() {
+    for bad in [
+        "/run/nv-stx/storage/catalog.floor",
+        "/run/catalog.floor",
+        "/run/nvstx-bed/catalog.floor",
+    ] {
+        assert_eq!(
+            refused(with_catalog("floor-run", json!(1), bad)),
+            StorageConfigError::Field {
+                key: CATALOG_FLOOR_KEY,
+                rule: "must be on persistent storage, never under /run or runtime_dir",
+            },
+            "{bad}"
+        );
+    }
+    let mut v = with_catalog("floor-rt", json!(1), "/srv/rt/catalog.floor");
+    v["runtime_dir"] = json!("/srv/rt");
+    assert!(matches!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            ..
+        }
+    ));
+    for ok in ["/var/lib/nv-stx/catalog.floor", "/runx/catalog.floor"] {
+        assert!(
+            parse_t(&file(with_catalog("floor-ok", json!(1), ok), ROLE)).is_ok(),
+            "{ok}"
+        );
+    }
+}
+
 /// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
 /// config without it ([`valid_config`]).
 #[cfg(feature = "bed-file-identity")]
@@ -642,17 +734,45 @@ fn the_bed_admission_files_and_topology_are_required_and_checked() {
     assert!(parse_t(&file(v, ROLE)).is_ok());
 }
 
-/// A production build refuses the bed-only topology table as an unknown key (it is sent only in the bed's HELLO_ACK).
+/// S1.23 P3b (replaces D9-1b's "a production build refuses the topology table": the product acceptor's HELLO_ACK now
+/// carries it). ALLOW: a production build takes `[topology]` with its three labels; absent, there is none (the start
+/// refuses a product identity without it). DENY: an unknown topology key, an empty and a 64-byte label.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
-fn a_production_build_refuses_the_topology_table() {
+fn a_production_build_takes_the_topology_table_under_the_label_rules() {
     let mut v = values("prod-topo");
-    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "s" });
-    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    assert_eq!(
+        c.topology.as_ref().map(|t| t.server.as_str()),
+        Some("storage-0")
+    );
+    assert!(valid_config("prod-topo-none").topology.is_none());
+    let mut bad = v.clone();
+    bad["topology"]["power_domain"] = json!("pd-1");
+    assert_eq!(refused(bad).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut bad = v.clone();
+    bad["topology"]["rack"] = json!("");
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.rack",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    let mut bad = v;
+    bad["topology"]["site"] = json!("s".repeat(64));
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.site",
+            rule: "must be 1-63 bytes"
+        }
+    );
 }
 
-/// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
-/// the seam document must name exactly the constants storage binds. A seam edit turns this red.
+/// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
+/// independent source: the 0x0021 and 0x0022 rows of the seam document must name exactly what storage binds.
 #[test]
 fn the_local_sockets_are_the_seam_12_rows() {
     let doc = std::fs::read_to_string(
@@ -667,20 +787,16 @@ fn the_local_sockets_are_the_seam_12_rows() {
             .unwrap_or_else(|| panic!("SEAM-12 §3.3 has no row {id}"));
         line.split('|').map(|c| c.trim().to_owned()).collect()
     };
-    for (id, name, path, kind) in [
-        (
-            "0x0021",
-            "storage.rpc.local",
-            STORAGE_RPC_SOCKET,
-            STORAGE_RPC_KIND,
-        ),
+    for (id, name, listener, kind) in [
+        ("0x0021", "storage.rpc.local", STORAGE_RPC, STORAGE_RPC_KIND),
         (
             "0x0022",
             "storage.payload.local",
-            STORAGE_PAYLOAD_SOCKET,
+            STORAGE_PAYLOAD,
             STORAGE_PAYLOAD_KIND,
         ),
     ] {
+        let path = registry_socket(listener, kind).expect("the generated registry has the row");
         let cells = row(id);
         // | id | name | binder | plane | transport | path ... |
         assert_eq!(cells[2], format!("`{name}`"), "{id} name");
@@ -697,6 +813,20 @@ fn the_local_sockets_are_the_seam_12_rows() {
             cells[6]
         );
     }
+}
+
+/// `registry_socket` serves a row only as the socket type storage's binder opens, and only a registered row.
+#[test]
+fn a_registry_row_of_another_type_or_id_is_refused() {
+    assert_eq!(registry_socket(STORAGE_RPC, LocalKind::Stream), None);
+    assert_eq!(registry_socket(STORAGE_PAYLOAD, LocalKind::Seqpacket), None);
+    // 0x0010 `lb.s3` is a TCP row of nv-stx-lb, never a storage socket
+    assert_eq!(registry_socket(ListenerId(0x0010), LocalKind::Stream), None);
+    assert_eq!(registry_socket(ListenerId(0xFFFF), LocalKind::Stream), None);
+    assert_eq!(
+        registry_socket(STORAGE_RPC, STORAGE_RPC_KIND),
+        Some("storage/rpc.sock")
+    );
 }
 
 #[test]
@@ -896,10 +1026,12 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
-/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
-/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
-/// loads; the default config (acquire off, one-sync on) loads as before.
+/// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
+/// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
+/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
+/// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn s625_writer_lock_acquire_with_one_sync_on_starts() {
@@ -1065,7 +1197,7 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
 #[test]
 fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
-    if cfg!(not(feature = "bed-config-source")) {
+    if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
     }
     for on in [true, false] {
@@ -1080,7 +1212,7 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
@@ -1095,16 +1227,230 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     );
 }
 
-/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
-/// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
-/// keeps one-sync.
-#[cfg(feature = "bed-config-source")]
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
+/// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
+/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
+#[cfg(feature = "data-path")]
 #[test]
-fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
+fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
         .expect("valid")
         .object_meta_one_sync;
     assert!(on, "q76: absent is on");
-    assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
-    assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
+    assert!(crate::exec::bench_ack::cluster_window(on, 2));
+    assert!(!crate::exec::bench_ack::cluster_window(on, 1));
+}
+
+/// S1.23 P3b-2 S6, ALLOW: a product build (`default`, `generic`: `data-path` without the bed's file identity) takes
+/// `object_meta_one_sync` beside `[identity.store]`, `[topology]` and the signed catalog, ON when absent (q76, as on the
+/// bed) and off only for an explicit `false`; its multi-node and versioning fallbacks are the start's
+/// (`bench_ack::catalog_fallback`), never a refused parse. The DENY half (a build without the data path refuses the key)
+/// is `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_accepts_object_meta_one_sync_default_on() {
+    let product = |tag: &str, one_sync: Option<bool>| {
+        let mut v = with_catalog(tag, json!(3), "/var/lib/nv-stx/storage/catalog.floor");
+        v["identity"] = json!({ "store": store_values() });
+        v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+        if let Some(on) = one_sync {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(on);
+        }
+        parse_t(&file(v, ROLE)).expect("a valid product config")
+    };
+    let absent = product("p-1sync-absent", None);
+    assert!(absent.identity_store.is_some() && absent.catalog.is_some());
+    assert!(absent.object_meta_one_sync, "q76: absent is on in product");
+    assert!(product("p-1sync-on", Some(true)).object_meta_one_sync);
+    assert!(!product("p-1sync-off", Some(false)).object_meta_one_sync);
+}
+
+fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {
+    let mut v = values(tag);
+    v["metadata"]["catalog"] = json!("/etc/nv-stx/metadata-catalog.cbor");
+    v["metadata"]["catalog_min_generation"] = min;
+    v["metadata"]["catalog_floor"] = json!(floor);
+    v
+}
+
+/// S1.23 P6 slice 2, ALLOW: every build takes the three catalog keys together; absent, there is no catalog.
+#[test]
+fn the_three_catalog_keys_load_together() {
+    let c = parse_t(&file(
+        with_catalog("cat", json!(3), "/var/lib/nv-stx/storage/catalog.floor"),
+        ROLE,
+    ))
+    .expect("valid");
+    assert_eq!(
+        c.catalog,
+        Some(CatalogConfig {
+            path: PathBuf::from("/etc/nv-stx/metadata-catalog.cbor"),
+            min_generation: std::num::NonZeroU64::new(3).expect("non-zero"),
+            floor: PathBuf::from("/var/lib/nv-stx/storage/catalog.floor"),
+        })
+    );
+    assert_eq!(
+        parse_t(&file(values("no-cat"), ROLE))
+            .expect("valid")
+            .catalog,
+        None
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a partial set (each key alone and each pair), a minimum of 0 or a negative one, a relative
+/// or dotted path, and a floor file equal to the catalog file are refused (exit 78); never defaulted.
+#[test]
+fn a_partial_or_bad_catalog_key_set_is_refused() {
+    for drop in [
+        &["catalog"][..],
+        &["catalog_min_generation"],
+        &["catalog_floor"],
+        &["catalog", "catalog_min_generation"],
+        &["catalog", "catalog_floor"],
+        &["catalog_min_generation", "catalog_floor"],
+    ] {
+        let mut v = with_catalog("cat-part", json!(1), "/var/lib/nv-stx/catalog.floor");
+        for k in drop {
+            v["metadata"].as_object_mut().expect("metadata").remove(*k);
+        }
+        assert_eq!(
+            refused(v),
+            StorageConfigError::Field {
+                key: CATALOG_KEY,
+                rule: "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+            },
+            "{drop:?}"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-0",
+            json!(0),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_MIN_GENERATION_KEY,
+            rule: "must be at least 1",
+        }
+    );
+    assert!(matches!(
+        refused(with_catalog(
+            "cat-neg",
+            json!(-1),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Effective(_)
+    ));
+    for bad in ["catalog.floor", "/var/lib/../catalog.floor"] {
+        assert_eq!(
+            refused(with_catalog("cat-rel", json!(1), bad)).rule(),
+            "DEP_CONFIG_INVALID"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-same",
+            json!(1),
+            "/etc/nv-stx/metadata-catalog.cbor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            rule: "must not be the catalog file",
+        }
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a bed build refuses a catalog together with `[metadata] bed_source` (one stand-in source,
+/// never merged). PRESERVE pair: either alone loads.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_catalog_with_a_bed_source_is_refused() {
+    let mut v = with_catalog("cat-bed", json!(1), "/var/lib/nv-stx/catalog.floor");
+    v["metadata"]["bed_source"] = json!("/etc/nvstx-bed/bed-metadata-source.json");
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_KEY,
+            rule: "must not be set with metadata.bed_source",
+        }
+    );
+    assert!(
+        parse_t(&file(
+            with_catalog("cat-bed-ok", json!(1), "/var/lib/nv-stx/catalog.floor"),
+            ROLE
+        ))
+        .is_ok()
+    );
+}
+
+/// WP-D1-07 task 2 t2b: `[dev_worker]` (bed `dev-worker` builds). ALLOW: absolute paths and a 64-digit lower-case hex
+/// digest; absent, no worker. DENY (exit 78): a relative exe or scratch, an upper-case or short digest, an unknown key,
+/// and the table beside `[dev_gate]` (a process has one put.admit gate).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
+    let d = "5a".repeat(32);
+    let ok = json!({"exe": "/opt/w/worker", "scratch": "/var/tmp/w", "release_digest": d});
+    let mut v = values("dw");
+    v["dev_worker"] = ok.clone();
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(
+        (c.exe, c.scratch, c.release_digest),
+        (
+            PathBuf::from("/opt/w/worker"),
+            PathBuf::from("/var/tmp/w"),
+            [0x5A; 32]
+        )
+    );
+    assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
+    for uid in [1_000_000u32, 1_001_023] {
+        let mut v = values("dw-slot");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        let c = parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present");
+        assert_eq!(
+            c.slot.map(nv_stx_config::worker_slots::SlotUid::get),
+            Some(uid)
+        );
+    }
+    for uid in [0u32, 999_999, 1_001_024] {
+        let mut v = values("dw-slot-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "slot_uid {uid} was accepted"
+        );
+    }
+    assert!(
+        parse_t(&file(values("dw-absent"), ROLE))
+            .expect("valid")
+            .dev_worker
+            .is_none()
+    );
+    for bad in [
+        json!({"exe": "w", "scratch": "/s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5A".repeat(32)}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5a"}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pid": 1}),
+    ] {
+        let mut v = values("dw-bad");
+        v["dev_worker"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
+    let mut v = values("dw-both");
+    v["dev_worker"] = ok;
+    v["dev_gate"] = json!({"socket": "/run/dev.sock", "release_digest": d, "provider_uid": 1000});
+    assert!(
+        matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+        "both gates were accepted"
+    );
 }

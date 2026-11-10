@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].endpoint","basis":"S5: exactly lowercase https:// (OTLP profile v1 is HTTPS with TLS 1.3, SEAM-18 §3.29)"}

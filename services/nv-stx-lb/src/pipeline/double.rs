@@ -150,6 +150,8 @@ pub(crate) struct Double {
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
     /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
     pub(crate) serves_marker: bool,
+    /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
+    pub(crate) resolve_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
     /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
@@ -158,6 +160,8 @@ pub(crate) struct Double {
     pub(crate) list_requests: Mutex<Vec<ListRequest>>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
+    /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
+    pub(crate) not_after_ms: Option<u64>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -449,10 +453,12 @@ impl Double {
             plan_metadata: None,
             resolve_refusals: Vec::new(),
             serves_marker: false,
+            resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
             policy_document: None,
+            not_after_ms: None,
         }
     }
 
@@ -557,6 +563,11 @@ impl Double {
                     .filter(|(m, _)| *m == RESOLVE_READ)
                     .count()
                     - 1;
+                self.resolve_versions.lock().unwrap().push(
+                    wire::decode_resolve_read(body)
+                        .expect("harness: the lb's ResolveRead")
+                        .version,
+                );
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None => resolved_plan(body, self.plan_metadata),
@@ -658,7 +669,7 @@ impl Double {
                         actions.clone(),
                     )
                 }),
-            not_after_ms: NOT_AFTER_MS,
+            not_after_ms: self.not_after_ms.unwrap_or(NOT_AFTER_MS),
             // the principal's facts (#719): the double's membership (Active unless a test says otherwise), read at
             // PrincipalMirror generation 1, which ReadPolicyState below answers unless `mirror_generation` moved it
             principal_kind: PrincipalKind::LocalUser,

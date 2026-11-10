@@ -14,6 +14,7 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 pub mod bind;
+pub mod egress;
 pub mod endpoint;
 pub mod error;
 mod generated;

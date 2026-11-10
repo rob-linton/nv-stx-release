@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
@@ -61,6 +63,8 @@ use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
@@ -68,6 +72,7 @@ use nv_stx_metadata::records::policy_state::{
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, decode_object_head,
 };
+use nv_stx_metadata::scope_gate::{ScopeGate, refuse_grant_scope};
 use nv_stx_metadata::value::{
     FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
 };
@@ -888,9 +893,21 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
     }
 }
 
-/// The value header a write of `R` carries under `scope`, its revision set at commit.
+/// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
+/// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
+/// own tenant and namespace.
 fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
-    let (t, n) = owner(scope)?;
+    let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
+        // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
+        // the key header (`value::check_ownership`)
+        (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
+            ([0u8; 16], [0u8; 16])
+        }
+        _ => {
+            let (t, n) = owner(scope)?;
+            (*t.as_bytes(), *n.as_bytes())
+        }
+    };
     Ok(ValueHeader {
         domain: R::DOMAIN,
         family: R::FAMILY,
@@ -899,8 +916,8 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         schema_version: R::SCHEMA_VERSION,
         flags: 0,
         // SEAM-03 INV-MD-03: the owner stamp is the scope's, never a caller's field
-        owner_tenant: *t.as_bytes(),
-        owner_namespace: *n.as_bytes(),
+        owner_tenant: t,
+        owner_namespace: n,
         record_revision: 0,
         required_caps: Vec::new(),
         ext: Vec::new(),
@@ -1102,8 +1119,7 @@ pub struct TikvPolicySnapshot {
 
 enum SnapSrc {
     Tikv(Box<tikv_client::Snapshot>),
-    // built only by the bed's held GET (exec_reads)
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    // built only by storage's held GET (exec_reads)
     Leased {
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
         leases: std::sync::Arc<crate::read_lease::ReadLeases>,
@@ -1113,7 +1129,6 @@ enum SnapSrc {
 
 impl TikvPolicySnapshot {
     /// S6 B1: the snapshot of a live leased entry (storage's held GET only).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn leased(
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
         leases: std::sync::Arc<crate::read_lease::ReadLeases>,
@@ -1355,9 +1370,107 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
-/// BED ONLY: one lock of a lock census ([`TikvAuthority::bed_sweep_locks`]): key classes and numbers, never key bytes
-/// (SEAM-18, INV-MD-41).
+/// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
 #[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_PAGE: u32 = 256;
+/// BED ONLY (q90 Q3): the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
+#[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_MAX: usize = 4096;
+
+/// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
+/// page (the range is exhausted), else just past its last key. A full page is never the end of the read (Q1 review L3).
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`] rows or for a page longer than [`NODE_WINDOW_PAGE`]; a row that does not
+/// decode.
+#[cfg(feature = "bed-config-source")]
+fn node_window_page(
+    page: Vec<(Vec<u8>, Vec<u8>)>,
+    out: &mut Vec<NodeWindow>,
+) -> Result<Option<Vec<u8>>, MdError> {
+    let limit = usize::try_from(NODE_WINDOW_PAGE).unwrap_or(usize::MAX);
+    // SEAM-03 INV-MD-08: bounded; INV-MD-19: never a short answer in place of the whole range
+    if page.len() > limit || out.len().saturating_add(page.len()) > NODE_WINDOW_MAX {
+        return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+    }
+    let full = page.len() == limit;
+    let mut next = None;
+    for (k, v) in page {
+        out.push(decode_record::<NodeWindow>(&k, &v)?.record);
+        next = Some(k);
+    }
+    Ok(match next {
+        Some(mut k) if full => {
+            k.push(0x00);
+            Some(k)
+        }
+        _ => None,
+    })
+}
+
+/// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
+/// must be `expected`, and the row is put at the next revision.
+#[cfg(feature = "bed-config-source")]
+async fn node_window_put_in(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    expected: Option<u64>,
+) -> Result<u64, MdError> {
+    let current = match txn
+        .get(key.to_vec())
+        .await
+        .map_err(|e| map_client_error(&e, None))?
+    {
+        None => None,
+        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?.revision),
+    };
+    // SEAM-03 INV-MD-16: the row is written only over the state its writer read
+    let revision = next_revision(current, expected.map_or(Expect::Absent, Expect::Revision))?;
+    let value = node_window_value(scope, key, row, revision)?;
+    txn.put(key.to_vec(), value)
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    Ok(revision)
+}
+
+/// BED ONLY (q90 Q2): the stored value of `row` at `key` and `revision`, owner-stamped to `scope`, read back through
+/// [`decode_record`] before it is used (a writer never stores what the reader refuses).
+///
+/// # Errors
+/// The key or body codec's refusal, or the reader's.
+#[cfg(feature = "bed-config-source")]
+fn node_window_value(
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    revision: u64,
+) -> Result<Vec<u8>, MdError> {
+    let (kh, _) = validate_key(key)?;
+    let mut body = Vec::new();
+    row.encode_body(&mut body)?;
+    let header = ValueHeader {
+        domain: NodeWindow::DOMAIN,
+        family: NodeWindow::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: NodeWindow::SCHEMA_ID,
+        schema_version: NodeWindow::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *scope.tenant.as_bytes(),
+        owner_namespace: *scope.namespace.as_bytes(),
+        record_revision: revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = encode_value(&kh, &header, &body)?;
+    // SEAM-03 INV-MD-05: the owner stamp and R9 are the reader's, checked before the write
+    decode_record::<NodeWindow>(key, &v)?;
+    Ok(v)
+}
+
+/// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
+/// INV-MD-41).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CensusLock {
     /// TiKV `Op` (0 Put, 1 Del, 2 Lock, 3 Rollback, 4 Insert, 5 PessimisticLock, 6 CheckNotExists).
@@ -1378,8 +1491,7 @@ pub struct CensusLock {
     pub secondaries: usize,
 }
 
-/// BED ONLY: what one lock sweep ([`TikvAuthority::bed_sweep_locks`]) saw and left.
-#[cfg(feature = "bed-config-source")]
+/// What one lock sweep ([`TikvAuthority::sweep_locks`]) saw and left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockSweep {
     /// The timestamp the sweep scanned up to: only locks of transactions started at or before it are seen.
@@ -1392,11 +1504,9 @@ pub struct LockSweep {
 
 /// The largest stored ObjectHead `0x10` value a batch read is sized for (a head carries IDs, a summary and a root
 /// reference; a larger answer would only make the batch read fail, never pass).
-#[cfg(feature = "bed-config-source")]
 const HEAD_VALUE_MAX: usize = 4 * 1024;
 
 /// The most locks one sweep scan lists.
-#[cfg(feature = "bed-config-source")]
 const SWEEP_SCAN_LIMIT: u32 = 4096;
 
 /// CP-019's `MetadataAuthority` (§3.7a) over one TiKV/PD deployment.
@@ -1450,16 +1560,16 @@ fn one_pc_allowed(declined_ms: u64, now_ms: u64) -> bool {
     declined_ms == 0 || now_ms.saturating_sub(declined_ms) >= ONE_PC_HOLD_MS
 }
 
-#[cfg(feature = "bed-config-source")]
 impl TikvAuthority {
-    /// BED ONLY (the bench (A) crash replay's fast classification, XO 9 November 2026): the current generation of each
+    /// Storage's crash replay's fast classification (the bench (A) crash replay, XO 9 November 2026; every build since
+    /// S1.23 P3b-2): the current generation of each
     /// `(bucket, key)` head of `scope`, all read at ONE snapshot timestamp; `None` for an absent head, one a lock holds
     /// at that timestamp (never read, never waited for), or one whose current is not a generation. Every value passes the §3.5 owner check (`decode_record`).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` or the key codec's for a bad key; the metadata store's for a failed read; the value codec's
     /// for a head that does not decode. One error answers the whole call (the caller then takes the slow path).
-    pub async fn bed_head_generations(
+    pub async fn head_generations(
         &self,
         scope: &NamespaceScope,
         keys: &[(BucketId, nv_stx_types::name::ObjectKey)],
@@ -1563,13 +1673,13 @@ impl TikvAuthority {
             .collect()
     }
 
-    /// BED ONLY (option (A)'s versioning rule, XO 9 November 2026): the `versioning` state of every bucket of `scope`,
+    /// Option (A)'s versioning rule (XO 9 November 2026; every build since S1.23 P3b-2): the `versioning` state of every bucket of `scope`,
     /// read at one snapshot over the namespace's BucketRecord `0x03` rows, each through [`decode_record`] (the §3.5
     /// owner check). More than 4,096 buckets is `MD_BOUND_EXCEEDED`, never a short answer.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
-    pub async fn bed_bucket_versioning(
+    pub async fn bucket_versioning(
         &self,
         scope: &NamespaceScope,
     ) -> Result<Vec<(Vec<u8>, i32)>, MdError> {
@@ -1597,11 +1707,11 @@ impl TikvAuthority {
             .collect()
     }
 
-    /// BED ONLY: one fresh TSO (the bound a later [`TikvAuthority::bed_sweep_locks`] scans up to).
+    /// One fresh TSO (the bound a later [`TikvAuthority::sweep_locks`] scans up to).
     ///
     /// # Errors
     /// The metadata store's.
-    pub async fn bed_timestamp(&self) -> Result<u64, MdError> {
+    pub async fn current_ts(&self) -> Result<u64, MdError> {
         Ok(self
             .client
             .current_timestamp()
@@ -1610,7 +1720,103 @@ impl TikvAuthority {
             .version())
     }
 
-    /// BED ONLY (the bench (A) crash replay's lock sweep, XO 9 November 2026): every lock of `scope`'s key range of a
+    /// BED ONLY (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
+    /// fresh timestamp through [`decode_record`] (the §3.5 owner check, and R9: a body naming another node is refused);
+    /// `None` when the node has no row.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; a row that does not decode; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_node_window(
+        &self,
+        scope: &NamespaceScope,
+        node: nv_stx_types::id::NodeId,
+    ) -> Result<Option<(NodeWindow, u64)>, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = NodeWindowKey { node }.encode_in(scope)?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        match PolicySnapshot::get(&mut snap, key.clone()).await? {
+            None => Ok(None),
+            Some(v) => {
+                let r = decode_record::<NodeWindow>(&key, &v)?;
+                Ok(Some((r.record, r.revision)))
+            }
+        }
+    }
+
+    /// BED ONLY (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
+    /// snapshot's timestamp (the barrier's `T_R`). The rows are read in pages of [`NODE_WINDOW_PAGE`] and each passes
+    /// [`decode_record`] (owner check, R9); more than [`NODE_WINDOW_MAX`] rows is `MD_BOUND_EXCEEDED`, never a short
+    /// answer (Q1 review L3: a full page is never taken as the whole namespace).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_node_windows(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<(u64, Vec<NodeWindow>), MdError> {
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_NODE_WINDOW,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let (ts, mut snap) = self.snapshot_at(None).await?;
+        let mut rows = Vec::new();
+        let mut from = Some(start);
+        while let Some(f) = from {
+            let page = PolicySnapshot::scan(&mut snap, f, end.clone(), NODE_WINDOW_PAGE).await?;
+            from = node_window_page(page, &mut rows)?;
+        }
+        Ok((ts, rows))
+    }
+
+    /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
+    /// writer last wrote (`expected`; `None`: no row yet), in one optimistic transaction. Another revision, or another
+    /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
+    /// overwrite each other's listing silently. Returns the new revision.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_put_node_window(
+        &self,
+        scope: &NamespaceScope,
+        row: &NodeWindow,
+        expected: Option<u64>,
+    ) -> Result<u64, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = row.key()?.encode_in(scope)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        match node_window_put_in(&mut txn, scope, &key, row, expected).await {
+            Ok(revision) => match txn.commit().await {
+                Ok(_) => Ok(revision),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    Err(map_client_error(&e, None))
+                }
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Storage's crash replay's lock sweep (the bench (A) crash replay, XO 9 November 2026; every build since S1.23
+    /// P3b-2): every lock of `scope`'s key range of a
     /// transaction started at or before `upto` (a fresh TSO when `None`) is handed to the client's reader resolution
     /// (`TransactionClient::resolve_locks`, one pass, no wait), then the range is scanned again. The reader path never
     /// rolls back an unexpired lock: a live transaction's lock is left and listed in `left`; only a lock whose
@@ -1619,7 +1825,7 @@ impl TikvAuthority {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; the metadata store's for a failed scan or resolution.
-    pub async fn bed_sweep_locks(
+    pub async fn sweep_locks(
         &self,
         scope: &NamespaceScope,
         upto: Option<u64>,
@@ -1646,6 +1852,10 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let before = census(&found, &start, &end);
+        // reader resolution only (SEAM-03 §3.14; S1.23 P3b-2, now in every build), the client's
+        // `transaction::resolve_locks`, the very function every snapshot read runs when it meets a lock
+        // (`request::plan` ResolveLock); never the forced GC `cleanup_locks`, which `cleanup_locks_guard` keeps out of
+        // every function that is not the GC's or bed-only
         if !found.is_empty() {
             let now = self
                 .client
@@ -1671,7 +1881,6 @@ impl TikvAuthority {
 }
 
 /// The census of `locks` scanned over `[start, end)`: key classes and numbers, never key bytes.
-#[cfg(feature = "bed-config-source")]
 fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec<CensusLock> {
     let inside = |k: &[u8]| k >= start && k < end;
     let class = |k: &[u8]| {
@@ -1727,6 +1936,29 @@ impl TikvAuthority {
     /// This broker's MVCC lease, when it holds one.
     pub fn gc_lease(&self) -> Option<&std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
         self.gc.as_ref()
+    }
+
+    /// SEAM-05 G2, OD-IO-05 option 2: after a policy change committed at `commit_ts`, waits until every guarded
+    /// transaction this broker started before it has ended (`BrokerLease::drain_writers_before`), bounded by
+    /// `deadline`. Call it before answering the change.
+    ///
+    /// # Errors
+    /// `MD_DEADLINE` when one is still open at the deadline; `MD_AUTHORITY_UNAVAILABLE` without a broker lease (no
+    /// active set to drain, so an old-generation publication cannot be excluded: fail closed).
+    pub async fn drain_writers_before(
+        &self,
+        commit_ts: u64,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<(), MdError> {
+        let Some(lease) = &self.gc else {
+            tracing::warn!(
+                "cp-019: a policy change committed on a broker with no MVCC lease; it is not answered"
+            );
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        };
+        let now = Instant::now();
+        let until = now + deadline.remaining(now).unwrap_or(Duration::ZERO);
+        lease.drain_writers_before(commit_ts, until).await
     }
 
     /// One renewal of this broker's MVCC lease (the first registers it); `None` without one.
@@ -1856,6 +2088,9 @@ impl TikvAuthority {
 pub struct TikvTxn<'a> {
     txn: Transaction,
     scope: MetadataScope,
+    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked before every typed get, range read,
+    /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
+    gate: ScopeGate,
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent: locked and checked in `apply`'s one batch, with no write.
     absent: Vec<Vec<u8>>,
@@ -1973,6 +2208,8 @@ impl MetadataAuthority for TikvAuthority {
         at: Option<nv_stx_metadata::authority::ReadTs>,
     ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope
+        refuse_grant_scope(scope)?;
         crate::read_snapshot::open(self, scope, at).await
     }
 
@@ -1981,9 +2218,15 @@ impl MetadataAuthority for TikvAuthority {
         if scope.deadline().expired(Instant::now()) {
             return Err(NvStxError::builder(md::MD_DEADLINE).build());
         }
+        // S6.25 (F) D3: the gate exists before the transaction does (no write is declared up front, so begin admits)
+        let gate = ScopeGate::new(scope)?;
         let t = Instant::now();
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;
+        if let Some(a) = &active {
+            // SEAM-05 OD-IO-05: a guarded transaction can publish, so a policy writer's drain (G2) waits for it
+            a.writes();
+        }
         let txn = self
             .client
             .begin_with_options(Self::txn_options(self.one_pc.allows()))
@@ -1995,6 +2238,7 @@ impl MetadataAuthority for TikvAuthority {
         Ok(TikvTxn {
             txn,
             scope: scope.clone(),
+            gate,
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
             locked: std::collections::HashMap::new(),
@@ -2016,6 +2260,8 @@ impl MetadataAuthority for TikvAuthority {
         scope: &MetadataScope,
         sel: &ObjectSelector,
     ) -> Result<VersionRecordView, MdError> {
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, a grant scope never resolves an object
+        refuse_grant_scope(scope)?;
         let (t, n) = owner(scope)?;
         let (ts, _active) = self.gc_tso().await?;
         let mut snap = self.client.snapshot(ts, Self::txn_options(true));
@@ -2076,6 +2322,13 @@ impl MetadataAuthority for TikvAuthority {
             owner_namespace: n,
         })
     }
+
+    fn commit_settled(&self, commit: CommitId) {
+        // SEAM-05 OD-IO-05: the undetermined commit is settled, so a policy writer's drain (G2) stops waiting for it
+        if let Some(l) = &self.gc {
+            l.settled(*commit.as_bytes());
+        }
+    }
 }
 
 fn not_found() -> MdError {
@@ -2092,6 +2345,18 @@ impl TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
+        self.gate.get::<R>(&key)?;
+        let got = self.read_at::<R>(key.clone(), lock).await?;
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
+    }
+
+    async fn read_at<R: Record>(
+        &mut self,
+        key: Vec<u8>,
+        lock: bool,
+    ) -> Result<Option<Versioned<R>>, MdError> {
         if lock && let Some(held) = self.locked.get(&key) {
             // D37: held since an earlier locking read or `lock_ahead`, so the stored value is the one read then
             return held
@@ -2261,6 +2526,20 @@ impl TikvTxn<'_> {
         expect: Expect,
     ) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, every put and delete passes the purpose's family gate here, the one point
+        // `put`, `put_if_revision`, `delete` and `emit` share
+        match v {
+            Some(v) => self.gate.put(
+                &key,
+                v,
+                match &expect {
+                    Expect::Any => None,
+                    Expect::Absent => Some(None),
+                    Expect::Revision(r) => Some(Some(*r)),
+                },
+            )?,
+            None => self.gate.delete::<R>(&key)?,
+        }
         let (op, size) = match v {
             Some(v) => {
                 // §3.6.11 R9 (0.13): a writer never stores a body under a key other than the one it names
@@ -2448,6 +2727,33 @@ impl TikvTxn<'_> {
         let _ = self.txn.rollback().await;
         e
     }
+
+    /// [`crate::backup_coverage::check_backup_coverage`] over this commit's write set, with the stored values it needs
+    /// read in this transaction (before any buffered mutation is applied, so a read answers the stored row).
+    async fn check_backup_coverage(&mut self) -> Result<(), MdError> {
+        let writes: Vec<CoupledWrite<'_>> = self
+            .buf
+            .muts
+            .iter()
+            .map(|m| CoupledWrite {
+                key: m.key.as_slice(),
+                put: match &m.op {
+                    Op::Put { header, body } => Some((header.schema_version, body.as_slice())),
+                    Op::Delete => None,
+                },
+            })
+            .collect();
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::coverage_reads(&writes)? {
+            let v = self
+                .txn
+                .get(key.clone())
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_backup_coverage(&writes, &stored)
+    }
 }
 
 impl GuardedTxn for TikvTxn<'_> {
@@ -2476,6 +2782,10 @@ impl GuardedTxn for TikvTxn<'_> {
             .iter()
             .map(|k| k.encode(&self.scope))
             .collect::<Result<Vec<_>, _>>()?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, every key through the purpose's family gate, before any is read
+        for key in &keys {
+            self.gate.get::<R>(key)?;
+        }
         let mut found = std::collections::HashMap::with_capacity(keys.len());
         // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
         // ascending key order (read_batches)
@@ -2498,17 +2808,24 @@ impl GuardedTxn for TikvTxn<'_> {
                 self.locked.insert(key.clone(), found.get(key).cloned());
             }
         }
-        keys.iter()
+        let out = keys
+            .iter()
             .map(|key| {
                 found
                     .get(key)
                     .map(|bytes| decode::<R>(&self.scope, key, bytes))
                     .transpose()
             })
-            .collect()
+            .collect::<Result<Vec<_>, MdError>>()?;
+        for (key, got) in keys.iter().zip(&out) {
+            self.gate.read::<R>(key, got.as_ref());
+        }
+        Ok(out)
     }
 
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
+        // S6.25 (F) D3: untyped keys name no family the gate can check; refused under a grant scope
+        self.gate.unchecked()?;
         let fresh = self.ahead_keys(keys)?;
         // one request in the caller's order (the client splits it by region); the later locking reads of these keys
         // and `apply`'s check are answered from `locked`
@@ -2521,6 +2838,8 @@ impl GuardedTxn for TikvTxn<'_> {
         expected: NamespaceEpoch,
         keys: &[&dyn RecordKey],
     ) -> Result<Option<Versioned<R>>, MdError> {
+        // S6.25 (F) D3: a fenced read and a lock batch are refused under a grant scope
+        self.gate.unchecked()?;
         let (key, fence_key, read) = self.fenced_keys::<R>(k)?;
         let (got, locked) = self.fenced_read_and_lock(read, keys).await?;
         // the fence and the record are checked exactly as `get_fenced` checks them, before the lock outcome: a
@@ -2537,6 +2856,8 @@ impl GuardedTxn for TikvTxn<'_> {
         keys: &[&dyn RecordKey],
         also: &A::Key,
     ) -> Result<nv_stx_metadata::authority::FencedAlso<R, A>, MdError> {
+        // S6.25 (F) D3: a fenced read and a lock batch are refused under a grant scope
+        self.gate.unchecked()?;
         let (key, fence_key, mut read) = self.fenced_keys::<R>(k)?;
         // SEAM-03 INV-MD-02: built under this transaction's scope, never from a caller's bytes
         let also_key = also.encode(&self.scope)?;
@@ -2580,6 +2901,8 @@ impl GuardedTxn for TikvTxn<'_> {
     }
 
     async fn guard(&mut self, g: Guard) -> Result<(), MdError> {
+        // S6.25 (F) D3: a guard's key enters the write set; refused under a grant scope
+        self.gate.unchecked()?;
         match g {
             Guard::HeadCondition { bucket, key, cond } => {
                 // SEAM-03 INV-MD-16: the head is locked, so the guard's key is in the write set
@@ -2619,6 +2942,8 @@ impl GuardedTxn for TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-06 INV-LK-04: the epoch is rechecked inside the publication from the same snapshot read as `k`: one
         // round trip for both keys, and the fence is never locked (D36). Residual as `Guard::NamespaceEpoch`'s
+        // S6.25 (F) D3: the fence family is outside every grant scope's set
+        self.gate.unchecked()?;
         let (key, fence_key, keys) = self.fenced_keys::<R>(k)?;
         let t = Instant::now();
         let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
@@ -2641,6 +2966,8 @@ impl GuardedTxn for TikvTxn<'_> {
         R::Key: ScanKey,
     {
         check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
+        self.gate.scan_of::<R>()?;
         // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
@@ -2670,6 +2997,9 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         // SEAM-03 INV-MD-07: one partition of this transaction's own 0x70 range, built by the codec under its scope,
         // bounded by `limit` (INV-MD-08); read at the start timestamp, so it sees a gap-free prefix (INV-MD-31)
+        // S6.25 (F) D3: a range read of OutboxEvent 0x70 through the purpose's family gate
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)?;
         let r = outbox_after_range(&self.scope, partition, after)?;
         let pairs = self
             .txn
@@ -2699,6 +3029,8 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         // SEAM-03 INV-MD-07: one bucket of this transaction's own 0x10 range, built by the codec under its scope,
         // bounded by `limit` (INV-MD-08), read at the start timestamp
+        // S6.25 (F) D3: a range read of ObjectHead 0x10 through the purpose's family gate
+        self.gate.scan(FAMILY_OBJECT_HEAD)?;
         let r = heads_after_range(&self.scope, &bucket, after.as_deref())?;
         let pairs = self
             .txn
@@ -2728,6 +3060,9 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         // SEAM-03 INV-MD-07: this transaction's own 0x51 range, built by the codec under its scope, bounded by
         // `limit` (INV-MD-08), read at the start timestamp
+        // S6.25 (F) D3: a range read of IndexDefinition 0x51 through the purpose's family gate
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_INDEX_DEFINITION)?;
         let r = index_definitions_after_range(&self.scope, after.as_ref())?;
         let pairs = self
             .txn
@@ -2763,6 +3098,9 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         // SEAM-03 INV-MD-07: one state of this transaction's own 0x83 range, built by the codec under its scope and
         // bounded by `limit` (INV-MD-08); read, not locked, at the start timestamp
+        // S6.25 (F) D3: a range read of JobQueueIndex 0x83 through the purpose's family gate
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_JOB_QUEUE_INDEX)?;
         let r = job_queue_range(&self.scope, state, after.as_ref())?;
         let pairs = self
             .txn
@@ -2787,6 +3125,9 @@ impl GuardedTxn for TikvTxn<'_> {
         partition: u16,
     ) -> Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError> {
         // SEAM-03 INV-MD-07: one (stream_kind, partition) of this transaction's own 0x90 range, newest first, one row
+        // S6.25 (F) D3: a range read of AuditBatch 0x90 through the purpose's family gate
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH)?;
         let r = audit_batch_range(&self.scope, stream_kind, partition)?;
         let mut pairs = self
             .txn
@@ -2807,8 +3148,19 @@ impl GuardedTxn for TikvTxn<'_> {
     }
 
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        let commit_id = marker.as_ref().map(|m| m.key().commit());
-        if marker.is_none() && !self.buf.is_empty() {
+        // S6.25 (F) D3: the marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
+        if let Some(m) = &marker
+            && let Err(e) = self.gate.marker(m)
+        {
+            return Err(self.abort(e).await);
+        }
+        // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
+        let commit_id = marker
+            .as_ref()
+            .map(|m| m.key().commit())
+            .or_else(|| self.scope.self_marked_commit().copied());
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();
@@ -2841,6 +3193,11 @@ impl GuardedTxn for TikvTxn<'_> {
                 Op::Delete => None,
             },
         })) {
+            return Err(self.abort(e).await);
+        }
+        // SEAM-24 INV-BAK-28: (XO ruling (ii)) BackupCoverage stays monotonic, coupled to every 0x0B put and written
+        // with a namespace's creation; its stored rows are read in this transaction (one read per touched key)
+        if let Err(e) = self.check_backup_coverage().await {
             return Err(self.abort(e).await);
         }
         // S6 B1 (q40 B): every writer revokes the read leases of the leased keys it writes, inside this commit
@@ -2886,6 +3243,13 @@ impl GuardedTxn for TikvTxn<'_> {
             }),
             Err(e) => {
                 let mapped = map_client_error(&e, commit_id.as_ref());
+                if let (tikv_client::Error::UndeterminedError(_), Some(a), Some(id)) =
+                    (&e, &self._active, commit_id.as_ref())
+                {
+                    // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
+                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
+                    a.undetermined(*id.as_bytes());
+                }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
                     // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check
                     // at prewrite) leaves this transaction's pessimistic and prewrite locks: roll them back, so the
@@ -2924,6 +3288,8 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
         // SEAM-03 INV-MD-07: both bounds come from the codec under this transaction's own scope, one bucket's 0x10 or
         // 0x30 range, never open-ended; the page is bounded by `limit` (INV-MD-08). A tikv-client transactional scan
         // reads at the transaction's start timestamp (bucket_admin's module docs state the residual this leaves)
+        // S6.25 (F) D3: the bucket-admin scan is outside every grant scope's set
+        self.gate.unchecked()?;
         let r = crate::bucket_admin::content_bounds(&self.scope, bucket, which, after)?;
         let pairs = self
             .txn

@@ -1,5 +1,5 @@
 //! The T1 audit record of a one-sync withdrawal (S6.23 D2-2; SEAM-05 E11, SEAM-18 §3.7 T1): one SEAM-18
-//! `io.object.withdrawn` event (0x00020002) per given-up answered PUT a DELETE withdraws (its `Abandoned` marker, S6.23
+//! `io.object.withdrawn` event (0x00020004) per given-up answered PUT a DELETE withdraws (its `Abandoned` marker, S6.23
 //! D2-1 and D2-3), written as an `audit.required` outbox event of the transaction that writes the marker, so the
 //! withdrawal and its audit record commit together or not at all.
 //!
