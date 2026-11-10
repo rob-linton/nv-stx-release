@@ -67,7 +67,9 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
-use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId};
+use nv_stx_types::id::{
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
@@ -710,6 +712,7 @@ fn build_over(
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
         metadata: &req.put.metadata,
+        upload: None,
     };
     let mut set = version_rows(&facts, body, head_sequence(current)?)?;
     // W6 (SEAM-05 §3.14): the null version follows the bucket's versioning as this transaction read it (version_rows
@@ -768,6 +771,8 @@ pub(crate) struct VersionFacts<'a> {
     /// Fields 10 and 12: the PUT's `Content-Type` and user metadata (empty for none, and for a multipart assembly,
     /// whose upload stores none yet).
     pub(crate) metadata: &'a PutMetadata,
+    /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
+    pub(crate) upload: Option<UploadId>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -1144,6 +1149,7 @@ pub(crate) fn version_rows(
             })
             .collect(),
         inline_payload,
+        upload_id: f.upload.map(|u| u.as_bytes().to_vec()).unwrap_or_default(),
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),
         ..Default::default()

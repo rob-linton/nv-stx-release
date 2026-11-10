@@ -1600,7 +1600,7 @@ failure reason (ADMIN §3 L103).
 | `observed` | `DeviceObserved` | latest HELLO and fetched documents |
 | `desired` | `DeviceDesiredState` | revisioned |
 | `effective` | per desired item: rollout state, observed generation, reason, operation IDs | |
-| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only |
+| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only. A device may name only a live group: a PATCH naming any other is refused as a malformed `groups` field with nothing written. Deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE` (#1416) |
 | `revision` | u64 (ETag) | |
 | `registered_at`, `approved_by` | | audit links |
 
@@ -2193,7 +2193,7 @@ mutations require `Idempotency-Key`; updates require `If-Match` [ARCH] conventio
 | `…/{device_id}/credentials/revoke` | POST | `console:devices.admin` | [ARCH] (ADMIN §1.3 L64) |
 | `…/{device_id}/transfer` | POST | `console:devices.admin` | [PROPOSED] (§3.7.2) |
 | `…/{device_id}/channel` | POST (h2 duplex) | card, mTLS | [ARCH] (ADMIN §1.3 L65) |
-| `S/device-groups` | CRUD | `console:devices.admin` | [PROPOSED] (DIST §4 L113 "groups") |
+| `S/device-groups` | CRUD: POST `{name}`; GET list (live groups by name); GET, PATCH `{name}` (rename), DELETE `/{gp}`; rename and delete take `If-Match: "r<revision>"` (428 missing, 412 stale) (#1416) | create, rename and delete `console:devices.admin`; list and get `console:devices.read` | [PROPOSED] (DIST §4 L113 "groups") |
 | `S/package-sources` | CRUD | `console:sources.admin` | [PROPOSED] (OD-CON-09) |
 | `/v1/plugin-catalog` and release detail/config-schema | GET | `console:packages.read` | [ARCH] reuse (ADMIN §5.2 L198; PCFG §3 L68) |
 | `S/plugin-packages` | POST (import by reference); GET | `console:packages.import` | [ARCH] (ADMIN §5.2 L198) |
@@ -2275,7 +2275,7 @@ pub enum CommitGuard { None, DeviceLease(DeviceSessionLease), Revision { key: St
 | `budget_counter` | (kind, key, window) | §3.4.6 counters shared by replicas |
 | `registered_device` | `node_id` | §3.15.1 (including tombstones and floors) |
 | `device_lease` | `node_id` | §3.14.5 |
-| `device_group` | `gp` | name, members, revision |
+| `device_group` | `gp` | Family `0xC011`, JSON, upserted by `gp`, with a tombstone on delete (#1416). The record is `{id (gp), name, revision, created_unix_ms, deleted}`, and the view renders `created_at`. `members` is derived at read time from the registered devices' `groups` (§3.15.1) and is never stored. A name is `^[a-z0-9][a-z0-9._-]{0,62}$` and unique among live groups (409 `CON_LOGIN_TAKEN`), with at most 256 live groups (`ERR_LIMIT_EXCEEDED`). Each write is one batch with its `con.device_group.changed` audit record |
 | `package_source` | `po` | §3.16.1 (credential as reference only) |
 | `cache_entry` | artifact digest | §3.16.4 (bytes in the cache directory, not the store) |
 | `trust_policy` | singleton | console precheck policy (SEAM-19 shape) |
@@ -2901,4 +2901,5 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 0 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1103, #1122, #1142, #1153, #1156, #1160, #1170, #1171, #1175, #1178, #1183, #1187 and #1196 (WP-D0-09 console binding, redeem and activation; S1.9 nvcc/1 channel and credential renewal): §3.4.1-§3.4.4 (register, claim seal, console pin, deny, redeem and poll rules), §3.5.1 (journal payloads), §3.6.1 (renewal), §3.8 (channel transport rules), §3.9.1, §3.9.3, §3.10.1 and §3.10.3 (frame and HELLO body rules), §3.11 and §3.11.1 (envelope codec), §3.14.6 (limits map), §3.25 (audit kinds), §5 and §10. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1227 (lane nv-stx4): §3.19 "Bootstrap record" and §3.24, console store family 0xC00A `core_bootstrap` (insert by (ds, seq), PDK role only; the SSH host-key fingerprint, account, installed core package, verification, actor and receipt time; never a credential). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | §3.12 checks 6 and 8 as the card runs them for `dev.*` operations (#1313 T6c: `channel.dev` plus the binding's own `pdk` role from `0x8021` key 16; `DevBinding` target, generation, mode/epoch read per request, and deadline), with the node-route dev gate of #1648. §3.20.1: `D/start` session admission and the HELLO epoch fence as built (#1303 T6b, #1313); a mode change is fenced at the next HELLO, because no `ModeChanged` EVENT exists yet. Via combined B 6685fa674, lane nv-stx4. Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

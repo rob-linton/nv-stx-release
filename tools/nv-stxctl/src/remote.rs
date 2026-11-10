@@ -6,6 +6,8 @@
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
+//! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
+//!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
@@ -91,7 +93,7 @@ use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
 use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
-    CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
+    CAPABILITIES_PATH, Capabilities, OPENAPI_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH,
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
@@ -116,6 +118,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
      readiness show\n          \
      api get <path>\n          \
+     api matrix\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -145,6 +148,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
+     console trust show   (--authority console)\n          \
+     console trust set --file <policy.json> --if-match <generation>   (--authority console)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
@@ -168,6 +173,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("capabilities show", "discovery.capabilities.get"),
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
+    ("api matrix", "discovery.openapi.get"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -249,6 +255,8 @@ pub(crate) enum Command {
     ReadinessShow,
     /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
     ApiGet(String),
+    /// `api matrix` (S0.7 WP-M0-07 task 7): `GET /v1/openapi.json`, printed as the action/role matrix table.
+    ApiMatrix,
     /// `node show [<node_id>]` (S6-R8): `GET /v1/system/nodes/{node_id}`; `None` reads the ID from `/v1/readiness`.
     NodeShow(Option<String>),
     /// `node roles [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/roles`; `None` reads the ID from readiness.
@@ -652,6 +660,62 @@ pub(crate) fn config_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `api matrix` table (S0.7 WP-M0-07 task 7; ADMIN §8 L245): OPERATION, METHOD, PATH, ACTION and ROLES, one row
+/// per operation of the OpenAPI document, sorted by path then method. ACTION is the operation's `x-nv-stx-action`,
+/// ROLES its `x-nv-stx-roles` comma-joined (`-` when the row needs no node role). `None` when the body is not an
+/// OpenAPI document whose every operation carries both extensions, and the raw body is printed instead.
+pub(crate) fn matrix_table(body: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut rows = Vec::new();
+    for (path, item) in doc.get("paths")?.as_object()? {
+        for (method, op) in item.as_object()? {
+            // a path item also holds `parameters`; only HTTP methods are operations
+            if !["get", "put", "post", "delete", "patch"].contains(&method.as_str()) {
+                continue;
+            }
+            let roles: Vec<&str> = op
+                .get("x-nv-stx-roles")?
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<_>>()?;
+            rows.push([
+                op.get("operationId")?.as_str()?.to_owned(),
+                method.to_ascii_uppercase(),
+                path.clone(),
+                op.get("x-nv-stx-action")?.as_str()?.to_owned(),
+                if roles.is_empty() {
+                    "-".to_owned()
+                } else {
+                    roles.join(",")
+                },
+            ]);
+        }
+    }
+    rows.sort_by(|a, b| (&a[2], &a[1]).cmp(&(&b[2], &b[1])));
+    rows.insert(
+        0,
+        ["OPERATION", "METHOD", "PATH", "ACTION", "ROLES"].map(str::to_owned),
+    );
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -677,6 +741,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CapabilitiesShow => Some(CAPABILITIES_PATH.to_owned()),
         Command::ReadinessShow => Some(READINESS_PATH.to_owned()),
         Command::ApiGet(p) => Some(p.clone()),
+        Command::ApiMatrix => Some(OPENAPI_PATH.to_owned()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
@@ -1080,10 +1145,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
+        (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
@@ -1763,6 +1829,7 @@ pub(crate) fn run_paced(
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
                     Command::CapabilitiesShow => capabilities_table(&body),
+                    Command::ApiMatrix => matrix_table(&body),
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
