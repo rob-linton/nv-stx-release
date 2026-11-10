@@ -31,6 +31,20 @@ mod pools;
 // yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
+/// nv6 kprobe (scratch): wall-clock us when the session handed the last Dispatch to exec
+pub(crate) static NV6_DISP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// nv6 kprobe (scratch): wall-clock us when the session's last `recv` returned a packet
+pub(crate) static NV6_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// nv6 kprobe (scratch): `NVSTX_KP_SPIN=1` busy-polls the session socket for up to 1 ms before blocking, while active
+pub(crate) fn nv6_spin() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("NVSTX_KP_SPIN").is_some_and(|v| v == "1"));
+    *ON
+}
+thread_local! {
+    /// nv6 kprobe (scratch): when this session thread last received a packet
+    pub(crate) static NV6_LAST_RX: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
 mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]

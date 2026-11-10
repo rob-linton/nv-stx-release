@@ -237,10 +237,18 @@ fn take_grants(
 }
 
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
-    plan.and_then(|p| usize::try_from(p.window_size).ok())
+    let w = plan
+        .and_then(|p| usize::try_from(p.window_size).ok())
         .unwrap_or(WINDOW_BYTES)
         .min(io.max_window())
-        .max(1)
+        .max(1);
+    // nv6 kprobe candidate C1 (env NVSTX_KP_POW2=1): the largest power of two at most `w`, so every window of a
+    // power-of-two lease starts and ends on its check blocks (the table CRCs derive it, no second pass)
+    if std::env::var_os("NVSTX_KP_POW2").is_some() {
+        1usize << (usize::BITS - 1 - w.leading_zeros())
+    } else {
+        w
+    }
 }
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
@@ -1087,6 +1095,12 @@ impl SessionExec {
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let GetEgress { window, relay } = egress;
+        let kg = std::time::Instant::now();
+        let kg_w = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
+        let disp_w = crate::NV6_DISP.load(std::sync::atomic::Ordering::Relaxed);
+        let rx_w = crate::NV6_RX.load(std::sync::atomic::Ordering::Relaxed);
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
         };
@@ -1236,6 +1250,9 @@ impl SessionExec {
         let (relay, declined) = ledger_egress(relay, io.relay_slots().is_some(), slot_mode);
         accepted.served_inline |= declined;
         let window = if relay { window } else { inline_window };
+        let acc_w = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
@@ -1369,9 +1386,20 @@ impl SessionExec {
             }
         }
         if !slot_mode {
+            // nv6 kprobe (scratch, never shipped): the inline GET's stages
+            let kp = get_probe();
+            let k0 = std::time::Instant::now();
+            let (mut k_read, mut k_crc, mut k_send) = (
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            );
+            let (mut k_full, mut k_derived, mut k_first) = (0u32, 0u32, 0u64);
             loop {
                 let t = super::spans::Timer::start();
+                let kt = std::time::Instant::now();
                 let next = rt.block_on(get.next());
+                k_read += kt.elapsed();
                 if let Some(r) = &next {
                     t.end("cp014.read", r.is_ok());
                 }
@@ -1384,9 +1412,16 @@ impl SessionExec {
                     let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
                     // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
                     // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
-                    let crc32c = get
-                        .wire_crc32c(i.saturating_mul(window), chunk.len())
-                        .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
+                    let kc = std::time::Instant::now();
+                    let derived = get.wire_crc32c(i.saturating_mul(window), chunk.len());
+                    if derived.is_some() {
+                        k_derived += 1;
+                    } else {
+                        k_full += 1;
+                    }
+                    let crc32c = derived.unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
+                    k_crc += kc.elapsed();
+                    let ks = std::time::Instant::now();
                     if relay {
                         // operator q44 R-E: copied once, from the lease into the slot granted for this window
                         if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
@@ -1397,11 +1432,36 @@ impl SessionExec {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
                         return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
                     }
+                    k_send += ks.elapsed();
+                    if seq == 0 {
+                        k_first = k0.elapsed().as_micros() as u64;
+                    }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
                     sent = sent.saturating_add(u64::from(len));
                 }
                 lease.release();
+            }
+            if kp {
+                tracing::info!(
+                    bytes = sent,
+                    windows = seq,
+                    window = window as u64,
+                    relay,
+                    head_us = k0.duration_since(kg).as_micros() as u64,
+                    total_us = k0.elapsed().as_micros() as u64,
+                    first_us = k_first,
+                    read_us = k_read.as_micros() as u64,
+                    crc_us = k_crc.as_micros() as u64,
+                    send_us = k_send.as_micros() as u64,
+                    crc_full = k_full,
+                    crc_derived = k_derived,
+                    disp_w,
+                    rx_w,
+                    kg_w,
+                    acc_w,
+                    "nv6 kprobe storage inline GET"
+                );
             }
         }
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {

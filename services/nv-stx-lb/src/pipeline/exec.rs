@@ -1190,6 +1190,7 @@ impl ExecClient {
         mut render: Option<&mut HeadRender<'_>>,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
+        let k_in = Instant::now();
         let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let until = until(h.deadline);
@@ -1234,13 +1235,29 @@ impl ExecClient {
         let mut closing: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
+        // nv6 kprobe (scratch, never shipped)
+        let k0 = Instant::now();
+        let k0_w = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
+        let mut k_acc_w = 0u64;
+        let k_pre = k0.duration_since(k_in).as_micros() as u64;
+        let (mut k_acc, mut k_first, mut k_n) = (0u64, 0u64, 0u32);
+        let (mut k_out, mut k_recv) = (Duration::ZERO, Duration::ZERO);
         loop {
+            let kr = Instant::now();
             let frame = recv_until(&mut stream, if body { idle() } else { until }).await?;
+            k_recv += kr.elapsed();
             held.slot.step();
             match frame {
                 Inbound::Event { body: mut b, .. } => {
                     // storage's own window layout: read in place, the window borrowed from the frame (no copy)
                     if !relay && let Some((w, at)) = borrowed_window(&b) {
+                        if k_n == 0 {
+                            k_first = k0.elapsed().as_micros() as u64;
+                        }
+                        k_n += 1;
+                        let ko = Instant::now();
                         let e = px::StreamEvent {
                             event: Some(px::stream_event::Event::WindowPosted(w)),
                         };
@@ -1265,6 +1282,7 @@ impl ExecClient {
                         out.window(Window::Frame { body: b, at })
                             .await
                             .map_err(client_gone)?;
+                        k_out += ko.elapsed();
                         continue;
                     }
                     let e = if relay {
@@ -1278,6 +1296,10 @@ impl ExecClient {
                     }
                     match e {
                         px::stream_event::Event::Accepted(a) => {
+                            k_acc = k0.elapsed().as_micros() as u64;
+                            k_acc_w = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_micros() as u64);
                             // operator q44 R-E, the size band: storage serves this GET inline, announced before any
                             // window (INV-RPC-04); only a relay plan may be declined
                             relay = relay_after_accepted(relay, a.served_inline)?;
@@ -1397,6 +1419,23 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::StreamEnd(e) => {
+                            if std::env::var_os("NVSTX_LB_KPROBE").is_some() {
+                                tracing::info!(
+                                    pre_us = k_pre,
+                                    acc_us = k_acc,
+                                    k0_w,
+                                    k_acc_w,
+                                    first_us = k_first,
+                                    end_us = k0.elapsed().as_micros() as u64,
+                                    recv_us = k_recv.as_micros() as u64,
+                                    out_us = k_out.as_micros() as u64,
+                                    windows = k_n,
+                                    window,
+                                    relay,
+                                    bytes = e.total_len,
+                                    "nv6 kprobe lb GET"
+                                );
+                            }
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;

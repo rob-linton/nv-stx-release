@@ -1259,11 +1259,33 @@ impl Conn {
                 if self.exec(timer) {
                     return Recv::Closed;
                 }
-                match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
-                    Ok((_, true)) => return Recv::Wake,
-                    Ok((false, false)) => continue,
-                    Ok((true, false)) => {}
-                    Err(_) => return Recv::Closed,
+                // nv6 kprobe (scratch, never shipped): a bounded busy-poll tail while the session is active
+                let mut spun = false;
+                if crate::nv6_spin()
+                    && crate::NV6_LAST_RX
+                        .with(|c| c.get())
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(5))
+                {
+                    let t0 = Instant::now();
+                    while t0.elapsed() < std::time::Duration::from_millis(1) {
+                        match poll_either(self.sock.as_fd(), wake, 0) {
+                            Ok((_, true)) => return Recv::Wake,
+                            Ok((true, false)) => {
+                                spun = true;
+                                break;
+                            }
+                            Ok((false, false)) => std::hint::spin_loop(),
+                            Err(_) => return Recv::Closed,
+                        }
+                    }
+                }
+                if !spun {
+                    match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
+                        Ok((_, true)) => return Recv::Wake,
+                        Ok((false, false)) => continue,
+                        Ok((true, false)) => {}
+                        Err(_) => return Recv::Closed,
+                    }
                 }
             }
             let got = if self.take_fd {
@@ -1277,7 +1299,16 @@ impl Conn {
                 self.sock.recv(&mut self.buf)
             };
             let n = match got {
-                Ok(n) => n,
+                Ok(n) => {
+                    crate::NV6_LAST_RX.with(|c| c.set(Some(Instant::now())));
+                    crate::NV6_RX.store(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_micros() as u64),
+                        Ordering::Relaxed,
+                    );
+                    n
+                }
                 Err(SeqpacketError::Truncated { .. }) => {
                     // a frame over the agreed bound (SEAM-08 INV-RPC-28)
                     self.send_session_error(
@@ -2138,6 +2169,12 @@ fn answer_exec(
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
             };
+            crate::NV6_DISP.store(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             exec.dispatch(env, d, kind, &mut io)
         }
         // SEAM-08 INV-RPC-05: ReleaseCredits and Reconcile are not served in the pilot
