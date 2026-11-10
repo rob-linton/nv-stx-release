@@ -516,8 +516,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     bench: Option<Arc<super::bench_ack::BenchAck>>,
     /// S6.23 slice D2-1 (Z′): the answered PUTs the start replay gave up on, per key; a committed DELETE of the key
-    /// withdraws them ([`super::bench_replay::GivenUp`]).
-    #[cfg(feature = "bed-config-source")]
+    /// withdraws them ([`super::bench_replay::GivenUp`]). In every build: main builds the replay port (`MdReplay`) under
+    /// `data-path`; only a bed DELETE withdraws (a product one's withdraw list is empty).
     given_up: Arc<super::bench_replay::GivenUp>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
@@ -689,7 +689,6 @@ impl<S: ExecSource> ExecHost<S> {
             gate_buckets: None,
             index: None,
             bench: None,
-            #[cfg(feature = "bed-config-source")]
             given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
