@@ -2412,7 +2412,7 @@ impl SessionExec {
     ) -> proto::ResponseEnvelope {
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
-        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest};
         let replayed = self
             .host
             .replayed
@@ -2535,32 +2535,23 @@ impl SessionExec {
             now: nv_stx_locks::time::UnixMillis::from_millis(0),
             commit_id,
             marker_generation,
+            window: None,
         };
-        // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
-        let fenced = fenced_lock_txn(
+        // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
+        let holders = self.host.source.source().holder_nodes();
+        let done = match super::writer_lock::lock_change(
+            self.host.meta.authority(),
+            &self.host.rt,
             self.host.bench.as_ref(),
-            bucket,
-            &admitted.key,
+            &holders,
             admitted.ctx.deadline(),
-            || {
-                self.host
-                    .rt
-                    .block_on(writer_lock(self.host.meta.authority(), &req, &op))
-            },
-        );
-        let done = match fenced {
+            req,
+            &op,
+        ) {
+            Ok(done) => done,
             Err(e) => {
-                tracing::info!(
-                    op = t.op,
-                    code = %e.code(),
-                    "exec: a writer-lock operation refused: an answered PUT of the key is still being published"
-                );
-                return failure(RpcStatus::AuthorityUnavailable, &e);
-            }
-            Ok(Ok(done)) => done,
-            Ok(Err(e)) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                tracing::info!(op = t.op, status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
                 return failure(status, &e);
             }
         };
@@ -3338,6 +3329,9 @@ where
 /// transaction begins, so its `order_ts` is below the lock's commit timestamp; every later PUT of the key either is
 /// refused an early place (the mark) and is checked in its own transaction, or reads its permit view after the lock
 /// committed and sees it (item 1, `KeyLock::Refuses`). The publication guard and the answer can never disagree.
+///
+/// S6.25 slice 2b: this is the local part (step 1) of [`super::writer_lock::lock_change`], the handler's one call; with
+/// more than one storage node `txn` is that function's cross-node barrier and window-checked transaction.
 ///
 /// `Err` (outer): the fence was refused (`MD_AUTHORITY_UNAVAILABLE`, retryable 503): `txn` never ran and nothing was
 /// written. `Ok(r)`: the transaction's own result.

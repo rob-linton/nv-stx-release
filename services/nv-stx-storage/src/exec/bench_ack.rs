@@ -1018,9 +1018,32 @@ pub(crate) fn cross_node_barrier(
     scope: &nv_stx_types::NamespaceScope,
     bucket: BucketId,
 ) -> bool {
+    cross_node_barrier_within(ack, scope, bucket, READ_BARRIER)
+}
+
+/// [`cross_node_barrier`] bounded by `bound` (at most [`READ_BARRIER`]): S6.25 slice 2b's lock change spends one bound,
+/// `min(READ_BARRIER, its deadline)`, over all its barrier rounds.
+pub(crate) fn cross_node_barrier_within(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    bound: Duration,
+) -> bool {
     ack.window
         .get()
-        .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+        .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
+}
+
+/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` without
+/// a window (one storage node, or two-sync) or with no other holder, where the change is the local fence and the
+/// transaction alone (no barrier, no window row read).
+pub(crate) fn lock_window(
+    ack: &BenchAck,
+    holders: &[nv_stx_types::id::NodeId],
+) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
+    let own = ack.window.get()?.node();
+    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
+    (!others.is_empty()).then_some((own, others))
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's

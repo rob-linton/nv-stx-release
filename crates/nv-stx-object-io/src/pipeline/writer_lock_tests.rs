@@ -80,6 +80,17 @@ fn run(
     caller: u8,
     op: &LockOp<'_>,
 ) -> Result<LockOutcome, NvStxError> {
+    run_guarded(md, ctx, caller, op, None)
+}
+
+/// [`run`] with S6.25 slice 2b's window guard.
+fn run_guarded(
+    md: &Mem,
+    ctx: &RequestContext,
+    caller: u8,
+    op: &LockOp<'_>,
+    window: Option<WindowGuard<'_>>,
+) -> Result<LockOutcome, NvStxError> {
     let k = key();
     let (commit_id, marker_generation) = fresh();
     block_on(writer_lock(
@@ -92,6 +103,7 @@ fn run(
             now: UnixMillis::from_millis(1_000),
             commit_id,
             marker_generation,
+            window,
         },
         op,
     ))
@@ -282,6 +294,7 @@ fn another_bucket_is_concealed() {
             now: UnixMillis::from_millis(0),
             commit_id,
             marker_generation,
+            window: None,
         },
         &LockOp::Acquire {
             session: session(1),
@@ -292,4 +305,177 @@ fn another_bucket_is_concealed() {
     .unwrap_err();
     assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
     assert!(stored(&md, &ctx).is_none());
+}
+
+// ---------------------------------------------------------------- S6.25 slice 2b: the in-transaction window check
+
+fn node(n: u8) -> NodeId {
+    NodeId::from_bytes([n; 16]).unwrap()
+}
+
+/// Node `n`'s NodeWindow `0x1B` row listing `buckets` (ascending), written at TSO `s` with mark `mark`: the key and the
+/// body bytes as CP-019 stores them.
+fn window_row(
+    ctx: &RequestContext,
+    n: u8,
+    buckets: &[BucketId],
+    s: u64,
+    mark: u64,
+) -> (Vec<u8>, Vec<u8>) {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let row = NodeWindow {
+        node: vec![n; 16],
+        s,
+        mark,
+        buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
+        epoch: 1,
+    };
+    let mut body = Vec::new();
+    row.encode_body(&mut body).unwrap();
+    (
+        NodeWindowKey { node: node(n) }.encode(&scope).unwrap(),
+        body,
+    )
+}
+
+/// Commits node `n`'s row (as that node's writer does, outside any lock transaction).
+fn seed_window(md: &Mem, ctx: &RequestContext, n: u8, buckets: &[BucketId], s: u64, mark: u64) {
+    let (key, body) = window_row(ctx, n, buckets, s, mark);
+    let mut st = md.0.lock().unwrap();
+    let rev = st.rows.get(&key).map_or(1, |(_, r)| r + 1);
+    st.rows.insert(key, (body, rev));
+}
+
+fn acquire_op(s: u8) -> LockOp<'static> {
+    LockOp::Acquire {
+        session: session(s),
+        idempotency_key_digest: [s; 32],
+        token_key_generation: LockTokenKeyGeneration::FIRST,
+    }
+}
+
+/// Nothing a refused lock change could have written: no lock record, no state-index row, no marker.
+fn nothing_written(md: &Mem, ctx: &RequestContext) {
+    assert!(stored(md, ctx).is_none(), "no lock record");
+    assert!(
+        !index_row(md, ctx, 1) && !index_row(md, ctx, 4),
+        "no 0x18 row"
+    );
+    assert!(md.0.lock().unwrap().markers.is_empty(), "no marker");
+}
+
+/// S6.25 slice 2b DENY (SEAM-06 INV-LK-04; q90 #1830 review M2 shape): another storage node's committed window row
+/// lists the bucket (an answered, unpublished one-sync PUT there may be of this key), so the lock transaction refuses
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable; the storage loop re-runs its barrier) with nothing written: no record, no
+/// `0x18` row, no marker. A release under the same row is refused too and leaves the active record unchanged. Goes red
+/// with the in-transaction check removed (the acquire commits).
+#[test]
+fn s625_2b_another_nodes_listing_refuses_the_lock_change_and_writes_nothing() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    let others = [node(2), node(3)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    nothing_written(&md, &ctx);
+    // a release (state change active → released) under the same listing: refused, the record unchanged
+    let (md2, ctx2) = setup(0);
+    let a = run(&md2, &ctx2, 8, &acquire_op(1)).unwrap();
+    let before = stored(&md2, &ctx2).unwrap();
+    seed_window(&md2, &ctx2, 2, &[b], 100, 90);
+    let p = payload(&a.record);
+    let e = run_guarded(&md2, &ctx2, 8, &LockOp::Release { presented: &p }, guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(stored(&md2, &ctx2).unwrap(), before, "record unchanged");
+    assert!(index_row(&md2, &ctx2, 1) && !index_row(&md2, &ctx2, 4));
+}
+
+/// S6.25 slice 2b DENY (the brief's `holds(bucket, start_ts)` corrected to "lists"): a row that is settled past the
+/// transaction's start timestamp (`s` and `mark` far above it) but still lists the bucket refuses. CP-019's later
+/// locking reads return the newest row, which can be written after the start timestamp while a PUT listed under it
+/// reads its view before this commit. Goes red if the check is `NodeWindow::holds` at `start_ts`.
+#[test]
+fn s625_2b_a_listing_row_refuses_even_when_settled_past_the_start_timestamp() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    seed_window(&md, &ctx, 2, &[b], 1 << 40, 1 << 40);
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    nothing_written(&md, &ctx);
+}
+
+/// S6.25 slice 2b DENY (absent row): node 2 has no row when the lock transaction reads it; its first listing commits
+/// between that read and the lock's commit. The double answers that commit `MD_CONFLICT` (`locked_reads_conflict`: a
+/// key read under lock changed, the outcome CP-019's pessimistic lock gives), the retry reads the new row and refuses
+/// `MD_AUTHORITY_UNAVAILABLE`, nothing written. Goes red if the rows are not read under lock (the first commit lands).
+#[test]
+fn s625_2b_a_listing_written_during_the_lock_transaction_conflicts_it() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    let (key, body) = window_row(&ctx, 2, &[b], 100, 90);
+    {
+        let mut st = md.0.lock().unwrap();
+        st.locked_reads_conflict = true;
+        st.before_commit = Some(Box::new(move |n, rows| {
+            if n == 1 {
+                rows.insert(key.clone(), (body.clone(), 1));
+            }
+        }));
+    }
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        1,
+        "the first attempt reached its commit and conflicted; the retry refused before committing"
+    );
+    nothing_written(&md, &ctx);
+}
+
+/// S6.25 slice 2b PRESERVE: rows that do not list the bucket never refuse: another node's row listing another bucket,
+/// one listing nothing, an absent row, and this node's own row listing the bucket (its PUTs are the local fence's). The
+/// acquire, a heartbeat and the release all commit under the guard, with the locked-read check on and no concurrent
+/// writer. `None` is today's transaction: a listing row is never read.
+#[test]
+fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    let other_bucket = BucketId::from_bytes([0x77; 16]).unwrap();
+    seed_window(&md, &ctx, 1, &[b], 100, 90);
+    seed_window(&md, &ctx, 2, &[other_bucket], 100, 90);
+    seed_window(&md, &ctx, 3, &[], 100, 100);
+    md.0.lock().unwrap().locked_reads_conflict = true;
+    let others = [node(1), node(2), node(3), node(4)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+    });
+    let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    assert_eq!(a.record.state, WriterLockState::Active);
+    let p = payload(&a.record);
+    let h = run_guarded(&md, &ctx, 8, &LockOp::Heartbeat { presented: &p }, guard).unwrap();
+    assert_eq!(h.record.heartbeat_seq, 1);
+    let r = run_guarded(&md, &ctx, 8, &LockOp::Release { presented: &p }, guard).unwrap();
+    assert_eq!(r.record.state, WriterLockState::Released);
+    // None: another node's listing row is never read
+    let (md, ctx) = setup(0);
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    assert_eq!(
+        run(&md, &ctx, 8, &acquire_op(1)).unwrap().record.state,
+        WriterLockState::Active
+    );
 }
