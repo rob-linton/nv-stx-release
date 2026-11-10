@@ -337,11 +337,15 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 }
             }
             #[cfg(feature = "provider-cp-021")]
-            for _ in 0..meta_sessions(cfg.exec_sessions) {
-                match session::establish_as(&id, inputs, &start.session, session::SessionKind::Meta)
+            // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a
+            // pool-less node do so), so one node down leaves META on the others
+            for m in 0..meta_sessions(cfg.exec_sessions) as usize {
+                let t = m % targets.len().max(1);
+                let ins = targets.get(t).unwrap_or(inputs);
+                match session::establish_as(&id, ins, &start.session, session::SessionKind::Meta)
                     .await
                 {
-                    Ok(r) => meta_only.push(r),
+                    Ok(r) => meta_only.push((t, r)),
                     Err(e) => {
                         e.log("start (META sessions)");
                         return e.exit_code();
@@ -448,12 +452,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let shared = meta_only.is_empty();
             if !shared {
                 metas = Vec::with_capacity(meta_only.len());
-                for r in meta_only {
+                for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
                     let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
-                    task_target.push(0);
+                    task_target.push(target);
                 }
             }
             tracing::info!(sessions = metas.len(), shared, "META sessions serving");
