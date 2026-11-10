@@ -34,6 +34,6 @@ crate = [
   # a release graph:
   { name = "nv-stx-alloc-count",   policy = "restricted", modules = ["counting"],       owner-seam = "SEAM-01", qualification = "CT-WS-56" },
   # the product QualifiedNow input: one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened, XO ruling on q89 A, 10 Nov 2026)
-  # its own L0 crate, depended on by nv-stx-lb and nv-stx-storage only, so no core-only graph reaches it (INV-WS-09):
+  # its own L1 crate (libc is [library], INV-WS-38), depended on by nv-stx-lb and nv-stx-storage only, so no core-only graph reaches it (INV-WS-09):
   { name = "nv-stx-kernel-clock",  policy = "restricted", modules = ["adjtimex"],       owner-seam = "SEAM-06", qualification = "CT-LK-*" },
 ]
