@@ -12,7 +12,8 @@
 //!    64 lowercase hex characters. All three are 0600, owned by this uid and not symlinks; the operator fills them by
 //!    SSM parameter name
 //!    (`ssm-secrets.py get <name> --out <file>`).
-//! 4. **Records.** The tool mints the tenant, namespace, principal and credential IDs and the access key ID from the OS
+//! 4. **Records.** The tool mints the tenant and namespace IDs (unless `--tenant` and `--namespace` name the pair, both
+//!    or neither: S1.23's latched first tenant), the principal and credential IDs and the access key ID from the OS
 //!    random source, then seals the secret under the `s3-credential-seal` key.
 //! 5. **TiKV.** It writes the real `0x08` record and its `0x45` row in one transaction, each insert-if-absent
 //!    (`bed_source::seed_credential`, R17 + R18).
@@ -74,13 +75,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "--emit-bed-source",
     "--trust-domain",
     "--meta-link",
+    "--tenant",
+    "--namespace",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
 --seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
 --read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>] \
-[--meta-link mtls|loopback-plaintext]";
+[--meta-link mtls|loopback-plaintext] [--tenant <tn_…> --namespace <ns_…>]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -112,6 +115,10 @@ pub(crate) struct Args {
     /// F: `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The `--ca`/`--cert` trust-domain gate
     /// runs either way.
     pub(crate) meta_link: Option<String>,
+    /// S1.23 (XO, 10 November 2026): `--tenant` and `--namespace`, both or neither. Given, the credential lands in
+    /// that pair (the generic profile's first tenant, as storage latched it and `read-latch` reads it back) instead
+    /// of a freshly minted one; the tool never checks the latch itself (the launcher passes `read-latch`'s pair).
+    pub(crate) scope: Option<NamespaceScope>,
 }
 
 /// Parses the command line (without the program name).
@@ -145,7 +152,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .ok_or_else(|| format!("{f} is required"))
     };
     let path = |f: &str| get(f).map(PathBuf::from);
+    let given = |f: &str| seen.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
+    let scope = match (given("--tenant"), given("--namespace")) {
+        (None, None) => None,
+        (Some(t), Some(n)) => Some(NamespaceScope {
+            tenant: t
+                .parse()
+                .map_err(|_| "--tenant is not a tenant ID".to_string())?,
+            namespace: n
+                .parse()
+                .map_err(|_| "--namespace is not a namespace ID".to_string())?,
+        }),
+        _ => return Err("--tenant and --namespace are given together or not at all".into()),
+    };
     Ok(Args {
+        scope,
         pd: get("--pd")?,
         ca: path("--ca")?,
         cert: path("--cert")?,
@@ -417,9 +438,12 @@ fn seed_and_emit(
     let id = |what: &str| -> Result<[u8; 16], String> {
         mint16(&rng).map_err(|e| format!("{what}: {e}"))
     };
-    let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(id("tenant")?).map_err(|_| "tenant ID")?,
-        namespace: NamespaceId::from_bytes(id("namespace")?).map_err(|_| "namespace ID")?,
+    let scope = match a.scope {
+        Some(s) => s,
+        None => NamespaceScope {
+            tenant: TenantId::from_bytes(id("tenant")?).map_err(|_| "tenant ID")?,
+            namespace: NamespaceId::from_bytes(id("namespace")?).map_err(|_| "namespace ID")?,
+        },
     };
     let principal = PrincipalId::from_bytes(id("principal")?).map_err(|_| "principal ID")?;
     let credential = CredentialId::from_bytes(id("credential")?).map_err(|_| "credential ID")?;

@@ -1,0 +1,44 @@
+# Storage release: /usr/local/lib/systemd/system/nv-stx-worker-slots.service (SEAM-19 §3.4, §3.5; OD-DEP-06).
+# A root oneshot at boot that writes the static NSS records of the 1,024 worker slots [1000000, 1001023], and only
+# those, into /run/userdb, so systemd can resolve nvstx-worker@<uid>.service's User=/Group= (217/USER otherwise; kit
+# wp-m0-15-tierp2, windows r2 and r3). The lb release writes its own slots' records (nv-stx-lbworker-slots.service);
+# the two file sets are disjoint. Storage's slots have no other writer: nv-stx-storage and the launcher never write a
+# record, and releasing a slot removes nothing. Installed and enabled with the storage release.
+# It took about 3.6 s on the BF3 with one `ln` per link (window od06-r1); the links are now made in one process
+# (0.16 s on the fleet box). It still runs in multi-user, off the sysinit path: nothing resolves a worker uid before
+# nv-stx-storage starts, and storage is ordered after it.
+[Unit]
+Description=nv-stx worker slot NSS records (/run/userdb)
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=nv-stx-storage.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb storage
+# /run/userdb, root:root 0755, kept after the unit stops; nothing else in the file system is writable
+RuntimeDirectory=userdb
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+# root owns /run/userdb, so writing it needs no capability
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0022
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

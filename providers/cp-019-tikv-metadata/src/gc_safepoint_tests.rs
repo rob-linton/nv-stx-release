@@ -59,16 +59,44 @@ fn admit_refuses_until_registered_and_after_the_lease_lapses_or_is_fenced() {
         l.admit().err().unwrap().code(),
         md::MD_AUTHORITY_UNAVAILABLE
     );
-    // DENY: fenced, until a fresh lease registers
+    // DENY: fenced, until a fresh lease registers; the renewal that found it learns MD_LEASE_FENCED, while a new
+    // transaction waits for the fresh lease's registration (retryable, never the fenced holder's refusal)
     let before = (l.lease_id(), l.instance().generation);
     let e = l.fence_and_rotate("test");
     assert_eq!(e.code(), md::MD_LEASE_FENCED);
-    assert_eq!(l.admit().err().unwrap().code(), md::MD_LEASE_FENCED);
+    assert_eq!(
+        l.admit().err().unwrap().code(),
+        md::MD_AUTHORITY_UNAVAILABLE
+    );
     assert_ne!(l.lease_id(), before.0);
     assert_eq!(l.instance().generation, before.1 + 1);
     // ALLOW: re-registered
     current(&l);
     assert!(l.admit().is_ok());
+}
+
+/// XO defect (nv-stx8's M1 c32-major r2/r3, 9 November 2026): after a quorum loss the coordinator fences this broker's
+/// own MVCC lease, and until the fresh lease registers every new transaction was refused `MD_LEASE_FENCED`, which an
+/// S3 client saw as a non-retryable 409 OperationAborted (about 85k refusals a rep). DENY half: while this process's
+/// own lease is fenced and re-registering, a new transaction's refusal renders as a retryable 503 ServiceUnavailable,
+/// never a 409. Control: a fence a client holds (a job or writer lease, `MD_LEASE_FENCED`) still renders 409.
+#[test]
+fn an_own_broker_lease_fence_answers_a_new_transaction_503_and_a_client_held_fence_stays_409() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let l = lease();
+    current(&l);
+    let _ = l.fence_and_rotate("coordinator sweep after a quorum loss");
+    let refused = l
+        .enter()
+        .err()
+        .expect("no transaction under a fenced lease");
+    let m = to_s3(&refused, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("ServiceUnavailable", 503));
+    assert_ne!(m.http, 409);
+    // the client-held fence keeps its rendering
+    let client_fence = NvStxError::builder(md::MD_LEASE_FENCED).build();
+    let m = to_s3(&client_fence, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("OperationAborted", 409));
 }
 
 #[test]
@@ -200,4 +228,159 @@ fn a_history_inside_the_snapshot_hold_bound_is_refused() {
     assert!(BrokerLease::new(GcConfig::default()).is_ok());
     let short = GcConfig::for_test(Duration::from_secs(2), Duration::from_secs(6));
     assert!(short.check().is_ok());
+}
+
+// ---- SEAM-05 G2, OD-IO-05 option 2: the writer-side drain ----
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+fn writer(l: &Arc<BrokerLease>, ts: Option<u64>) -> ActiveGuard {
+    let g = l.enter().unwrap();
+    g.writes();
+    if let Some(ts) = ts {
+        g.started(ts);
+    }
+    g
+}
+
+#[test]
+fn g2_deny_a_policy_change_waits_for_a_publication_that_started_before_it() {
+    let l = lease();
+    current(&l);
+    // a publication started at 300, then the policy change committed at 400
+    let publication = writer(&l, Some(300));
+    let rt = rt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l2 = l.clone();
+    rt.spawn(async move {
+        let r = l2
+            .drain_writers_before(400, Instant::now() + Duration::from_secs(10))
+            .await;
+        tx.send(r.is_ok()).unwrap();
+    });
+    // the drain does not answer while the old-generation publication is open
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(publication);
+    // and answers once it ended
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn g2_deny_a_writer_whose_timestamp_is_not_back_yet_is_waited_for() {
+    let l = lease();
+    current(&l);
+    l.active.note_seen(100);
+    // registered before the change (floor 100), its TSO answer still pending: it may read below 400
+    let pending = writer(&l, None);
+    let r = rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(30)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    drop(pending);
+}
+
+#[test]
+fn g2_deny_a_publication_still_open_at_the_deadline_is_never_answered_as_drained() {
+    let l = lease();
+    current(&l);
+    let publication = writer(&l, Some(300));
+    let t = Instant::now();
+    let r = rt().block_on(l.drain_writers_before(400, t + Duration::from_millis(50)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    assert!(t.elapsed() >= Duration::from_millis(50));
+    drop(publication);
+}
+
+#[test]
+fn g2_allow_no_publication_in_flight_answers_at_once() {
+    let l = lease();
+    current(&l);
+    let t = Instant::now();
+    rt().block_on(l.drain_writers_before(400, t + Duration::from_secs(10)))
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn g2_allow_snapshots_and_later_writers_are_not_waited_for() {
+    let l = lease();
+    current(&l);
+    // a read-only snapshot at 300 never publishes
+    let snapshot = l.enter().unwrap();
+    snapshot.started(300);
+    // a writer that started after the change (500) reads the new generation
+    let later = writer(&l, Some(500));
+    // a pending writer registered after 450 was seen: its timestamp will exceed the commit
+    l.active.note_seen(450);
+    let pending_after = writer(&l, None);
+    let t = Instant::now();
+    rt().block_on(l.drain_writers_before(400, t + Duration::from_secs(10)))
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1));
+    drop((snapshot, later, pending_after));
+}
+
+#[test]
+fn g2_deny_an_undetermined_commit_holds_the_drain_until_its_reconcile_settles_it() {
+    let l = lease();
+    current(&l);
+    // a publication that read at 300 had an undetermined commit: its guard dropped, but it may still commit
+    let publication = writer(&l, Some(300));
+    publication.undetermined([7; 16]);
+    drop(publication);
+    let rt = rt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l2 = l.clone();
+    rt.spawn(async move {
+        let r = l2
+            .drain_writers_before(400, Instant::now() + Duration::from_secs(10))
+            .await;
+        tx.send(r.is_ok()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    // another commit settling releases nothing
+    l.settled([8; 16]);
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    l.settled([7; 16]);
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn g2_allow_an_undetermined_commit_that_read_after_the_change_is_not_waited_for() {
+    let l = lease();
+    current(&l);
+    let later = writer(&l, Some(500));
+    later.undetermined([9; 16]);
+    drop(later);
+    rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_secs(10)))
+        .unwrap();
+}
+
+#[test]
+fn g2_deny_an_incomplete_drain_reports_the_change_committed_never_effect_none() {
+    let l = lease();
+    current(&l);
+    let publication = writer(&l, Some(300));
+    publication.undetermined([7; 16]);
+    drop(publication);
+    let e = rt()
+        .block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(30)))
+        .unwrap_err();
+    assert_eq!(e.code(), md::MD_DEADLINE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::Committed);
+}
+
+#[test]
+fn g2_deny_a_commit_with_no_timestamp_waits_for_every_writer() {
+    let l = lease();
+    current(&l);
+    // read back as 0 (no timestamp): even a writer at 500 is waited for
+    let w = writer(&l, Some(500));
+    let r = rt().block_on(l.drain_writers_before(0, Instant::now() + Duration::from_millis(30)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    drop(w);
 }

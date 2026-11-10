@@ -426,7 +426,6 @@ pub(crate) struct LbSigningKeyProvider<L, C> {
     flights: Mutex<HashMap<Key, Flight>>,
     flight_done: Condvar,
     /// (P5-3d-1) Wakes the asynchronous refetch's waiters, as `flight_done` wakes the synchronous ones.
-    #[cfg(feature = "bed-file-identity")]
     refetch_done: tokio::sync::Notify,
     /// (Fix round 3e) The foreign-namespace alarm of both paths, on this provider's clock.
     alarm: PeerAlarm,
@@ -437,7 +436,6 @@ pub(crate) struct LbSigningKeyProvider<L, C> {
 struct FlightGuard<'a> {
     flights: &'a Mutex<HashMap<Key, Flight>>,
     done: &'a Condvar,
-    #[cfg(feature = "bed-file-identity")]
     async_done: &'a tokio::sync::Notify,
     key: Option<Key>,
 }
@@ -451,7 +449,6 @@ impl Drop for FlightGuard<'_> {
             }
             drop(f);
             self.done.notify_all();
-            #[cfg(feature = "bed-file-identity")]
             self.async_done.notify_waiters();
         }
     }
@@ -531,7 +528,6 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             cache: Mutex::new(GrantCache::default()),
             flights: Mutex::new(HashMap::new()),
             flight_done: Condvar::new(),
-            #[cfg(feature = "bed-file-identity")]
             refetch_done: tokio::sync::Notify::new(),
             alarm: PeerAlarm::new(),
         }
@@ -548,7 +544,6 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         FlightGuard {
             flights: &self.flights,
             done: &self.flight_done,
-            #[cfg(feature = "bed-file-identity")]
             async_done: &self.refetch_done,
             key: Some(key),
         }
@@ -570,7 +565,6 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         );
         drop(flights);
         self.flight_done.notify_all();
-        #[cfg(feature = "bed-file-identity")]
         self.refetch_done.notify_waiters();
     }
 
@@ -678,19 +672,26 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         now: &QualifiedNow,
     ) -> Result<FactGrant, SigningKeyError> {
         let key = key_of(endpoint, akid, date, region);
+        // R4 (bed_spans): whether the grant came from the cache, as the child class `lb.grant.cached` or
+        // `lb.grant.fetched`; outside a request's collector the timer reads no clock
+        let timer = crate::spans::Timer::start();
         // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
         let asked_at_ns = self.clock.boottime_ns();
         if let Some(cached) = self.cached(&key, asked_at_ns) {
             // SEAM-14 INV-AUZ-41: an expired grant is never answered from the cache (measured on the protective side)
             if !expired(&cached.grant, now) {
+                timer.end("lb.grant.cached", true);
                 return Ok(cached);
             }
             self.with_cache(|c| c.evict(&key));
         }
         let answer = f.fetch(&request_of(endpoint, &key), &endpoint.scope).await;
-        self.admit(endpoint, &key, asked_at_ns, answer)
+        let fetched = self
+            .admit(endpoint, &key, asked_at_ns, answer)
             .map(|entry| entry.fact_grant())
-            .map_err(SigningKeyError)
+            .map_err(SigningKeyError);
+        timer.end("lb.grant.fetched", fetched.is_ok());
+        fetched
     }
 
     /// The checks of one C2 answer, then the cache update (both fronts).
@@ -874,7 +875,6 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     ///
     /// # Errors
     /// As [`Self::refetch_after_mismatch`].
-    #[cfg(feature = "bed-file-identity")]
     pub(crate) async fn refetch_with<F: CredentialFetch>(
         &self,
         f: &F,
@@ -1975,14 +1975,12 @@ mod tests {
 
     /// The asynchronous C2 read over a [`Double`]: it records that it started, then waits for the gate's permit (when
     /// gated), then answers as the double does.
-    #[cfg(feature = "bed-file-identity")]
     struct AsyncDouble<'a> {
         d: &'a Double,
         gate: Option<tokio::sync::Semaphore>,
         started: tokio::sync::Notify,
     }
 
-    #[cfg(feature = "bed-file-identity")]
     impl<'a> AsyncDouble<'a> {
         fn new(d: &'a Double, gated: bool) -> Self {
             Self {
@@ -1998,7 +1996,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bed-file-identity")]
     impl CredentialFetch for AsyncDouble<'_> {
         async fn fetch(
             &self,
@@ -2013,7 +2010,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bed-file-identity")]
     async fn refetch_async<L: CredentialLookup, C: MonotonicClock>(
         p: &LbSigningKeyProvider<L, C>,
         f: &AsyncDouble<'_>,
@@ -2034,7 +2030,6 @@ mod tests {
     }
 
     /// A qualified instant whose protective side (`upper`) is `upper_ms`.
-    #[cfg(feature = "bed-file-identity")]
     fn upper_at(upper_ms: i64) -> QualifiedNow {
         use nv_stx_locks::time::{TimeEvidenceId, UnixMillis};
         QualifiedNow::new(
@@ -2053,7 +2048,6 @@ mod tests {
     /// `not_after_ms` strictly between the interval's `lower` and `upper` (the bed-clock amendment's case: a lower-bound
     /// comparison would serve it), and again at `not_after_ms`, it is never served: it is looked up afresh, and the
     /// outage's 503 is the answer, as for an uncached key.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn ct_s3_50_a_cached_grant_past_not_after_is_never_served() {
         let clock = Clock::default();
@@ -2098,13 +2092,11 @@ mod tests {
 
     /// The longest an async test may run before it is a failure: 10× `BUDGET`, and twice the longest wait a mutant
     /// is meant to provoke (a waiter outwaiting its budget by 10 s), so no passing test comes near it.
-    #[cfg(feature = "bed-file-identity")]
     const TEST_HANG_CAP: Duration = Duration::from_secs(20);
 
     /// Runs an async test body on a current-thread runtime. A body still pending after [`TEST_HANG_CAP`] (a wedged
     /// flight or a waiter nobody wakes) fails the test instead of hanging it. Only an async wedge is caught: a body
     /// that blocks the thread starves the timer too.
-    #[cfg(feature = "bed-file-identity")]
     fn block_on<T>(f: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2122,7 +2114,6 @@ mod tests {
 
     /// PRESERVE (async front): a signature failure's refetch is answered from the C2 read, never the cache, and
     /// replaces the cached grant, which the synchronous path then serves.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_async_refetch_replaces_the_cached_grant() {
         let clock = Clock::default();
@@ -2141,13 +2132,11 @@ mod tests {
         assert_eq!(d.calls.load(Ordering::SeqCst), 2);
     }
 
-    #[cfg(feature = "bed-file-identity")]
     fn gen_of(r: Result<SigningKeyGrant, SigningKeyError>) -> u64 {
         r.unwrap().credential.generation.get()
     }
 
     /// DENY (async front): an unknown or revoked refetch evicts the cached grant at once.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_async_unknown_or_revoked_refetch_evicts_at_once() {
         for (reply, want) in [
@@ -2169,7 +2158,6 @@ mod tests {
     }
 
     /// The async refetch's outcome is reused for at most 1 s per key, like the synchronous one's.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_async_refetch_outcome_is_reused_for_one_second() {
         let clock = Clock::default();
@@ -2191,7 +2179,6 @@ mod tests {
 
     /// Concurrent async refetches for one key make one C2 read and share its outcome; the waiters sleep on the
     /// runtime (one thread here) and are woken by the leader's finish.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn concurrent_async_refetches_are_single_flight() {
         let clock = Clock::default();
@@ -2226,7 +2213,6 @@ mod tests {
 
     /// DENY (async front): a waiter whose budget runs out gets `AUZ_DEPENDENCY_UNAVAILABLE`, never the cached grant;
     /// PRESERVE: the leader still completes.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn an_async_waiter_past_its_budget_gets_the_outage_503() {
         let clock = Clock::default();
@@ -2261,7 +2247,6 @@ mod tests {
 
     /// A leader whose future is dropped mid-read clears its flight and wakes its waiters, so the key is never wedged:
     /// the waiter then leads its own read and succeeds within its budget.
-    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn a_cancelled_async_leader_does_not_wedge_the_key() {
         let clock = Clock::default();

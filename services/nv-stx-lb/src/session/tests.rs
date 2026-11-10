@@ -28,12 +28,8 @@ use acceptor::{
     After, Answer, Fault, ROLE_LB, ROLE_STORAGE, Report, Script, StorageId, storage_decision,
 };
 
-thread_local! {
-    /// When set, [`send_cap`] sets the session socket's `SO_SNDBUF` to this (the kernel doubles it) instead of
-    /// raising it: a test's stand-in for a host whose `wmem_max` is lower than this one's. Per thread, so only the
-    /// test that sets it (its session is established on the test's own thread) sees it.
-    pub(crate) static SNDBUF_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
+// S1.23: the runtime and the send-buffer stand-in are every build's (`super::harness`); kept here by their old names
+pub(crate) use super::harness::{SNDBUF_SET, rt};
 
 /// The uid view of a mapped process (as `config/tests.rs`): this process's own uid and an overflow uid that can never
 /// equal it, so every rule here is proven in every environment, the aarch64 ci leg's unmapped namespace included.
@@ -62,13 +58,6 @@ pub(crate) fn params(budget_ms: u64) -> StartParams {
     }
 }
 
-pub(crate) fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("harness: a tokio runtime")
-}
-
 /// One SEAM-08 golden `session.v1` case: its body bytes and its `fields` column.
 fn golden(name: &str) -> (Vec<u8>, Vec<u64>) {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -95,7 +84,7 @@ fn golden(name: &str) -> (Vec<u8>, Vec<u64>) {
 /// the lb's trust bundle holding storage's issuer, and the session inputs on a scratch socket path.
 pub(crate) struct Case {
     pub(crate) bed: Bed,
-    pub(crate) me: BedIdentity,
+    pub(crate) me: Identity,
     pub(crate) inputs: Inputs,
     pub(crate) now_ms: u64,
 }
@@ -240,23 +229,25 @@ fn the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid() {
         })
     };
     let unreadable: UidView = |k| Err(field(k, "unreadable"));
-    assert_eq!(check_peer(cred, mapped_view), Ok(77));
+    let same = PeerRule::SameUid;
+    assert_eq!(check_peer(cred, mapped_view, same), Ok(77));
     assert_eq!(
         check_peer(
             PeerCred {
                 uid: me + 1,
                 ..cred
             },
-            mapped_view
+            mapped_view,
+            same
         ),
         Err(SessionError::PeerUid { peer: me + 1 })
     );
     assert!(matches!(
-        check_peer(cred, unmapped_view),
+        check_peer(cred, unmapped_view, same),
         Err(SessionError::PeerCred(_))
     ));
     assert!(matches!(
-        check_peer(cred, unreadable),
+        check_peer(cred, unreadable, same),
         Err(SessionError::PeerCred(_))
     ));
 }
@@ -847,6 +838,16 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::EXEC_RESERVE_INLINE)
             // operator q44 R-E: an exec session offers the relay (NVSTX_IPC_RELAY unset in the test environment)
             .with(Feature::TRANSPORT_LOCAL_RELAY)
+            // D36 (c): an exec session posts early windows when storage offers bit 20 and a cap
+            .with(Feature::EXEC_EARLY_WINDOWS)
+    );
+    // a META session sends no PUT: it never offers early windows
+    assert!(
+        !local_hello(SessionKind::Meta)
+            .expect("offer")
+            .offer
+            .supported()
+            .contains(Feature::EXEC_EARLY_WINDOWS)
     );
     // a META session binds no pool: it never offers the relay
     assert!(
@@ -1683,6 +1684,230 @@ fn the_receive_maps_reset_truncated_and_eof() {
         assert!(matches!(sock.recv().await, Rx::Failed));
         assert!(matches!(sock.recv().await, Rx::Failed));
     });
+}
+
+/// The calling thread's time on CPU so far (`/proc/thread-self/schedstat`, first field, ns).
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .expect("harness: schedstat")
+}
+
+/// The test's poll window: long against a loaded builder's scheduling delays, so its CPU-time bounds hold.
+const TEST_WINDOW: Duration = Duration::from_millis(200);
+
+/// One receive under a timeout of four test windows that gets nothing, and the calling thread's CPU time it took.
+async fn idle_receive(sock: &mut Sock) -> Duration {
+    let cpu = thread_cpu_ns();
+    assert!(
+        tokio::time::timeout(TEST_WINDOW * 4, sock.recv())
+            .await
+            .is_err(),
+        "nothing was sent"
+    );
+    Duration::from_nanos(thread_cpu_ns() - cpu)
+}
+
+#[test]
+fn a_receive_spins_only_while_a_dispatch_waits_and_loses_nothing() {
+    // The x86 64 KiB GET c1 attribution (XO, 8 November 2026; (b2)): after a Dispatch, a receive spins for storage's
+    // answer instead of parking its worker, while at most POLL_MAX_WAITING sessions of the process wait. ALLOW: every
+    // answer arrives, in order, and closes the window (the session task then yields to the request it woke) and
+    // leaves the waiting count. DENY: no window before a Dispatch; with no answer the spin ends with the window (a
+    // receive spends about one window on the CPU, then parks); an idle receive parks; with more sessions waiting
+    // than POLL_MAX_WAITING it never spins, and a spin stops when the count rises; a dropped session leaves the count
+    let (lb, st) = pair("pollwin");
+    rt().block_on(async move {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        sock.waiting = Arc::clone(&waiting);
+        sock.poll_window = TEST_WINDOW;
+        assert!(!sock.polling(), "no window before a Dispatch");
+        sock.send(Zeroizing::new(b"not a dispatch".to_vec()))
+            .await
+            .expect("send");
+        assert!(!sock.polling(), "a send alone opens no window");
+        let mut buf = [0u8; 64];
+        assert_eq!(st.recv(&mut buf).expect("storage reads"), 14);
+        for i in 0..100u32 {
+            sock.arm_poll();
+            assert!(sock.polling(), "the window opens with the Dispatch");
+            assert_eq!(waiting.load(Ordering::Relaxed), 1, "this session waits");
+            st.send(&i.to_be_bytes()).expect("storage answers");
+            assert_eq!(packet(sock.recv().await), i.to_be_bytes());
+            assert!(!sock.polling(), "the answer closed the window");
+            assert_eq!(
+                waiting.load(Ordering::Relaxed),
+                0,
+                "and the session left the count"
+            );
+        }
+        // the window bounds the spin: nothing comes, the receive spins out the window and then parks
+        sock.arm_poll();
+        let spent = idle_receive(&mut sock).await;
+        assert!(!sock.polling(), "the window passed");
+        assert!(
+            spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
+            "a spin of about one window, then a park: {spent:?} on CPU in four windows"
+        );
+        // an idle session parks at once
+        let spent = idle_receive(&mut sock).await;
+        assert!(spent < TEST_WINDOW / 4, "an idle receive parks: {spent:?}");
+        // and a later packet still arrives through the readiness wait, leaving the count
+        st.send(b"later").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"later");
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        // more sessions waiting than POLL_MAX_WAITING: an armed receive does not spin
+        waiting.store(POLL_MAX_WAITING, Ordering::Relaxed);
+        sock.arm_poll();
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
+        let spent = idle_receive(&mut sock).await;
+        assert!(
+            spent < TEST_WINDOW / 4,
+            "over the bound a receive parks without spinning: {spent:?}"
+        );
+        st.send(b"over").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"over");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+        // a spin stops as soon as more sessions wait: two more join 10 ms into it
+        waiting.store(0, Ordering::Relaxed);
+        sock.arm_poll();
+        let joins = Arc::clone(&waiting);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            joins.fetch_add(POLL_MAX_WAITING, Ordering::Relaxed);
+        });
+        let spent = idle_receive(&mut sock).await;
+        late.join().expect("harness: the joining thread");
+        assert!(
+            spent < TEST_WINDOW / 2,
+            "the spin stopped when the count rose: {spent:?}"
+        );
+        // a session dropped while it waits leaves the count
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
+        drop(sock);
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+    });
+}
+
+#[test]
+fn a_body_phase_tail_polls_within_its_window_under_the_waiting_bound_and_lets_the_woken_request_run()
+ {
+    // ab31 (XO, 9 November 2026): after a packet that leaves a stream open, the receive polls for storage's next one
+    // for the tail window, counted with the Dispatch waiters and stopped above POLL_MAX_WAITING. ALLOW: packets arrive
+    // in order, each closes the tail and leaves the count; while the tail polls, another task on this (single-thread)
+    // runtime runs, so the request a packet woke is never held behind the poll. DENY: a tail switched off (window 0)
+    // arms nothing; a tail never replaces an open Dispatch window; with nothing it polls about one window and then
+    // parks, leaving the count; over the bound it never polls
+    let (lb, st) = pair("polltail");
+    let st = Arc::new(st);
+    rt().block_on(async move {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        sock.waiting = Arc::clone(&waiting);
+        sock.poll_window = TEST_WINDOW;
+        // DENY: switched off, a body packet arms nothing
+        sock.tail_window = Duration::ZERO;
+        sock.arm_tail();
+        assert!(!sock.polling(), "the tail is off");
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        sock.tail_window = TEST_WINDOW;
+        // DENY: an open Dispatch window stays a Dispatch window (its spin, not the tail's poll)
+        sock.arm_poll();
+        sock.arm_tail();
+        assert!(sock.polling() && !sock.tail.load(Ordering::Relaxed));
+        assert_eq!(waiting.load(Ordering::Relaxed), 1);
+        st.send(b"answer").expect("storage answers");
+        assert_eq!(packet(sock.recv().await), b"answer");
+        // ALLOW: body packets in order; each closes the tail and leaves the count
+        for i in 0..100u32 {
+            sock.arm_tail();
+            assert!(sock.polling() && sock.tail.load(Ordering::Relaxed));
+            assert_eq!(
+                waiting.load(Ordering::Relaxed),
+                1,
+                "a tailing session waits"
+            );
+            st.send(&i.to_be_bytes()).expect("storage sends");
+            assert_eq!(packet(sock.recv().await), i.to_be_bytes());
+            assert!(!sock.polling(), "the packet closed the tail");
+            assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        }
+        // ALLOW: the tail yields. The packet comes from a task of this same thread, which runs only if the polling
+        // receive yields; without the yield it would wait for the window to pass
+        sock.arm_tail();
+        let peer = Arc::clone(&st);
+        let woken = tokio::spawn(async move {
+            peer.send(b"from the woken task").expect("the task sends");
+        });
+        let t = Instant::now();
+        assert_eq!(packet(sock.recv().await), b"from the woken task");
+        assert!(
+            t.elapsed() < TEST_WINDOW / 2,
+            "the task ran while the tail polled: {:?}",
+            t.elapsed()
+        );
+        woken.await.expect("harness: the task");
+        // DENY: nothing comes; the tail polls about one window, then parks and leaves the count
+        sock.arm_tail();
+        let spent = idle_receive(&mut sock).await;
+        assert!(!sock.polling(), "the tail passed");
+        assert_eq!(
+            waiting.load(Ordering::Relaxed),
+            0,
+            "a passed tail leaves the count"
+        );
+        assert!(
+            spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
+            "a poll of about one window, then a park: {spent:?} on CPU in four windows"
+        );
+        // DENY: with POLL_MAX_WAITING sessions already waiting, a tail is not even armed (no count, no window), and
+        // the receive parks without polling
+        waiting.store(POLL_MAX_WAITING, Ordering::Relaxed);
+        sock.arm_tail();
+        assert!(!sock.polling(), "over the bound no tail opens");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+        let spent = idle_receive(&mut sock).await;
+        assert!(
+            spent < TEST_WINDOW / 4,
+            "over the bound a receive parks without polling: {spent:?}"
+        );
+        st.send(b"over").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"over");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+        // DENY (review MED): a tail whose poll stops because more sessions join parks, and leaves the count when its
+        // window passes, so a stalled stream never keeps #1476's spin off for the process
+        waiting.store(0, Ordering::Relaxed);
+        sock.arm_tail();
+        assert_eq!(waiting.load(Ordering::Relaxed), 1);
+        let joins = Arc::clone(&waiting);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            joins.fetch_add(POLL_MAX_WAITING, Ordering::Relaxed);
+        });
+        let spent = idle_receive(&mut sock).await;
+        late.join().expect("harness: the joining thread");
+        assert!(
+            spent < TEST_WINDOW / 2,
+            "the tail stopped polling when the count rose: {spent:?}"
+        );
+        assert_eq!(
+            waiting.load(Ordering::Relaxed),
+            POLL_MAX_WAITING,
+            "the parked tail left the count when its window passed"
+        );
+    });
+}
+
+#[test]
+fn the_tail_switch_reads_0_and_1_and_keeps_the_default_otherwise() {
+    use std::ffi::OsStr;
+    let default = cfg!(target_arch = "x86_64");
+    assert_eq!(tail_wanted(None), default);
+    assert!(!tail_wanted(Some(OsStr::new("0"))));
+    assert!(tail_wanted(Some(OsStr::new("1"))));
+    assert_eq!(tail_wanted(Some(OsStr::new("yes"))), default);
 }
 
 #[test]

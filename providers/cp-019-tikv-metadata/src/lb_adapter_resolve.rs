@@ -5,7 +5,10 @@
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of item (c): the Lb role, the endpoint at its current generation, `ctx.scope` equal to the
 //!    endpoint's scope, the assignment (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the selector `Current` only (`ERR_FEATURE_DISABLED`, OD-MD-29);
+//! 3. the selector `Current`, or `Null` (the warp-mixed fix, XO and SEAM-07 owner, 10 November 2026); `Id` is
+//!    `ERR_FEATURE_DISABLED` (OD-MD-29). `Null` resolves the current version only on a never-versioned bucket: in the
+//!    snapshot, after the context check and before the head, the BucketRecord must say Unversioned, else
+//!    `ERR_FEATURE_DISABLED` whether or not the key exists (a versioned or suspended bucket waits for S6.24);
 //! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
 //!    `ERR_MALFORMED_MESSAGE`;
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
@@ -19,15 +22,18 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey,
-    RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+    BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
+    ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
+    VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, PageSummary, ReadPlanToken,
-    UserMetadataEntry, release_state_from_code,
+    TagEntry, UserMetadataEntry, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
+use nv_stx_metadata::records::object_tags::ObjectTags;
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
 };
@@ -63,7 +69,14 @@ async fn prime_resolve<P: PolicySnapshot>(
     // D37 item 3: owned keys, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
     // MAX_POLICY_GUARDS (1,024)
     let guard_keys: Vec<PolicyGuardKey> = req.ctx.guards.pairs().map(|(k, _)| k.clone()).collect();
-    prime_object_read(snap, scope, req.bucket, key, None, &guard_keys, Vec::new()).await
+    // a `Null` selector reads the bucket's versioning in round 1
+    let extra = match req.version {
+        PublicVersionSelector::Null => {
+            vec![BucketRecordKey { bucket: req.bucket }.encode_in(scope)?]
+        }
+        _ => Vec::new(),
+    };
+    prime_object_read(snap, scope, req.bucket, key, None, &guard_keys, extra).await
 }
 
 /// D37, S6.11: primes `snap` with what one object read reads before its manifest, in two batch rounds. Round 1 is the
@@ -90,6 +103,13 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
             }
             .encode_in(scope),
             VersionReleaseRowKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope),
+            // S4.6: the version's tag set, in the same round as the version (absent for an untagged version)
+            ObjectTagsKey {
                 bucket,
                 key: key.clone(),
                 generation,
@@ -214,7 +234,8 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a selector other than `Current`, a `Folder` context guard (before any read); a
+    /// - `ERR_FEATURE_DISABLED`: an `Id` selector, a `Folder` context guard (before any read); a `Null` selector on a
+    ///   bucket whose record is not Unversioned (after the context check, before the head); a
     ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
     ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
     ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
@@ -235,8 +256,12 @@ where
         let req =
             wire::decode_resolve_read(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let scope = self.accept_context(peer, &req.ctx)?;
-        // SEAM-03 INV-MD-34 OD-MD-29: the skeleton resolves the current version only (versioning is a plugin, D37)
-        if req.version != PublicVersionSelector::Current {
+        // SEAM-03 INV-MD-34 OD-MD-29: the skeleton resolves the current version only (versioning is a plugin, D37);
+        // `Null` names it on a never-versioned bucket, checked in the snapshot (`build_plan`)
+        if !matches!(
+            req.version,
+            PublicVersionSelector::Current | PublicVersionSelector::Null
+        ) {
             return Err(disabled());
         }
         screen_guards(&req.ctx)?;
@@ -284,6 +309,21 @@ where
     ) -> Result<LbReadPlan, MdError> {
         // (i) the context, at the snapshot's timestamp (SEAM-14 §3.11 step 3)
         self.check_context(snap, scope, &req.ctx).await?;
+        // (i b) `Null` is the current version only on a bucket that was never versioned. The record is read in this
+        // snapshot, the one the decision's generations were just checked in, never from a cache; versioning never
+        // returns to Unversioned, so Unversioned here was Unversioned when the request was authorised. A versioned or
+        // suspended bucket refuses before the head is read, so the answer never says whether a null version exists
+        if req.version == PublicVersionSelector::Null {
+            let record = read_record::<BucketRecord, _>(
+                snap,
+                BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
+            )
+            .await?
+            .ok_or_else(concealed)?;
+            if record.versioning != Versioning::Unversioned as i32 {
+                return Err(disabled());
+            }
+        }
         // (ii) the head: absent, or no current version, is the concealed answer (INV-MD-34, as `resolve`)
         let head = read_record::<ObjectHead, _>(
             snap,
@@ -341,32 +381,41 @@ where
             .and_then(NonZeroU64::new)
             .ok_or_else(|| error(err::ERR_INTERNAL))?;
         let version_seq = VersionSeq::new(version.version_seq).ok_or_else(malformed)?;
-        let common =
-            |kind, plan, logical_length, etag, pages, content_type, user_metadata, confidence| {
-                LbReadPlan {
-                    plan,
-                    generation,
-                    version_seq,
-                    kind,
-                    logical_length,
-                    etag,
-                    release_state,
-                    pages,
-                    placement_generation: version.placement_generation,
-                    ttl_ms: PLAN_TTL_MS,
-                    confidence,
-                    public_version,
-                    last_modified_ms,
-                    content_type,
-                    user_metadata,
-                }
-            };
+        let common = |kind,
+                      plan,
+                      logical_length,
+                      etag,
+                      pages,
+                      content_type,
+                      user_metadata,
+                      tags,
+                      confidence| {
+            LbReadPlan {
+                plan,
+                generation,
+                version_seq,
+                kind,
+                logical_length,
+                etag,
+                release_state,
+                pages,
+                placement_generation: version.placement_generation,
+                ttl_ms: PLAN_TTL_MS,
+                confidence,
+                public_version,
+                last_modified_ms,
+                content_type,
+                user_metadata,
+                tags,
+            }
+        };
         match EntryKind::try_from(version.kind) {
             // (v) a delete marker: no token, no pages (D-open-1); the LB never dispatches a read for it
             Ok(EntryKind::DeleteMarker) => Ok(common(
                 VersionKind::DeleteMarker,
                 ReadPlanToken(Vec::new()),
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -391,6 +440,29 @@ where
                         .await?
                 };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
+                // S4.6: the version's ObjectTags 0x15 row at the same timestamp; absent is no tags. The body's own key
+                // must be the one it is read under (read_record's self-key check), so another version's set never
+                // answers
+                let tags = read_record::<ObjectTags, _>(
+                    snap,
+                    ObjectTagsKey {
+                        bucket: req.bucket,
+                        key: key.clone(),
+                        generation,
+                    }
+                    .encode_in(scope)?,
+                )
+                .await?
+                .map(|t| {
+                    t.tags
+                        .into_iter()
+                        .map(|t| TagEntry {
+                            key: t.key,
+                            value: t.value,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
                 Ok(common(
                     VersionKind::Object,
                     plan,
@@ -406,6 +478,7 @@ where
                             value: m.value.clone(),
                         })
                         .collect(),
+                    tags,
                     confidence,
                 ))
             }

@@ -621,3 +621,291 @@ fn create_tenant_principal_renders_the_secret_once_in_the_body_only() {
         assert!(r.header("content-type").is_none());
     }
 }
+
+/// S4.6 slice 1: the `VersioningConfiguration` a stock AWS SDK sends (oracle: the AWS PutBucketVersioning request
+/// shape, written as literals). PRESERVE: Enabled and Suspended, with the declaration and namespace, and with
+/// `MfaDelete` `Disabled`. DENY: no Status (nothing to change), an unknown state, a second Status, an unknown element,
+/// a DTD, trailing bytes, an over-bound and an empty body; `MfaDelete` `Enabled` is 501, never ignored.
+#[test]
+fn parse_versioning_preserve_and_deny() {
+    let ns = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"";
+    let doc =
+        |inner: &str| format!("<VersioningConfiguration {ns}>{inner}</VersioningConfiguration>");
+    assert_eq!(
+        parse_versioning(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+                doc("<Status>Enabled</Status>")
+            )
+            .as_bytes()
+        )
+        .expect("Enabled"),
+        VersioningStatus::Enabled
+    );
+    assert_eq!(
+        parse_versioning(doc("<Status>Suspended</Status>").as_bytes()).expect("Suspended"),
+        VersioningStatus::Suspended
+    );
+    assert_eq!(
+        parse_versioning(doc("<MfaDelete>Disabled</MfaDelete><Status>Enabled</Status>").as_bytes())
+            .expect("MfaDelete Disabled"),
+        VersioningStatus::Enabled
+    );
+    assert_eq!(VersioningStatus::Enabled.wire(), 2);
+    assert_eq!(VersioningStatus::Suspended.wire(), 3);
+    for bad in [
+        doc(""),
+        doc("<Status>enabled</Status>"),
+        doc("<Status>Enabled</Status><Status>Suspended</Status>"),
+        doc("<Status>Enabled</Status><Other>x</Other>"),
+        format!("<!DOCTYPE x>{}", doc("<Status>Enabled</Status>")),
+        format!("{}<x/>", doc("<Status>Enabled</Status>")),
+        format!("{}{}", doc("<Status>Enabled</Status>"), " ".repeat(1024)),
+    ] {
+        assert_eq!(
+            code(parse_versioning(bad.as_bytes())),
+            codes::S3_XML_MALFORMED,
+            "{bad}"
+        );
+    }
+    assert_eq!(code(parse_versioning(b"")), codes::S3_MISSING_BODY);
+    assert_eq!(
+        code(parse_versioning(
+            doc("<Status>Enabled</Status><MfaDelete>Enabled</MfaDelete>").as_bytes()
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+}
+
+/// S4.6 slice 1: PutBucketVersioning's head. PRESERVE: a body with an SDK's Content-MD5, and with none. DENY: an
+/// `x-amz-mfa` header (501), an empty body, a body over 1 KiB (from its declared length), a bad bucket name. And the
+/// success is `200` with no body.
+#[test]
+fn put_bucket_versioning_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_bucket_versioning_args(&req(
+            S3OperationId::PutBucketVersioning,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(120);
+    assert_eq!(put(b"photos", n, vec![]).expect("no digest").body_len, 120);
+    assert!(matches!(
+        put(
+            b"photos",
+            n,
+            vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]
+        )
+        .map(|a| a.digest),
+        Ok(Some(BodyDigest::Md5(_)))
+    ));
+    assert_eq!(
+        code(put(b"photos", n, vec![(b"x-amz-mfa", b"1234 567890")])),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![])),
+        codes::S3_MISSING_BODY
+    );
+    assert_eq!(
+        code(put(
+            b"photos",
+            Framing::Length(VERSIONING_BODY_MAX + 1),
+            vec![]
+        )),
+        codes::S3_XML_MALFORMED
+    );
+    assert!(put(b"photos", Framing::Length(VERSIONING_BODY_MAX), vec![]).is_ok());
+    assert_eq!(code(put(b"Bad_Name", n, vec![])), dm::DM_INVALID_NAME);
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let r = a.render_success(SuccessOutcome::PutBucketVersioning, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+}
+
+/// A request of `op` on bucket `photos` with the raw query `query`.
+fn grant_req<'a>(
+    op: S3OperationId,
+    query: &'a [u8],
+    framing: Framing,
+    headers: Vec<(&'a [u8], &'a [u8])>,
+) -> ParsedRequest<'a> {
+    grant_req_on(op, b"photos", query, framing, headers)
+}
+
+/// A request of `op` on `bucket` with the raw query `query`.
+fn grant_req_on<'a>(
+    op: S3OperationId,
+    bucket: &[u8],
+    query: &'a [u8],
+    framing: Framing,
+    headers: Vec<(&'a [u8], &'a [u8])>,
+) -> ParsedRequest<'a> {
+    ParsedRequest::new(ParsedParts {
+        head_len: 0,
+        method: if op == S3OperationId::CreateDestinationGrant {
+            b"POST"
+        } else {
+            b"DELETE"
+        },
+        raw_path: b"/photos",
+        raw_query: query,
+        headers,
+        authority: b"s3.example",
+        framing,
+        expect_continue: false,
+        keep_alive: true,
+        op,
+        bucket: Some(bucket.to_vec()),
+        key: None,
+        addressing: Addressing::Path,
+        access_key_id: AccessKeyId::new(b"AKIDEXAMPLE").expect("akid"),
+        date: SigV4Date::new(*b"20261106").expect("date"),
+        region: region(),
+        request_id: rid(),
+    })
+}
+
+/// WP-D2-05 task 2 PR-2: CreateDestinationGrant's head. PRESERVE: 64 lowercase hex digits read as the 32 digest bytes
+/// (oracle: the bytes written as literals), with no body and with an empty one. DENY, each 400 `InvalidArgument`
+/// (`DM_NON_CANONICAL_TEXT`): no value, an empty, a 63- and a 65-digit value, uppercase hex, a non-hex digit; a body
+/// is refused (`S3_OPERATION_UNSUPPORTED`), as for every no-body bucket op; a bad bucket name is `DM_INVALID_NAME`.
+#[test]
+fn create_destination_grant_args_preserve_and_deny() {
+    let args = |q: &str, framing| {
+        create_destination_grant_args(&grant_req(
+            S3OperationId::CreateDestinationGrant,
+            q.as_bytes(),
+            framing,
+            vec![],
+        ))
+    };
+    let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let want: [u8; 32] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+        0xEE, 0xFF,
+    ];
+    let q = format!("x-nv-stx-destination-grants={hex}");
+    assert_eq!(args(&q, Framing::None).expect("a digest"), want);
+    assert_eq!(args(&q, Framing::Length(0)).expect("an empty body"), want);
+    let upper = format!("x-nv-stx-destination-grants={}", hex.to_ascii_uppercase());
+    let short = format!("x-nv-stx-destination-grants={}", &hex[1..]);
+    let long = format!("x-nv-stx-destination-grants={hex}0");
+    let nonhex = format!("x-nv-stx-destination-grants=g{}", &hex[1..]);
+    for bad in [
+        "x-nv-stx-destination-grants",
+        "x-nv-stx-destination-grants=",
+        short.as_str(),
+        long.as_str(),
+        upper.as_str(),
+        nonhex.as_str(),
+    ] {
+        let e = args(bad, Framing::None).expect_err(bad);
+        assert_eq!(e.error().code(), dm::DM_NON_CANONICAL_TEXT, "{bad}");
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+        assert_eq!((s3.http, s3.code), (400, "InvalidArgument"), "{bad}");
+    }
+    assert_eq!(
+        code(args(&q, Framing::Length(1))),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    let bad_name = grant_req_on(
+        S3OperationId::CreateDestinationGrant,
+        b"Bad_Name",
+        q.as_bytes(),
+        Framing::None,
+        vec![],
+    );
+    assert_eq!(
+        code(create_destination_grant_args(&bad_name)),
+        dm::DM_INVALID_NAME
+    );
+}
+
+/// WP-D2-05 task 2 PR-2: RevokeDestinationGrant's head. PRESERVE: a grant's canonical text reads as that grant (oracle:
+/// `DestinationGrantId::to_text` of known bytes). DENY, each 400 `InvalidArgument` (`DM_INVALID_ID`): no value, an
+/// empty one, uppercase text, another kind's prefix, a truncated one, the all-zero ID; a body is refused.
+#[test]
+fn revoke_destination_grant_args_preserve_and_deny() {
+    let args = |q: &str, framing| {
+        revoke_destination_grant_args(&grant_req(
+            S3OperationId::RevokeDestinationGrant,
+            q.as_bytes(),
+            framing,
+            vec![],
+        ))
+    };
+    let g = nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).expect("id");
+    let text = g.to_text();
+    assert!(text.starts_with("gt_") && text.len() == 29, "{text}");
+    let q = format!("x-nv-stx-destination-grant={text}");
+    assert_eq!(args(&q, Framing::None).expect("a grant"), g);
+    let upper = format!("x-nv-stx-destination-grant={}", text.to_ascii_uppercase());
+    let other_kind = format!(
+        "x-nv-stx-destination-grant={}",
+        nv_stx_types::id::BucketId::from_bytes([0xD8; 16])
+            .expect("id")
+            .to_text()
+    );
+    let truncated = format!("x-nv-stx-destination-grant={}", &text[..28]);
+    let zero = format!("x-nv-stx-destination-grant=gt_{}", "0".repeat(26));
+    for bad in [
+        "x-nv-stx-destination-grant",
+        "x-nv-stx-destination-grant=",
+        upper.as_str(),
+        other_kind.as_str(),
+        truncated.as_str(),
+        zero.as_str(),
+    ] {
+        let e = args(bad, Framing::None).expect_err(bad);
+        assert_eq!(e.error().code(), dm::DM_INVALID_ID, "{bad}");
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!((s3.http, s3.code), (400, "InvalidArgument"), "{bad}");
+    }
+    assert_eq!(
+        code(args(&q, Framing::Length(4))),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+}
+
+/// WP-D2-05 task 2 PR-2: the success renderings. CreateDestinationGrant is `200` with the `CreateDestinationGrantResult`
+/// document naming the grant's canonical text exactly once; a value outside the canonical form is a 500 with no body,
+/// never a partial document. RevokeDestinationGrant is `204` with no body.
+#[test]
+fn destination_grant_successes_render() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let text = nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16])
+        .expect("id")
+        .to_text();
+    let r = a.render_success(
+        SuccessOutcome::CreateDestinationGrant { grant_id: &text },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(
+        core::str::from_utf8(&r.body).expect("utf-8"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateDestinationGrantResult><GrantId>{text}</GrantId></CreateDestinationGrantResult>"
+        )
+    );
+    for bad in ["", "gt_<x>", "bk_0123456789abcdefghjkmnpqrs", "gt_short"] {
+        let r = a.render_success(
+            SuccessOutcome::CreateDestinationGrant { grant_id: bad },
+            &rid(),
+        );
+        assert_eq!((r.status, r.body.len()), (500, 0), "{bad}");
+    }
+    let r = a.render_success(SuccessOutcome::RevokeDestinationGrant, &rid());
+    assert_eq!((r.status, r.body.len()), (204, 0));
+}

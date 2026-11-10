@@ -1,6 +1,7 @@
-//! The bed lb's `lb.s3` listener (WP-D0-16 P5-3d-0; plan `PLANS/implementation/notes/WP-D0-16-P5-3c-lb-ready.md`
-//! §0 and P5-3d-0). Built only with `bed-file-identity`, like the storage session: a production build refuses to start
-//! (exit 78, XO D-R3) and binds nothing.
+//! The lb's `lb.s3` listener (WP-D0-16 P5-3d-0; plan `PLANS/implementation/notes/WP-D0-16-P5-3c-lb-ready.md` §0 and
+//! P5-3d-0). Every build (S1.23): a bed serves its `identity.files` certificate through nv-stx-net's bed-file resolver
+//! ([`Inputs::load`]), a product build its `identity.store` endpoint certificate through SEAM-13's `EndpointResolver`
+//! ([`Inputs::endpoint`]), both into nv-stx-net's `tls.s3` configuration unchanged.
 //!
 //! Until P5-3d (the S3 pipeline to storage) the listener serves no object: every request gets one HTTP/1.1 `503
 //! ServiceUnavailable` and the connection closes ([`respond`]). No provider code is linked for it and nothing
@@ -15,28 +16,33 @@
 
 use core::convert::Infallible;
 use std::net::SocketAddr;
+#[cfg(feature = "bed-file-identity")]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_errors::{ErrorCode, net as net_codes};
 use nv_stx_net::bind::{BindPlan, plan_bind};
-use nv_stx_net::plane::{IfName, InterfaceClass, NetProfile, NetworkPlane, NodeNetworkConfig};
-use nv_stx_net::registry::{
-    EnableCondition, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
-};
+use nv_stx_net::plane::{IfName, InterfaceClass, NetProfile, NodeNetworkConfig};
+use nv_stx_net::registry::ListenerSpec;
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_net::tls::CertResolver;
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_net::tls::bed_file::{BedFile, BedFileError, BedFileResolver};
-use nv_stx_net::tls::{CertResolver, ServerIdentity, TlsPolicyId, server_config};
+use nv_stx_net::tls::{ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::NodeId;
+#[cfg(feature = "bed-file-identity")]
 use rustls::pki_types::CertificateDer;
+#[cfg(feature = "bed-file-identity")]
 use rustls::pki_types::pem::PemObject as _;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+#[cfg(feature = "bed-file-identity")]
 use crate::admission;
-use crate::config::{LB_S3, LB_S3_DEFAULT_PORT, LbConfig, LbConfigError, field};
+use crate::config::{LB_S3, LbConfig, LbConfigError, field};
 
 pub(crate) mod gate;
 pub(crate) mod held;
@@ -52,31 +58,29 @@ pub(crate) const ACCEPT_BACKLOG: u32 = 1_024;
 /// How long the accept loop waits after an accept error (EMFILE, ENFILE, ENOBUFS, ...) before it accepts again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// The largest `lb.s3` chain file read for its SAN (a leaf and an issuer or two are a few KiB).
+#[cfg(feature = "bed-file-identity")]
 const CHAIN_CAP: usize = 64 * 1024;
 /// SEAM-12 §3.2: the effective-config schema of a `NodeNetworkConfig`.
 const NODE_NETWORK_SCHEMA: u16 = 1;
 
+#[cfg(feature = "bed-file-identity")]
 const K_CHAIN: &str = "identity.files.s3_cert_chain";
+#[cfg(feature = "bed-file-identity")]
 const K_KEY: &str = "identity.files.s3_key";
 
-/// SEAM-12 §3.3 row 0x0010 `lb.s3` (L260), restated until the generated `LISTENERS` table exists (WP-D0-16 P4a-2).
-/// The tests hold it to the seam document's row.
-pub(crate) fn lb_s3_spec() -> ListenerSpec {
-    ListenerSpec {
-        id: LB_S3,
-        name: LB_S3_NAME,
-        service: ServiceKind::Lb,
-        plane: NetworkPlane::Frontend,
-        transport: ListenerTransport::TcpTls {
-            alpn: &["http/1.1"],
-        },
-        default_port: Some(LB_S3_DEFAULT_PORT),
-        default_socket: None,
-        socket_mode: None,
-        tls_policy: Some("tls.s3"),
-        preauth: PreAuthClass::S3,
-        enabled_when: EnableCondition::ProviderInstalled("cp-021"),
-    }
+/// The SEAM-12 §3.2 profile `lb.s3` is planned under: the bed's single-node development profile, `Production` in a
+/// product build (S1.23).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const PROFILE: NetProfile = NetProfile::SingleNodeDevelopment;
+/// The SEAM-12 §3.2 profile `lb.s3` is planned under: the bed's single-node development profile, `Production` in a
+/// product build (S1.23).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const PROFILE: NetProfile = NetProfile::Production;
+
+/// SEAM-12 §3.3 row 0x0010 `lb.s3`, read from nv-stx-net's generated `LISTENERS` table (WP-D0-16 P4a-2); `None`
+/// only if the registry lost the row. The tests hold it to the seam document's row.
+pub(crate) fn lb_s3_spec() -> Option<&'static ListenerSpec> {
+    nv_stx_net::registry::listener(LB_S3)
 }
 
 /// The class of the `lb.s3` interface for §3.4 step 4. Interim, by name, until the SEAM-26 inventory supplies it (plan
@@ -123,6 +127,7 @@ pub(crate) struct Inputs {
 
 /// The DNS names in the SAN of the first certificate of the PEM chain at `path`, and that certificate. The file is read
 /// as the trust bundle is (regular file, no symlink, bounded).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn chain_names(path: &Path) -> Result<(Vec<String>, Vec<u8>), LbConfigError> {
     let (f, _) = admission::open_regular(path, K_CHAIN)?;
     let pem = admission::read_bounded(f, CHAIN_CAP, K_CHAIN, "larger than 65536 bytes")?;
@@ -135,6 +140,7 @@ pub(crate) fn chain_names(path: &Path) -> Result<(Vec<String>, Vec<u8>), LbConfi
 }
 
 /// The DNS names of a DER certificate's SAN, in SAN order. None is a refusal: the endpoint would serve nobody.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn san_dns_names(der: &[u8]) -> Result<Vec<String>, LbConfigError> {
     let cert = CertificateDer::from(der);
     let ee = webpki::EndEntityCert::try_from(&cert)
@@ -152,6 +158,7 @@ pub(crate) fn san_dns_names(der: &[u8]) -> Result<Vec<String>, LbConfigError> {
 }
 
 /// The configuration refusal for a bed-resolver error.
+#[cfg(feature = "bed-file-identity")]
 fn bed_refusal(e: &BedFileError) -> LbConfigError {
     let (key, rule) = match e {
         BedFileError::NoNames => (K_CHAIN, "the leaf has no DNS name in its SAN"),
@@ -190,14 +197,18 @@ pub(crate) fn plan(cfg: &LbConfig, node: NodeId) -> Result<(SocketAddr, IfName),
         schema: NODE_NETWORK_SCHEMA,
         node_id: node,
         config_generation,
-        profile: NetProfile::SingleNodeDevelopment,
+        profile: PROFILE,
         planes: vec![cfg.frontend.clone()],
         collapses: Vec::new(),
         listener_overrides: vec![cfg.lb_s3.clone()],
     };
     let class = interface_class(&cfg.frontend.interface);
     // SEAM-12 INV-NET-01: the plan is nv-stx-net's; a wildcard or absent address, or a forbidden plane, is refused here
-    match plan_bind(&lb_s3_spec(), &node_cfg, class, 0) {
+    let spec = lb_s3_spec().ok_or(field(
+        "net.listeners.lb_s3",
+        "lb.s3 is not in the SEAM-12 listener registry",
+    ))?;
+    match plan_bind(spec, &node_cfg, class, 0) {
         Ok(BindPlan::Inet { addr, interface }) => Ok((addr, interface)),
         Ok(BindPlan::Unix { .. } | BindPlan::Skip) => {
             Err(field("net.listeners.lb_s3", "lb.s3 has no TCP bind plan"))
@@ -215,6 +226,7 @@ impl Inputs {
     /// # Errors
     /// [`LoadError::Config`] for a refused file, name or bind plan; [`LoadError::Internal`] if rustls refuses the
     /// `tls.s3` configuration.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load(cfg: &LbConfig, node: NodeId) -> Result<Inputs, LoadError> {
         let (names, leaf) = chain_names(&cfg.identity.s3_cert_chain)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -246,6 +258,35 @@ impl Inputs {
             interface,
             acceptor: TlsAcceptor::from(Arc::new(tls)),
             names,
+        })
+    }
+
+    /// A product build's listener inputs (S1.23): the `identity.store` endpoint certificate `admission::load_endpoint`
+    /// verified at load, which answers its one alias only (SEAM-12 INV-NET-25), into nv-stx-net's `tls.s3`
+    /// configuration unchanged; the bind plan under the `Production` profile.
+    ///
+    /// # Errors
+    /// [`LoadError::Config`] for a refused bind plan; [`LoadError::Internal`] if rustls refuses the `tls.s3`
+    /// configuration.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn endpoint(
+        cfg: &LbConfig,
+        node: NodeId,
+        resolver: nv_stx_identity::endpoint::EndpointResolver,
+    ) -> Result<Inputs, LoadError> {
+        // SEAM-12 INV-NET-06: nv-stx-net's tls.s3 configuration as it is: TLS 1.3, no early data, SNI required
+        let tls = server_config(
+            TlsPolicyId::S3,
+            ServerIdentity::Endpoints(Arc::new(resolver)),
+        )
+        .map_err(|_| LoadError::Internal("nv-stx-net's tls.s3 configuration"))?;
+        let (addr, interface) = plan(cfg, node)?;
+        Ok(Inputs {
+            addr,
+            interface,
+            acceptor: TlsAcceptor::from(Arc::new(tls)),
+            // the resolver serves its one configured alias
+            names: 1,
         })
     }
 }
@@ -437,17 +478,19 @@ pub(crate) type FrontEnd = Arc<crate::pipeline::Pipeline>;
 #[cfg(not(feature = "provider-cp-021"))]
 pub(crate) type FrontEnd = Infallible;
 
-/// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener and every connection, whose
-/// tasks the `JoinSet` owns) when the session ends or a stop signal arrives. With `front`, each connection is the S3
-/// front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503 ([`respond::connection`]).
+/// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener, so nothing more is
+/// accepted) when the session ends or a stop signal arrives, then ends the connections, whose tasks are in `tasks`
+/// (the caller's set, so they outlive the loop): with CP-021 through [`close`], otherwise by dropping the set. With
+/// `front`, each connection is the S3 front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503
+/// ([`respond::connection`]).
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
     front: Option<FrontEnd>,
+    tasks: &mut JoinSet<()>,
 ) -> Infallible {
     let gate = gate::Gate::new(limits);
-    let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             // finished connections are reaped as they end, so the set holds live connections only
@@ -502,9 +545,26 @@ pub(crate) async fn run(
     }
 }
 
-// The S3 front end's TLS tests (`pipeline/tests.rs`) reuse this module's fixture acceptor and client.
+/// The orderly end of `lb.s3`, after [`run`] was dropped (the listener closed): every connection task in `tasks` is
+/// aborted and joined, as dropping the set would, but awaited, so none still runs; only then does the producer seal
+/// its `final` checkpoints (SEAM-25 §3.9 rule 3), which are returned. A request whose answer was being computed when
+/// the stop came is counted before the seal; an aborted one was never answered and is not counted.
+#[cfg(feature = "provider-cp-021")]
+pub(crate) async fn close(
+    tasks: &mut JoinSet<()>,
+    metering: Option<&crate::pipeline::metering::LbMetering>,
+) -> Vec<nv_stx_billing::producer::SealedCheckpoint> {
+    // SEAM-25 INV-BIL-04: final is sealed only after every connection task has finished
+    tasks.shutdown().await;
+    metering.map_or_else(Vec::new, crate::pipeline::metering::LbMetering::drain)
+}
+
+// The S3 front end's TLS tests (`pipeline/tests.rs`) reuse this module's fixture acceptor and client (the bed's
+// files and clock).
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod held_tests;

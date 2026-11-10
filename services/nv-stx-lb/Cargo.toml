@@ -28,36 +28,29 @@ provider-cuobject-rdma = ["dep:nv-stx-cuobject-rdma"]
 # set; never in `default` or `generic`. Since SEAM-12 0.5 it also brings nv-stx-net's file-backed `lb.s3` CertResolver
 # (INV-NET-37), so only this build has it.
 # WP-D0-16 P5-3c-1 (SEAM-13 §3.15a, 0.22): it also enables nv-stx-identity's `bed-files` (the unsigned admission-signers
-# decoder and the one-key `Pkcs8KeyStore`, INV-ID-56), rustls for the PEM files (`rustls::pki_types::pem`) and rustix
-# `fs` for the O_NOFOLLOW open and fstat of the admission and key files. A production build links none of them here.
-# WP-D0-16 P5-3c-2: it also enables the lb's nvrpc/1 client session to storage (`src/session.rs`): tokio (the session's
-# timers, its reader thread's channel and blocking sends), prost (the HELLO body), aws-lc-rs (the HELLO nonce and the
-# per-process `InstanceId`) and rustix `process` and `net` (the lb's own credentials for its transport binding, the
-# socket timeouts and the closing shutdown). A production build refuses to start the client (exit 78, XO D-R3) and
-# links none of them here.
-# WP-D0-16 P5-3d-0: it also enables the bed's `lb.s3` listener (`src/serve.rs`): tokio `net` and `io-util` (the TCP
-# listener and the head read), tokio-rustls (TLS on that listener under nv-stx-net's `tls.s3` configuration) and
-# rustls-webpki (the SNI names, read from the `lb.s3` leaf's SAN). All three [library] and already in the graph
-# (tokio-rustls through CP-019, rustls-webpki through rustls and nv-stx-identity); no provider crate, so the listener
-# and its not-ready 503 build in the zero-plugin bed build too (the operator's standing order).
-# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
-# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
-# (tests/bed_log.rs).
+# decoder and the one-key `Pkcs8KeyStore`, INV-ID-56). A production build links neither.
+# S1.23 (lb ungating): the storage session, the `lb.s3` listener and the S3 front end build in every feature set, so
+# their libraries (tokio, prost, aws-lc-rs, rustix, rustls, tokio-rustls) are plain dependencies below; the product
+# start takes `identity.store`, the endpoint certificate and the synced clock. Only the bed reads the `lb.s3` leaf's SAN
+# from a PEM chain (rustls-webpki, the bed resolver's names), so that edge stays here.
+# The log subscriber (tracing-subscriber) is no longer bed-only: since S1.23 (the XO ruling of 10 November 2026)
+# every build installs it (the plain dependency below). The bed keeps only the spool its lines move to.
 bed-file-identity = [
   "nv-stx-net/bed-file-identity",
   "nv-stx-identity/bed-files",
-  "dep:rustls",
-  "dep:rustix",
-  "dep:tokio",
-  "dep:prost",
-  "dep:aws-lc-rs",
-  "dep:tokio-rustls",
   "dep:rustls-webpki",
-  "dep:tracing-subscriber",
 ]
+# S2.7 (SEAM-16 OD-EXT-04 (a); WP-D1-07 task 2 on the lb host): the lb runs PutObject's `put.admit` on a worker its
+# own supervisor starts from the `[dev_worker]` table, under the local-development launch (SEAM-16 §3.21: local
+# development, never isolation evidence). Bed only: in neither `default` nor `generic`; check-layers lets lb forward
+# nv-stx-extension/local-launch only from a feature whose closure reaches bed-file-identity.
+dev-worker = ["bed-file-identity", "nv-stx-extension/local-launch", "nv-stx-extension/systemd-units"]
 
 [dependencies]
-nv-stx-runtime = { workspace = true }
+nv-stx-runtime = { workspace = true, features = ["placement"] }
+# S1.23 P8: the product QualifiedNow's input, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened); its unsafe lives in
+# that crate, so this one stays forbid(unsafe_code) and takes no libc
+nv-stx-kernel-clock = { workspace = true }
 # P5-3d-3a: `capabilities` for the kernel's decision acceptance (`accept_decision`, SEAM-14 §3.11), which the S3 front
 # end runs before `from_s3`; SEAM-01 `layers.toml` `[kernel-features]` grants it to nv-stx-lb. No `issue()` call is made
 # before P5-3d-3b (a unit test scans this crate's sources for one)
@@ -68,7 +61,9 @@ nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }
 nv-stx-s3 = { workspace = true }
 nv-stx-auth = { workspace = true }
-nv-stx-identity = { workspace = true }
+# P4b of the product data path: `endpoint`, the interim SEAM-13 §3.18 `EndpointIdentity` (the lb.s3 certificate from a
+# pinned endpoint CA); nv-stx-lb is its only linker
+nv-stx-identity = { workspace = true, features = ["endpoint"] }
 nv-stx-net = { workspace = true }
 # operator q44 R-E: `ipc-relay`, the GET relay pool this lb creates per exec session and binds to storage (SEAM-09 TL-01)
 nv-stx-transport = { workspace = true, features = ["ipc-relay"] }
@@ -96,31 +91,36 @@ md-5 = { workspace = true }
 # provider crate (the operator's standing order of 3 November 2026)
 serde = { workspace = true }
 tracing = { workspace = true }
-# WP-D0-16 P5-3c-1, `bed-file-identity` only: the PEM decoding of the bed's service certificate chain and PKCS#8 key
-# (rustls's re-export of rustls-pki-types; [library]), and the O_NOFOLLOW open and fstat of the private files (rustix
-# `fs`, as nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code))
-rustls = { workspace = true, optional = true }
+# WP-D0-16 P5-3c-1: the certificate and time types of the session's checks (rustls's re-export of rustls-pki-types),
+# and in the bed the PEM decoding of its files; rustix `fs` for the O_NOFOLLOW open and fstat of the private files (as
+# nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code)). Both [library].
+# S1.23: plain dependencies, as the session and the listener build in every feature set.
+rustls = { workspace = true }
 # WP-D0-16 P5-3d-2: rustix `time` for the S3 front end's `BoottimeClock` (`clock_gettime(CLOCK_BOOTTIME)`, the clock
-# SEAM-06 `MonotonicClock` names); rustix is optional and only `bed-file-identity` enables it, so the feature is
-# bed-only too
-rustix = { workspace = true, optional = true, features = ["fs", "process", "net", "time"] }
-# WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
-# is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
-# (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`
-# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce, the `InstanceId`
-# and (P5-3d-0) the `IdEntropy` of each response's minted `RequestId` (`nv_stx_kernel::ids::mint::<Lb, RequestKind>`,
-# SEAM-01 0.53). All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
-# crate.
-tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
-prost = { workspace = true, optional = true }
-aws-lc-rs = { workspace = true, optional = true }
-# WP-D0-16 P5-3d-0, `bed-file-identity` only: TLS on the `lb.s3` listener (the `ServerConfig` is nv-stx-net's
-# `tls::server_config(tls.s3, ..)`, built with the aws-lc-rs provider; tokio-rustls adds no provider of its own, default
-# features off) and the leaf's SAN DNS names (webpki's `EndEntityCert::valid_dns_names`)
-tokio-rustls = { workspace = true, optional = true }
+# SEAM-06 `MonotonicClock` names); `process` and `net` for the session's own credentials, socket timeouts and shutdown
+rustix = { workspace = true, features = ["fs", "process", "net", "time"] }
+# WP-D0-16 P5-3c-2: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio is the only async runtime
+# (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool (connect, send), `sync` for
+# the reader thread's channel, `time` for the start budget and the liveness tick, `macros` for `select!`, `net` and
+# `io-util` for `lb.s3`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce, the
+# `InstanceId` and (P5-3d-0) the `IdEntropy` of each response's minted `RequestId` (`nv_stx_kernel::ids::mint::<Lb,
+# RequestKind>`, SEAM-01 0.53). All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime,
+# nv-stx-identity); no provider crate. S1.23: plain dependencies, as the session builds in every feature set.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
+prost = { workspace = true }
+aws-lc-rs = { workspace = true }
+# WP-D0-16 P5-3d-0: TLS on the `lb.s3` listener (the `ServerConfig` is nv-stx-net's `tls::server_config(tls.s3, ..)`,
+# built with the aws-lc-rs provider; tokio-rustls adds no provider of its own, default features off); every feature set
+tokio-rustls = { workspace = true }
+# `bed-file-identity` only: the bed `lb.s3` leaf's SAN DNS names (webpki's `EndEntityCert::valid_dns_names`); a product
+# endpoint serves its one configured alias
 rustls-webpki = { workspace = true, optional = true }
-# The bed's stderr log, `bed-file-identity` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
-tracing-subscriber = { workspace = true, optional = true }
+# The lb's `nvstx.log.v1` log (`log`), every build: S1.23, the XO ruling of 10 November 2026 (a product lb that logs
+# its refusals nowhere is a defect), widening the bed-only log of 6 November 2026. `main` installs it first, an env
+# filter (`RUST_LOG`, else `info`) over one `nvstx.log.v1` line per event to stderr (journald captures it); a bed
+# build moves the lines to its stage spool once attached. A plain stderr subscriber until SEAM-18's nv-stx-runtime sink
+# replaces it. [library], confined to lb and storage (storage: bed builds only)
+tracing-subscriber = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
@@ -145,6 +145,12 @@ nv-stx-alloc-count = { workspace = true }
 # front end's requests, never CP-021's own verifier. A T-layer crate, a dev-dependency only (SEAM-01 `layers.toml`), as
 # CP-021's tests use it
 nv-stx-scenarios = { workspace = true }
+# P3a of the product data path: the product-identity tests build a cluster PKI (a P-384 root signing the SEAM-13 §3.4
+# trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library]
+rcgen = { workspace = true }
+# P4b: the endpoint-certificate test's TLS client (a handshake against nv-stx-net's tls.s3 configuration in every build;
+# the lb's own rustls edge is optional and bed-only); dev edge only, [library]
+rustls = { workspace = true }
 
 [lints]
 workspace = true

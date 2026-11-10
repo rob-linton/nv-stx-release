@@ -12,6 +12,11 @@ nv-stx-config = { workspace = true }
 # WP-D1-15 slice 1: the MCP JSON-RPC messages, one per line on stdio, and the child's `--output json`. [library] and
 # already in the graph through nv-stx-mgmt-api; no new third-party crate
 serde_json = { workspace = true }
+# WP-D1-15 slice 2: each child leads its own process group, and a deadline or a cancel kills the whole group
+# (`kill(-pgid, SIGKILL)`) while the child is still unreaped (`waitid` with WNOWAIT), with no `unsafe`. [library]
+# (dependency-policy.toml), already in Cargo.lock and the graph (nv-stx-extension, nv-stx-testkit use `process`); no new
+# third-party crate
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 # WP-D1-15 parity e2e (tests/parity_e2e.rs) only: the test's own pinned console-tls-v1 client, the independent oracle

@@ -598,7 +598,8 @@ fn the_development_status_refuses_anything_but_a_bodiless_get() {
 }
 
 /// DENY (SEAM-12 INV-NET-36): the mode never changes through `agent.mgmt.local`: uid 0 posting the enable route here
-/// gets the concealed 404 and nothing is written.
+/// gets the concealed 404, and the only frame written is the attempt's `dev.mode.refused` record (WP-D1-04 task 6): no
+/// `0x8050`, no transition.
 #[test]
 fn the_enable_route_does_not_exist_on_the_local_socket() {
     let d = tmp("dev-enable-local");
@@ -613,11 +614,176 @@ fn the_enable_route_does_not_exist_on_the_local_socket() {
     );
     let (status, resp) = ask(&h, 0, req.as_bytes());
     assert_eq!((status, detail(&resp).as_str()), (404, "not_found"));
-    assert_eq!(c.frames().len(), before);
+    let frames = c.frames();
+    assert_eq!(frames.len(), before + 1, "one frame: the refusal's record");
+    let last = frames.last().unwrap();
+    assert_eq!(last.record_type, crate::journal::store::AUDIT_RECORD);
+    assert_eq!(
+        nv_stx_telemetry::audit::decode(&last.payload)
+            .unwrap()
+            .event()
+            .kind_code,
+        nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED
+    );
+    assert_eq!(c.mode_frames(), 0);
     assert_eq!(
         c.dev.state().mode,
         nv_stx_config::devmode::NodeMode::Production
     );
+}
+
+/// The `dev.mode.refused` events in the card's journal.
+fn dev_refused(
+    c: &crate::devmode::tests::DevCard,
+) -> Vec<nv_stx_telemetry::audit::proto::AuditEvent> {
+    c.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|e| e.kind_code == nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED)
+        .collect()
+}
+
+/// One request from `peer` (gid and pid included): the status and the body.
+fn ask_peer(h: &Arc<ClaimHost>, peer: crate::devmode::Peer, request: &[u8]) -> (u16, String) {
+    rt().block_on(async {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let h2 = Arc::clone(h);
+        let server = tokio::spawn(async move { respond_peer(&mut server, peer, &h2).await });
+        client.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let status: u16 = text[9..12].parse().unwrap();
+        let body = text.split_once("\r\n\r\n").unwrap().1.to_owned();
+        (status, body)
+    })
+}
+
+/// The problem body without its per-request ID.
+fn without_request_id(body: &str) -> serde_json::Value {
+    let mut v: serde_json::Value = serde_json::from_str(body).unwrap();
+    v.as_object_mut().unwrap().remove("request_id");
+    v
+}
+
+/// DENY (WP-D1-04 task 6, rest; SEAM-17 INV-MGT-23): on `agent.mgmt.local`, POST and PATCH on the development enable
+/// and disable, by uid 0 and by uid 1000, each get the answer an unknown route gets (equal but for its request ID) and
+/// one `dev.mode.refused` record: `Denied` `MGT_LOCAL_ONLY_OPERATION`, action 5 or 6 by path, actor the peer with its
+/// gid and pid (node-root for uid 0, `local_peer` for 1000). The fold bound: a repeat of the same (uid, action) inside
+/// its 60 s window gets the same answer and writes no record (each method runs on its own card, so each has a fresh
+/// window). PRESERVE: an unrelated unknown route writes no `dev.mode.refused`; the mode and its `0x8050` records are
+/// unchanged after every attempt; `agent.admin.local`'s enable by uid 0 still transitions on the same card.
+#[test]
+fn a_development_route_on_the_local_socket_is_concealed_and_audited_for_every_peer() {
+    use crate::devmode::Peer;
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_outcome::Outcome};
+
+    let routes = [
+        (super::super::admin::ENABLE_PATH, 5u32),
+        (super::super::admin::DISABLE_PATH, 6u32),
+    ];
+    let root = Peer {
+        uid: 0,
+        gid: 0,
+        pid: 4242,
+    };
+    let user = Peer {
+        uid: 1000,
+        gid: 1001,
+        pid: 31337,
+    };
+    let body = r#"{"disposable_data_area":"a","reason":"r"}"#;
+    let req = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nhost: localhost\r\nidempotency-key: {KEY}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    for method in ["POST", "PATCH"] {
+        let d = tmp(&format!("dev-local-{method}"));
+        std::fs::create_dir_all(&d.0).unwrap();
+        let (h, c) = dev_host(&d.0);
+        let before = (c.dev.state(), c.mode_frames());
+        // PRESERVE: an unrelated unknown route, either peer: concealed, no dev.mode.refused
+        let mut unknown = Vec::new();
+        for peer in [root, user] {
+            let (status, resp) = ask_peer(&h, peer, &req(method, "/local/v1/nothing-here"));
+            assert_eq!((status, detail(&resp).as_str()), (404, "not_found"));
+            unknown.push(without_request_id(&resp));
+        }
+        assert!(
+            dev_refused(&c).is_empty(),
+            "{method}: an unknown route writes no record"
+        );
+        let mut n = 0usize;
+        for (i, peer) in [root, user].into_iter().enumerate() {
+            for (path, action) in routes {
+                // DENY: the unknown route's answer, then one record
+                let (status, resp) = ask_peer(&h, peer, &req(method, path));
+                assert_eq!(status, 404, "{method} {path} uid {}: {resp}", peer.uid);
+                assert_eq!(without_request_id(&resp), unknown[i], "{method} {path}");
+                n += 1;
+                let events = dev_refused(&c);
+                assert_eq!(events.len(), n, "{method} {path} uid {}", peer.uid);
+                let e = events.last().unwrap();
+                assert_eq!(e.action, action, "{method} {path}");
+                let Some(Outcome::Denied(denied)) =
+                    e.outcome.as_ref().and_then(|o| o.outcome.as_ref())
+                else {
+                    panic!("{method} {path}: not denied");
+                };
+                assert_eq!(denied.reason, "MGT_LOCAL_ONLY_OPERATION");
+                match e.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+                    Some(ActorForm::NodeRoot(a)) if peer.uid == 0 => {
+                        assert_eq!((a.uid, a.gid, a.pid), (0, root.gid, root.pid));
+                    }
+                    Some(ActorForm::LocalPeer(a)) if peer.uid != 0 => {
+                        assert_eq!((a.uid, a.gid, a.pid), (user.uid, user.gid, user.pid));
+                    }
+                    other => panic!("{method} {path} uid {}: actor {other:?}", peer.uid),
+                }
+                // the fold bound: the same (uid, action) again inside its window, the same answer and no record
+                let (status, resp) = ask_peer(&h, peer, &req(method, path));
+                assert_eq!(status, 404);
+                assert_eq!(without_request_id(&resp), unknown[i]);
+                assert_eq!(dev_refused(&c).len(), n, "{method} {path}: folded");
+                // PRESERVE
+                assert_eq!((c.dev.state(), c.mode_frames()), before, "{method} {path}");
+            }
+        }
+        assert_eq!(n, 4);
+        // PRESERVE: the real enable, uid 0 on agent.admin.local, still transitions on this card
+        let enable = format!(
+            "POST {} HTTP/1.1\r\nhost: localhost\r\nidempotency-key: {KEY}\r\ncontent-length: {}\r\n\r\n{body}",
+            super::super::admin::ENABLE_PATH,
+            body.len()
+        );
+        let out = super::super::admin::respond(
+            &mut std::io::Cursor::new(enable.into_bytes()),
+            root,
+            &c.dev,
+            &super::super::admin::TrustRoute {
+                packages: None,
+                initial_pid_ns: true,
+            },
+        )
+        .expect("an answer");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(&text[9..12], "202", "{text}");
+        assert_eq!(
+            c.dev.state().mode,
+            nv_stx_config::devmode::NodeMode::Development
+        );
+        assert_eq!(c.mode_frames(), 1);
+    }
 }
 
 /// The `MK` SPKI SHA-256 a test host pins.

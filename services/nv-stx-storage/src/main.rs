@@ -10,21 +10,57 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "bed-file-identity")]
+// P3a of the product data path: built in every build. A product build checks the product identity (`[identity.store]`)
+// at start (P9, `product_start`) but starts no acceptor yet (P3b): it keeps D9-1a's accept-and-close
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no acceptor until P3b")
+)]
 mod acceptor;
+// S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
+mod product_start;
+// S1.23 P3b-2 S2: the exec path's informational stamps (the bed's system clock, or the synced kernel clock)
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "the exec server compiles in a product build from P3b-2 S4"
+    )
+)]
+mod stamp;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
+// S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
+// `product_start`) for the pools' rows and P5b's product META host
+#[cfg(feature = "provider-cp-019")]
+mod catalog_source;
 mod config;
 mod engines;
+// S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
+// (step 2) and served by the product acceptor
+#[cfg(feature = "provider-cp-019")]
+mod product_meta;
+// S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
+#[cfg(feature = "provider-cp-019")]
+mod product_rings;
+// P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
+#[cfg(feature = "first-tenant")]
+mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
+// shared by the bed's host and the product's
+#[cfg(feature = "provider-cp-019")]
+mod meta_serve;
+// storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
+mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
-// D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
-// source), unit-tested in every build that links CP-014
-#[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
+// D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
+// pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
+#[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
 // session passes it from E4, the production session peer arrives with D9-4, and an admitted Dispatch has no engine
@@ -35,6 +71,17 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
+// and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
+// extension host's worker pool later
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "wired by [dev_worker] slot_uid in dev-worker builds"
+    )
+)]
+mod workers;
 
 use std::process::ExitCode;
 
@@ -90,6 +137,21 @@ fn install_bed_log() {
 /// A refusal is a `tracing::error!` event naming the rule and the key path, plus one stderr line for the launcher
 /// (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere).
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // S1.23 P6: the `check-front` subcommand (#1834's phase-2 contract), the one argv besides `--config <path>`
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::CHECK_FRONT
+    {
+        return check_front(rest);
+    }
+    // S1.23 P6: `read-latch --config <path>` (nv-stx8's launcher contract): the latched first pair, read through CP-019
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::READ_LATCH
+    {
+        return read_latch(rest);
+    }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
@@ -115,6 +177,10 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             );
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request
+            if let Some(p) = &cfg.placement {
+                nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
+            }
             serve::run(&cfg)
         }
         Err(e) => {
@@ -124,6 +190,74 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             EXIT_CONFIG
         }
     }
+}
+
+/// `nv-stx-storage check-front --config <path> --tenant <tn_…> --namespace <ns_…>` (S1.23 P6): one stdout line and
+/// the exit code of `first_tenant::front_report` (0 the latched pair, 3 not latched, 4 another tenant, 5 another
+/// namespace, 1 unchecked). It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "check-front's one output line is its contract with the launcher (#1834)"
+)]
+fn check_front(args: &[std::ffi::OsString]) -> u8 {
+    let checked = check_front_checked(args);
+    let (line, code) = first_tenant::front_report(&checked);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn check_front_checked(
+    args: &[std::ffi::OsString],
+) -> Result<Result<(), nv_stx_cp_019_tikv_metadata::first_tenant::FrontRefusal>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let a = first_tenant::parse_check_front(&args)?;
+    let cfg = config::load(&a.config)
+        .map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-check-front",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::check_front_run(&cfg, a.tenant, a.namespace))
+}
+
+/// `nv-stx-storage read-latch --config <path>` (S1.23 P6, nv-stx8's launcher contract): one stdout line and the exit
+/// code of `first_tenant::latch_report` (`latch: <tn_…> <ns_…>` 0, `latch: none` 3, `latch: unchecked <reason>` 1).
+/// It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "read-latch's one output line is its contract with the launcher"
+)]
+fn read_latch(args: &[std::ffi::OsString]) -> u8 {
+    let read = read_latch_read(args);
+    let (line, code) = first_tenant::latch_report(&read);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn read_latch_read(
+    args: &[std::ffi::OsString],
+) -> Result<Option<nv_stx_cp_019_tikv_metadata::first_tenant::BootstrapLatch>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let path = first_tenant::parse_read_latch(&args)?;
+    let cfg =
+        config::load(&path).map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-read-latch",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::read_latch_run(&cfg))
 }
 
 /// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
@@ -169,6 +303,52 @@ mod cli {
             run(&["--config", "/nonexistent/nvstx/storage.json"]),
             super::EXIT_CONFIG
         );
+    }
+
+    /// S1.23 P6: `check-front` is recognised only as the first argument, and a check that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never a verdict code and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn check_front_is_the_one_subcommand() {
+        let (t, n) = (
+            nv_stx_types::id::TenantId::from_bytes([0x0A; 16])
+                .unwrap()
+                .to_string(),
+            nv_stx_types::id::NamespaceId::from_bytes([0x0B; 16])
+                .unwrap()
+                .to_string(),
+        );
+        assert_eq!(run(&["check-front"]), 1);
+        assert_eq!(run(&["check-front", "--config", "/c", "--tenant", &t]), 1);
+        assert_eq!(
+            run(&[
+                "check-front",
+                "--config",
+                "/nonexistent/nvstx/storage.json",
+                "--tenant",
+                &t,
+                "--namespace",
+                &n
+            ]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "check-front"]), super::EXIT_USAGE);
+    }
+
+    /// S1.23 P6: `read-latch` is recognised only as the first argument, and a read that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never 0 or 3 and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    fn read_latch_is_a_subcommand_and_unrunnable_reads_are_unchecked() {
+        assert_eq!(run(&["read-latch"]), 1);
+        assert_eq!(run(&["read-latch", "--config"]), 1);
+        assert_eq!(run(&["read-latch", "--config", "/c", "--tenant", "x"]), 1);
+        assert_eq!(
+            run(&["read-latch", "--config", "/nonexistent/nvstx/storage.json"]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "read-latch"]), super::EXIT_USAGE);
     }
 }
 
@@ -247,14 +427,28 @@ mod bed_config_source_feature_is_bed_only {
                 own.1
             );
         }
-        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2), itself a
-        // bed feature built on it; and no other entry names `dev-gate` either, so neither reaches a release set
+        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2) and the
+        // bench ceiling `bench-ack-before-publish`, each itself a bed feature built on it; and no other entry names
+        // either of those, so none of the three reaches a release set (the bench one: `bench_ack_feature_is_never_in_a_
+        // release_set` below)
+        // `dev-worker` (WP-D1-07 task 2 t2b) is built on `dev-gate`, so it is bed only too, and no entry names it
+        const BUILT_ON_IT: [&str; 3] = ["dev-gate", "bench-ack-before-publish", "dev-worker"];
         for (k, v) in &f {
-            if k != "bed-config-source" && k != "dev-gate" {
+            if k != "bed-config-source" && !BUILT_ON_IT.contains(&k.as_str()) {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
                 assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
+            assert!(!v.contains("\"dev-worker\""), "{k} = {v}");
         }
+        let dev_worker = f
+            .iter()
+            .find(|(k, _)| k == "dev-worker")
+            .unwrap_or_else(|| panic!("harness: no dev-worker entry: {f:?}"));
+        assert!(
+            dev_worker.1.contains("\"dev-gate\""),
+            "dev-worker is bed only: {}",
+            dev_worker.1
+        );
         let dev_gate = f
             .iter()
             .find(|(k, _)| k == "dev-gate")
@@ -274,6 +468,91 @@ mod bed_config_source_feature_is_bed_only {
             f.iter()
                 .any(|(k, v)| k == "default" && v.contains("provider-cp-015"))
         );
+    }
+
+    /// The feature names one `[features]` value lists (`"a", "dep:b", "c?/d"` → `a`, `dep:b`, `c?/d`).
+    fn members(value: &str) -> Vec<String> {
+        value
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every feature `root` enables in this manifest, transitively (itself included).
+    fn closure(f: &[(String, String)], root: &str) -> std::collections::BTreeSet<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_owned()];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            if let Some((_, v)) = f.iter().find(|(k, _)| *k == x) {
+                stack.extend(members(v));
+            }
+        }
+        seen
+    }
+
+    /// The bench ceiling's hard gate, manifest half (XO GO 8 November 2026): `bench-ack-before-publish` is in the
+    /// closure of neither feature set `xtask dist` builds (`default` for bluefield, `generic` for generic-host,
+    /// `xtask::dist::profile_features`), and no other entry names it. The dist half reads xtask's own selection
+    /// (`xtask::dist` `the_bench_ceiling_is_in_no_dist_build_and_refused_in_every_artifact`).
+    #[test]
+    fn bench_ack_feature_is_never_in_a_release_set() {
+        const BENCH: &str = "bench-ack-before-publish";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == BENCH)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        // it is a bed build: it carries bed-config-source (so its code sits behind the bed's own gates too)
+        assert!(own.1.contains("\"bed-config-source\""), "{}", own.1);
+        // DENY: neither release set reaches it, and no other entry names it (option (A) left the bench flag and is on
+        // the data path, `bed-config-source`; its old `bench-object-meta` entry is gone)
+        assert!(!f.iter().any(|(k, _)| k == "bench-object-meta"), "{f:?}");
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(BENCH), "{set} reaches {BENCH}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != BENCH {
+                assert!(!members(v).iter().any(|m| m == BENCH), "{k} = {v}");
+            }
+        }
+        // PRESERVE pair (the closure is not vacuous): the bench feature's own closure reaches the bed build and CP-019,
+        // and `generic`'s reaches CP-019
+        let own = closure(&f, BENCH);
+        assert!(
+            own.contains("bed-config-source") && own.contains("provider-cp-019"),
+            "{own:?}"
+        );
+        assert!(closure(&f, "generic").contains("provider-cp-019"));
+    }
+
+    /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
+    /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
+    /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
+    #[test]
+    fn dev_failpoints_is_never_in_a_release_set() {
+        const FP: &str = "dev-failpoints";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == FP)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert!(members(&own.1).is_empty(), "{}", own.1);
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != FP {
+                assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+            }
+        }
+        assert!(closure(&f, "default").contains("provider-cp-019"));
     }
 }
 

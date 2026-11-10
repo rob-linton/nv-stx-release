@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/telemetry/telemetry-sinks.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-18",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx export-sink document (nv-stx.telemetry-sinks.v1), SEAM-18 §3.29 Sink configuration",
+  "description": "One scope's export sinks (owner rulings S4-S8 of 9 November 2026, WP-D3-22 task 3; the SEAM-18 prose follows in a docs PR). The checker is nv_stx_telemetry::export::sink::SinkSet::configure with check_schema; this schema states the shape (S3-S7) only. Rules JSON Schema cannot state: a sink name is unique in the document (S7); the endpoint's port is 1-65535 and a bracketed host is an IPv6 literal (S5); audit_ack durable is allowed only for nvstx_cluster, worm_s3 and siem (S4); and the audit rule S2, checked after the whole document is well formed: a sink whose planes contain audit must be nvstx_cluster, worm_s3 or siem, with audit_ack durable and no other plane, else TEL_AUDIT_SINK_UNQUALIFIED (SEAM-18 §6, INV-TEL-06, CT-TEL-11). An ill-formed field is MGT_FIELD_INVALID naming its path (sinks[<i>].<member>), never its value: an endpoint is class S3 (§3.2). An empty sinks list is valid; acceptance is not qualification evidence (S8, §3.7). Golden cases: schemas/telemetry/fixtures/sinks/.",
+  "type": "object",
+  "required": ["schema", "sinks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+    "sinks": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/sink" }
+    }
+  },
+  "$defs": {
+    "sink": {
+      "type": "object",
+      "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$" },
+        "kind": { "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+        "endpoint": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?(/[!\"$->@-~]*)?$"
+        },
+        "planes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "enum": ["logs", "metrics", "traces", "audit"] }
+        },
+        "audit_ack": { "enum": ["durable", "none"] }
+      }
+    }
+  }
+}

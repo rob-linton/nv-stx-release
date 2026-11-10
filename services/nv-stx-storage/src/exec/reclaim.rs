@@ -9,7 +9,8 @@
 //!
 //! The delay is SEAM-05 §3.23's conservative reclamation delay (default 1 hour): a GET that resolved the old version
 //! before the overwrite finishes long before its records go. `NVSTX_BED_RECLAIM_DELAY_S` shortens it on a bed only
-//! (this module is bed-only, `bed-config-source`).
+//! ([`Reclaimer::from_env`], `bed-config-source`; the module compiles in every `data-path` build since P3b-2 S4, and a
+//! product host takes [`Reclaimer::product`], which reads no environment variable).
 //!
 //! The namespace's scope comes from the latest request context and capability noted for it (the kernel minted both;
 //! the maintenance scope changes only the deadline, `MetadataScope::for_maintenance`). Residual: after a restart a
@@ -27,7 +28,7 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
+    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, TxnOptions,
 };
 use nv_stx_object_io::pipeline::reclaim::{
     LiveLeases, OrphanClock, Orphans, apply_sweep, consume_handoffs, plan_sweep,
@@ -84,6 +85,28 @@ impl Inner {
     }
 }
 
+/// q87 MP2c: the low-water mark of one pass, for CP-017's upload gate (object-io `reclaim_upload`): a TSO taken
+/// before the pass consumes anything. Until MP2b no one-sync Complete exists (Complete and Abort are two-sync, each
+/// published before its answer), so every write ordered before it is published; and every stamp the gate writes during
+/// the pass is later, so an upload is reclaimed on a later pass, never in the pass that stamps it. MP2b replaces this
+/// with its local window's floor. A store error is 0 (nothing due this pass; the cursor holds and the next pass retries).
+async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
+    match md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await
+    {
+        Ok(txn) => {
+            let ts = txn.start_ts();
+            let _ = txn.rollback().await;
+            ts
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "exec: no TSO for the reclaim pass's low-water mark; nothing is due");
+            0
+        }
+    }
+}
+
 /// What one [`Reclaimer::run_once`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReclaimRun {
@@ -96,12 +119,13 @@ pub(crate) struct Reclaimer {
     delay_ms: u64,
     inner: Mutex<Inner>,
     live: LiveLeases,
-}
-
-/// The bed's system clock (SEAM-13 §3.15a, `bed_system_clock`): this module is bed-only. It times only the
-/// reclamation delay, never anything on disk (SEAM-04 INV-PF-41).
-fn now_ms() -> u64 {
-    crate::acceptor::bed_system_clock().0
+    /// Option (A): segments the start's replay left holding an answered PUT it did not publish (quarantined, refused,
+    /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
+    /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
+    held: Mutex<std::collections::HashSet<[u8; 16]>>,
+    /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
+    /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
+    clock: crate::stamp::TickStamp,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -111,15 +135,34 @@ fn mint() -> Result<CommitId, NvStxError> {
 }
 
 impl Reclaimer {
-    /// A reclaimer whose rows become reclaimable `delay` after they are retired.
-    pub(crate) fn new(delay: Duration) -> Self {
+    /// A reclaimer whose rows become reclaimable `delay` after they are retired, timed by `clock`.
+    pub(crate) fn new(delay: Duration, clock: crate::stamp::StampClock) -> Self {
         Self {
             delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             inner: Mutex::new(Inner {
                 namespaces: HashMap::new(),
             }),
             live: LiveLeases::default(),
+            held: Mutex::new(std::collections::HashSet::new()),
+            clock: crate::stamp::TickStamp::new(clock, "reclaim"),
         }
+    }
+
+    /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
+    pub(crate) fn hold(&self, segments: impl IntoIterator<Item = [u8; 16]>) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.extend(segments);
+    }
+
+    /// Whether the sweep must keep `segment` ([`Self::hold`]).
+    pub(crate) fn is_held(&self, segment: &[u8; 16]) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(segment)
     }
 
     /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
@@ -136,8 +179,21 @@ impl Reclaimer {
         }
     }
 
-    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds).
-    pub(crate) fn from_env() -> Self {
+    /// The reclamation delay in milliseconds (tests).
+    #[cfg(test)]
+    pub(crate) fn delay_ms(&self) -> u64 {
+        self.delay_ms
+    }
+
+    /// [`RECLAIM_DELAY`]: a product host's (P3b-2 S4, F5).
+    pub(crate) fn product(clock: crate::stamp::StampClock) -> Self {
+        Self::new(RECLAIM_DELAY, clock)
+    }
+
+    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds). A bed build only: a product host
+    /// takes [`Self::product`].
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn from_env(clock: crate::stamp::StampClock) -> Self {
         let delay = std::env::var("NVSTX_BED_RECLAIM_DELAY_S")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -146,7 +202,7 @@ impl Reclaimer {
             delay_s = delay.as_secs(),
             "exec: reclaimer ready (basic CP-017: whole dead segments)"
         );
-        Self::new(delay)
+        Self::new(delay, clock)
     }
 
     /// The pass interval: [`RECLAIM_TICK`], or the delay when a bed shortens it below that (at least 1 s).
@@ -164,7 +220,10 @@ impl Reclaimer {
         store: &S,
         scope_of: impl Fn(&RequestContext, [u8; 16], StoreOps) -> Option<StoreScope>,
     ) -> ReclaimRun {
-        let now = now_ms();
+        // P3b-2 S2: no reading, no pass (nothing is retired or unlinked); the next tick retries
+        let Some(now) = self.clock.unix_ms() else {
+            return ReclaimRun::default();
+        };
         let spaces = match self.inner.lock() {
             Ok(inner) => inner.namespaces.values().cloned().collect::<Vec<_>>(),
             Err(_) => return ReclaimRun::default(),
@@ -176,10 +235,12 @@ impl Reclaimer {
             let Some(bucket) = space.ctx.bucket().map(|b| b.bucket) else {
                 continue;
             };
+            let lwm = pass_lwm(md, &MetadataScope::for_maintenance(&space.ctx, deadline())).await;
             for p in 0..OUTBOX_PARTITIONS {
                 for _ in 0..PAGES_PER_PASS {
                     let scope = MetadataScope::for_maintenance(&space.ctx, deadline());
-                    match consume_handoffs(md, &scope, p, bucket, &self.live, now, mint).await {
+                    match consume_handoffs(md, &scope, p, bucket, &self.live, lwm, now, mint).await
+                    {
                         Ok(c) => {
                             run.retired_rows += c.retired_rows;
                             if c.stopped || c.events < MAX_OUTBOX_READ as usize {
@@ -225,6 +286,13 @@ impl Reclaimer {
                 }
             };
             for d in &plan {
+                // Option (A): a segment holding an answered PUT the replay did not publish keeps its bytes
+                if self.is_held(&d.segment.segment_id) {
+                    tracing::debug!(
+                        "exec: a dead-looking segment the start's replay holds is kept"
+                    );
+                    continue;
+                }
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms, orphans).await {
                     Ok(true) => run.unlinked_segments += 1,

@@ -36,24 +36,31 @@ use core::future::Future;
 use nv_stx_errors::{NvStxError, dm, err, md};
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
-    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MarkerPut,
-    MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
-    OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY, PolicyStripeKey, STRIPES, ScopePurpose,
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, DestinationGrantKey,
+    GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET,
+    OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY,
+    OP_PUT_BUCKET_VERSIONING, OP_REVOKE_DESTINATION_GRANT, PolicyStripeKey, STRIPES, ScopePurpose,
     StripeScope, TxnOptions, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
+use nv_stx_metadata::records::destination_grant::{
+    ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
+use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
 };
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
 use nv_stx_types::id::{
-    BucketEncryptionProfileId, BucketId, CommitId, PrincipalId, SecurityDomainId,
+    BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, PrincipalId,
+    SecurityDomainId,
 };
-use nv_stx_types::{BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, Selection};
+use nv_stx_types::profile::{BucketTransformConfig, EncryptionMode};
+use nv_stx_types::{Cbe, Selection};
 
 /// The bucket policy document a new bucket gets: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
 /// beyond the owner-only evaluator's owner rule. Never a permissive default.
@@ -110,20 +117,20 @@ pub(crate) struct NewBucketRecords {
 pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
     // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
-    let context = BucketContext {
-        bucket: b.bucket,
-        bucket_generation: BucketGeneration::new(1)
-            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+    // SEAM-02 INV-DM-17: the empty pipeline is a valid configuration, built as the SEAM-02 §3.10 types
+    let config = BucketTransformConfig {
         pipeline_generation: PipelineGeneration::new(1)
             .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
         deduplication: Selection::None,
         compression: Selection::None,
-        encryption: BucketEncryptionSummary {
-            id: b.encryption_profile,
-            mode: EncryptionSummary::None,
-            security_domain: b.security_domain,
-        },
+        encryption: b.encryption_profile,
     };
+    let context = config.bucket_context(
+        b.bucket,
+        BucketGeneration::new(1).ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+        &EncryptionMode::None,
+        b.security_domain,
+    );
     Ok(NewBucketRecords {
         catalog: BucketNameEntry {
             bucket_id: b.bucket.as_bytes().to_vec(),
@@ -374,7 +381,13 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateBucketRequest<'_>,
 ) -> Result<PublicationMarker, MdError> {
-    let owner = req.scope.principal().principal;
+    // SEAM-03 INV-MD-02: a BucketAdmin scope comes from a request context, which always names its principal; a scope
+    // with none (an outbox grant's, S6.25 (F)) never creates a bucket
+    let owner = req
+        .scope
+        .principal()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
+        .principal;
     let name_key = BucketNameKey {
         name: req.name.to_vec(),
     };
@@ -438,6 +451,26 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
 
 /// DeleteBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
 /// with.
+/// q90 Q3: `others`' window rows read for update in `txn`; `MD_BUCKET_NOT_EMPTY` when one lists `bucket`. An absent
+/// row is locked too, so a node's first listing also conflicts.
+async fn fence_windows<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    others: &[nv_stx_types::id::NodeId],
+) -> Result<(), MdError> {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    for node in others {
+        let row = txn
+            .get_for_update::<NodeWindow>(&NodeWindowKey { node: *node })
+            .await?;
+        if row.is_some_and(|r| r.record.lists(bucket.as_bytes())) {
+            return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     txn: &mut T,
     req: &DeleteBucketRequest<'_>,
@@ -558,6 +591,262 @@ where
     }
 }
 
+/// A bucket versioning write (S4.6 slice 1): the bucket and the requested state. The state is the versioning
+/// provider's to admit (operator directive, 3 November 2026: S3-visible versioning is a SEAM-16 provider); core only
+/// stores the `BucketRecord` field the admission decided.
+pub struct PutBucketVersioningRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The bucket, resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// [`Versioning::Enabled`] or [`Versioning::Suspended`]; any other value is refused before anything is read.
+    pub to: Versioning,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+/// The provider's admission of one versioning change, `(from, to)`, run inside the transaction against the record
+/// read for update, so the decision and the write see the same state.
+pub type AdmitVersioning<'a> = &'a (dyn Fn(Versioning, Versioning) -> Result<(), MdError> + Sync);
+
+async fn stage_put_versioning<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &PutBucketVersioningRequest<'_>,
+    admit: AdmitVersioning<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let record_key = BucketRecordKey { bucket: req.bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed; read
+    // for update, so two versioning writes of one bucket conflict instead of both admitting against the same state
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    let from = Versioning::try_from(current.record.versioning)
+        .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
+    admit(from, req.to)?;
+    let mut record = current.record.clone();
+    record.versioning = req.to as i32;
+    // BucketContext carries no versioning input, so the record alone changes (R16 holds: 0x03 is the write)
+    txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Sets a bucket's versioning state in one guarded transaction (S4.6 slice 1), after `admit` (the versioning
+/// provider's decision) accepts the change from the record's current state.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `PutBucketVersioning`, before anything is read.
+/// - `MD_BOUND_EXCEEDED`: `to` is neither Enabled nor Suspended, before anything is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `admit`'s refusal, with nothing written.
+/// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn put_bucket_versioning<A>(
+    authority: &A,
+    req: &PutBucketVersioningRequest<'_>,
+    admit: AdmitVersioning<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_PUT_BUCKET_VERSIONING)?;
+    if !matches!(req.to, Versioning::Enabled | Versioning::Suspended) {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_versioning(&mut txn, req, admit).await {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// A CreateDestinationGrant's metadata (WP-D2-05 task 2 PR-2; SEAM-14 §3.16), under a `BucketAdmin` scope of that
+/// operation. The grant is the scope's principal's (`granted_by`) and names the bucket of the kernel-minted context,
+/// never a bucket of the request.
+#[derive(Debug)]
+pub struct CreateDestinationGrantRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its principal is the grantor and its deadline
+    /// bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The context's bucket (the verified token's target), resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// The new grant's ID, storage-minted.
+    pub grant: DestinationGrantId,
+    /// The extension release the grant names.
+    pub release_digest: [u8; 32],
+    /// The creation time in Unix milliseconds (the caller's bed clock), at least 1.
+    pub created_ms: u64,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+/// A RevokeDestinationGrant's metadata (WP-D2-05 task 2 PR-2), under a `BucketAdmin` scope of that operation.
+#[derive(Debug)]
+pub struct RevokeDestinationGrantRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The context's bucket: a grant of another bucket is concealed as absent.
+    pub bucket: BucketId,
+    /// The grant to revoke.
+    pub grant: DestinationGrantId,
+    /// The revoke time in Unix milliseconds (the caller's bed clock); the stored `revoked_ms` is never before the
+    /// grant's `created_ms`.
+    pub now_ms: u64,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+async fn stage_create_grant<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &CreateDestinationGrantRequest<'_>,
+) -> Result<PublicationMarker, MdError> {
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed
+    let Some(current) = txn
+        .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+        .await?
+    else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // SEAM-03 INV-MD-02: the grantor is the context's principal; a scope with none never grants (S6.25 (F))
+    let granted_by = req
+        .scope
+        .principal()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
+        .principal;
+    let grant = DestinationGrant {
+        grant_id: req.grant.as_bytes().to_vec(),
+        // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
+        bucket: req.bucket.as_bytes().to_vec(),
+        release_digest: req.release_digest.to_vec(),
+        binding_id: Vec::new(),
+        binding_generation: 0,
+        actions: vec![ACTION_DERIVED_CREATE.to_owned()],
+        granted_by: granted_by.as_bytes().to_vec(),
+        created_ms: req.created_ms,
+        expires_at_ms: 0,
+        generation: 1,
+        state: u32::from(GrantState::Active.code()),
+        revoked_ms: 0,
+    };
+    // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
+    grant.check()?;
+    // SEAM-03 INV-MD-16: insert-if-absent, so a reused grant ID conflicts instead of overwriting
+    txn.put_if_revision(&DestinationGrantKey { grant: req.grant }, &grant, None)?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Writes one new DestinationGrant `0x44` in one guarded transaction (WP-D2-05 task 2 PR-2): `Active`, generation 1,
+/// action `nvstx:derived.create`, no expiry, no binding, granted by the scope's principal, for the request's bucket of
+/// the scope's namespace.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateDestinationGrant`, before anything is
+///   read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `MD_VALUE_MALFORMED`: a body its own rules refuse (an all-zero digest, `created_ms` 0), nothing written.
+/// - `MD_CONFLICT` (a reused grant ID), `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn create_destination_grant<A>(
+    authority: &A,
+    req: &CreateDestinationGrantRequest<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_CREATE_DESTINATION_GRANT)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_create_grant(&mut txn, req).await {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// The revoke's reads and writes in `txn`; `None` for a grant already revoked (nothing queued).
+async fn stage_revoke_grant<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &RevokeDestinationGrantRequest<'_>,
+) -> Result<Option<PublicationMarker>, MdError> {
+    let key = DestinationGrantKey { grant: req.grant };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's grant of this ID is absent here; read
+    // for update, so two revokes of one grant conflict instead of both advancing from the same generation
+    let Some(current) = txn.get_for_update::<DestinationGrant>(&key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    // SEAM-14 INV-AUZ-36: a grant of another bucket of the namespace is concealed exactly like an absent one, so a
+    // bucket owner never learns of, or revokes, a grant on a bucket that is not theirs
+    if current.record.bucket.as_slice() != req.bucket.as_bytes() {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    match current.record.grant_state() {
+        // idempotent: a revoked grant stays revoked, with nothing written
+        Some(GrantState::Revoked) => return Ok(None),
+        Some(GrantState::Active) => {}
+        None => return Err(integrity("a stored grant has no known state")),
+    }
+    let mut revoked = current.record.clone();
+    revoked.state = u32::from(GrantState::Revoked.code());
+    revoked.revoked_ms = req.now_ms.max(revoked.created_ms);
+    revoked.generation = revoked
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the grant generation is exhausted"))?;
+    revoked.check()?;
+    txn.put_if_revision(&key, &revoked, Some(current.revision))?;
+    Ok(Some(marker(req.bucket, req.commit_id)))
+}
+
+/// Revokes one DestinationGrant `0x44` of the request's bucket in one guarded transaction (WP-D2-05 task 2 PR-2):
+/// `Revoked`, `revoked_ms` set, generation advanced. A grant already revoked is `Ok(None)` with nothing written.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `RevokeDestinationGrant`, before anything is
+///   read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no grant of this ID in the scope's namespace, or one of another bucket.
+/// - `MD_CONFLICT` (a concurrent revoke; the caller owns the one retry layer, as for every bucket-admin write),
+///   `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn revoke_destination_grant<A>(
+    authority: &A,
+    req: &RevokeDestinationGrantRequest<'_>,
+) -> Result<Option<CommitOutcome>, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_REVOKE_DESTINATION_GRANT)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_revoke_grant(&mut txn, req).await {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(Some(m)) => commit_placed(txn, MarkerPut::standalone, m).await.map(Some),
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 /// Creates a bucket's metadata in one guarded transaction (SEAM-03 0.32 §3.6.1).
 ///
 /// # Errors
@@ -609,11 +898,36 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
+    delete_bucket_fenced(authority, req, &[]).await
+}
+
+/// [`delete_bucket`] fenced against the other storage nodes' one-sync windows (q90 Q3, XO ruling on review M2): the
+/// same transaction first reads `others`' NodeWindow `0x1B` rows for update, and refuses with `MD_BUCKET_NOT_EMPTY`
+/// (nothing written) when one lists the bucket. A node lists a bucket in a committed row before it stamps a PUT
+/// there, so a PUT another node answers is either listed before this read (refused here), or its listing conflicts
+/// with this transaction's lock, or it is stamped after this commit and sees the bucket `Deleting`: never an answered
+/// PUT in a bucket this deletes. `others` empty is [`delete_bucket`].
+///
+/// # Errors
+/// As [`delete_bucket`]; `MD_BUCKET_NOT_EMPTY` also when another node's row lists the bucket.
+pub async fn delete_bucket_fenced<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
     check_scope(req.scope, OP_DELETE_BUCKET)?;
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    match stage_delete(&mut txn, req).await {
+    let staged = match fence_windows(&mut txn, req.bucket, others).await {
+        Ok(()) => stage_delete(&mut txn, req).await,
+        Err(e) => Err(e),
+    };
+    match staged {
         // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
         Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {

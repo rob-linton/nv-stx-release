@@ -1,0 +1,1051 @@
+//! The privileged helper's request and result (SEAM-19 §3.6 queue protocol): what `nv-stx-agent` writes to
+//! `/run/nv-stx/helper/queue/<request_id>.json` and `nv-stx-helper drain-queue` reads, and what the helper records in
+//! `/run/nv-stx/helper/results/<request_id>.json`.
+//!
+//! One envelope, one schema string (`nv-stx.helper-request.v1`), the verb as the internally tagged discriminator of
+//! `action`, unknown members refused at every level (`schemas/config/helper-request.v1.schema.json`):
+//!
+//! ```json
+//! {"schema": "nv-stx.helper-request.v1", "request_id": "op_…", "node_id": "nd_…", "journal_seq": 7,
+//!  "expected_development_epoch": 1,
+//!  "action": {"verb": "unit_control", "unit": "nv-stx-provider@cp-023.socket", "op": "start",
+//!             "expected_release": "sha256:…"}}
+//! ```
+//!
+//! The verbs are `unit_control` (S1.18 slice 2a), `install_release` and `activate_generation` (S1.7, SEAM-19 owner
+//! rulings Q1-Q3 of 10 November 2026):
+//!
+//! ```json
+//! {"verb": "install_release", "artifact": "sha256:<hex>"}
+//! {"verb": "activate_generation", "target": {"installation": "cp-023"}, "artifact": "sha256:<hex>", "generation": 0}
+//! ```
+//!
+//! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
+//! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
+//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, a target other than a hostable installation, a
+//! `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
+
+use std::fmt;
+use std::str::FromStr;
+
+use nv_stx_types::artifact::ArtifactDigest;
+use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::id::{NodeId, OperationId};
+use serde::Deserialize;
+
+/// The request's `schema` tag: the one schema string of the helper queue.
+pub const REQUEST_SCHEMA: &str = "nv-stx.helper-request.v1";
+
+/// The helper's queue directory (SEAM-19 §3.6), root:`nvstx-agent` 0770.
+pub const HELPER_QUEUE_DIR: &str = "/run/nv-stx/helper/queue";
+
+/// The helper's results directory, a sibling of the queue (SEAM-19 §3.6 step 2).
+pub const HELPER_RESULTS_DIR: &str = "/run/nv-stx/helper/results";
+
+/// The helper's 256-entry completed-ID ring (SEAM-19 §3.6 step 3).
+pub const HELPER_DONE_FILE: &str = "/run/nv-stx/helper/done";
+
+/// How many completed request IDs the ring keeps.
+pub const DONE_RING_ENTRIES: usize = 256;
+
+/// The largest request file.
+pub const MAX_REQUEST_BYTES: u64 = 64 << 10;
+
+/// The largest `instance_token` text.
+const MAX_INSTANCE_TOKEN_BYTES: usize = 256;
+
+/// The longest unit name accepted.
+const MAX_UNIT_BYTES: usize = 128;
+
+/// The `UnitControl` operations (SEAM-19 §3.6 `UnitOp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitOp {
+    /// `systemctl start`.
+    Start,
+    /// `systemctl stop`.
+    Stop,
+    /// `systemctl restart`.
+    Restart,
+    /// `systemctl reload`.
+    Reload,
+    /// `systemctl daemon-reload` after a drop-in change.
+    ReloadDropins,
+}
+
+impl UnitOp {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Reload => "reload",
+            Self::ReloadDropins => "reload_dropins",
+        }
+    }
+}
+
+/// A unit name of the nv-stx set: `nv-stx-[a-z0-9@-]+\.(service|socket)` (SEAM-19 §3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitName(String);
+
+impl UnitName {
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for UnitName {
+    type Err = RequestInvalid;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = RequestInvalid("unit is not an nv-stx unit name");
+        if s.len() > MAX_UNIT_BYTES {
+            return Err(bad);
+        }
+        let stem = s
+            .strip_suffix(".service")
+            .or_else(|| s.strip_suffix(".socket"))
+            .ok_or(bad)?;
+        let rest = stem.strip_prefix("nv-stx-").ok_or(bad)?;
+        if rest.is_empty()
+            || !rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'@' || b == b'-')
+        {
+            return Err(bad);
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+/// The largest `generation` a request may carry: 2^53 - 1, the largest integer every JSON reader holds exactly.
+pub const MAX_GENERATION: u64 = (1 << 53) - 1;
+
+/// A provider instance of the closed [`HOSTABLE_PROVIDERS`] list, holding the list's own `&'static str`: an instance
+/// is never text taken from a request.
+///
+/// [`HOSTABLE_PROVIDERS`]: crate::bootstrap::HOSTABLE_PROVIDERS
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedInstance(&'static str);
+
+impl HostedInstance {
+    /// The instance name, as the closed list spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl FromStr for HostedInstance {
+    type Err = RequestInvalid;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // SEAM-19 INV-DEP-36: the instance is an entry of the compiled list, never the request's text
+        crate::bootstrap::HOSTABLE_PROVIDERS
+            .iter()
+            .copied()
+            .find(|i| *i == s)
+            .map(Self)
+            .ok_or(RequestInvalid(
+                "target installation is not a hostable provider",
+            ))
+    }
+}
+
+/// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
+/// instance. `Role` is reserved and refused in v1, so it has no variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationTarget {
+    /// `installations/<instance>/`.
+    Installation(HostedInstance),
+}
+
+/// The request's action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperAction {
+    /// Start, stop, restart or reload one nv-stx unit.
+    UnitControl {
+        /// The unit.
+        unit: UnitName,
+        /// The operation.
+        op: UnitOp,
+        /// The release the agent expects the unit to run.
+        expected_release: ArtifactDigest,
+        /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit.
+        instance_token: Option<String>,
+    },
+    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2). No path: the
+    /// helper derives `packages/staged/<artifact>/` and `<artifact>.manifest.json` itself (owner ruling Q1).
+    InstallRelease {
+        /// The verified artifact.
+        artifact: ArtifactDigest,
+    },
+    /// Point `installations/<instance>/active` at `releases/<hex>` and advance its generation (§3.17 step 3).
+    ActivateGeneration {
+        /// What to activate.
+        target: ActivationTarget,
+        /// The installed release.
+        artifact: ArtifactDigest,
+        /// The generation the agent expects is current (`n`); the helper writes `n + 1`.
+        generation: u64,
+    },
+}
+
+impl HelperAction {
+    /// The verb, as the wire names it.
+    #[must_use]
+    pub const fn verb(&self) -> &'static str {
+        match self {
+            Self::UnitControl { .. } => "unit_control",
+            Self::InstallRelease { .. } => "install_release",
+            Self::ActivateGeneration { .. } => "activate_generation",
+        }
+    }
+}
+
+/// One helper request, read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperRequest {
+    /// The §3.6 request ID; the queue file is `<request_id>.json`.
+    pub request_id: OperationId,
+    /// The node the request is for.
+    pub node_id: NodeId,
+    /// The host-journal record that authorized the action.
+    pub journal_seq: u64,
+    /// The development epoch the agent expects (OD-DEP-12).
+    pub expected_development_epoch: DevelopmentEpoch,
+    /// What to do.
+    pub action: HelperAction,
+}
+
+/// Why a request is refused. The message names the rule, never a value from the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestInvalid(pub &'static str);
+
+impl fmt::Display for RequestInvalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "helper request: {}", self.0)
+    }
+}
+
+impl std::error::Error for RequestInvalid {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    schema: String,
+    request_id: String,
+    node_id: String,
+    journal_seq: u64,
+    expected_development_epoch: u64,
+    action: RawAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+enum RawAction {
+    UnitControl {
+        unit: String,
+        op: UnitOp,
+        expected_release: String,
+        #[serde(default)]
+        instance_token: Option<String>,
+    },
+    InstallRelease {
+        artifact: String,
+    },
+    ActivateGeneration {
+        target: RawTarget,
+        artifact: String,
+        generation: u64,
+    },
+}
+
+/// `{"installation": <instance>}`; any other member (a reserved `role`) is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTarget {
+    installation: String,
+}
+
+fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
+    s.parse().map_err(|_| RequestInvalid(rule))
+}
+
+impl HelperRequest {
+    /// Reads a request file's bytes.
+    ///
+    /// # Errors
+    /// [`RequestInvalid`] for anything but one well-formed request.
+    pub fn parse(bytes: &[u8]) -> Result<Self, RequestInvalid> {
+        if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_REQUEST_BYTES) {
+            return Err(RequestInvalid("the file is larger than a request can be"));
+        }
+        let s = std::str::from_utf8(bytes).map_err(|_| RequestInvalid("not UTF-8"))?;
+        let v = crate::strict_json::parse(s).map_err(|_| RequestInvalid("not strict JSON"))?;
+        let raw: Raw = serde_json::from_value(v)
+            .map_err(|_| RequestInvalid("not the helper request shape"))?;
+        if raw.schema != REQUEST_SCHEMA {
+            return Err(RequestInvalid("unknown schema"));
+        }
+        if raw.journal_seq == 0 {
+            return Err(RequestInvalid("journal_seq 0"));
+        }
+        let action = match raw.action {
+            RawAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                if let Some(t) = &instance_token
+                    && (t.is_empty()
+                        || t.len() > MAX_INSTANCE_TOKEN_BYTES
+                        || !t.bytes().all(|b| b.is_ascii_graphic()))
+                {
+                    return Err(RequestInvalid("instance_token is not a token"));
+                }
+                HelperAction::UnitControl {
+                    unit: unit.parse()?,
+                    op,
+                    expected_release: text(
+                        &expected_release,
+                        "expected_release is not an artifact digest",
+                    )?,
+                    instance_token,
+                }
+            }
+            RawAction::InstallRelease { artifact } => HelperAction::InstallRelease {
+                artifact: text(&artifact, "artifact is not an artifact digest")?,
+            },
+            RawAction::ActivateGeneration {
+                target,
+                artifact,
+                generation,
+            } => {
+                if generation > MAX_GENERATION {
+                    return Err(RequestInvalid("generation is larger than 2^53 - 1"));
+                }
+                HelperAction::ActivateGeneration {
+                    target: ActivationTarget::Installation(target.installation.parse()?),
+                    artifact: text(&artifact, "artifact is not an artifact digest")?,
+                    generation,
+                }
+            }
+        };
+        Ok(Self {
+            request_id: text(&raw.request_id, "request_id is not an operation ID")?,
+            node_id: text(&raw.node_id, "node_id is not a node ID")?,
+            journal_seq: raw.journal_seq,
+            expected_development_epoch: DevelopmentEpoch::new(raw.expected_development_epoch)
+                .ok_or(RequestInvalid("expected_development_epoch is 0"))?,
+            action,
+        })
+    }
+
+    /// The queue file name this request must have: `<request_id>.json`.
+    #[must_use]
+    pub fn file_name(&self) -> String {
+        format!("{}.json", self.request_id)
+    }
+
+    /// The request's JSON bytes, as [`HelperRequest::parse`] reads them (keys in a fixed order; no `instance_token`
+    /// member when absent).
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        use serde_json::Value;
+        // #1808's body (nv-stx7), with the S1.7 verbs: PR-1 made `HelperAction` three variants, so the `UnitControl`
+        // arm is #1808's destructuring and the other two arms are the shapes `parse` reads
+        let mut action = serde_json::Map::new();
+        match &self.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                action.insert("verb".into(), Value::String("unit_control".into()));
+                action.insert("unit".into(), Value::String(unit.as_str().into()));
+                action.insert("op".into(), Value::String(op.as_str().into()));
+                action.insert(
+                    "expected_release".into(),
+                    Value::String(expected_release.to_string()),
+                );
+                if let Some(t) = instance_token {
+                    action.insert("instance_token".into(), Value::String(t.clone()));
+                }
+            }
+            HelperAction::InstallRelease { artifact } => {
+                action.insert("verb".into(), Value::String("install_release".into()));
+                action.insert("artifact".into(), Value::String(artifact.to_string()));
+            }
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Installation(instance),
+                artifact,
+                generation,
+            } => {
+                let mut target = serde_json::Map::new();
+                target.insert(
+                    "installation".into(),
+                    Value::String(instance.as_str().into()),
+                );
+                action.insert("verb".into(), Value::String("activate_generation".into()));
+                action.insert("target".into(), Value::Object(target));
+                action.insert("artifact".into(), Value::String(artifact.to_string()));
+                action.insert("generation".into(), Value::from(*generation));
+            }
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("schema".into(), Value::String(REQUEST_SCHEMA.into()));
+        m.insert(
+            "request_id".into(),
+            Value::String(self.request_id.to_string()),
+        );
+        m.insert("node_id".into(), Value::String(self.node_id.to_string()));
+        m.insert("journal_seq".into(), Value::from(self.journal_seq));
+        m.insert(
+            "expected_development_epoch".into(),
+            Value::from(self.expected_development_epoch.get()),
+        );
+        m.insert("action".into(), Value::Object(action));
+        Value::Object(m).to_string().into_bytes()
+    }
+}
+
+/// Puts `req` in the helper queue `queue` (SEAM-19 §3.6 step 1, after the caller persisted the authorizing journal
+/// record): `<request_id>.json.tmp` created new with mode 0600, written and `fsync`ed, renamed to `<request_id>.json`,
+/// then the directory `fsync`ed. The helper's `nv-stx-helper.path` fires on the rename; a `.json.tmp` is never taken.
+///
+/// # Errors
+/// The I/O error. A failed write, `fsync` or rename removes the `.json.tmp` before returning.
+pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let name = req.file_name();
+    let tmp = queue.join(format!("{name}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let placed = f
+        .write_all(&req.to_json())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, queue.join(&name))
+        });
+    if let Err(e) = placed {
+        // nv-stx4's SEAM-19 condition on #1808: a stray `.json.tmp` would keep `DirectoryNotEmpty=` firing the
+        // helper until the path unit's start limit stops it serving every request, so it is removed on any failure
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::File::open(queue)?.sync_all()
+}
+
+/// The `outcome`, `code` and `detail` of a result file's bytes (`HelperResult::to_json`'s form), or `None` for
+/// anything else.
+#[must_use]
+pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let outcome = match v.get("outcome")?.as_str()? {
+        "executed" => Outcome::Executed,
+        "refused" => Outcome::Refused,
+        _ => return None,
+    };
+    let code = v.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+    let detail = v.get("detail")?.as_str()?.to_owned();
+    Some((outcome, code, detail))
+}
+
+/// How often [`submit`] looks for its result file.
+const RESULT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Queues `req` in `queue` and waits up to `wait` for `results/<request_id>.json`, holding an exclusive `flock` on the
+/// queue directory itself from before the queue write until the result is read (S1.7 PR-2; nv-stx7's finding on
+/// #1808, the XO's ruling). `nv-stx-helper drain-queue` consumes every entry of the queue and acts on one request per
+/// run (nv-stx4's condition on #1808), so a second request queued beside the first would be dropped with no result.
+///
+/// The lock serialises every submitter that names the same queue directory: threads and processes alike, since each
+/// call opens the directory itself and `flock` excludes separate open file descriptions. Submitters with different
+/// directories (a test's own temporary queue) never block each other. The lock is the directory, not a file in it:
+/// the helper consumes every entry of the queue, and the agent's unit can write nowhere else under
+/// `/run/nv-stx/helper`, so no new path or tmpfiles line exists for it. The helper takes no lock.
+///
+/// It blocks: call it from a plain thread or `spawn_blocking`, never on a runtime worker.
+///
+/// `Ok(None)` when no result arrived in time: the outcome is unknown. A request still in the queue then is withdrawn
+/// before the lock is released, so it can never sit beside the next one (had the helper already taken it, its outcome
+/// stays unknown either way).
+///
+/// # Errors
+/// The queue directory cannot be opened or locked (fail closed: nothing is queued); [`enqueue`]'s I/O error;
+/// [`std::io::ErrorKind::InvalidData`] for a result file that exists but is not a result (the helper renames a
+/// complete file into place, so this is not a partial write).
+pub fn submit(
+    queue: &std::path::Path,
+    results: &std::path::Path,
+    req: &HelperRequest,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<(Outcome, Option<String>, String)>> {
+    let lock = std::fs::File::open(queue)?;
+    lock.lock()?;
+    enqueue(queue, req)?;
+    let path = results.join(req.file_name());
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                return read_result(&bytes).map(Some).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the helper's result file is not a result",
+                    )
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() >= wait {
+            let _ = std::fs::remove_file(queue.join(req.file_name()));
+            return Ok(None);
+        }
+        // the flock is held until `lock` closes, at a return above
+        std::thread::sleep(RESULT_POLL);
+    }
+}
+
+/// What the helper did with a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The action ran and succeeded.
+    Executed,
+    /// The action was refused or failed; `code` names why.
+    Refused,
+}
+
+impl Outcome {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// The result file `results/<request_id>.json`: `{"request_id", "outcome", "code"?, "detail"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperResult {
+    /// The request it answers.
+    pub request_id: OperationId,
+    /// What happened.
+    pub outcome: Outcome,
+    /// The `DEP_*` code of a refusal; absent on success.
+    pub code: Option<String>,
+    /// A detail naming the cause, never a value the request supplied beyond its ID.
+    pub detail: String,
+}
+
+impl HelperResult {
+    /// The result's JSON bytes (keys in a fixed order).
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "request_id".into(),
+            serde_json::Value::String(self.request_id.to_string()),
+        );
+        m.insert(
+            "outcome".into(),
+            serde_json::Value::String(self.outcome.as_str().into()),
+        );
+        if let Some(c) = &self.code {
+            m.insert("code".into(), serde_json::Value::String(c.clone()));
+        }
+        m.insert(
+            "detail".into(),
+            serde_json::Value::String(self.detail.clone()),
+        );
+        serde_json::Value::Object(m).to_string().into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )] // test module; SEAM-01 §3.11
+    use super::*;
+    use serde_json::json;
+
+    const OP: &str = "op_01h00000000000000000000000";
+    const ND: &str = "nd_01h00000000000000000000000";
+
+    fn doc() -> serde_json::Value {
+        json!({"schema": REQUEST_SCHEMA, "request_id": OP, "node_id": ND, "journal_seq": 7,
+               "expected_development_epoch": 1,
+               "action": {"verb": "unit_control", "unit": "nv-stx-provider@cp-023.socket", "op": "start",
+                          "expected_release": format!("sha256:{}", "ab".repeat(32))}})
+    }
+
+    fn parse(v: &serde_json::Value) -> Result<HelperRequest, RequestInvalid> {
+        HelperRequest::parse(&serde_json::to_vec(v).unwrap())
+    }
+
+    /// nv-stx4's SEAM-19 condition on #1808: `enqueue` places exactly `<id>.json`, 0600; when the request cannot be
+    /// placed (here the rename fails, `<id>.json` being a directory) it errors and leaves no `.json.tmp` behind.
+    #[test]
+    fn enqueue_places_the_request_or_leaves_no_tmp() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let r = parse(&doc()).unwrap();
+        let dir = std::env::temp_dir().join(format!("nvstx-enqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        enqueue(&dir, &r).unwrap();
+        assert_eq!(names(), [r.file_name()]);
+        let m = std::fs::metadata(dir.join(r.file_name())).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::read(dir.join(r.file_name())).unwrap(), r.to_json());
+        std::fs::remove_file(dir.join(r.file_name())).unwrap();
+        std::fs::create_dir(dir.join(r.file_name())).unwrap();
+        assert!(enqueue(&dir, &r).is_err());
+        assert_eq!(names(), [r.file_name()]);
+        assert!(dir.join(r.file_name()).is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh `queue/` and `results/` under the temporary directory, for one test.
+    fn helper_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("nvstx-submit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (q, r) = (root.join("queue"), root.join("results"));
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        (root, q, r)
+    }
+
+    /// The template request under request ID `n`.
+    fn request(n: u8) -> HelperRequest {
+        let mut r = parse(&doc()).unwrap();
+        let mut b = [0u8; 16];
+        b[0] = 0x40;
+        b[15] = n;
+        r.request_id = OperationId::from_bytes(b).unwrap();
+        r
+    }
+
+    /// S1.7 PR-2, nv-stx7's finding on #1808: `drain-queue` consumes the whole queue and acts on one request, so no two
+    /// requests may ever be queued at once. DENY: two producer threads (each `submit` opens and locks the queue
+    /// directory itself) never put a second request beside the first; the fake helper, which leaves each request in
+    /// place while it "runs", counts every entry and fails on two. ALLOW: every submit gets its own result.
+    #[test]
+    fn submit_never_queues_two_requests_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (root, q, r) = helper_dirs("serial");
+        let (stop, two, served) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let fake = {
+            let (q, r, stop, two, served) = (
+                q.clone(),
+                r.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&two),
+                Arc::clone(&served),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let names: Vec<String> = std::fs::read_dir(&q)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    if names.len() > 1 {
+                        two.store(true, Ordering::SeqCst);
+                    }
+                    let Some(name) = names.into_iter().find(|n| n.ends_with(".json")) else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    };
+                    let Ok(bytes) = std::fs::read(q.join(&name)) else {
+                        continue;
+                    };
+                    let req = HelperRequest::parse(&bytes).unwrap();
+                    // the request stays queued while it runs, so a second one written now is seen beside it
+                    for _ in 0..20 {
+                        if std::fs::read_dir(&q).unwrap().count() > 1 {
+                            two.store(true, Ordering::SeqCst);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    std::fs::remove_file(q.join(&name)).unwrap();
+                    let res = HelperResult {
+                        request_id: req.request_id,
+                        outcome: Outcome::Executed,
+                        code: None,
+                        detail: req.request_id.to_string(),
+                    };
+                    let tmp = r.join(format!(".{name}"));
+                    std::fs::write(&tmp, res.to_json()).unwrap();
+                    std::fs::rename(&tmp, r.join(&name)).unwrap();
+                    served.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let producers: Vec<_> = [0u8, 100]
+            .into_iter()
+            .map(|base| {
+                let (q, r) = (q.clone(), r.clone());
+                std::thread::spawn(move || {
+                    for n in 1..=4u8 {
+                        let req = request(base + n);
+                        let got = submit(&q, &r, &req, std::time::Duration::from_secs(10))
+                            .unwrap()
+                            .expect("a result in time");
+                        assert_eq!(got, (Outcome::Executed, None, req.request_id.to_string()));
+                    }
+                })
+            })
+            .collect();
+        for p in producers {
+            p.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        fake.join().unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 8);
+        assert!(
+            !two.load(Ordering::SeqCst),
+            "two requests were in the queue at once"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `submit` fails closed and is honest about what it knows. DENY: a queue directory it cannot open is an error with
+    /// nothing written; a result file that is not a result is `InvalidData`, never a timeout. A wait with no result is
+    /// `Ok(None)` and withdraws the untaken request, so it never sits beside the next one.
+    #[test]
+    fn submit_fails_closed_and_withdraws_an_untaken_request() {
+        let (root, q, r) = helper_dirs("closed");
+        let missing = root.join("no-queue");
+        assert!(submit(&missing, &r, &request(1), std::time::Duration::ZERO).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_dir(&r).unwrap().count(), 0);
+        let req = request(2);
+        assert_eq!(
+            submit(&q, &r, &req, std::time::Duration::from_millis(120)).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&q).unwrap().count(), 0);
+        let req = request(3);
+        std::fs::write(r.join(req.file_name()), b"{\"outcome\":\"maybe\"}").unwrap();
+        let e = submit(&q, &r, &req, std::time::Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// WP-D3-07 slice 4d: what the agent writes is what the helper reads, byte for byte after a round trip, and the
+    /// result reader reads what the helper writes.
+    #[test]
+    fn to_json_round_trips_through_parse_and_results_read_back() {
+        let r = parse(&doc()).unwrap();
+        let again = HelperRequest::parse(&r.to_json()).unwrap();
+        assert_eq!(again, r);
+        assert_eq!(again.to_json(), r.to_json());
+        let res = HelperResult {
+            request_id: r.request_id,
+            outcome: Outcome::Refused,
+            code: Some("DEP_HELPER_REFUSED".into()),
+            detail: "why".into(),
+        };
+        assert_eq!(
+            read_result(&res.to_json()),
+            Some((
+                Outcome::Refused,
+                Some("DEP_HELPER_REFUSED".into()),
+                "why".into()
+            ))
+        );
+        assert_eq!(read_result(br#"{"outcome":"maybe","detail":""}"#), None);
+    }
+
+    /// S1.7 PR-2: the agent's `install_release` and `activate_generation` requests are the bytes `parse` reads back to
+    /// the same request, with the wire shapes of the module doc (the oracle is the hand-written JSON, not `to_json`).
+    #[test]
+    fn s17_install_verbs_round_trip_through_parse() {
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        for action in [
+            json!({"verb": "install_release", "artifact": digest}),
+            json!({"verb": "activate_generation", "target": {"installation": "cp-023"},
+                   "artifact": digest, "generation": 4}),
+        ] {
+            let mut d = doc();
+            d["action"] = action.clone();
+            let r = parse(&d).unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+            assert_eq!(wire, d, "{action}");
+            assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_well_formed_request_reads() {
+        let r = parse(&doc()).unwrap();
+        assert_eq!(r.request_id.to_string(), OP);
+        assert_eq!(r.journal_seq, 7);
+        assert_eq!(r.expected_development_epoch.get(), 1);
+        assert_eq!(r.file_name(), format!("{OP}.json"));
+        let HelperAction::UnitControl {
+            unit,
+            op,
+            expected_release,
+            instance_token,
+        } = r.action
+        else {
+            panic!("not unit_control");
+        };
+        assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+        assert_eq!(op, UnitOp::Start);
+        assert_eq!(expected_release.0, [0xab; 32]);
+        assert_eq!(instance_token, None);
+        // every op name reads, and parses to the variant it names
+        for (w, o) in [
+            ("start", UnitOp::Start),
+            ("stop", UnitOp::Stop),
+            ("restart", UnitOp::Restart),
+            ("reload", UnitOp::Reload),
+            ("reload_dropins", UnitOp::ReloadDropins),
+        ] {
+            let mut d = doc();
+            d["action"]["op"] = json!(w);
+            let HelperAction::UnitControl { op, .. } = parse(&d).unwrap().action else {
+                panic!("not unit_control");
+            };
+            assert_eq!((op, op.as_str()), (o, w));
+        }
+    }
+
+    #[test]
+    fn every_other_shape_is_refused() {
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        for (k, bad) in [
+            ("schema", json!("nv-stx.helper-request.v2")),
+            ("schema", json!("nv-stx.helper-result.v1")),
+            ("request_id", json!("op_X")),
+            ("node_id", json!(OP)),
+            ("journal_seq", json!(0)),
+            ("expected_development_epoch", json!(0)),
+            ("extra", json!(1)),
+        ] {
+            let mut d = doc();
+            d[k] = bad;
+            cases.push(d);
+        }
+        for (k, bad) in [
+            ("verb", json!("core_update")),
+            ("verb", json!("remove_release")),
+            ("unit", json!("sshd.service")),
+            ("unit", json!("nv-stx-agent.timer")),
+            ("unit", json!("nv-stx-Provider@cp-023.socket")),
+            ("unit", json!("nv-stx-.socket")),
+            ("unit", json!("nv-stx-x/../y.service")),
+            ("op", json!("kill")),
+            ("expected_release", json!("ab".repeat(32))),
+            ("instance_token", json!("")),
+            ("skip_check", json!(true)),
+        ] {
+            let mut d = doc();
+            d["action"][k] = bad;
+            cases.push(d);
+        }
+        let mut d = doc();
+        d.as_object_mut().unwrap().remove("action");
+        cases.push(d);
+        for (i, c) in cases.iter().enumerate() {
+            assert!(parse(c).is_err(), "case {i} was accepted: {c}");
+        }
+        // a duplicate key is refused even with equal values
+        let dup = format!(
+            "{{\"schema\":\"{REQUEST_SCHEMA}\",\"schema\":\"{REQUEST_SCHEMA}\",\"request_id\":\"{OP}\",\"node_id\":\"{ND}\",\
+             \"journal_seq\":7,\"expected_development_epoch\":1,\"action\":{{\"verb\":\"unit_control\",\
+             \"unit\":\"nv-stx-provider@cp-023.socket\",\"op\":\"start\",\"expected_release\":\"sha256:{}\"}}}}",
+            "ab".repeat(32)
+        );
+        assert!(HelperRequest::parse(dup.as_bytes()).is_err());
+        // PRESERVE: the same text without the duplicate reads
+        let one = dup.replacen(&format!("\"schema\":\"{REQUEST_SCHEMA}\","), "", 1);
+        assert!(HelperRequest::parse(one.as_bytes()).is_ok());
+    }
+
+    fn with_action(action: serde_json::Value) -> serde_json::Value {
+        let mut d = doc();
+        d["action"] = action;
+        d
+    }
+
+    fn install() -> serde_json::Value {
+        json!({"verb": "install_release", "artifact": format!("sha256:{}", "ab".repeat(32))})
+    }
+
+    fn activate() -> serde_json::Value {
+        json!({"verb": "activate_generation", "target": {"installation": "cp-023"},
+               "artifact": format!("sha256:{}", "ab".repeat(32)), "generation": 0})
+    }
+
+    #[test]
+    fn ct_dep_40_install_release_and_activate_generation_read() {
+        let r = parse(&with_action(install())).unwrap();
+        assert_eq!(r.action.verb(), "install_release");
+        assert_eq!(
+            r.action,
+            HelperAction::InstallRelease {
+                artifact: ArtifactDigest([0xab; 32])
+            }
+        );
+        for (inst, gen_) in [("cp-023", 0u64), ("cp-020", 7), ("cp-023", MAX_GENERATION)] {
+            let mut a = activate();
+            a["target"]["installation"] = json!(inst);
+            a["generation"] = json!(gen_);
+            let r = parse(&with_action(a)).unwrap();
+            assert_eq!(r.action.verb(), "activate_generation");
+            let HelperAction::ActivateGeneration {
+                target: ActivationTarget::Installation(i),
+                artifact,
+                generation,
+            } = r.action
+            else {
+                panic!("not activate_generation");
+            };
+            assert_eq!(
+                (i.as_str(), artifact, generation),
+                (inst, ArtifactDigest([0xab; 32]), gen_)
+            );
+            // the instance is a closed-list entry (its `&'static str` is the list's, by type, never the request's)
+            assert!(crate::bootstrap::HOSTABLE_PROVIDERS.contains(&i.as_str()));
+        }
+    }
+
+    #[test]
+    fn ct_dep_40_install_and_activate_refuse_every_other_shape() {
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        // Q1: no staged_dir (or any path) in v1
+        let mut a = install();
+        a["staged_dir"] = json!("/var/lib/nv-stx/packages/staged/x");
+        cases.push(a);
+        let mut a = activate();
+        a["staged_dir"] = json!("x");
+        cases.push(a);
+        for mut a in [install(), activate()] {
+            a["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+            cases.push(a.clone());
+            a["artifact"] = json!("ab".repeat(32));
+            cases.push(a.clone());
+            a.as_object_mut().unwrap().remove("artifact");
+            cases.push(a);
+        }
+        for bad in [
+            json!(-1),
+            json!(MAX_GENERATION + 1),
+            json!(u64::MAX),
+            json!(1.5),
+            json!("1"),
+        ] {
+            let mut a = activate();
+            a["generation"] = bad;
+            cases.push(a);
+        }
+        // Q2: an installation off the closed list, a path-like name, the reserved role kind, an extra member
+        for t in [
+            json!({"installation": "cp-099"}),
+            json!({"installation": "../x"}),
+            json!({"installation": "cp-023/../cp-020"}),
+            json!({"installation": "CP-023"}),
+            json!({"role": "nv-stx-lb"}),
+            json!({"installation": "cp-023", "role": "nv-stx-lb"}),
+            json!({}),
+            json!("cp-023"),
+        ] {
+            let mut a = activate();
+            a["target"] = t;
+            cases.push(a);
+        }
+        let mut a = activate();
+        a.as_object_mut().unwrap().remove("generation");
+        cases.push(a);
+        // a unit_control member on the new verbs
+        let mut a = install();
+        a["unit"] = json!("nv-stx-provider@cp-023.socket");
+        cases.push(a);
+        for (i, c) in cases.iter().enumerate() {
+            assert!(
+                parse(&with_action(c.clone())).is_err(),
+                "case {i} was accepted: {c}"
+            );
+        }
+        // PRESERVE: the unchanged fixtures still read
+        assert!(parse(&with_action(install())).is_ok());
+        assert!(parse(&with_action(activate())).is_ok());
+    }
+
+    #[test]
+    fn the_entrypoint_table_covers_the_hostable_list_in_order() {
+        let names: Vec<&str> = crate::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(names, crate::bootstrap::HOSTABLE_PROVIDERS);
+        assert_eq!(
+            crate::bootstrap::interim_provider_entrypoint("cp-023"),
+            Some("nv-stx-cp-023-admin")
+        );
+        assert_eq!(
+            crate::bootstrap::interim_provider_entrypoint("cp-099"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_result_serialises_with_its_code_only_when_refused() {
+        let id: OperationId = OP.parse().unwrap();
+        let ok = HelperResult {
+            request_id: id,
+            outcome: Outcome::Executed,
+            code: None,
+            detail: "started".into(),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&ok.to_json()).unwrap();
+        assert_eq!(
+            v,
+            json!({"request_id": OP, "outcome": "executed", "detail": "started"})
+        );
+        let no = HelperResult {
+            outcome: Outcome::Refused,
+            code: Some("DEP_HELPER_REFUSED".into()),
+            ..ok
+        };
+        let v: serde_json::Value = serde_json::from_slice(&no.to_json()).unwrap();
+        assert_eq!(v["code"], "DEP_HELPER_REFUSED");
+        assert_eq!(v["outcome"], "refused");
+    }
+}
