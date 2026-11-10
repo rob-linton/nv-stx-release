@@ -724,6 +724,14 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("plugins upload", client.complete(PU, key).unwrap()),
         ("plugins upload", client.session(PU).unwrap()),
+        // import-dir runs plugins upload's flow once per bundle file
+        ("plugins import-dir", client.reserve(key, "{}").unwrap()),
+        (
+            "plugins import-dir",
+            client.chunk_head(PU, 0, &[0; 32], 1).unwrap(),
+        ),
+        ("plugins import-dir", client.complete(PU, key).unwrap()),
+        ("plugins import-dir", client.session(PU).unwrap()),
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
         ("plugins install", client.install_head(key, 2).unwrap()),
@@ -3769,10 +3777,19 @@ fn the_api_matrix_verb() {
     let mut got: Vec<Vec<String>> = lines
         .map(|l| l.split_whitespace().map(str::to_owned).collect())
         .collect();
-    // the published document covers `/v1`; the local-socket row (`/local/v1/node/claim`) is not in it
+    // the published document covers `/v1`; the local-socket rows (`/local/v1/...`, and the Recovery rows of
+    // agent.recovery.local under `/v1/recovery`) are not in it, nor is a `LocalOnly` `/v1` row (WP-D1-01 S2.1's
+    // console unregister), which xtask's coverage rule 3 keeps out of it
     let mut want: Vec<Vec<String>> = ROUTES
         .iter()
-        .filter(|r| r.path_template.starts_with("/v1/"))
+        .filter(|r| {
+            r.path_template.starts_with("/v1/")
+                && !matches!(
+                    r.class,
+                    nv_stx_mgmt_api::route::RouteClass::Recovery { .. }
+                        | nv_stx_mgmt_api::route::RouteClass::LocalOnly
+                )
+        })
         .map(|r| {
             let ActionSelector::Fixed(a) = r.action;
             vec![
@@ -4051,6 +4068,717 @@ fn the_index_list_verb_renders_an_empty_list_every_state_json_and_its_problem() 
         assert!(!out.contains("FIELD"), "{out}");
         assert!(err.contains("HTTP 404"), "{err}");
     }
+}
+
+// `plugins import-dir <dir>` (WP-D3-29 task 3, card-direct half)
+
+/// One ustar entry (harness data): a 512-byte header with the name, mode, octal size, checksum, regular-file type and
+/// `ustar\0`, then the data zero-padded to the next block.
+fn ustar(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..107].copy_from_slice(b"0000644");
+    h[108..115].copy_from_slice(b"0000000");
+    h[116..123].copy_from_slice(b"0000000");
+    h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    h[136..147].copy_from_slice(b"00000000000");
+    h[148..156].copy_from_slice(b"        ");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let mut out = h.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512, 0);
+    out
+}
+
+/// A minimal `.nvx`: `nvx-layout`, `manifest.json` and the two-block zero tail. Harness data for the CLI's reader, not a
+/// SEAM-19 golden (no profile golden exists in `fixtures/artifact` or `nvx.py`); the card is never involved.
+fn nvx(manifest: &str) -> Vec<u8> {
+    let mut b = ustar("nvx-layout", b"nvx 1\n");
+    b.extend(ustar("manifest.json", manifest.as_bytes()));
+    b.extend([0u8; 1024]);
+    b
+}
+
+/// `sha256:` and the lowercase hex SHA-256 of `b`, computed here (container §3: the artifact digest is the manifest
+/// entry's), not by the reader under test.
+fn digest_text(b: &[u8]) -> String {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    let hex: String = d.as_ref().iter().map(|x| format!("{x:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// A manifest with the fields the CLI reads, plus `dependencies[]` as `(name, artifact_kind, artifact_digest)`.
+fn manifest(kind: &str, name: &str, deps: &[(&str, &str, &str)]) -> String {
+    let deps: Vec<serde_json::Value> = deps
+        .iter()
+        .map(|(n, k, d)| serde_json::json!({"name": n, "artifact_kind": k, "artifact_digest": d}))
+        .collect();
+    serde_json::json!({
+        "schema": "nv-stx.artifact-manifest.v1", "artifact_kind": kind, "name": name,
+        "version": "1.0.0", "release_id": format!("{name}-1.0.0"), "dependencies": deps,
+    })
+    .to_string()
+}
+
+const ENVELOPE: &str = r#"{"payloadType":"application/vnd.nv-stx.trust-timestamp.v1+json","payload":"eyJ0aW1lIjoxfQ==","signatures":[{"keyid":"root-1","sig":"AAAA"}]}"#;
+
+/// One bundle file as the test wrote it.
+#[derive(Clone, Debug)]
+struct Art {
+    file: String,
+    kind: &'static str,
+    name: String,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
+impl Art {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+/// Writes the `.nvx` `file` of `kind` named `name` with pins `deps` into `dir`.
+fn art(dir: &Path, file: &str, kind: &'static str, name: &str, deps: &[(&str, &str, &str)]) -> Art {
+    let m = manifest(kind, name, deps);
+    let bytes = nvx(&m);
+    std::fs::write(dir.join(file), &bytes).unwrap();
+    Art {
+        file: file.to_owned(),
+        kind,
+        name: name.to_owned(),
+        digest: digest_text(m.as_bytes()),
+        bytes,
+    }
+}
+
+/// A valid bundle in `dir`: `a.nvx` (plugin `a`), `p.nvx` (the profile pinning `a`) and `trust.dsse.json`.
+fn bundle(dir: &Path) -> (Art, Art) {
+    std::fs::create_dir_all(dir).unwrap();
+    let a = art(dir, "a.nvx", "plugin", "a", &[]);
+    let p = art(dir, "p.nvx", "profile", "p", &[("a", "plugin", &a.digest)]);
+    std::fs::write(dir.join("trust.dsse.json"), ENVELOPE).unwrap();
+    (a, p)
+}
+
+const IA: &str = "pu_00000000000000000000000002";
+const IP: &str = "pu_00000000000000000000000003";
+
+/// The upload session the double answers for `a`.
+fn session(
+    a: &Art,
+    id: &str,
+    state: &str,
+    received: &[(u64, u64)],
+    max_chunk: u32,
+) -> serde_json::Value {
+    let received: Vec<serde_json::Value> = received
+        .iter()
+        .map(|(s, e)| serde_json::json!({"start": s, "end": e}))
+        .collect();
+    serde_json::json!({
+        "upload_id": id,
+        "reservation": {
+            "artifact_kind": a.kind,
+            "release": {"package_id": a.name, "release_id": format!("{}-1.0.0", a.name), "version": "1.0.0"},
+            "expected_digest": a.digest, "total_size": a.size(),
+        },
+        "state": state, "received": received, "max_chunk_bytes": max_chunk,
+        "expires_at": "2026-11-10T00:00:00.000Z",
+    })
+}
+
+fn verified(a: &Art, id: &str) -> String {
+    let mut s = session(a, id, "verified", &[(0, a.size())], 1 << 20);
+    s["verification"] = serde_json::json!({
+        "artifact_digest": a.digest, "signature_status": "verified",
+        "provenance_status": "verified", "abi_basis": "platform_release",
+    });
+    s.to_string()
+}
+
+/// A fresh upload of `a` under `id`: reserve (open, nothing received), the one chunk, complete (verified).
+fn fresh(a: &Art, id: &str) -> Vec<(u16, String)> {
+    vec![
+        (201, session(a, id, "open", &[], 1 << 20).to_string()),
+        (
+            200,
+            session(a, id, "open", &[(0, a.size())], 1 << 20).to_string(),
+        ),
+        (200, verified(a, id)),
+    ]
+}
+
+/// The import-dir double: one connection per answer, in order. It keeps each request's full head and reads the body to
+/// its `Content-Length` before answering, so an unread byte never turns the close into a reset; `accepted` counts every
+/// connection, also one that never sent a head.
+fn serve_full(
+    cfg: Arc<ServerConfig>,
+    answers: Vec<(u16, String)>,
+) -> (u16, std::sync::mpsc::Receiver<String>, Arc<AtomicU32>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let accepted = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&accepted);
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let Ok((tcp, _)) = l.accept() else { return };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tls.read(&mut b).unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let len = header(&head, "content-length").map_or(0, |v| v.parse::<usize>().unwrap());
+            let mut sent = vec![0u8; len];
+            if tls.read_exact(&mut sent).is_err() {
+                return;
+            }
+            let _ = tx.send(head);
+            let kind = if status < 300 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (port, rx, accepted)
+}
+
+/// A request head's header `name` (case-insensitive).
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|l| {
+        l.split_once(':')
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    })
+}
+
+/// A request head's request line.
+fn request_line(head: &str) -> &str {
+    head.lines().next().unwrap_or_default()
+}
+
+/// What one `plugins import-dir` run did.
+struct DirRun {
+    code: u8,
+    summary: Option<serde_json::Value>,
+    err: String,
+    heads: Vec<String>,
+    accepted: u32,
+}
+
+/// Runs `plugins import-dir <dir>` against a fresh card serving `answers`.
+fn run_dir(dir: &Path, answers: Vec<(u16, String)>, tag: &str) -> DirRun {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let n = answers.len();
+    let (port, rx, accepted) = serve_full(cfg, answers);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::ImportDir {
+        dir: dir.to_owned(),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut heads = Vec::new();
+    while heads.len() < n {
+        let Ok(h) = rx.recv_timeout(Duration::from_millis(300)) else {
+            break;
+        };
+        heads.push(h);
+    }
+    let _ = std::fs::remove_dir_all(d);
+    DirRun {
+        code,
+        summary: serde_json::from_slice(&out).ok(),
+        err: String::from_utf8(err).unwrap(),
+        heads,
+        accepted: accepted.load(Ordering::SeqCst),
+    }
+}
+
+/// DENY: the run exits 2, the double (one sentinel answer queued) accepted ZERO connections and recorded ZERO request
+/// heads, nothing is printed on stdout, and stderr names each of `names`.
+fn denied(dir: &Path, tag: &str, names: &[&str]) {
+    let run = run_dir(dir, vec![(200, "{}".to_owned())], tag);
+    assert_eq!(
+        (run.accepted, run.heads.len()),
+        (0, 0),
+        "{tag}: the double saw a request: {:?}",
+        run.heads
+    );
+    assert_eq!(run.code, 2, "{tag}: {}", run.err);
+    assert!(run.summary.is_none(), "{tag}: a refusal prints no summary");
+    for n in names {
+        assert!(run.err.contains(n), "{tag}: {n} is not named: {}", run.err);
+    }
+}
+
+const UPLOADS: &str = "/v1/system/plugin-packages/uploads";
+
+/// The grammar: `plugins import-dir <dir>`. DENY: no directory, an extra word, `--resume`.
+#[test]
+fn the_plugins_import_dir_grammar() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["plugins", "import-dir", "/b"]),
+        Ok(Command::ImportDir {
+            dir: PathBuf::from("/b")
+        })
+    );
+    assert!(USAGE.contains("plugins import-dir <dir>"));
+    for bad in [
+        &["plugins", "import-dir"][..],
+        &["plugins", "import-dir", "/b", "/c"],
+        &["plugins", "import-dir", "/b", "--resume", PU],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// DENY (XO): a file whose name and kind match the pin but whose digest differs is refused before any connection,
+/// naming the file.
+#[test]
+fn import_dir_refuses_a_pinned_digest_mismatch_before_any_request() {
+    let dir = tmp("idmismatch");
+    bundle(&dir);
+    let other =
+        manifest("plugin", "a", &[]).replace("\"version\":\"1.0.0\"", "\"version\":\"1.0.1\"");
+    std::fs::write(dir.join("a.nvx"), nvx(&other)).unwrap();
+    denied(&dir, "mismatch", &["a.nvx", "digest"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// DENY (XO): a pin with no file in the directory is refused before any connection, naming the pin.
+#[test]
+fn import_dir_refuses_a_missing_pinned_nvx_before_any_request() {
+    let dir = tmp("idmissing");
+    let (a, _) = bundle(&dir);
+    std::fs::remove_file(dir.join("a.nvx")).unwrap();
+    denied(&dir, "missing", &["pins a (plugin)", &a.digest]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// DENY (XO): a stray file (neither `*.nvx` nor the one `*.dsse.json`), a dotfile included, is refused before any
+/// connection, naming the file.
+#[test]
+fn import_dir_refuses_a_stray_file_before_any_request() {
+    for (tag, stray) in [("stray", "notes.txt"), ("dotfile", ".hidden.nvx")] {
+        let dir = tmp(tag);
+        bundle(&dir);
+        std::fs::write(dir.join(stray), b"x").unwrap();
+        denied(&dir, tag, &[stray, "stray"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// DENY (XO): a symlink entry (to a valid `.nvx`) and a `<dir>` that is itself a symlink (to a valid bundle) are each
+/// refused before any connection, naming the link.
+#[test]
+fn import_dir_refuses_a_symlink_before_any_request() {
+    let dir = tmp("idsymlink");
+    let (a, _) = bundle(&dir);
+    let elsewhere = tmp("idsymlink-target");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("a.nvx"), &a.bytes).unwrap();
+    std::fs::remove_file(dir.join("a.nvx")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("a.nvx"), dir.join("a.nvx")).unwrap();
+    denied(&dir, "symlink-entry", &["a.nvx", "symlink"]);
+
+    let real = tmp("idsymlink-real");
+    bundle(&real);
+    let link = tmp("idsymlink-dir");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    denied(
+        &link,
+        "symlink-dir",
+        &[&link.display().to_string(), "symlink"],
+    );
+    for p in [&dir, &elsewhere, &real] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+    let _ = std::fs::remove_file(link);
+}
+
+/// DENY (review HIGH): a `<dir>` that is a symlink to a valid bundle, given with a trailing `/` (`link/`, `link//`)
+/// or as `link/.`, is refused as the plain symlink is, before any connection: `lstat` follows the link through a
+/// trailing slash, so the operand is normalised first.
+#[test]
+fn import_dir_refuses_a_symlinked_dir_with_a_trailing_slash_before_any_request() {
+    let real = tmp("idslash-real");
+    bundle(&real);
+    let link = tmp("idslash-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let shown = link.display().to_string();
+    for (tag, suffix) in [("slash-1", "/"), ("slash-2", "//"), ("slash-dot", "/.")] {
+        let given = PathBuf::from(format!("{shown}{suffix}"));
+        denied(&given, tag, &[&format!("{shown} is a symlink"), "symlink"]);
+    }
+    let _ = std::fs::remove_dir_all(real);
+    let _ = std::fs::remove_file(link);
+}
+
+/// ALLOW (review HIGH): a real bundle directory given as `dir/` still imports: the same request sequence as the
+/// plain operand, exit 0, both artifacts staged.
+#[test]
+fn import_dir_accepts_a_real_dir_with_a_trailing_slash() {
+    let dir = tmp("idslash-allow");
+    let (a, p) = bundle(&dir);
+    let given = PathBuf::from(format!("{}/", dir.display()));
+    let run = run_dir(
+        &given,
+        [fresh(&a, IA), fresh(&p, IP)].concat(),
+        "slash-allow",
+    );
+    assert_eq!(run.code, 0, "{}", run.err);
+    let lines: Vec<&str> = run.heads.iter().map(|h| request_line(h)).collect();
+    assert_eq!(
+        lines,
+        [
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IA}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IA}/complete HTTP/1.1"),
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IP}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IP}/complete HTTP/1.1"),
+        ]
+    );
+    assert_eq!(run.accepted, 6);
+    let s = run.summary.expect("one JSON summary");
+    let arts = s["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 2);
+    for (got, art) in arts.iter().zip([&a, &p]) {
+        assert_eq!(got["digest"], art.digest.as_str());
+        assert_eq!(got["state"], "staged");
+    }
+    assert_eq!(s["directory"], dir.display().to_string());
+    assert_eq!(s["installed"], 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// DENY (XO): a directory without a profile, and one with two, are refused before any connection.
+#[test]
+fn import_dir_refuses_no_profile_and_two_profiles_before_any_request() {
+    let dir = tmp("idnoprofile");
+    bundle(&dir);
+    std::fs::remove_file(dir.join("p.nvx")).unwrap();
+    denied(&dir, "no-profile", &["no profile"]);
+
+    let dir2 = tmp("idtwoprofiles");
+    let (a, _) = bundle(&dir2);
+    art(
+        &dir2,
+        "q.nvx",
+        "profile",
+        "q",
+        &[("a", "plugin", &a.digest)],
+    );
+    denied(&dir2, "two-profiles", &["2 profiles", "p.nvx", "q.nvx"]);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+/// DENY: the other preflight refusals (an unpinned `.nvx`, two files with one digest, a pin whose file has another
+/// name, a subdirectory, a non-UTF-8 name, a missing, second or malformed trust envelope, an unreadable artifact),
+/// each with zero requests.
+#[test]
+fn import_dir_refuses_the_other_preflight_failures_before_any_request() {
+    use std::os::unix::ffi::OsStrExt;
+    type Mutate = fn(&Path, &Art);
+    let cases: [(&str, Mutate, &[&str]); 10] = [
+        (
+            "unpinned",
+            |d, _| {
+                art(d, "b.nvx", "plugin", "b", &[]);
+            },
+            &["b.nvx", "not pinned"],
+        ),
+        (
+            "same-digest",
+            |d, a| std::fs::write(d.join("c.nvx"), &a.bytes).unwrap(),
+            &["a.nvx", "c.nvx", "one digest"],
+        ),
+        (
+            "subdir",
+            |d, _| std::fs::create_dir(d.join("sub")).unwrap(),
+            &["sub", "directory"],
+        ),
+        (
+            "non-utf8",
+            |d, _| std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xff.nvx")), b"x").unwrap(),
+            &["not UTF-8"],
+        ),
+        (
+            "no-trust",
+            |d, _| std::fs::remove_file(d.join("trust.dsse.json")).unwrap(),
+            &["no trust timestamp envelope"],
+        ),
+        (
+            "two-trust",
+            |d, _| std::fs::write(d.join("second.dsse.json"), ENVELOPE).unwrap(),
+            &["second.dsse.json", "trust.dsse.json"],
+        ),
+        (
+            "trust-type",
+            |d, _| {
+                std::fs::write(
+                    d.join("trust.dsse.json"),
+                    ENVELOPE.replace("trust-timestamp", "trust-policy"),
+                )
+                .unwrap();
+            },
+            &["trust.dsse.json", "payloadType"],
+        ),
+        (
+            "trust-shape",
+            |d, _| {
+                std::fs::write(
+                    d.join("trust.dsse.json"),
+                    ENVELOPE.replace("\"payload\":", "\"body\":"),
+                )
+                .unwrap();
+            },
+            &["trust.dsse.json", "DSSE envelope"],
+        ),
+        (
+            "unreadable",
+            |d, _| std::fs::write(d.join("a.nvx"), b"not a tar file".repeat(64)).unwrap(),
+            &["a.nvx"],
+        ),
+        (
+            "renamed-pin",
+            |d, _| {
+                // the pinned digest, but under another name: the profile pins `a`, the file says `z`
+                let m = manifest("plugin", "z", &[]);
+                std::fs::write(d.join("a.nvx"), nvx(&m)).unwrap();
+                art(
+                    d,
+                    "p.nvx",
+                    "profile",
+                    "p",
+                    &[("a", "plugin", &digest_text(m.as_bytes()))],
+                );
+            },
+            &["a.nvx", "is z (plugin)"],
+        ),
+    ];
+    for (tag, mutate, names) in cases {
+        let dir = tmp(tag);
+        let (a, _) = bundle(&dir);
+        mutate(&dir, &a);
+        denied(&dir, tag, names);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// ALLOW (XO): the exact request sequence, against literal strings: the pin `a`, then the profile `p`, each a reserve
+/// under the digest-derived Idempotency-Key, its one chunk (the file's bytes, by their SHA-256), and a complete under
+/// the completion key. No `PUT /v1/system/trust`, no installation route. The summary has both staged, the trust
+/// envelope not applied and nothing installed; exit 0.
+#[test]
+fn import_dir_stages_the_pin_then_the_profile_and_installs_nothing() {
+    let dir = tmp("idallow");
+    let (a, p) = bundle(&dir);
+    let run = run_dir(&dir, [fresh(&a, IA), fresh(&p, IP)].concat(), "allow");
+    assert_eq!(run.code, 0, "{}", run.err);
+    let lines: Vec<&str> = run.heads.iter().map(|h| request_line(h)).collect();
+    assert_eq!(
+        lines,
+        [
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IA}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IA}/complete HTTP/1.1"),
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IP}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IP}/complete HTTP/1.1"),
+        ]
+    );
+    assert_eq!(run.accepted, 6);
+    for (i, art) in [(0, &a), (3, &p)] {
+        let hex = &art.digest["sha256:".len()..];
+        assert_eq!(
+            header(&run.heads[i], "idempotency-key"),
+            Some(format!("ik_nvstxctl_r_{}", &hex[..32]).as_str())
+        );
+        assert_eq!(
+            header(&run.heads[i + 2], "idempotency-key"),
+            Some(format!("ik_nvstxctl_c_{}", &hex[..32]).as_str())
+        );
+        let whole = &digest_text(&art.bytes)["sha256:".len()..];
+        assert_eq!(
+            header(&run.heads[i + 1], "nv-stx-chunk-sha256"),
+            Some(whole)
+        );
+    }
+    for h in &run.heads {
+        let l = request_line(h);
+        assert!(!l.contains("/v1/system/trust"), "{l}");
+        assert!(!l.contains("install"), "{l}");
+    }
+    let s = run.summary.expect("one JSON summary");
+    let arts = s["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 2);
+    for (got, (art, id)) in arts.iter().zip([(&a, IA), (&p, IP)]) {
+        assert_eq!(got["file"], art.file.as_str());
+        assert_eq!(got["digest"], art.digest.as_str());
+        assert_eq!(got["artifact_kind"], art.kind);
+        assert_eq!(got["state"], "staged");
+        assert_eq!(got["upload_id"], id);
+    }
+    assert_eq!(s["profile"]["file"], "p.nvx");
+    assert_eq!(s["profile"]["digest"], p.digest.as_str());
+    assert_eq!(s["trust"]["file"], "trust.dsse.json");
+    assert_eq!(s["trust"]["applied"], false);
+    assert!(
+        s["trust"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no node route")
+    );
+    assert_eq!(s["installed"], 0);
+    assert!(
+        run.err.contains("trust trust.dsse.json: not applied"),
+        "{}",
+        run.err
+    );
+    assert!(run.err.contains("none installed"), "{}", run.err);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Rerun (resume): the same bundle again. A reserve answered with a verified session replays it, so the rerun sends
+/// exactly one reserve per artifact, under the first run's keys, and exits 0. A reserve answered with an open session
+/// that has the first 1024 bytes resumes it: only the missing chunks, then the completion.
+#[test]
+fn import_dir_rerun_replays_verified_sessions_and_resumes_an_open_one() {
+    let dir = tmp("idrerun");
+    let (a, p) = bundle(&dir);
+    let first = run_dir(&dir, [fresh(&a, IA), fresh(&p, IP)].concat(), "rerun-1");
+    assert_eq!(first.code, 0, "{}", first.err);
+    let keys = |run: &DirRun| -> Vec<String> {
+        run.heads
+            .iter()
+            .filter(|h| request_line(h) == format!("POST {UPLOADS} HTTP/1.1"))
+            .map(|h| header(h, "idempotency-key").unwrap().to_owned())
+            .collect()
+    };
+
+    let again = run_dir(
+        &dir,
+        vec![(200, verified(&a, IA)), (200, verified(&p, IP))],
+        "rerun-2",
+    );
+    assert_eq!(again.code, 0, "{}", again.err);
+    assert_eq!((again.heads.len(), again.accepted), (2, 2));
+    assert_eq!(keys(&again), keys(&first));
+    assert_eq!(keys(&again).len(), 2);
+    let s = again.summary.unwrap();
+    assert_eq!(s["artifacts"][0]["state"], "staged");
+    assert_eq!(s["artifacts"][1]["state"], "staged");
+
+    assert_eq!(
+        a.size(),
+        3072,
+        "four header/data blocks and the two-block tail"
+    );
+    let resumed = run_dir(
+        &dir,
+        vec![
+            (200, session(&a, IA, "open", &[(0, 1024)], 1024).to_string()),
+            (200, session(&a, IA, "open", &[(0, 2048)], 1024).to_string()),
+            (200, session(&a, IA, "open", &[(0, 3072)], 1024).to_string()),
+            (200, verified(&a, IA)),
+            (200, verified(&p, IP)),
+        ],
+        "rerun-3",
+    );
+    assert_eq!(resumed.code, 0, "{}", resumed.err);
+    let lines: Vec<&str> = resumed.heads.iter().map(|h| request_line(h)).collect();
+    assert_eq!(
+        lines,
+        [
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IA}/chunks/1024 HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IA}/chunks/2048 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IA}/complete HTTP/1.1"),
+            format!("POST {UPLOADS} HTTP/1.1"),
+        ]
+    );
+    assert_eq!(keys(&resumed), keys(&first));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Mid-way failure: `a` verified, then `p`'s completion answers `failed DEP_DEPENDENCY_MISSING` (the card-side step 7
+/// refusal, reported as is) → exit 15 (`effect = partial`), `a` staged with its upload ID, `p` failed with its code and
+/// its own exit (6, `state_conflict`). And when `a`'s chunk answers a 503 problem, nothing was staged: the exit is that
+/// upload's own (10, `dependency_unavailable`), `a` failed with the problem's code and `p` not attempted.
+#[test]
+fn import_dir_reports_a_mid_way_failure_as_partial() {
+    let dir = tmp("idpartial");
+    let (a, p) = bundle(&dir);
+    let mut failed = session(&p, IP, "failed", &[(0, p.size())], 1 << 20);
+    failed["failure"] = serde_json::json!({
+        "code": "DEP_DEPENDENCY_MISSING", "step": 7, "detail": "dependencies[0] is not installed",
+    });
+    let mut answers = fresh(&a, IA);
+    answers.extend(fresh(&p, IP).into_iter().take(2));
+    answers.push((200, failed.to_string()));
+    let run = run_dir(&dir, answers, "partial");
+    assert_eq!(run.code, 15, "{}", run.err);
+    assert_eq!(run.heads.len(), 6);
+    let s = run.summary.unwrap();
+    assert_eq!(s["artifacts"][0]["state"], "staged");
+    assert_eq!(s["artifacts"][0]["upload_id"], IA);
+    assert_eq!(s["artifacts"][1]["state"], "failed");
+    assert_eq!(s["artifacts"][1]["upload_id"], IP);
+    assert_eq!(
+        s["artifacts"][1]["problem"]["code"],
+        "DEP_DEPENDENCY_MISSING"
+    );
+    assert_eq!(s["artifacts"][1]["exit"], 6);
+    assert_eq!(s["installed"], 0);
+
+    let problem = r#"{"type":"urn:nv-stx:problem:dependency_unavailable","title":"Dependency unavailable","status":503,"code":"dependency_unavailable","detail":"the staging store is unavailable","request_id":"rq_00000000000000000000000000","retry":{"class":"backoff"},"effect":"none"}"#;
+    let run = run_dir(
+        &dir,
+        vec![
+            (201, session(&a, IA, "open", &[], 1 << 20).to_string()),
+            (503, problem.to_owned()),
+            (200, "{}".to_owned()),
+        ],
+        "partial-none",
+    );
+    assert_eq!(run.code, 10, "{}", run.err);
+    assert_eq!(run.heads.len(), 2, "p is never attempted");
+    let s = run.summary.unwrap();
+    assert_eq!(s["artifacts"][0]["state"], "failed");
+    assert_eq!(
+        s["artifacts"][0]["problem"]["code"],
+        "dependency_unavailable"
+    );
+    assert_eq!(s["artifacts"][0]["exit"], 10);
+    assert_eq!(s["artifacts"][1]["state"], "not_attempted");
+    assert!(s["artifacts"][1].get("upload_id").is_none());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Serves one connection: keeps the request head and exactly its `Content-Length` body bytes, answers `status` with

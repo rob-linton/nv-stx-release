@@ -348,7 +348,7 @@ fn live_place(turn: usize, n: usize, lost: impl Fn(usize) -> bool) -> usize {
 
 impl MetaClient {
     /// A client on `session` alone.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn new(session: Client) -> MetaClient {
         Self::over(vec![session]).unwrap_or_else(|| unreachable!("one session"))
     }
@@ -445,7 +445,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: the C2 round trip, session queueing included, as the child span `meta.lookup_credential`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -492,7 +492,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: as `meta.lookup_credential`, the child span `meta.read_policy_state`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -543,7 +543,7 @@ impl MetaClient {
             )
         })?;
         // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -893,6 +893,7 @@ impl CredentialFetch for MetaCredentialFetch<'_> {
     }
 }
 
-// The session tests build their envelopes from these tests' golden readers.
+// The session tests build their envelopes from these tests' golden readers (both on the bed's harness).
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 pub(crate) mod tests;

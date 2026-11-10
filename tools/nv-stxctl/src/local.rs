@@ -15,6 +15,13 @@
 //!   The CLI prints the administrator's account ID and the restricted session's ID and expiry.
 //! - Exit codes (SEAM-20 §3.26): 0 for 201; a problem exits by its kind and effect; no connection is 13; usage and an
 //!   unreadable password are 2.
+//!
+//! `sudo nv-stxctl console unregister <binding_id> [--socket <path>]` (WP-D1-01 S2.1; SEAM-17 §3.24.2 `console`
+//! `unregister`, §3.17.2; SEAM-23 §3.7.3): `DELETE /v1/system/console-bindings/{binding_id}` on `agent.mgmt.local`,
+//! which only node-root (uid 0) may call. It removes the card's management relationship with its console (the binding
+//! goes `removed`, its channel ends) so the card can register again; it erases no data. The ID is the canonical
+//! `cb_…` text only, checked before any connection. 204 (removed, or already removed) is exit 0; a problem exits by its
+//! kind and effect; no connection is 13.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -26,12 +33,15 @@ use std::time::Duration;
 use nv_stx_mgmt_api::auth::{
     ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH, Secret,
 };
+use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
+use nv_stx_types::id::ConsoleBindingId;
 
 use crate::remote::{EXIT_USAGE, problem_exit};
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]\n       \
-     nv-stxctl node claim-info [--socket <path>]";
+     nv-stxctl node claim-info [--socket <path>]\n       \
+     nv-stxctl console unregister <binding_id> [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -56,16 +66,28 @@ pub(crate) struct ClaimInfo {
     pub(crate) socket: PathBuf,
 }
 
+/// `console unregister`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unregister {
+    /// The canonical `cb_…` text.
+    pub(crate) binding_id: String,
+    pub(crate) socket: PathBuf,
+}
+
 /// A local command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Local {
     Claim(Claim),
     ClaimInfo(ClaimInfo),
+    Unregister(Unregister),
 }
 
 /// Whether `argv` is a local command this module serves.
 pub(crate) fn is_local(argv: &[&str]) -> bool {
-    matches!(argv, ["node", "claim" | "claim-info", ..])
+    matches!(
+        argv,
+        ["node", "claim" | "claim-info", ..] | ["console", "unregister", ..]
+    )
 }
 
 /// Parses a local command.
@@ -83,6 +105,21 @@ pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
             };
             Ok(Local::ClaimInfo(ClaimInfo { socket }))
         }
+        ["console", "unregister", id, rest @ ..] => {
+            // the canonical ID only, so it can never reshape the path
+            ConsoleBindingId::parse_text(id)
+                .map_err(|_| format!("{id} is not a console-binding ID (cb_…)"))?;
+            let socket = match rest {
+                [] => PathBuf::from(DEFAULT_SOCKET),
+                ["--socket", path] if !path.is_empty() => PathBuf::from(path),
+                [other, ..] => return Err(format!("unexpected argument {other:?}")),
+            };
+            Ok(Local::Unregister(Unregister {
+                binding_id: (*id).to_owned(),
+                socket,
+            }))
+        }
+        ["console", "unregister"] => Err("console unregister needs a <binding_id>".to_owned()),
         _ => parse_argv(argv).map(Local::Claim),
     }
 }
@@ -92,6 +129,41 @@ pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -
     match l {
         Local::Claim(c) => run(c, out, err),
         Local::ClaimInfo(c) => run_claim_info(c, out, err),
+        Local::Unregister(u) => run_unregister(u, out, err),
+    }
+}
+
+/// The `console unregister` request bytes: no body, no `Idempotency-Key` (the row's rule is `not_applicable`; a
+/// repeat is the same 204).
+pub(crate) fn unregister_request(binding_id: &str) -> Vec<u8> {
+    format!(
+        "DELETE {CONSOLE_BINDINGS_PATH}/{binding_id} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\
+         connection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Runs `console unregister`.
+pub(crate) fn run_unregister(u: &Unregister, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match exchange(&u.socket, &unregister_request(&u.binding_id)) {
+        Ok((204, _)) => {
+            let _ = writeln!(
+                err,
+                "console binding {} removed: the card can register with a console again",
+                u.binding_id
+            );
+            0
+        }
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", u.socket.display());
+            EXIT_TRANSPORT
+        }
     }
 }
 
@@ -417,6 +489,59 @@ mod tests {
             r.contains("idempotency-key: ik_X\r\n")
                 && r.ends_with("content-length: 0\r\nconnection: close\r\n\r\n")
         );
+    }
+
+    /// WP-D1-01 S2.1. ALLOW: `console unregister <cb_…>` is a local verb on the default socket (or `--socket`), and its
+    /// request is exactly `DELETE /v1/system/console-bindings/<id>` with no body and no key. DENY (usage, nothing sent):
+    /// no ID, a non-canonical ID or one that would reshape the path, an unknown flag, a repeated or empty `--socket`.
+    #[test]
+    fn console_unregister_parses_to_the_local_delete() {
+        const CB: &str = "cb_00000000000000000000000001";
+        assert!(is_local(&["console", "unregister", CB]));
+        assert!(!is_local(&["console", "devices", "list"]));
+        assert_eq!(
+            parse_local(&["console", "unregister", CB]).unwrap(),
+            Local::Unregister(Unregister {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
+        );
+        assert_eq!(
+            parse_local(&["console", "unregister", CB, "--socket", "/tmp/s"]).unwrap(),
+            Local::Unregister(Unregister {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["console", "unregister"][..],
+            &["console", "unregister", "cb_x"],
+            &["console", "unregister", "../uploads"],
+            &["console", "unregister", "nd_00000000000000000000000001"],
+            &["console", "unregister", CB, "--force"],
+            &["console", "unregister", CB, "--socket"],
+            &["console", "unregister", CB, "--socket", ""],
+            &[
+                "console",
+                "unregister",
+                CB,
+                "--socket",
+                "/a",
+                "--socket",
+                "/b",
+            ],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(unregister_request(CB)).unwrap();
+        assert_eq!(
+            r,
+            format!(
+                "DELETE /v1/system/console-bindings/{CB} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\
+                 connection: close\r\n\r\n"
+            )
+        );
+        assert!(!r.contains("idempotency-key"));
     }
 
     /// Per SEAM-17 §3.24.1 and SEAM-20 §3.16, the shape every generated key has: `ik_`, then 26 digits of lowercase
