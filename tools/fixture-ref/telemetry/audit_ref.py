@@ -559,9 +559,20 @@ def validate_member(name, m):
             need(1 <= len(a.encode()) <= 64 and all(0x21 <= c <= 0x7e for c in a.encode()), "details." + f)
     elif name == "con_binding_removed":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
-        need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
-        need(m.get("cause", 0) in range(1, 9), "details.cause")
+        # SEAM-23 §3.7.3: the claim-failure form (initiator 0) or the local-unregister form (initiator 1), never mixed
+        if m.get("initiator", 0) == 0:
+            need(id16(m.get("claim_id", b"")), "details.claim_id")
+            need(m.get("cause", 0) in range(1, 9), "details.cause")
+            need(m.get("from_state", 0) == 0, "details.from_state")
+            need(m.get("credential_generation", 0) == 0, "details.credential_generation")
+            need(not m.get("unchanged", False), "details.unchanged")
+        else:
+            need(m.get("initiator", 0) == 1, "details.initiator")
+            need(m.get("claim_id", b"") == b"", "details.claim_id")
+            need(m.get("cause", 0) == 0, "details.cause")
+            need(m.get("from_state", 0) in (1, 3, 4), "details.from_state")
+            need(m.get("unchanged", False) == (m.get("from_state", 0) == 4), "details.unchanged")
     elif name == "con_dev_session_invalidated":
         need(id16(m.get("node_id", b"")), "details.node_id")
         need(m.get("pinned_epoch", 0) >= 1, "details.pinned_epoch")
@@ -1014,6 +1025,23 @@ def goldens():
     ev["details"] = {"con_binding_removed": {
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
     g["kind-con-binding-removed"] = ev
+    # SEAM-23 §3.7.3: node-root unregisters the active binding (DELETE on agent.mgmt.local, action 14), in the batch
+    # of the removed 0x8021: no claim, initiator local, the generations kept ...
+    ev = base(62, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 1, "credential_generation": 3,
+        "initiator": 1}}
+    g["kind-con-binding-unregistered"] = ev
+    # ... and a second DELETE of the removed binding changes nothing (SEAM-13 §3.3 item 8's AuditOnly event)
+    ev = base(63, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 4, "credential_generation": 3,
+        "unchanged": True, "initiator": 1}}
+    g["kind-con-binding-unregister-unchanged"] = ev
     # S1.6 S6-R25: a node.admin session replaces trust policy generation 5 with 6 (PUT /v1/system/trust, in the 0x8011
     # batch): the node's trust policy as the target, no resource ID; details with the SHA-256 of the exact policy
     # bytes as lowercase hex, never key bytes
@@ -1296,6 +1324,13 @@ def refusals(g):
            lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    # SEAM-23 §3.7.3: the two con.binding.removed forms never mix
+    mutate("refuse-unregister-naming-a-claim", "kind-con-binding-unregistered", "Invalid(details.claim_id)",
+           lambda e: e["details"]["con_binding_removed"].update(claim_id=CON_CLAIM))
+    mutate("refuse-unregister-removal-marked-unchanged", "kind-con-binding-unregistered", "Invalid(details.unchanged)",
+           lambda e: e["details"]["con_binding_removed"].update(unchanged=True))
+    mutate("refuse-claim-failure-with-a-from-state", "kind-con-binding-removed", "Invalid(details.from_state)",
+           lambda e: e["details"]["con_binding_removed"].update(from_state=1))
     act, fail = "kind-ext-installation-activating", "kind-ext-installation-failed"
     mutate("refuse-installation-instance-empty", act, "Invalid(details.instance)",
            lambda e: e["details"]["ext_installation_activating"].update(instance=""))

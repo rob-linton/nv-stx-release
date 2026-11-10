@@ -430,13 +430,22 @@ message ConBindingActivated {
   string alg_desired_state = 14;                // 1-64 ASCII graphic, the success body's alg.desired_state_sig
 }
 
-// con.binding.removed: the card ended a pending binding whose console_pairing claim failed, in one batch with the
-// failed 0x8023 claim (SEAM-23 §3.5.1).
+// con.binding.removed, in one of two forms (the codec refuses any mix):
+// - claim failure: the card ended a pending binding whose console_pairing claim failed, in one batch with the failed
+//   0x8023 claim (SEAM-23 §3.5.1): claim_id and cause 1-8 set, fields 5-8 at their defaults;
+// - local unregister (SEAM-23 §3.7.3, §3.25; DELETE /v1/system/console-bindings/{id}): no claim (claim_id empty,
+//   cause 0), initiator 1 (local), from_state the binding's state before the request: 1 active or 3 revoked for a
+//   removal (unchanged false, in the batch of the removed 0x8021), 4 removed for a no-op (unchanged true, the store's
+//   AuditOnly event, SEAM-13 §3.3 item 8). Never key material, a certificate or the console's URL.
 message ConBindingRemoved {
   bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
-  bytes claim_id = 2;                           // 16 B, the failed 0x8023 claim_id (nc)
+  bytes claim_id = 2;                           // claim failure: 16 B, the failed 0x8023 claim_id (nc); unregister: empty
   uint64 binding_generation = 3;                // >= 1 (0x8021 key 6)
-  uint32 cause = 4;                             // 1-8, the 0x8023 key 11 claim-cause code
+  uint32 cause = 4;                             // claim failure: 1-8, the 0x8023 key 11 claim-cause code; unregister: 0
+  uint32 from_state = 5;                        // unregister: 1 active, 3 revoked, 4 removed (0x8021 key 14); else 0
+  uint64 credential_generation = 6;             // unregister: 0x8021 key 7, 0 when never established; else 0
+  bool unchanged = 7;                           // unregister: true exactly when from_state = 4 (the no-op)
+  uint32 initiator = 8;                         // unregister: 1 local (SEAM-23 §3.25 initiator side); else 0
 }
 
 // con.desired_state.updated: an administrator replaced a registered card's desired state (SEAM-23 §3.15.2; nv-stx3's

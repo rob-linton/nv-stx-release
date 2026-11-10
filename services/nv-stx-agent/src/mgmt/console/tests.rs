@@ -93,6 +93,36 @@ impl Journal for FaultJournal {
         }
         self.store.append_batch(records)
     }
+    // the teardown and audit-only doors keep the store's own batch classes (SEAM-13 §3.3 item 8), behind the same faults
+    fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::Teardown>(records)
+    }
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::LocalOnlyMutation>(records)
+    }
+    fn append_audit_event(
+        &mut self,
+        ev: &nv_stx_telemetry::audit::DecodedAuditEvent,
+    ) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        self.store.append_audit_event(ev)
+    }
     fn frames(&self) -> &[Frame] {
         self.store.frames()
     }

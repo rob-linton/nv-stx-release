@@ -472,6 +472,13 @@ impl Flat {
                     f.b(&format!("{p}claim_id"), &x.claim_id);
                     f.u(&format!("{p}binding_generation"), x.binding_generation);
                     f.u(&format!("{p}cause"), u64::from(x.cause));
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(
+                        &format!("{p}credential_generation"),
+                        x.credential_generation,
+                    );
+                    f.t(&format!("{p}unchanged"), x.unchanged);
+                    f.u(&format!("{p}initiator"), u64::from(x.initiator));
                 }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");

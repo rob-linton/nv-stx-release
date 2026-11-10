@@ -870,9 +870,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConBindingRemoved(c) => {
             ensure(id16(&c.binding_id), "details.binding_id")?;
-            ensure(id16(&c.claim_id), "details.claim_id")?;
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
-            ensure((1..=8).contains(&c.cause), "details.cause")
+            // SEAM-23 §3.7.3: a local unregister names no claim; a claim failure names its claim and cause. The two
+            // forms never mix, so a failed claim cannot pass for an unregister or the reverse
+            if c.initiator == 0 {
+                ensure(id16(&c.claim_id), "details.claim_id")?;
+                ensure((1..=8).contains(&c.cause), "details.cause")?;
+                ensure(c.from_state == 0, "details.from_state")?;
+                ensure(
+                    c.credential_generation == 0,
+                    "details.credential_generation",
+                )?;
+                ensure(!c.unchanged, "details.unchanged")
+            } else {
+                ensure(c.initiator == 1, "details.initiator")?;
+                ensure(c.claim_id.is_empty(), "details.claim_id")?;
+                ensure(c.cause == 0, "details.cause")?;
+                ensure(matches!(c.from_state, 1 | 3 | 4), "details.from_state")?;
+                ensure(c.unchanged == (c.from_state == 4), "details.unchanged")
+            }
         }
         Details::ConDevSessionInvalidated(c) => {
             ensure(id16(&c.node_id), "details.node_id")?;

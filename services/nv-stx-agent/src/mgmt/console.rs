@@ -77,6 +77,7 @@ use nv_stx_console_proto::binding::{
     ClaimState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleClaimKind, ConsolePin,
     ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
+use nv_stx_console_proto::envelope::ReleaseReason;
 use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
 use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, enroll_request_digest, enrollment_csr};
 use nv_stx_identity::floors::FloorStore;
@@ -114,6 +115,10 @@ use renew::RenewStore;
 
 /// The most remembered replays (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
 pub(crate) const MAX_REPLAYS: usize = 1024;
+
+/// How long an unregister waits for a connected session to send `con.binding.released` and close (a bound of this
+/// host's, not a contract value: the notice is best effort and the channel ends either way).
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a remembered register answered.
 #[derive(Clone)]
@@ -1445,16 +1450,50 @@ impl ConsoleHost {
         }
     }
 
+    /// Ends the channel task of `id` after a durable release (SEAM-23 §3.7.3, §3.13): a connected session first sends
+    /// `con.binding.released` (`reason`) and `GOAWAY`, waited for at most [`RELEASE_WAIT`]; the task is aborted
+    /// either way and never dials again. Blocking (called off the async workers, like every journal handler).
+    fn release_channel_of(&self, id: ConsoleBindingId, reason: ReleaseReason) {
+        let channel = {
+            let mut slot = self.channel_slot();
+            if slot.as_ref().is_some_and(|c| c.binding_id == id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        let Some(c) = channel else {
+            return;
+        };
+        let connected = c.state.is_connected();
+        c.state.release(reason);
+        if connected {
+            let deadline = Instant::now() + RELEASE_WAIT;
+            while !c.task.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !c.task.is_finished() {
+                tracing::warn!(
+                    "nvcc/1 con.binding.released: the session did not close in time; the channel task is ended"
+                );
+            }
+        }
+        c.task.abort();
+    }
+
     /// `DELETE /v1/system/console-bindings/{binding_id}` (WP-D1-01 S2.1; SEAM-17 §3.17.2 Unregister, SEAM-23 §3.7.3),
     /// for node-root `peer` on `agent.mgmt.local`, answering request `rq`. Under the journal lock the binding's latest
     /// frame decides:
     /// - `active` or `revoked`: one batch [`0x8021` `removed` (every other key kept, so key 6 stays in the floor and
-    ///   keys 7 and 21 stay readable), J1 `con.binding.removed` (action 14, actor node-root, the binding's consumed
-    ///   claim, cause `consumed`)], one `fdatasync`, in the `LocalOnly` batch class; then its channel task ends. A register is no longer refused
-    ///   `CON_OWNER_CONFLICT`, which only an `active` or `transferring` binding causes (OQ-8). Nothing reads a removed
-    ///   binding's credential or pin again: the channel and renewal start only for an `active` one, and a consumed
-    ///   claim's seal is never opened (resume takes authorized, unconsumed claims only).
-    /// - `removed`: [`Unregistered::Already`], nothing journalled (idempotent).
+    ///   keys 7 and 21 stay readable), J1 `con.binding.removed` (action 14, actor node-root, the request ID, the
+    ///   details' unregister form: initiator local, `from_state` 1 or 3, the credential generation, no claim)], one
+    ///   `fdatasync`, in the teardown batch class (SEAM-13 §3.3 item 8: both audit floors pass); then, if its session
+    ///   is up, `con.binding.released` (reason `removed`) and `GOAWAY`, and its channel task ends for good. A register
+    ///   is no longer refused `CON_OWNER_CONFLICT`, which only an `active` or `transferring` binding causes (OQ-8).
+    ///   Nothing reads a removed binding's credential or pin again: the channel and renewal start only for an `active`
+    ///   one, and a consumed claim's seal is never opened (resume takes authorized, unconsumed claims only).
+    /// - `removed`: [`Unregistered::Already`] and no state batch; one J1 audit-only `con.binding.removed` with
+    ///   `unchanged` (`from_state` 4), whose failure is logged and never changes the answer (SEAM-13's no-op rule).
     /// - `pending` or `transferring`: `ERR_OPERATION_NOT_CANCELLABLE` (409), nothing journalled. A pending binding
     ///   blocks no register (a newer register supersedes it), and its cancel needs a claim cause no code names yet;
     ///   the `transferring` exits wait for SEAM-13 0.31 (SEAM-23 0.5).
@@ -1478,9 +1517,10 @@ impl ConsoleHost {
         let mut journal = self.journal.lock().map_err(|_| unavailable())?;
         let folded = fold(journal.frames()).map_err(|_| unavailable())?;
         let b = folded.binding(id).ok_or_else(concealed)?;
-        match b.state {
-            BindingState::Removed => return Ok(Unregistered::Already),
-            BindingState::Active | BindingState::Revoked => {}
+        let from_state = match b.state {
+            BindingState::Active => 1,
+            BindingState::Revoked => 3,
+            BindingState::Removed => 4,
             BindingState::Pending | BindingState::Transferring => {
                 tracing::warn!(
                     binding_generation = b.binding_generation,
@@ -1489,33 +1529,43 @@ impl ConsoleHost {
                 );
                 return Err(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
             }
-        }
-        // the claim the binding was redeemed with: an active or revoked binding's is consumed (an 0x8020 names it)
-        let Some(claim) = folded
-            .claims
-            .iter()
-            .rev()
-            .find(|c| c.binding_id == id && folded.is_consumed(c.claim_id))
-        else {
-            tracing::error!(
-                binding_generation = b.binding_generation,
-                "console unregister: the binding has no consumed claim; nothing is journalled"
-            );
-            return Err(internal());
         };
         let node = journal.node_id().ok_or_else(internal)?;
+        let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or_else(internal)?;
+        let g = b.binding_generation;
+        let audit = console_audit::Unregister {
+            binding_id: *id.as_bytes(),
+            binding_generation: g,
+            from_state,
+            credential_generation: b
+                .established
+                .as_ref()
+                .map_or(0, |e| e.credential_generation),
+        };
+        if b.state == BindingState::Removed {
+            // SEAM-13 §3.3 item 8: the no-op writes no state batch, only one J1 audit-only `con.binding.removed` with
+            // `unchanged` (refused at the recovery floor, like every audit-only event); a failed audit write never
+            // changes the answer
+            let written =
+                console_audit::unregistered_decoded(node, at, &audit, peer, *rq.as_bytes())
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|ev| journal.append_audit_event(&ev).map_err(|e| e.to_string()));
+            drop(journal);
+            if let Err(e) = written {
+                tracing::warn!(
+                    binding_generation = g,
+                    route = "system.console_bindings.delete",
+                    error = %e,
+                    "console unregister: the binding is already removed; its unchanged record was not written"
+                );
+            }
+            return Ok(Unregistered::Already);
+        }
         let removed = ConsoleBinding {
             state: BindingState::Removed,
             reservation: None,
             ..b.clone()
         };
-        let audit = Removed {
-            binding_id: *id.as_bytes(),
-            claim_id: *claim.claim_id.as_bytes(),
-            binding_generation: b.binding_generation,
-            cause: u32::try_from(ClaimCause::Consumed.code()).unwrap_or(u32::MAX),
-        };
-        let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or_else(internal)?;
         let binding_bytes = binding::encode_binding(&removed).map_err(|e| {
             tracing::error!(error = %e, "console unregister: the removed binding does not encode");
             internal()
@@ -1525,17 +1575,16 @@ impl ConsoleHost {
                 tracing::error!(error = ?e, "console unregister: no audit record; nothing is journalled");
                 internal()
             })?;
-        let g = b.binding_generation;
         // SEAM-17 INV-MGT-07: the removal and its audit record are one batch, acknowledged only after its fdatasync
-        // (and SEAM-19's INV-DEP-09); a LocalOnly route's mutation, so it is journalled in the LocalOnly class (SEAM-17
-        // section 3.13.1: the shares and the capped reserve), the way back staying open on a nearly full journal
+        // (and SEAM-19's INV-DEP-09); SEAM-13 §3.3 item 8 maps the local unregister to a teardown (the Recovery batch
+        // class: both audit floors pass), so a card whose journal is at the mutation floor can still leave its console
         let appended = journal
-            .append_local_only(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes), audit]);
+            .append_teardown(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes), audit]);
         drop(journal);
         match appended {
             Ok(_) => {
-                // then the channel is closed (SEAM-23 section 3.7.3)
-                self.end_channel_of(id);
+                // then con.binding.released (removed) if connected, and the channel is closed (SEAM-23 §3.7.3)
+                self.release_channel_of(id, ReleaseReason::Removed);
                 tracing::info!(
                     binding_generation = g,
                     "console unregister: the binding is removed and its channel ended"
