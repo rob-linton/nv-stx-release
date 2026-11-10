@@ -193,6 +193,27 @@ fn card_timed(
     timing: PollTiming,
     wall_ms: u64,
 ) -> (Card, String, String) {
+    card_retained(
+        d,
+        last,
+        claim,
+        double,
+        timing,
+        wall_ms,
+        crate::mgmt::idempotency::Retention::unwired(),
+    )
+}
+
+/// [`card_timed`] whose console store stamps and expires its `0x0042` records on `retention`'s clock.
+fn card_retained(
+    d: &Path,
+    last: u8,
+    claim: bool,
+    double: Double,
+    timing: PollTiming,
+    wall_ms: u64,
+    retention: crate::mgmt::idempotency::Retention,
+) -> (Card, String, String) {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -200,8 +221,9 @@ fn card_timed(
     }));
     let j: Arc<Mutex<dyn Journal>> = fj.clone();
     let keys = keys_in(d);
-    let console =
-        open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), wall_ms, timing).unwrap();
+    let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), wall_ms, timing)
+        .unwrap()
+        .with_retention(retention);
     let host = Arc::new(
         ClaimHost::open(j, node(last), wall_ms)
             .unwrap()
@@ -1453,6 +1475,96 @@ fn ct_mgt_10_console_register_replays_its_202_after_a_restart() {
     assert_eq!(recs[1].actor, other);
     assert_ne!(recs[0].actor, recs[1].actor);
     console.stop_polling();
+}
+
+/// The review's HIGH, pinned (register half; XO ruling, 10 November 2026, under SEAM-20 §3.16). DENY: 1,024
+/// `0x0042` records one nanosecond short of `R` fill the capacity, so the register is 503 `MGT_LOCAL_PERSIST_FAILED`
+/// with nothing journalled and nothing sent. ALLOW: once they have expired on the boot clock, a register succeeds
+/// again (202).
+#[test]
+fn ct_mgt_10_console_register_succeeds_after_1024_expired_records() {
+    use crate::mgmt::idempotency::{Binding, FakeBoot, Outcome, RETENTION_NS, Retention, record};
+    const LAST: u8 = 17;
+    const BOOT_A: [u8; 16] = [0xA1; 16];
+    let d = tmp("register-1024-expired");
+    {
+        let mut s = Store::open_settled(&jdir(&d.0), *node(LAST).as_bytes()).unwrap();
+        let actor = PrincipalId::from_bytes([0x5d; 16]).unwrap();
+        let audit = nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap();
+        let stamp = Some(nv_stx_mgmt_api::idempotency::BootStamp {
+            boot_id: BOOT_A,
+            boottime_ns: 0,
+        });
+        let recs: Vec<(u16, u16, Vec<u8>)> = (0..1024)
+            .map(|i| {
+                let key = format!("ik_seeded_{i:08}_xxxx");
+                let b = Binding::new(
+                    *node(LAST).as_bytes(),
+                    actor,
+                    &key,
+                    REGISTER_OPERATION,
+                    CONSOLE_BINDINGS_PATH,
+                    None,
+                    [0; 32],
+                )
+                .unwrap();
+                let o = Outcome {
+                    status: 202,
+                    body: b"{}",
+                    link: CONSOLE_BINDINGS_PATH,
+                    etag: None,
+                    resource_id: Some([0xC1; 16]),
+                };
+                record(&b, &o, audit, WALL_MS, stamp).unwrap()
+            })
+            .collect();
+        for batch in recs.chunks(64) {
+            s.append_batch(batch).unwrap();
+        }
+    }
+    let boot = FakeBoot::at(BOOT_A, RETENTION_NS - 1);
+    let (c, admin, _) = card_retained(
+        &d.0,
+        LAST,
+        true,
+        Double::localhost("card"),
+        QUIET,
+        WALL_MS,
+        Retention::new(boot.clone(), *node(LAST).as_bytes()),
+    );
+    let before = frames(&c);
+    let (status, _, body) = post(&c, &admin, KEY, &c.body());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "MGT_LOCAL_PERSIST_FAILED".to_owned()),
+        "{body}"
+    );
+    assert_eq!(frames(&c), before, "nothing journalled");
+    assert_eq!(c.double.requests().len(), 0, "nothing sent");
+    boot.advance(1);
+    let (status, _, body) = post(&c, &admin, "ik_console_register_0002", &c.body());
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(json(&body)["binding_generation"], "1");
+    // the 202's record is stamped with the boot clock at its outcome
+    let stamped = c
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == IDEMPOTENCY_RECORD)
+        .map(|f| {
+            nv_stx_mgmt_api::idempotency::decode_idempotency_record(&f.payload, f.payload_version)
+                .unwrap()
+        })
+        .last()
+        .unwrap();
+    assert_eq!(stamped.key, "ik_console_register_0002");
+    assert_eq!(
+        stamped.boot.map(|b| (b.boot_id, b.boottime_ns)),
+        Some((BOOT_A, RETENTION_NS))
+    );
+    c.host.console.as_ref().unwrap().stop_polling();
 }
 
 /// An `0x8021` frame that does not decode fails the store's open closed (no floor is guessed).

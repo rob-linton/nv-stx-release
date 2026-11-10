@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use nv_stx_mgmt_api::idempotency::{
-    IdempotencyRecord, IdempotencyState, MAX_INLINE_BODY, ReplayBody, actor_key_of,
+    BootStamp, IdempotencyRecord, IdempotencyState, MAX_INLINE_BODY, ReplayBody, actor_key_of,
     decode_idempotency_record, encode_idempotency_record,
 };
 use nv_stx_types::id::{AuditEventId, OperationId, PrincipalId};
@@ -66,6 +66,14 @@ fn expected(expect: &str) -> IdempotencyRecord {
         },
         other => panic!("body {other:?}"),
     };
+    let boot = match (opt(f["boot"]), opt(f["bt"])) {
+        (Some(id), Some(t)) => Some(BootStamp {
+            boot_id: h16(id),
+            boottime_ns: t.parse().unwrap(),
+        }),
+        (None, None) => None,
+        other => panic!("boot {other:?}"),
+    };
     IdempotencyRecord {
         key: f["key"].to_owned(),
         actor: PrincipalId::from_bytes(h16(f["actor"])).unwrap(),
@@ -81,6 +89,7 @@ fn expected(expect: &str) -> IdempotencyRecord {
         expires_unix_ms: f["expires"].parse().unwrap(),
         time_qualified: f["tq"] == "1",
         audit_ref: AuditEventId::from_bytes(h16(f["audit"])).unwrap(),
+        boot,
     }
 }
 
@@ -119,15 +128,24 @@ fn ct_mgt_10_idempotency_record_preserve_accept_vectors_decode_and_encode_byte_f
             "{label}"
         );
     }
-    assert_eq!(all.len(), 9, "accept vectors read");
+    assert_eq!(all.len(), 12, "accept vectors read");
     for label in [
         "completed-inline",
         "completed-linked-etag",
         "completed-202-resource-inline",
         "accepted-202-operation-location",
+        "unstamped-no-boot",
+        "boottime-zero",
+        "boottime-u64-max",
     ] {
         assert!(all.iter().any(|(l, _, _)| l == label), "{label} missing");
     }
+    // the boot stamp decodes as the reference states it, and an unstamped record decodes with none
+    assert_eq!(by_label("unstamped-no-boot").boot, None);
+    assert_eq!(
+        by_label("completed-inline").boot.map(|b| b.boottime_ns),
+        Some(5_000_000_000_000)
+    );
 }
 
 /// DENY: every refuse vector is refused with the reference's class.
@@ -140,7 +158,7 @@ fn ct_mgt_10_idempotency_record_deny_refuse_vectors_by_class() {
         assert_eq!(err.class(), class, "{label}: {err}");
         n += 1;
     }
-    assert_eq!(n, 41, "refuse vectors read");
+    assert_eq!(n, 47, "refuse vectors read");
 }
 
 /// DENY: payload_version 0 and 2 are refused before the bytes are read, even over a valid v1 record.
@@ -261,6 +279,13 @@ fn ct_mgt_10_idempotency_record_encoder_refuses_what_the_decoder_refuses() {
         },
         IdempotencyRecord {
             etag: Some(String::new()),
+            ..base.clone()
+        },
+        IdempotencyRecord {
+            boot: Some(BootStamp {
+                boot_id: [0; 16],
+                boottime_ns: 1,
+            }),
             ..base.clone()
         },
     ];

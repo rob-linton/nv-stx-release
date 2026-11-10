@@ -10,6 +10,11 @@
 //! for a committed outcome (SEAM-20 §3.16 `state`): a refusal is never recorded, so `http_status` is a 2xx. The
 //! response body is kept inline up to [`MAX_INLINE_BODY`] bytes (SEAM-20 OD-ERR-06's node-journal bound); a longer
 //! one is its SHA-256 and the resource link it is rendered from again (SEAM-20 §3.16 `result`).
+//!
+//! Keys 18 and 19 ([`BootStamp`]) carry the node's boot ID and `CLOCK_BOOTTIME` at the terminal outcome: retention is
+//! measured on the boot clock, never on the wall-clock keys 14-16 (XO ruling, 10 November 2026, under SEAM-20 §3.16).
+//! They were added before payload version 1 left this branch, so they are version 1 keys; a record without them is
+//! valid and never expires.
 
 use core::fmt;
 
@@ -68,6 +73,15 @@ pub enum ReplayBody {
     },
 }
 
+/// The node's boot clock at a record's terminal outcome (keys 18 and 19, both or neither).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootStamp {
+    /// Key 18: `/proc/sys/kernel/random/boot_id`, parsed to its 16 bytes; never all-zero.
+    pub boot_id: [u8; 16],
+    /// Key 19: `CLOCK_BOOTTIME`, nanoseconds since that boot.
+    pub boottime_ns: u64,
+}
+
 /// One `0x0042` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdempotencyRecord {
@@ -99,6 +113,8 @@ pub struct IdempotencyRecord {
     pub time_qualified: bool,
     /// Key 17: the SEAM-18 audit event of the mutation this record answers.
     pub audit_ref: AuditEventId,
+    /// Keys 18 and 19: the boot clock at the terminal outcome; `None` when it could not be read (never expires).
+    pub boot: Option<BootStamp>,
 }
 
 /// Why a payload is refused. No variant carries payload bytes.
@@ -106,7 +122,7 @@ pub struct IdempotencyRecord {
 pub enum IdempotencyCodecError {
     /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b).
     Malformed(DcborError),
-    /// A map key outside 1..=17.
+    /// A map key outside 1..=19.
     UnknownKey,
     /// A `payload_version` other than [`PAYLOAD_VERSION`].
     UnknownPayloadVersion(u16),
@@ -160,6 +176,8 @@ const K_CREATED: u64 = 14;
 const K_EXPIRES: u64 = 15;
 const K_TIME_QUALIFIED: u64 = 16;
 const K_AUDIT_REF: u64 = 17;
+const K_BOOT_ID: u64 = 18;
+const K_BOOTTIME: u64 = 19;
 
 fn rule(what: &'static str) -> IdempotencyCodecError {
     IdempotencyCodecError::Rule(what)
@@ -249,6 +267,9 @@ fn check(rec: &IdempotencyRecord) -> Res<()> {
     if !retention.is_some_and(|r| (MIN_RETENTION_MS..=MAX_RETENTION_MS).contains(&r)) {
         return Err(rule("expires_unix_ms is not created_unix_ms + 1 h..=7 d"));
     }
+    if rec.boot.is_some_and(|b| b.boot_id == [0; 16]) {
+        return Err(rule("boot_id is all-zero"));
+    }
     Ok(())
 }
 
@@ -268,7 +289,7 @@ pub fn actor_key_of(bytes: &[u8]) -> Option<(PrincipalId, String)> {
 ///
 /// # Errors
 /// [`IdempotencyCodecError::UnknownPayloadVersion`] before any byte is read; [`IdempotencyCodecError::Malformed`]
-/// when the bytes are not `nvstx-dcbor-v1`; [`IdempotencyCodecError::UnknownKey`] for a key outside 1..=17;
+/// when the bytes are not `nvstx-dcbor-v1`; [`IdempotencyCodecError::UnknownKey`] for a key outside 1..=19;
 /// otherwise [`IdempotencyCodecError::Rule`].
 pub fn decode_idempotency_record(bytes: &[u8], payload_version: u16) -> Res<IdempotencyRecord> {
     if payload_version != PAYLOAD_VERSION {
@@ -282,7 +303,7 @@ pub fn decode_idempotency_record(bytes: &[u8], payload_version: u16) -> Res<Idem
     };
     // SEAM-17 INV-MGT-32: an unknown key is refused, never skipped (a new field is payload_version 2)
     if m.iter()
-        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (K_KEY..=K_AUDIT_REF).contains(n)))
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (K_KEY..=K_BOOTTIME).contains(n)))
     {
         return Err(IdempotencyCodecError::UnknownKey);
     }
@@ -361,6 +382,15 @@ pub fn decode_idempotency_record(bytes: &[u8], payload_version: u16) -> Res<Idem
         "audit_ref is not a 16-byte bstr",
     )?)
     .map_err(|_| rule("audit_ref is all-zero"))?;
+    // the boot stamp is both members or neither (an unstamped record never expires)
+    let boot = match (field(m, K_BOOT_ID), field(m, K_BOOTTIME)) {
+        (None, None) => None,
+        (Some(id), Some(t)) => Some(BootStamp {
+            boot_id: fixed(id, "boot_id is not a 16-byte bstr")?,
+            boottime_ns: uint(t, "boottime_ns is not a uint")?,
+        }),
+        _ => return Err(rule("boot_id and boottime_ns are not both present")),
+    };
     let rec = IdempotencyRecord {
         key,
         actor,
@@ -376,6 +406,7 @@ pub fn decode_idempotency_record(bytes: &[u8], payload_version: u16) -> Res<Idem
         expires_unix_ms,
         time_qualified,
         audit_ref,
+        boot,
     };
     check(&rec)?;
     Ok(rec)
@@ -439,6 +470,10 @@ pub fn encode_idempotency_record(rec: &IdempotencyRecord) -> Res<Vec<u8>> {
     }
     if let Some(l) = &rec.location {
         map.push((DValue::Uint(K_LOCATION), DValue::Text(l.clone())));
+    }
+    if let Some(b) = rec.boot {
+        map.push((DValue::Uint(K_BOOT_ID), DValue::Bytes(b.boot_id.to_vec())));
+        map.push((DValue::Uint(K_BOOTTIME), DValue::Uint(b.boottime_ns)));
     }
     let bytes =
         nv_stx_dcbor::encode(&DValue::Map(map)).map_err(IdempotencyCodecError::Malformed)?;

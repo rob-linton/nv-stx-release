@@ -141,6 +141,7 @@ const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"
 /// journalled in, and resumed from, the node's host `journal`. `None`, with a warning, when it cannot be opened: the
 /// agent still serves management, and the upload routes answer dependency_unavailable. `staging_budget` is node.toml's
 /// `[resources] staging_budget_bytes`; the store enforces [`effective_staging_budget`] of it.
+#[allow(clippy::too_many_arguments)] // the agent's one call site names each of the store's inputs
 pub(crate) fn open_for_node(
     bed_state: Option<&Path>,
     platform: PlatformFacts,
@@ -149,6 +150,7 @@ pub(crate) fn open_for_node(
     devmode: Option<Arc<crate::devmode::DevMode>>,
     share: &Path,
     staging_budget: NonZeroU64,
+    retention: super::idempotency::Retention,
 ) -> Option<Arc<PackageHost>> {
     let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
@@ -171,7 +173,8 @@ pub(crate) fn open_for_node(
         Ok(p) => Some(Arc::new(
             p.with_devmode(devmode)
                 .with_builtin_trust(builtin)
-                .with_card_sources(&dir),
+                .with_card_sources(&dir)
+                .with_retention(retention),
         )),
         Err(e) => {
             tracing::warn!(
@@ -216,6 +219,9 @@ pub(crate) struct PackageHost {
     /// Held across a whole trust PUT or reprovision, so two never both pass the If-Match check. The PUT's replays are
     /// the journal's `0x0042` records ([`super::idempotency`]), which a restart keeps.
     trust_updates: Mutex<()>,
+    /// The boot clock and node the `0x0042` records are stamped with and expire by ([`PackageHost::with_retention`];
+    /// unwired: never stamped, never expired).
+    retention: super::idempotency::Retention,
     /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
     /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
     /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
@@ -756,6 +762,7 @@ impl PackageHost {
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
             trust_updates: Mutex::new(()),
+            retention: super::idempotency::Retention::unwired(),
             upgrade_sources: Arc::new(crate::upgrade::start::NoSources),
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
@@ -999,7 +1006,7 @@ impl PackageHost {
         body: &[u8],
         request: &RequestId,
     ) -> Answer {
-        use super::idempotency::{self as idem, NODE_CLOCK, Prior};
+        use super::idempotency::{self as idem, Prior};
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let now = self.wall_origin_ms.saturating_add(self.now_ms());
         // held to the end: the If-Match check and the append are one step for every PUT
@@ -1029,7 +1036,7 @@ impl PackageHost {
             };
             // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a
             // conflict and nothing runs
-            match idem::prior(journal.frames(), &binding, now, NODE_CLOCK) {
+            match idem::prior(journal.frames(), &binding, &self.retention.at(Some(node))) {
                 Ok(Prior::Fresh) => binding,
                 Ok(Prior::Replay(r)) => {
                     return idem::replay(&r, journal.frames(), &trust_replay_body);
@@ -1122,13 +1129,14 @@ impl PackageHost {
                 etag: Some(&tag),
                 resource_id: None,
             };
-            let record = match idem::record(&binding, &outcome, audit_ref, now, NODE_CLOCK) {
+            // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+            let at = self.retention.at(Some(node));
+            let record = match idem::record(&binding, &outcome, audit_ref, now, at.boot) {
                 Ok(r) => r,
                 Err(c) => return refuse(c),
             };
             // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
-            if let Err(e) = idem::admit(journal.frames(), &binding, now, NODE_CLOCK, record.2.len())
-            {
+            if let Err(e) = idem::admit(journal.frames(), &binding, &at, record.2.len()) {
                 return refuse(e.code());
             }
             // SEAM-17 INV-MGT-07: the change, its idempotency record and its audit record are one fdatasync'd batch
@@ -1297,6 +1305,13 @@ impl PackageHost {
 
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
         self.builtin_trust = Some(path);
+        self
+    }
+
+    /// The boot clock and node the trust PUT's `0x0042` records are stamped with and expire by (SEAM-20 §3.16; XO
+    /// ruling, 10 November 2026).
+    pub(crate) fn with_retention(mut self, retention: super::idempotency::Retention) -> Self {
+        self.retention = retention;
         self
     }
 

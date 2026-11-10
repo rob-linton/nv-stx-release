@@ -69,14 +69,22 @@ idempotency-record-v1 = {
   15 => uint,                     ; expires_unix_ms: created_unix_ms + the retention
   16 => bool,                     ; time_qualified: the node's time was qualified at created_unix_ms
   17 => bstr .size 16,            ; audit_ref: the SEAM-18 AuditEventId of the mutation's audit record, never all-zero
+  ? 18 => bstr .size 16,          ; boot_id: /proc/sys/kernel/random/boot_id at the terminal outcome, parsed, never all-zero
+  ? 19 => uint,                   ; boottime_ns: CLOCK_BOOTTIME at the terminal outcome, nanoseconds
 }
 
 ; Rules beyond the CDDL:
 ; - operation_id (key 6) is present exactly when state is 1 (accepted), and an accepted record's http_status is 202;
 ; - exactly one of body (key 9), or body_sha256 (key 10) with link (key 11), is present;
 ; - expires_unix_ms - created_unix_ms is 3,600,000..604,800,000 (SEAM-20 OD-ERR-06: 1 h..7 d; default 24 h);
+; - boot_id (key 18) and boottime_ns (key 19) are both present or both absent; a record without them (written while
+;   the boot clock could not be read, or by an earlier build) never expires;
 ; - a reader keys records by (actor, key): the latest one counts; it is replayed only while its binding_digest equals
-;   the request's, and expires only while the node's time is qualified (SEAM-20 §3.16 protocol rules).
+;   the request's and it has not expired;
+; - expiry runs on the boot clock, never on keys 14-16 (XO ruling, 10 November 2026, under SEAM-20 §3.16), with R the
+;   retention (SEAM-20 OD-ERR-06 default, 24 h): a record of the reader's boot expires once the reader's boottime_ns
+;   minus key 19 is at least R; a record of another boot expires once the reader's boottime_ns is at least R. It never
+;   expires when the reader's boot ID or boot clock cannot be read, or when the journal is not the reader's node's.
 
 ; State table (SEAM-20 §3.16): 1 accepted (an asynchronous operation's 202), 2 completed
 idempotency-state = 1 / 2

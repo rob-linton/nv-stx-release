@@ -11,7 +11,9 @@ One map with uint keys:
   ? 9 body (bstr, 0..1024 bytes), ? 10 body_sha256 (bstr 32), ? 11 link (tstr, 1..512 bytes) -- exactly one of 9,
   or 10 with 11 --, ? 12 etag (tstr, 1..128 bytes), ? 13 location (tstr, 1..512 bytes), 14 created_unix_ms (uint),
   15 expires_unix_ms (uint; expires - created is 3,600,000..604,800,000), 16 time_qualified (bool), 17 audit_ref
-  (bstr 16, never all-zero).
+  (bstr 16, never all-zero), ? 18 boot_id (bstr 16, never all-zero: the kernel boot ID at the terminal outcome),
+  ? 19 boottime_ns (uint: CLOCK_BOOTTIME at the terminal outcome) -- 18 and 19 both present or both absent (an
+  unstamped record) -- (XO ruling, 10 November 2026, under SEAM-20 §3.16: retention runs on the boot clock).
 Unknown keys and any payload_version other than 1 are refused.
 
 Lines:
@@ -21,7 +23,8 @@ Lines:
 <expect> is ";"-joined name=value fields (split at the first "="); "-" is an absent field, an empty value an empty
 body:
   key=<text>;actor=<hex>;op=<text>;digest=<hex>;state=<n>;opid=<hex>|-;status=<n>;res=<hex>|-;body=<hex>|-;
-  sha=<hex>|-;link=<text>|-;etag=<text>|-;loc=<text>|-;created=<n>;expires=<n>;tq=<0|1>;audit=<hex>
+  sha=<hex>|-;link=<text>|-;etag=<text>|-;loc=<text>|-;created=<n>;expires=<n>;tq=<0|1>;audit=<hex>;
+  boot=<hex>|-;bt=<n>|-
 <bytes> is lowercase hex.
 
 Run: python3 -I tools/fixture-ref/mgt_idempotency_ref.py [--print | --check]
@@ -91,6 +94,10 @@ RES = id16(0xC1)
 CREATED = 1_762_560_000_000
 BODY = b'{"generation":"6"}'
 SHA = bytes([0xEE]) * 32
+# a boot ID as the kernel prints it (/proc/sys/kernel/random/boot_id), parsed: 16 bytes of its 32 hex digits
+BOOT = bytes.fromhex("3f0c2a5e9b7d4c61a8e2f1d07b6c5a49")
+# CLOCK_BOOTTIME 1 h 23 min 20 s after the boot, in nanoseconds
+BOOTTIME = 5_000_000_000_000
 
 
 def is_uint(v) -> bool:
@@ -107,7 +114,7 @@ def tlen(v, lo: int, hi: int) -> bool:
 
 def rec(upd=None, drop=()):
     r = {1: IKEY, 2: ACTOR, 3: "system.trust.update", 4: DIGEST, 5: 2, 7: 200, 9: BODY, 14: CREATED,
-         15: CREATED + 86_400_000, 16: False, 17: AUDIT}
+         15: CREATED + 86_400_000, 16: False, 17: AUDIT, 18: BOOT, 19: BOOTTIME}
     r.update(upd or {})
     for k in drop:
         r.pop(k, None)
@@ -116,7 +123,7 @@ def rec(upd=None, drop=()):
 
 def valid(r) -> str:
     """The class this reference assigns, from the CDDL rule and its listed cross-field rules."""
-    if any(not is_uint(k) or k < 1 or k > 17 for k in r):
+    if any(not is_uint(k) or k < 1 or k > 19 for k in r):
         return "UnknownKey"
     for k in (1, 2, 3, 4, 5, 7, 14, 15, 16, 17):
         if k not in r:
@@ -153,6 +160,11 @@ def valid(r) -> str:
         return "Rule"
     if not nonzero16(r[17]):
         return "Rule"
+    # the boot stamp: both members or neither
+    if (18 in r) != (19 in r):
+        return "Rule"
+    if 18 in r and (not nonzero16(r[18]) or not is_uint(r[19])):
+        return "Rule"
     return "ok"
 
 
@@ -166,6 +178,7 @@ def expect(r) -> str:
         f"opid={opt_hex(r, 6)}", f"status={r[7]}", f"res={opt_hex(r, 8)}", f"body={opt_hex(r, 9)}",
         f"sha={opt_hex(r, 10)}", f"link={r.get(11, '-')}", f"etag={r.get(12, '-')}", f"loc={r.get(13, '-')}",
         f"created={r[14]}", f"expires={r[15]}", f"tq={1 if r[16] else 0}", f"audit={r[17].hex()}",
+        f"boot={opt_hex(r, 18)}", f"bt={r.get(19, '-')}",
     ])
 
 
@@ -185,10 +198,13 @@ ACCEPT = [
     ("retention-1h-time-qualified", rec({15: CREATED + HOUR, 16: True})),
     ("retention-7d-key-128-limits", linked({1: "k" * 128, 3: "o" * 128, 12: "e" * 128, 15: CREATED + WEEK})),
     ("status-299-key-charset", rec({1: "AZaz09._~-AZaz09._~-", 7: 299})),
+    ("unstamped-no-boot", rec(drop=(18, 19))),
+    ("boottime-zero", rec({19: 0})),
+    ("boottime-u64-max", rec({19: 2**64 - 1})),
 ]
 
 REFUSE = [
-    ("unknown-key-18", "UnknownKey", rec({18: 0})),
+    ("unknown-key-20", "UnknownKey", rec({20: 0})),
     ("unknown-key-0", "UnknownKey", rec({0: 0})),
     ("key-15-bytes", "Rule", rec({1: "k" * 15})),
     ("key-129-bytes", "Rule", rec({1: "k" * 129})),
@@ -226,6 +242,12 @@ REFUSE = [
     ("missing-audit-ref", "Rule", rec(drop=(17,))),
     ("missing-created", "Rule", rec(drop=(14,))),
     ("missing-time-qualified", "Rule", rec(drop=(16,))),
+    ("boot-id-without-boottime", "Rule", rec(drop=(19,))),
+    ("boottime-without-boot-id", "Rule", rec(drop=(18,))),
+    ("boot-id-all-zero", "Rule", rec({18: bytes(16)})),
+    ("boot-id-15-bytes", "Rule", rec({18: BOOT[:15]})),
+    ("boot-id-not-bytes", "Rule", rec({18: BOOT.hex()})),
+    ("boottime-not-uint", "Rule", rec({19: "5000000000000"})),
 ]
 
 

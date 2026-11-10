@@ -350,6 +350,9 @@ pub(crate) struct ConsoleHost {
     devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The packages store the channel's delegable upload routes are served from (WP-D1-02 E1).
     packages: Option<Arc<super::package::PackageHost>>,
+    /// The boot clock and node the register's `0x0042` records are stamped with and expire by
+    /// ([`ConsoleHost::with_retention`]; unwired: never stamped, never expired).
+    retention: super::idempotency::Retention,
 }
 
 /// The running channel task of one active binding.
@@ -435,7 +438,15 @@ impl ConsoleHost {
             channel_timing: ChannelTiming::PRODUCTION,
             devmode: None,
             packages: None,
+            retention: super::idempotency::Retention::unwired(),
         })
+    }
+
+    /// The boot clock and node the register's `0x0042` records are stamped with and expire by (SEAM-20 §3.16; XO
+    /// ruling, 10 November 2026).
+    pub(crate) fn with_retention(mut self, retention: super::idempotency::Retention) -> Self {
+        self.retention = retention;
+        self
     }
 
     /// The node's development-mode state, for the channel's HELLO keys 12 and 13 (WP-D1-01 T6a).
@@ -689,7 +700,7 @@ impl ConsoleHost {
         valid: nv_stx_mgmt_api::console::ValidRegistration,
         ceiling: Vec<ActionGroup>,
     ) -> Result<Reserved, Answer> {
-        use super::idempotency::{self as idem, NODE_CLOCK, Prior};
+        use super::idempotency::{self as idem, Prior};
         let refuse = |r: Refusal| Answer::Refused(r);
         let mut inner = self.lock();
         let (binding, node) = {
@@ -725,7 +736,7 @@ impl ConsoleHost {
                 return Err(refuse(r.answer.clone()));
             }
             // SEAM-17 INV-MGT-10: the recorded 202 replays across restarts; a different body is a conflict
-            match idem::prior(journal.frames(), &binding, self.now_unix_ms(), NODE_CLOCK) {
+            match idem::prior(journal.frames(), &binding, &self.retention.at(Some(node))) {
                 Ok(Prior::Fresh) => (binding, node),
                 Ok(Prior::Replay(r)) => {
                     return Err(idem::replay(&r, journal.frames(), &idem::no_render));
@@ -1020,12 +1031,14 @@ impl ConsoleHost {
         claim_bytes: Vec<u8>,
         accepted: &[u8],
     ) -> Result<(), ErrorCode> {
-        use super::idempotency::{self as idem, NODE_CLOCK};
+        use super::idempotency as idem;
         let mut journal = self
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
         let now = self.now_unix_ms();
+        // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+        let at = self.retention.at(journal.node_id());
         let link = format!(
             "{}/{}",
             nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH,
@@ -1038,16 +1051,9 @@ impl ConsoleHost {
             etag: None,
             resource_id: Some(*r.binding_id.as_bytes()),
         };
-        let record = idem::record(&r.binding, &outcome, r.audit_ref, now, NODE_CLOCK)?;
+        let record = idem::record(&r.binding, &outcome, r.audit_ref, now, at.boot)?;
         // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
-        idem::admit(
-            journal.frames(),
-            &r.binding,
-            now,
-            NODE_CLOCK,
-            record.2.len(),
-        )
-        .map_err(|e| e.code())?;
+        idem::admit(journal.frames(), &r.binding, &at, record.2.len()).map_err(|e| e.code())?;
         // SEAM-19 INV-DEP-09: the sealed claim is acknowledged only after its fdatasync; SEAM-17 INV-MGT-07: its 202's
         // idempotency record is in the same batch
         journal
@@ -1075,7 +1081,7 @@ impl ConsoleHost {
         claim_bytes: Vec<u8>,
         requested: &Requested,
     ) -> Result<nv_stx_types::id::AuditEventId, ErrorCode> {
-        use super::idempotency::{self as idem, MAX_RECORD_BYTES, NODE_CLOCK};
+        use super::idempotency::{self as idem, MAX_RECORD_BYTES};
         let mut journal = self
             .journal
             .lock()
@@ -1093,8 +1099,7 @@ impl ConsoleHost {
         // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations before anything is written
         if !idem::room(
             journal.frames(),
-            self.now_unix_ms(),
-            NODE_CLOCK,
+            &self.retention.at(journal.node_id()),
             MAX_RECORD_BYTES,
         ) {
             tracing::warn!(
