@@ -42,7 +42,12 @@ struct SharedPort {
     /// Nodes whose next write waits, and whether one is waiting there now.
     gate: Mutex<(HashSet<[u8; 16]>, bool)>,
     gate_cv: Condvar,
+    /// Runs once, inside the `n`-th TSO read from now (another thread's step at that exact point).
+    tso_hook: Mutex<Option<(usize, TsoHook)>>,
 }
+
+/// A step run inside one TSO read.
+type TsoHook = Box<dyn FnOnce() + Send>;
 
 impl SharedPort {
     fn new() -> Arc<Self> {
@@ -80,6 +85,20 @@ impl SharedPort {
 impl WindowPort for SharedPort {
     fn tso(&self) -> Result<u64, NvStxError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let due = {
+            let mut h = self.tso_hook.lock().unwrap();
+            match h.as_mut() {
+                Some((n, _)) if *n > 1 => {
+                    *n -= 1;
+                    None
+                }
+                Some(_) => h.take().map(|(_, f)| f),
+                None => None,
+            }
+        };
+        if let Some(f) = due {
+            f();
+        }
         let mut i = self.inner.lock().unwrap();
         i.tso += 10;
         Ok(i.tso)
@@ -513,5 +532,43 @@ fn q90_q4b_a_put_racing_a_drop_of_its_bucket_lists_it_again() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     t.join().unwrap();
     // the new PUT's bucket is listed in the committed row its stamp follows
+    assert_eq!(port.row(A).unwrap().buckets, vec![vec![1; 16]]);
+}
+
+/// q90 Q4b DENY (pilot review HIGH): bucket 1 is kept busy by another place P′ when a drop write starts; P′ finishes
+/// inside the write's TSO `S`, so the pending places the write decides on show the bucket drained and the row is
+/// written without it. A new PUT of bucket 1 that takes its place while that write is in flight must not pass from the
+/// fast set. Red when the fast set is filtered by an earlier read of the pending places than the one the drop decides
+/// on.
+#[test]
+fn q90_q4b_a_put_racing_a_drop_decided_after_another_place_finished_lists_it_again() {
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let places = Arc::new(Places::default());
+    // P′: pending until the drop's S
+    places.take(bucket(1));
+    assert!(a.ensure_listed(&ns(), bucket(1), &*places));
+    // the refresh reads the rows (TSO 1), then the write takes S (TSO 2): P′ finishes inside S
+    *port.tso_hook.lock().unwrap() = Some((2, {
+        let places = Arc::clone(&places);
+        Box::new(move || places.finish(bucket(1)))
+    }));
+    port.hold_writes_of(A);
+    let refresh = std::thread::spawn({
+        let (a, places) = (Arc::clone(&a), Arc::clone(&places));
+        move || a.refresh(&ns(), &*places)
+    });
+    port.await_held();
+    // the drop of bucket 1 is in flight: C takes its place now
+    places.take(bucket(1));
+    let (rx, t) = list_on_thread(&a, &places, 1);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the listing check passed while the drop of its bucket was in flight"
+    );
+    port.open();
+    refresh.join().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    t.join().unwrap();
     assert_eq!(port.row(A).unwrap().buckets, vec![vec![1; 16]]);
 }

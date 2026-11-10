@@ -190,7 +190,8 @@ struct Stats {
     /// Reads that passed from the cache, and reads that took the barrier's metadata calls.
     fast: AtomicU64,
     slow: AtomicU64,
-    /// Listing checks (`ensure_listed` after `ready`), the row writes they made, and their wait for the rows' mutex.
+    /// Listing checks that took the rows' mutex (`ensure_listed` after `ready`; the logged `lists` adds `lists_fast`),
+    /// the row writes they made, and their wait for that mutex.
     lists: AtomicU64,
     /// q90 Q4b: listing checks of a confirmed bucket that passed without the rows' mutex.
     lists_fast: AtomicU64,
@@ -241,7 +242,7 @@ pub(crate) struct NodeWindows {
     refresh_failures: AtomicU64,
     leased: AtomicBool,
     stats: Stats,
-    /// The `fast + slow + lists + refresh_hold_us` at the last stats line (unchanged: no line).
+    /// The `fast + slow + lists` at the last stats line (unchanged: no line).
     stats_logged: AtomicU64,
     /// q90 Q4b: the confirmed buckets a listing check may pass without the rows' mutex (`listed_fast`). Changed only
     /// under the rows' mutex. A bucket enters once it is confirmed in a committed row; a write that may drop buckets
@@ -551,10 +552,8 @@ impl NodeWindows {
             get(&st.lists).wrapping_add(get(&st.lists_fast)),
             get(&st.refresh_hold_us),
         );
-        let mark = fast
-            .wrapping_add(slow)
-            .wrapping_add(lists)
-            .wrapping_add(refresh);
+        // the refresh's own hold moves every 50 ms: an idle node logs nothing (review L1)
+        let mark = fast.wrapping_add(slow).wrapping_add(lists);
         if self.stats_logged.swap(mark, Ordering::Relaxed) == mark {
             return;
         }
@@ -692,17 +691,6 @@ impl NodeWindows {
         drop: bool,
         seen: Option<u64>,
     ) -> Result<(), NvStxError> {
-        if drop {
-            // q90 Q4b (`listed_fast`): every bucket that looks drained leaves the fast set before the pending places
-            // this write decides on are read, so a listing check that still found it there had taken its place
-            // before that read, and the bucket is kept
-            let mut asked = row.listed.clone();
-            asked.extend(row.owed.iter().copied());
-            let (busy, _) = pending.pending_in(&asked);
-            if let Some(f) = self.listed_fast().get_mut(ns) {
-                f.retain(|b| busy.contains(b));
-            }
-        }
         let s = match self.port.tso() {
             Ok(s) => s,
             Err(e) => {
@@ -715,7 +703,20 @@ impl NodeWindows {
         // still holding places is written back (review HIGH-2)
         let mut asked = buckets.clone();
         asked.extend(row.owed.iter().copied());
-        let (busy, floor) = pending.pending_in(&asked);
+        // q90 Q4b (`listed_fast`, pilot review HIGH): a drop reads the pending places it decides on while it holds the
+        // fast set, and takes every bucket it will drop out of it before letting go. A listing check that found its
+        // bucket there first had taken its place before this read, so the bucket is kept; a later one finds it gone
+        // and waits for this write on the rows' mutex
+        let (busy, floor) = if drop {
+            let mut fast = self.listed_fast();
+            let (busy, floor) = pending.pending_in(&asked);
+            if let Some(f) = fast.get_mut(ns) {
+                f.retain(|b| busy.contains(b));
+            }
+            (busy, floor)
+        } else {
+            pending.pending_in(&asked)
+        };
         let buckets = if drop {
             busy
         } else {
