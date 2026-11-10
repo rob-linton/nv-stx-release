@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
-use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
@@ -93,7 +93,7 @@ fn internal(why: &'static str) -> NvStxError {
 /// Storage's `svc` leaf as the T1 sealer's signer (SEAM-13 §3.19.2 `audit-seal`; SEAM-18 §3.8 Signers: T1 is sealed
 /// by `storage`). The key never leaves its store; `Debug` shows nothing of it.
 pub(crate) struct SealSigner {
-    store: Arc<Pkcs8KeyStore>,
+    store: Arc<dyn ServiceKeyStore + Send + Sync>,
     name: &'static str,
     leaf: Vec<u8>,
     cert_sha256: [u8; 32],
@@ -112,7 +112,7 @@ impl SealSigner {
     /// The signer over key `name` of `store`, whose leaf certificate is `leaf` (DER) with SPKI SHA-256 `spki_sha256`
     /// (the batch's identity key ID). `None` for a leaf above SEAM-18's 4 KiB chain bound.
     pub(crate) fn new(
-        store: Arc<Pkcs8KeyStore>,
+        store: Arc<dyn ServiceKeyStore + Send + Sync>,
         name: &'static str,
         leaf: Vec<u8>,
         spki_sha256: [u8; 32],

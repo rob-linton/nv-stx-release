@@ -400,6 +400,8 @@ pub(crate) struct ExecHost {
     executions: Arc<Executions>,
     rt: Handle,
     service: LocalService,
+    /// SEAM-13: storage's own admission, re-verified each time a crash replay builds its recovery view.
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
@@ -482,11 +484,13 @@ impl ExecHost {
         Arc::clone(&self.replayed)
     }
 
-    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
+    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest;
+    /// `admitted` answers whether `service`'s admission verifies now (the crash replay mints only while it does).
     pub(crate) fn new(
         meta: SharedAuthority,
         source: SharedBedSource,
         service: LocalService,
+        admitted: Arc<dyn super::bench_replay::AdmittedNow>,
         device_context_digest: [u8; 16],
         rt: Handle,
         seal_key: Option<SealSigner>,
@@ -524,6 +528,7 @@ impl ExecHost {
             executions: Arc::new(Executions::new()),
             rt,
             service,
+            admitted,
             device_context_digest,
             pool_root,
             pool_ref,
@@ -707,7 +712,10 @@ impl ExecHost {
             buckets.dedup();
             let live = self
                 .rt
-                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .block_on(
+                    self.reads
+                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
+                )
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
             let port = MdReplay {
                 meta: self.meta.clone(),
@@ -2464,13 +2472,29 @@ impl SessionExec {
             commit_id,
             marker_generation,
         };
-        let done = match self
-            .host
-            .rt
-            .block_on(writer_lock(self.host.meta.authority(), &req, &op))
-        {
-            Ok(done) => done,
+        // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
+        let fenced = fenced_lock_txn(
+            self.host.bench.as_ref(),
+            bucket,
+            &admitted.key,
+            admitted.ctx.deadline(),
+            || {
+                self.host
+                    .rt
+                    .block_on(writer_lock(self.host.meta.authority(), &req, &op))
+            },
+        );
+        let done = match fenced {
             Err(e) => {
+                tracing::info!(
+                    op = t.op,
+                    code = %e.code(),
+                    "exec: a writer-lock operation refused: an answered PUT of the key is still being published"
+                );
+                return failure(RpcStatus::AuthorityUnavailable, &e);
+            }
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
                 return failure(status, &e);
@@ -3332,6 +3356,38 @@ where
     let at = super::route_put::commit_time_under(reads, rt, scope, ordered, fence.as_ref())
         .map_err(|refused| refused.into_failure().1)?;
     Ok((fence, at))
+}
+
+/// S6.25 slice 1 item 2 (notes 2 and 3): one writer-lock transaction of `(bucket, key)`, `txn` (an acquire, heartbeat
+/// or release: every writer of the key's WriterLock `0x12` record, `nv_stx_object_io::pipeline::writer_lock`), run behind
+/// the key writer's fence, modelled on [`complete_commit_time`]: the key is fenced first
+/// ([`super::bench_ack::fence_key_writer`]: no new early place for the key, then every answered PUT of the key settles,
+/// at most `min(READ_BARRIER, deadline)`), then `txn` runs, then the fence is dropped (after its commit or refusal).
+///
+/// Why: a one-sync PUT is answered before its publication, and only that publication's `Guard::NoWriterLock` reads the
+/// lock in its transaction. A lock that committed while an answered PUT of the key was still pending would refuse the
+/// publication of an acknowledged write (H2). With the fence every answered PUT of the key has landed before the lock
+/// transaction begins, so its `order_ts` is below the lock's commit timestamp; every later PUT of the key either is
+/// refused an early place (the mark) and is checked in its own transaction, or reads its permit view after the lock
+/// committed and sees it (item 1, `KeyLock::Refuses`). The publication guard and the answer can never disagree.
+///
+/// `Err` (outer): the fence was refused (`MD_AUTHORITY_UNAVAILABLE`, retryable 503): `txn` never ran and nothing was
+/// written. `Ok(r)`: the transaction's own result.
+///
+/// # Errors
+/// As above.
+pub(crate) fn fenced_lock_txn<T>(
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+    bucket: BucketId,
+    key: &ObjectKey,
+    deadline: nv_stx_errors::Deadline,
+    txn: impl FnOnce() -> Result<T, NvStxError>,
+) -> Result<Result<T, NvStxError>, NvStxError> {
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
+    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    let done = txn();
+    drop(fence);
+    Ok(done)
 }
 
 /// How long [`serving`] serves the session between checks of its operation.

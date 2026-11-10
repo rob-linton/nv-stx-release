@@ -376,6 +376,59 @@ fn a_production_build_refuses_the_file_identity() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+fn store_values() -> Value {
+    json!({
+        "root_spki_sha256": "ab".repeat(32),
+        "trust_bundle": "/etc/nv-stx/identity/bundle.cose",
+        "service_cert_chain": "/etc/nv-stx/identity/storage.pem",
+        "key_store": "/var/lib/nv-stx/storage/keys",
+        "admission_result": "/var/lib/nv-stx/storage/admission.cose"
+    })
+}
+
+/// P3a, `[identity.store]` in a product build. ALLOW: the five keys parse (the pin as bytes, the paths as written).
+/// DENY: a pin that is not 64 hex digits, a relative path, an unknown key.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_takes_the_identity_store() {
+    let mut v = values("store");
+    v["identity"] = json!({ "store": store_values() });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    let s = c.identity_store.expect("store");
+    assert_eq!(s.root_spki_sha256, [0xAB; 32]);
+    assert_eq!(s.key_store, PathBuf::from("/var/lib/nv-stx/storage/keys"));
+    assert!(valid_config("none").identity_store.is_none());
+
+    for (key, bad) in [
+        ("root_spki_sha256", json!("ab".repeat(31))),
+        ("root_spki_sha256", json!(format!("{}zz", "ab".repeat(31)))),
+        ("trust_bundle", json!("etc/bundle.cose")),
+        ("key_store", json!("/var/lib/../keys")),
+    ] {
+        let mut st = store_values();
+        st[key] = bad;
+        let mut v = values("store-bad");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key}");
+    }
+    let mut st = store_values();
+    st["key_name"] = json!("service");
+    let mut v = values("store-unknown");
+    v["identity"] = json!({ "store": st });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
+/// config without it ([`valid_config`]).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_build_refuses_the_store_beside_the_files() {
+    assert!(valid_config("files-only").identity_store.is_none());
+    let mut v = values("both");
+    v["identity"]["store"] = store_values();
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
 #[cfg(feature = "bed-file-identity")]
 #[test]
 fn the_bed_build_takes_paths_and_checks_the_key_files() {
@@ -843,10 +896,11 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
-/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
-/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
-/// loads; the default config (acquire off, one-sync on) loads as before.
+/// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
+/// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process. PRESERVE: both on,
+/// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
+/// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn s625_writer_lock_acquire_with_one_sync_on_starts() {

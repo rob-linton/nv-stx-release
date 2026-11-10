@@ -1305,6 +1305,13 @@ agent unit's service state, read over its existing operator session, and on a co
 }
 ```
 
+[PROPOSED] (#1387, lane nv-stx3) API-B04's member of `features` follows the hosted CP-023 provider (role
+`product_admin`; `host_facts` from the supervisor's `ProviderState`). When CP-023 is not hosted the member is
+`unavailable` with `feature_not_installed`. When it is hosted but down, the member is `unavailable` with
+`provider_unavailable`, `missing` names `product_admin`, and it is never reported as served or not installed. When
+it is running, the member has the row's own state, `planned` (API-B04 has no rows yet), with no `code` and no
+`missing`.
+
 [PROPOSED] When a single-card development profile is active, `profile.single_node_development` lists the
 limitations from MVP §3 L232 as stable codes: `no_node_failure_tolerance`, `no_independent_successor`,
 `single_publisher`, `no_production_durability`, `direct_ingress_without_haproxy`; and, on fsp01,
@@ -1630,7 +1637,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |
@@ -4154,4 +4161,5 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 1.0 | 8 November 2026 | #1260 (S1.6 S6j, lane nv-stx3): §3.12's Node row records `GET /v1/system/nodes/{node_id}/resource-ownership` (`system.nodes.resource_ownership.get`) as served, with the authority of `/roles` and 503 when no registry is attached; body SEAM-26 §3.26 view v1; CLI `node ownership list`; CT-MGT-35 counts 25. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Lane nv-stx3's pilot row of merged #1310 (S1.6 S6m): §3.12 Evidence row, `GET /v1/system/audit` (`system.audit.list`) served on agent.mgmt, node.admin, not channel-delegable in v1, query v1 `page_size` 1..=500 (default 100) and `cursor`, 422 `MGT_FIELD_INVALID` for any other parameter, the identical 400 `MGT_INVALID_CURSOR` for every bad cursor; CT-MGT-35 counts 28; CLI `system audit list`. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Lane nv-stx3's row, as SEAM-17 owner: §3.23 `GET /v1/system/metrics`, operation `system.metrics.get`, node authority, `Builtin`, `node.admin`, the SEAM-18 §3.29 text exposition format at system scope only, not channel-delegable in v1. The namespace-scoped `/metrics` stays planned with the cluster endpoint, and the registry row lands with the code. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | All via combined B 6685fa674, lane nv-stx4, except `me show`. §3.2 audit codes 23 `dev.sessions.start` and 24 `dev.sessions.invalidate` (#1303 T6b). §3.18.4: `DevBinding.principal` is `PrincipalId`, `binding_generation` is non-zero, and a stale epoch is `CON_MODE_EPOCH_STALE` (nv-stx3's T6 ruling of 8 November 2026). §3.18.4 also gains the as-built `DEV_OPS` table and the `dev.capabilities.get` / `dev.state.snapshot` bodies (#1313 T6c, #1316 T6d). §3.18.5: `D/start` and `D/cards/{node_id}/capabilities` and `/state` as built. §3.24.1: the verb `me show` (`me.get`; #1492 ebd125aed). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_fallback, versioned_buckets, writer_lock_fallback,
+    single_node_fallback, versioned_buckets,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -61,21 +61,142 @@ fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(ack.admit(bucket(2), b"other").is_none());
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026). DENY: writer-lock acquire on with one-sync on sends every PUT of the
-/// process to two-sync (no early place for any bucket or key), so no acknowledged write can meet a lock; the start is
-/// never refused. ALLOW: acquire off (the default) keeps one-sync's early place; with one-sync off nothing applies.
+/// A writer-lock transaction's deadline `secs` from now.
+fn lock_deadline(secs: u64) -> nv_stx_errors::Deadline {
+    nv_stx_errors::Deadline::after(Instant::now(), Duration::from_secs(secs))
+}
+
+/// The object key `k` of the fenced lock transactions below.
+fn object_key(k: &[u8]) -> nv_stx_types::name::ObjectKey {
+    nv_stx_types::name::ObjectKey::from_wire_bytes(k).unwrap()
+}
+
+/// S6.25 slice 1 item 2 (SEAM-06 INV-LK-04), PRESERVE: a lock transaction of a key with no answered PUT pending runs at
+/// once (the fence waits for nothing), and while it runs the key is marked (a one-sync PUT of it gets no early place:
+/// it would take two-sync and be checked in its own transaction) and other keys are not (their PUTs stay one-sync).
+/// Once the transaction ended the mark is gone. With no one-sync start at all (`None`) the transaction runs unfenced.
 #[test]
-fn s625_writer_lock_acquire_on_falls_back_to_two_sync() {
-    assert!(writer_lock_fallback(true, true));
-    assert!(!writer_lock_fallback(true, false));
-    assert!(!writer_lock_fallback(false, true));
-    assert!(!writer_lock_fallback(false, false));
+fn s625_a_lock_txn_with_no_pending_put_of_its_key_is_immediate_and_marks_only_its_key() {
+    use super::serve::fenced_lock_txn;
     let ack = object_meta_gate(None, true).expect("on");
-    ack.two_sync_process("test: writer-lock acquire on");
-    assert!(ack.admit(bucket(1), b"k").is_none());
-    assert!(ack.admit(bucket(2), b"other").is_none());
-    let default = object_meta_gate(None, true).expect("on");
-    assert!(default.admit(bucket(1), b"k").is_some());
+    let started = Instant::now();
+    let inside = fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || {
+            Ok((
+                started.elapsed(),
+                ack.admit(bucket(1), b"k").is_none(),
+                ack.admit(bucket(1), b"other").is_some(),
+            ))
+        },
+    )
+    .expect("fence granted")
+    .expect("the transaction's own Ok");
+    let (waited, marked, other_free) = inside;
+    assert!(
+        waited < Duration::from_millis(500),
+        "no pending PUT: immediate ({waited:?})"
+    );
+    assert!(marked, "the key is marked while its lock transaction runs");
+    assert!(other_free, "another key of the bucket is not marked");
+    assert!(
+        ack.admit(bucket(1), b"k").is_some(),
+        "the mark is gone after the transaction"
+    );
+    let ran = fenced_lock_txn(
+        None,
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || Ok(7),
+    )
+    .expect("no start: no fence")
+    .expect("ran");
+    assert_eq!(ran, 7);
+}
+
+/// S6.25 slice 1 item 2, PRESERVE: another key's answered PUT, still pending, is never waited for: the lock
+/// transaction of `k` runs at once beside it (and its place stays queued).
+#[test]
+fn s625_a_lock_txn_never_waits_for_another_keys_pending_put() {
+    use super::serve::fenced_lock_txn;
+    let ack = object_meta_gate(None, true).expect("on");
+    let other = ack.admit(bucket(1), b"other").expect("a place");
+    let elsewhere = ack
+        .admit(bucket(2), b"k")
+        .expect("the same key in another bucket");
+    let started = Instant::now();
+    fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || Ok(()),
+    )
+    .expect("fence granted")
+    .expect("ran");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "never waits for another key's place ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(
+        ack.pending(bucket(1)),
+        1,
+        "the other key's place is untouched"
+    );
+    ack.finish(&other);
+    ack.finish(&elsewhere);
+}
+
+/// S6.25 slice 1 item 2 (plan DENY: "a pending ticket held past READ_BARRIER: the acquire is 503 and no lock record is
+/// written"). An answered PUT of the key whose publication never settles holds its place past [`READ_BARRIER`]: the
+/// lock transaction is refused `MD_AUTHORITY_UNAVAILABLE` (retryable, effect none) after the full barrier, and never
+/// ran, so no lock record was written (the transaction is the record's only writer). The mark is cleared on that exit:
+/// once the publication settled, the key takes places again and its next lock transaction runs.
+#[test]
+fn s625_a_lock_txn_behind_a_pending_put_past_the_read_barrier_is_503_and_writes_nothing() {
+    use super::serve::fenced_lock_txn;
+    use nv_stx_errors::{Effect, RetryClass, md};
+    let ack = object_meta_gate(None, true).expect("on");
+    let pending = ack.admit(bucket(1), b"k").expect("an answered PUT's place");
+    let ran = AtomicBool::new(false);
+    let started = Instant::now();
+    let refused = fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("refused while the answered PUT is pending");
+    assert!(
+        started.elapsed() >= READ_BARRIER,
+        "waited the whole barrier"
+    );
+    assert_eq!(refused.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(refused.retry(), RetryClass::Backoff);
+    assert_eq!(refused.effect(), Effect::None);
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the lock transaction never ran: no lock record"
+    );
+    assert_eq!(
+        ack.pending(bucket(1)),
+        1,
+        "the answered PUT's place is intact"
+    );
+    ack.finish(&pending);
+    assert!(
+        ack.admit(bucket(1), b"k").is_some(),
+        "the mark was cleared on the refusal"
+    );
 }
 
 /// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
