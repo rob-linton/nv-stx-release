@@ -354,9 +354,10 @@ type DecodedFrame =
 /// keeps 0x0042 verbatim, SEAM-19 CT-DEP-86); an entry whose payload length or version differs is decoded again. A
 /// cache only: the journal's frames stay the store, and every scan still walks them.
 #[derive(Default)]
-pub(crate) struct Decoded(
-    std::sync::Mutex<std::collections::HashMap<u64, (usize, u16, Arc<DecodedFrame>)>>,
-);
+pub(crate) struct Decoded(std::sync::Mutex<DecodedBySeq>);
+
+/// seq → (payload length, payload version, its decoding).
+type DecodedBySeq = std::collections::HashMap<u64, (usize, u16, Arc<DecodedFrame>)>;
 
 impl Decoded {
     fn get(&self, f: &Frame) -> Arc<DecodedFrame> {
@@ -365,10 +366,11 @@ impl Decoded {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((len, version, d)) = m.get(&f.seq) {
-            if *len == f.payload.len() && *version == f.payload_version {
-                return Arc::clone(d);
-            }
+        if let Some((len, version, d)) = m.get(&f.seq)
+            && *len == f.payload.len()
+            && *version == f.payload_version
+        {
+            return Arc::clone(d);
         }
         let d = Arc::new(
             rec::decode_idempotency_record(&f.payload, f.payload_version)

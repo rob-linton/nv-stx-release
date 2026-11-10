@@ -1557,7 +1557,7 @@ fn ct_mgt_10_console_register_succeeds_after_1024_expired_records() {
             nv_stx_mgmt_api::idempotency::decode_idempotency_record(&f.payload, f.payload_version)
                 .unwrap()
         })
-        .last()
+        .next_back()
         .unwrap();
     assert_eq!(stamped.key, "ik_console_register_0002");
     assert_eq!(

@@ -1152,10 +1152,10 @@ fn idempotency_batches(
     recs.chunks(64).map(<[_]>::to_vec).collect()
 }
 
-/// Brief test 2, same boot. ALLOW: within `R` the retry replays the stored 200. DENY of a replay: at `now - boottime
-/// >= R` the record has expired, so the same retry is a fresh request and its stale If-Match is a plain 412 with
-/// nothing journalled, and the same key with the current If-Match and another body is a new effect (200), never a
-/// 409. The expired row stays in the journal (no delete rows; read back with `recover::scan`) and no longer counts.
+/// Brief test 2, same boot. ALLOW: within `R` the retry replays the stored 200. DENY of a replay: once
+/// `now - boottime >= R` the record has expired, so the same retry is a fresh request and its stale If-Match is a
+/// plain 412 with nothing journalled, and the same key with the current If-Match and another body is a new effect
+/// (200), never a 409. The expired row stays in the journal (no delete rows; read back with `recover::scan`) and no longer counts.
 #[test]
 fn ct_mgt_10_trust_put_retry_after_r_is_a_fresh_request() {
     use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS, live_usage};

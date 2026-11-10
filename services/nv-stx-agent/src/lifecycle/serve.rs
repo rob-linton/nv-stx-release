@@ -481,8 +481,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
-    // SEAM-20 §3.16 (XO ruling, 10 November 2026): the management idempotency records expire on the boot clock of this
-    // node; the boot ID is read once, here, at start
+    // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
+    // this node; the boot ID is read once, here, at start
     let retention = mgmt::idempotency::Retention::new(
         std::sync::Arc::new(mgmt::idempotency::SystemBoot::read()),
         *node.node_id.as_bytes(),
