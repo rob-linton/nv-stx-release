@@ -1809,6 +1809,15 @@ impl PackageHost {
         let _ = self.providers.set(statuses);
     }
 
+    /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
+    /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
+    /// fail closed on `None`.
+    pub(crate) fn release_security_version(&self, digest: &ArtifactDigest) -> Option<u32> {
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        u32::try_from(manifest.get("security_version")?.as_u64()?).ok()
+    }
+
     /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
     /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
     pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {

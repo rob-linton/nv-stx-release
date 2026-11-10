@@ -681,14 +681,16 @@ fn the_removal_record_holds_the_principal_and_the_key_as_received_within_seam_17
 /// `DEP_ARTIFACT_REVOKED` with nothing journalled: the revoked digest, while its installation is revoked (on its own
 /// instance and on another), and after that installation is removed (the v3 record keeps key 7), whatever generation
 /// the create expects. ALLOW: a newer release of the same package (another digest) installs on the instance, and a
-/// different package installs on the other; the revoked digest is still refused afterwards.
+/// different package installs on the other; the revoked digest is still refused afterwards. The revoke writer's
+/// floor rule applies too: the newer release carries `security_version` 7, equal to the hand-written floor 7, so it is
+/// admitted (the floor rule's own edges are pinned in `installs::revoke`).
 #[test]
 fn a_revoked_release_is_never_installed_again_even_after_its_removal() {
     let d = tmp("install-remove-revoked-reinstall");
     stage(&d.0);
     let newer = stage_provider(
         &d.0,
-        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","version":"0.4.0"}"#,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","version":"0.4.0","security_version":7}"#,
         "nv-stx-fixture",
         "0.4.0",
     );
