@@ -8958,12 +8958,25 @@ mod tests {
     /// the only path it ever removes: on drop, its own stored path, never one derived from a parent.
     struct RunDir(PathBuf);
 
+    /// The suffix counter of [`RunDir::new`] (one per process).
+    static RUN_DIR_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     impl RunDir {
+        /// A fresh directory under the temp root. A leftover of an earlier process with the same pid (pid wrap on a
+        /// long-lived builder /tmp) is never adopted or removed: the next suffix is tried, up to 64 times, then it fails.
         fn new(prefix: &str) -> RunDir {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            RunDir::create(
-                std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+            for _ in 0..64 {
+                let n = RUN_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return RunDir(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
+            panic!(
+                "no free {prefix}-{}-<n> under the temp root in 64 tries",
+                std::process::id()
             )
         }
 
@@ -9004,6 +9017,25 @@ mod tests {
         fn as_ref(&self) -> &Path {
             &self.path
         }
+    }
+
+    /// A leftover directory with the next suffix (an earlier process with the same pid) is skipped, neither adopted
+    /// nor removed, and `new` still returns a fresh directory (review M1 of #1904).
+    #[test]
+    fn ct_ws_23_run_dir_skips_a_leftover_name() {
+        let prefix = "nvstx-ct-ws-23-g-wrap";
+        let next = RUN_DIR_N.load(std::sync::atomic::Ordering::Relaxed);
+        // the leftovers are this test's own directories (create, never adopt), removed by their own drop
+        let leftovers: Vec<RunDir> = (next..next + 4)
+            .map(|n| {
+                RunDir::create(
+                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+                )
+            })
+            .collect();
+        let fresh = RunDir::new(prefix);
+        assert!(fresh.0.is_dir());
+        assert!(leftovers.iter().all(|l| l.0 != fresh.0 && l.0.is_dir()));
     }
 
     /// DENY: a `RunDir` never adopts an existing directory, the shared temp root included: creating one there panics
