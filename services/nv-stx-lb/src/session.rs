@@ -611,6 +611,23 @@ impl Sock {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
             return ev;
         }
+        // nv6 kprobe (scratch, never shipped): NVSTX_KP_SPIN_LB=1 adds the 1 ms yield-poll tail on every receive
+        static NV6_SPIN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("NVSTX_KP_SPIN_LB").is_some_and(|v| v == "1")
+        });
+        if *NV6_SPIN {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(1) {
+                if self.done.load(Ordering::Relaxed) {
+                    return Rx::Failed;
+                }
+                if let Take::Got(ev) = self.try_take() {
+                    self.settle();
+                    return ev;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
         loop {
             if self.done.load(Ordering::Relaxed) {
                 return Rx::Failed;
