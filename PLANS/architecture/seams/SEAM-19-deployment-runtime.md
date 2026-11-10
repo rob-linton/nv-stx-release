@@ -153,6 +153,28 @@ Rules:
   `nv-stx-storage` by restarting it. Product storage loads the signed catalog once at start and has no reload: it
   ignores `SIGHUP` (`services/nv-stx-storage/src/product_meta.rs`, `serve.rs`). Until the restart it serves the
   generation it loaded (SEAM-03 §3.18).
+- [PROPOSED] (#1879, S1.23 P6, lane nv-stx6; on main at 6bb9b1cc3) **`nv-stx-storage` argv.** The service form is
+  `nv-stx-storage --config <path>` and nothing else (exit 64 otherwise). Builds with the `first-tenant` feature (in
+  `default` and `generic`) add two one-shot forms, recognised only when the subcommand is argv[1] (`--config <p>
+  check-front` stays 64). They are never started by systemd, never report READY, install no ring and write no metadata
+  record (the META host build registers an MVCC broker lease that nothing renews; it expires on its own). Each prints
+  exactly one stdout line, the launcher contract (`services/nv-stx-storage/src/main.rs`, `first_tenant.rs`):
+  - `check-front --config <path> --tenant <tn_…> --namespace <ns_…>` (flags in any order, each once) checks the pair
+    against the first-tenant latch (CP-019 `check_front_against_latch`, under the kernel-minted ClusterBootstrap scope,
+    for the configured `identity.store.bootstrap_statement`, current or expired): `front: ok` exit 0, `front: refused
+    NotLatched` 3, `front: refused OtherTenant` 4, `front: refused OtherNamespace` 5, `front: unchecked <reason>` 1 (bad
+    flags, configuration refused, unsynchronised clock, latch not read);
+  - `read-latch --config <path>` reads the latch (CP-019 `read_latch`): `latch: <tn_…> <ns_…>` exit 0, `latch: none` 3,
+    `latch: unchecked <reason>` 1. Public IDs only.
+
+  Service start: with a bootstrap statement configured, `product_prestart` runs the first-tenant claim after the META
+  host build and before the exec server and READY (`serve.rs`). It exits 78 (never restarted) when the META host's
+  identity or meta-plane credential is refused, when storage's own admission no longer verifies at the claim (checked
+  again just before the irreversible latch write), when CP-019 answers `MD_CONFLICT` (another statement's latch, or an
+  expired statement no latch records), or when a statement is configured without a meta-plane credential; it exits 70
+  when PD is unreachable or on any other store failure. #1879 adds no config key: the statement path is storage's
+  existing `identity.store.bootstrap_statement` (P9; `services/nv-stx-storage/src/config.rs`), which §3.10 does not
+  list yet (owed).
 - [ARCH] No dedicated nv-stx debug relay, debug daemon, second listener or channel-preservation process
   exists (MVP §3 L252; ADMIN §9.5 L340; MVP §23 L1752, L1756).
 - [ARCH] Vendor containers, inspection engines and collectors stay outside the minimal empty-core resident
