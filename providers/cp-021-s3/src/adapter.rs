@@ -54,8 +54,14 @@ const META_TOTAL_MAX: usize = 2_048;
 const RETRY_AFTER_MAX_S: u32 = 3_600;
 /// The codes an error response names in `x-nv-stx-error-code` (SEAM-07 §3.22 "nv-stx detail"), the first entries of
 /// OD-S3-02's exposed list, which no manifest carries yet. `IO_PUBLISH_CONFLICT`: a `503 SlowDown` that the client
-/// cannot otherwise tell from load shedding (XO, 7 November 2026).
-const EXPOSED_CODES: [ErrorCode; 1] = [nv_stx_errors::io::IO_PUBLISH_CONFLICT];
+/// cannot otherwise tell from load shedding (XO, 7 November 2026). `EXT_HOOK_DENIED`: a `put.admit` gate's veto of
+/// the client's own PUT, a `403 AccessDenied` that the client cannot otherwise tell from an authorization denial
+/// (SEAM-16 §6.1, "SEAM-07 decides exact code"; S2.7 card step B, 10 November 2026: the header was absent). It names
+/// only that a gate denied, never which plugin or why.
+const EXPOSED_CODES: [ErrorCode; 2] = [
+    nv_stx_errors::io::IO_PUBLISH_CONFLICT,
+    nv_stx_errors::ext::EXT_HOOK_DENIED,
+];
 
 /// CP-021, the S3 protocol adapter. Built by nv-stx-lb with the digest of its own build record and its instance
 /// generation (SEAM-16).
