@@ -234,15 +234,11 @@ impl Systemctl for NoSystemctl {
     }
 }
 
-struct Epoch(Option<u64>);
+struct Epoch(u64);
 
 impl EpochSource for Epoch {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
-        match self.0 {
-            Some(e) => Ok(DevelopmentEpoch::new(e).unwrap()),
-            // the production source's behaviour (`JournalEpoch`)
-            None => crate::unit_control::JournalEpoch.persisted(),
-        }
+        Ok(DevelopmentEpoch::new(self.0).unwrap())
     }
 }
 
@@ -265,7 +261,16 @@ fn run_with(
     ports: &mut dyn InstallPorts,
 ) -> Result<Done, Refusal> {
     put(b, id, action);
-    drain_queue_with(&b.host, &mut NoSystemctl, &mut Epoch(epoch), ports)
+    match epoch {
+        Some(e) => drain_queue_with(&b.host, &mut NoSystemctl, &mut Epoch(e), ports),
+        // the production source (`JournalEpoch`) on a bed with no host journal: it fails closed
+        None => drain_queue_with(
+            &b.host,
+            &mut NoSystemctl,
+            &mut crate::unit_control::JournalEpoch(&b.host),
+            ports,
+        ),
+    }
 }
 
 fn run(b: &Bed, id: &str, action: &Value) -> Result<Done, Refusal> {
@@ -753,7 +758,13 @@ fn ct_dep_40_a_stale_epoch_is_refused_and_production_fails_closed() {
     refused(&b, &op(1), r, "DEP_MODE_EPOCH_STALE", "persisted epoch 4");
     no_release(&b, &d);
     let r = run_with(&b, &op(2), &install(&d), None, &mut NoFailpoints);
-    refused(&b, &op(2), r, "DEP_HELPER_REFUSED", "cannot be read");
+    refused(
+        &b,
+        &op(2),
+        r,
+        "DEP_HELPER_REFUSED",
+        "persisted development epoch is unknown",
+    );
     no_release(&b, &d);
     executed(&b, &op(3), run(&b, &op(3), &install(&d)));
     // ActivateGeneration
@@ -772,7 +783,13 @@ fn ct_dep_40_a_stale_epoch_is_refused_and_production_fails_closed() {
         None,
         &mut NoFailpoints,
     );
-    refused(&b, &op(5), r, "DEP_HELPER_REFUSED", "cannot be read");
+    refused(
+        &b,
+        &op(5),
+        r,
+        "DEP_HELPER_REFUSED",
+        "persisted development epoch is unknown",
+    );
     assert_eq!(read_link(&b, "cp-023"), None);
     assert_eq!(generation(&b, "cp-023"), None);
     // PRESERVE: the current epoch activates
