@@ -783,38 +783,77 @@ fn stalled_child_times_out_and_is_reaped() {
 
 #[test]
 fn normal_spawn_meets_a_short_deadline() {
-    // positive half: a deadline far below the stall (30 s) does not break a healthy spawn. The first attempt uses the
-    // negative half's 300 ms. A loaded host can take longer than that to exec a healthy child (D14, 64 parallel tests
-    // on 64 cores: 2 of 2 full ci runs, 10 November 2026), and that timeout is the deadline working, not misfiring. So
-    // a 300 ms timeout is followed by one healthy spawn under a generous deadline, which measures this host's exec
-    // time, and then the short deadline again at 3x that measurement (at least 300 ms, at most 5 s, still far below the
-    // stall). A healthy spawn that fails any other way, or misses the retried deadline, fails the test.
-    let short = Duration::from_millis(300);
-    let attempt = |d: Duration| {
-        let mut p = plan(&IMPLEMENTED, Some(p_ok));
-        p.exec_deadline = d;
-        spawn_with_watchdog(p, Duration::from_secs(15)).expect("spawn did not return")
-    };
-    let (r, _) = attempt(short);
-    if r == Ok(WorkerExit::Exited(0)) {
-        return;
+    // positive half: the same short deadline does not break a healthy spawn
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.exec_deadline = Duration::from_millis(300);
+    let (r, _) = spawn_with_watchdog(p, Duration::from_secs(10)).expect("spawn did not return");
+    assert_eq!(r, Ok(WorkerExit::Exited(0)));
+}
+
+/// A stalled sibling never delays a healthy spawn (the D14 64-thread failure of the test above). A child cloned while
+/// another spawn's exec-status pipe is open in this process holds a copy until its own exec; a child that stalls
+/// before exec would hold it until its deadline kills it, and the healthy spawn would see no EOF and time out. DENY:
+/// over 3 s of healthy spawns (500 ms deadline) beside stalled siblings (1 s deadline, 30 s stall), no healthy spawn
+/// times out. PRESERVE: every healthy spawn exits 0, and every stalled sibling still times out.
+#[test]
+fn a_stalled_sibling_never_delays_a_healthy_spawn() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let stop = Arc::new(AtomicBool::new(false));
+    let stallers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+                    p.exec_deadline = Duration::from_millis(1000);
+                    p.stall = Some(Duration::from_secs(30));
+                    let (_b, w) = pair();
+                    let r = spawn(&p, &exe(), w);
+                    assert!(
+                        matches!(r, Err(SpawnError::ExecTimeout { .. })),
+                        "a stalled sibling: {:?}",
+                        r.err()
+                    );
+                }
+            })
+        })
+        .collect();
+    let healthy: Vec<_> = (0..8)
+        .map(|_| {
+            thread::spawn(|| {
+                let (mut ok, mut late) = (0u32, 0u32);
+                let end = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < end {
+                    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+                    p.exec_deadline = Duration::from_millis(500);
+                    let (_b, w) = pair();
+                    match spawn(&p, &exe(), w) {
+                        Ok(c) => {
+                            assert_eq!(c.wait().map_err(|e| e.kind()), Ok(WorkerExit::Exited(0)));
+                            ok += 1;
+                        }
+                        Err(SpawnError::ExecTimeout { .. }) => late += 1,
+                        Err(e) => panic!("a healthy spawn: {e:?}"),
+                    }
+                }
+                (ok, late)
+            })
+        })
+        .collect();
+    let (ok, late) = healthy
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+    stop.store(true, Ordering::Relaxed);
+    for s in stallers {
+        s.join().unwrap();
     }
-    assert!(
-        matches!(r, Err(SpawnError::ExecTimeout { .. })),
-        "a healthy spawn failed other than by the deadline: {r:?}"
-    );
-    let (m, took) = attempt(Duration::from_secs(10));
+    assert!(ok > 0, "no healthy spawn ran");
     assert_eq!(
-        m,
-        Ok(WorkerExit::Exited(0)),
-        "a healthy spawn under a 10 s deadline"
-    );
-    let retry = took.saturating_mul(3).clamp(short, Duration::from_secs(5));
-    let (r2, _) = attempt(retry);
-    assert_eq!(
-        r2,
-        Ok(WorkerExit::Exited(0)),
-        "a healthy spawn missed a {retry:?} deadline, 3x its measured exec ({took:?})"
+        late,
+        0,
+        "{late} of {} healthy spawns timed out beside stalled siblings",
+        ok + late
     );
 }
 
