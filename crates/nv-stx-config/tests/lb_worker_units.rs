@@ -9,7 +9,9 @@
 use std::path::Path;
 
 fn read(rel: &str) -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging").join(rel);
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging")
+        .join(rel);
     std::fs::read_to_string(&p)
         .unwrap_or_else(|e| panic!("harness: {} is not readable (NO DATA): {e}", p.display()))
 }
@@ -58,7 +60,10 @@ fn the_lb_template_is_storages_with_the_ruled_differences_only() {
         assert!(lb.iter().any(|l| l == must), "{must} missing");
     }
     assert!(!lb.iter().any(|l| l == "[Install]"), "no [Install]");
-    assert!(!lb.iter().any(|l| l.contains("roles/storage")), "the lb's own launcher");
+    assert!(
+        !lb.iter().any(|l| l.contains("roles/storage")),
+        "the lb's own launcher"
+    );
 }
 
 #[test]

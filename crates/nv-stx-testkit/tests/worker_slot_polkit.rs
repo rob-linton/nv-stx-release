@@ -164,7 +164,11 @@ fn the_lb_rule_and_the_lb_parse_agree_with_the_numeric_range() {
         (1_069_631, true),
         (1_069_632, false),
     ] {
-        assert_eq!(re.is_match(&format!("nvstx-lbworker@{n}.service")), ok, "{n}");
+        assert_eq!(
+            re.is_match(&format!("nvstx-lbworker@{n}.service")),
+            ok,
+            "{n}"
+        );
         assert_eq!(LbSlotUid::parse(&n.to_string()).is_some(), ok, "{n}");
     }
     for unit in [
@@ -188,8 +192,14 @@ fn the_lb_rule_and_the_lb_parse_agree_with_the_numeric_range() {
 fn the_lb_rule_is_nvstx_lb_only_and_storage_never_reaches_an_lb_worker() {
     let storage = slot_regex();
     for n in [1_065_536_u32, 1_069_631] {
-        assert!(!storage.is_match(&format!("nvstx-lbworker@{n}.service")), "{n}");
-        assert!(!storage.is_match(&format!("nvstx-worker@{n}.service")), "{n}");
+        assert!(
+            !storage.is_match(&format!("nvstx-lbworker@{n}.service")),
+            "{n}"
+        );
+        assert!(
+            !storage.is_match(&format!("nvstx-worker@{n}.service")),
+            "{n}"
+        );
     }
     let text = lb_rules();
     let code: Vec<&str> = text
@@ -207,9 +217,9 @@ fn the_lb_rule_is_nvstx_lb_only_and_storage_never_reaches_an_lb_worker() {
             &"if (slot.test(unit) && (verb === \"start\" || verb === \"stop\" || verb === \"kill\")) { return polkit.Result.YES; }"
         ]
     );
-    assert!(code.contains(
-        &"if (subject.user !== \"nvstx-lb\") { return polkit.Result.NOT_HANDLED; }"
-    ));
+    assert!(
+        code.contains(&"if (subject.user !== \"nvstx-lb\") { return polkit.Result.NOT_HANDLED; }")
+    );
     assert!(code.contains(
         &"if (action.id !== \"org.freedesktop.systemd1.manage-units\") { return polkit.Result.NO; }"
     ));

@@ -212,18 +212,36 @@ mod tests {
             Some(LB_SLOT_COUNT)
         );
         assert_eq!(LbSlotUid::all().count(), 4096);
-        assert_eq!(LbSlotUid::parse("1065536").map(LbSlotUid::get), Some(1_065_536));
-        assert_eq!(LbSlotUid::parse("1069631").map(LbSlotUid::get), Some(1_069_631));
         assert_eq!(
-            LbSlotUid::new(1_065_536).map(LbSlotUid::unit_name).as_deref(),
+            LbSlotUid::parse("1065536").map(LbSlotUid::get),
+            Some(1_065_536)
+        );
+        assert_eq!(
+            LbSlotUid::parse("1069631").map(LbSlotUid::get),
+            Some(1_069_631)
+        );
+        assert_eq!(
+            LbSlotUid::new(1_065_536)
+                .map(LbSlotUid::unit_name)
+                .as_deref(),
             Some("nvstx-lbworker@1065536.service")
         );
         assert_eq!(
-            LbSlotUid::new(1_069_631).map(LbSlotUid::account_name).as_deref(),
+            LbSlotUid::new(1_069_631)
+                .map(LbSlotUid::account_name)
+                .as_deref(),
             Some("nvstx-lw-1069631")
         );
         for bad in [
-            "1065535", "1069632", "1000000", "1001023", "01065536", "+1065536", " 1065536", "1065536\n", "",
+            "1065535",
+            "1069632",
+            "1000000",
+            "1001023",
+            "01065536",
+            "+1065536",
+            " 1065536",
+            "1065536\n",
+            "",
         ] {
             assert_eq!(LbSlotUid::parse(bad), None, "{bad:?}");
         }
