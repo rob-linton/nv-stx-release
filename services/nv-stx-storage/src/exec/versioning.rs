@@ -17,8 +17,8 @@ use nv_stx_extension_api::version_lifecycle::{
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_object_io::pipeline::versioning::{
-    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Supersede,
-    VersionPolicy,
+    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Retention,
+    RetentionMode, Supersede, VersionPolicy,
 };
 
 /// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
@@ -88,8 +88,41 @@ impl VersionPolicy for Adapter {
             },
         )
     }
+    // S4.6 Object Lock retention: the same lock state; core decided the change before `set_retention`
+    fn admit_retention(&self, state: Versioning) -> Result<(), NvStxError> {
+        self.0.admit_retention(state_of(state))
+    }
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
+        self.0.retention(lock).map(|r| r.map(retention_of))
+    }
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<Retention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        self.0.set_retention(
+            lock,
+            retention.map(|r| ext::LockRetention {
+                mode: match r.mode {
+                    RetentionMode::Governance => ext::RetentionMode::Governance,
+                    RetentionMode::Compliance => ext::RetentionMode::Compliance,
+                },
+                retain_until_ms: r.retain_until.as_millis(),
+            }),
+        )
+    }
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         self.0.admit_removal(lock)
+    }
+}
+
+fn retention_of(r: ext::LockRetention) -> Retention {
+    Retention {
+        mode: match r.mode {
+            ext::RetentionMode::Governance => RetentionMode::Governance,
+            ext::RetentionMode::Compliance => RetentionMode::Compliance,
+        },
+        retain_until: nv_stx_locks::time::UnixMillis::from_millis(r.retain_until_ms),
     }
 }
 

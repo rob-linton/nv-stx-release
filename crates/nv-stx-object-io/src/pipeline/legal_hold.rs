@@ -71,7 +71,7 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 /// The checks both halves share, in `txn`: the bucket (fenced, Active, its stored versioning), the head (for update
 /// when `lock`), and the bound version, still the one the request named. Returns the bucket's stored versioning and
 /// the version row.
-async fn bound_version<T: GuardedTxn + Send>(
+pub(super) async fn bound_version<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &LegalHoldRequest<'_>,
     lock: bool,
@@ -138,7 +138,7 @@ async fn bound_version<T: GuardedTxn + Send>(
 }
 
 /// The scope, after the context's bucket check (SEAM-05 INV-IO-14, SEAM-03 INV-MD-02).
-fn scope_of(req: &LegalHoldRequest<'_>) -> Result<MetadataScope, NvStxError> {
+pub(super) fn scope_of(req: &LegalHoldRequest<'_>) -> Result<MetadataScope, NvStxError> {
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
