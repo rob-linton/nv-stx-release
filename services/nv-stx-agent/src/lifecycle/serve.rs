@@ -571,7 +571,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
-    // S2.2 task 5d-a (condition 2): an instance whose latest installation record is removed is not supervised, even
+    // S2.2 task 5d-a (condition 2): an instance whose current installation is removed is not supervised, even
     // when [providers] hosts it: its kept release link would otherwise be dialled
     let start = mgmt::providers::start_set(
         |instance| providers.hosts(instance),

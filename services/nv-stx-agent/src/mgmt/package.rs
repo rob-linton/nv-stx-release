@@ -1906,22 +1906,33 @@ impl PackageHost {
         })
     }
 
-    /// Whether `instance`'s latest `0x8032` record is `removed` (S2.2 task 5d-a, condition 2: the supervisor start set
-    /// leaves it out). A record that does not decode counts as removed (fail closed: nothing starts what may be
+    /// Whether `instance` is removed (S2.2 task 5d-a, condition 2: the supervisor start set leaves it out): its current
+    /// installation ([`super::installations::current_installation`]) is removed, or, when none of its installations
+    /// was ever active, every one of them is. Removing a failed or a replaced installation leaves the instance's
+    /// current one running. A record that does not decode counts as removed (fail closed: nothing starts what may be
     /// removed); an instance with no record is not removed.
     pub(crate) fn instance_removed(&self, instance: &str) -> bool {
+        use nv_stx_config::installation_record::InstallationState;
         let Ok(j) = self.journal.lock() else {
             return true;
         };
-        match super::installations::indexed_records(j.frames()) {
-            Ok(records) => records
-                .iter()
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let mine: Vec<_> = records
+            .iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.instance.as_str() == instance)
+            .collect();
+        let removed = |id| {
+            mine.iter()
                 .rev()
-                .find(|(_, r)| r.instance.as_str() == instance)
-                .is_some_and(|(_, r)| {
-                    r.state == nv_stx_config::installation_record::InstallationState::Removed
-                }),
-            Err(_) => true,
+                .find(|r| r.installation_id == id)
+                .is_some_and(|r| r.state == InstallationState::Removed)
+        };
+        match super::installations::current_installation(mine.iter().copied(), instance) {
+            Some((current, _)) => removed(current),
+            None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
         }
     }
 
