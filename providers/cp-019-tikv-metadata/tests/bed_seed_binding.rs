@@ -14,7 +14,7 @@ mod support;
 
 use nv_stx_cp_019_tikv_metadata::authority::{BindingWrite, check_plugin_binding_coupling};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BindingSeed, BindingSeedOutcome, BucketSeed, BucketSeedOutcome, NamespaceStripes,
+    BindingEvent, BindingSeed, BindingSeedOutcome, BucketSeed, BucketSeedOutcome, NamespaceStripes,
     PolicyStripes, binding_rows, seed_binding_in, seed_bucket_in, seed_credential_in,
 };
 use nv_stx_metadata::authority::{NamespaceKey, PluginBindingKey, Record};
@@ -23,8 +23,8 @@ use nv_stx_metadata::records::plugin_binding::{
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{
-    BindingId, BucketEncryptionProfileId, BucketId, InstallationId, NamespaceId, PrincipalId,
-    SecurityDomainId, TenantId,
+    BindingId, BucketEncryptionProfileId, BucketId, InstallationId, NamespaceId, OutboxEventId,
+    PrincipalId, SecurityDomainId, TenantId,
 };
 use support::{MemTxn, Stored, block_on, decode};
 
@@ -96,9 +96,16 @@ fn seed(bucket: BucketId) -> BindingSeed {
     }
 }
 
+fn event() -> BindingEvent {
+    BindingEvent {
+        id: OutboxEventId::from_bytes([0x8A; 16]).unwrap(),
+        time_ns: 7,
+    }
+}
+
 fn run(store: &mut Stored, s: &BindingSeed) -> (BindingSeedOutcome, usize) {
     let mut t = MemTxn::new(store);
-    let out = block_on(seed_binding_in(&mut t, s)).unwrap();
+    let out = block_on(seed_binding_in(&mut t, s, event())).unwrap();
     let inserts = t.inserts.len();
     if out == BindingSeedOutcome::Written {
         t.commit();
@@ -110,12 +117,13 @@ fn run(store: &mut Stored, s: &BindingSeed) -> (BindingSeedOutcome, usize) {
 fn a_bucket_s_first_binding_is_written_with_its_head_row_and_a_second_seed_writes_nothing() {
     let mut store = seeded();
     let before = store.len();
-    // ALLOW: the binding at generation 1 and the head row at generation 1
+    // ALLOW: the binding at generation 1, the head row at generation 1 and the binding.changed event inserted, the
+    // outbox partition head written
     assert_eq!(
         run(&mut store, &seed(bucket())),
-        (BindingSeedOutcome::Written, 2)
+        (BindingSeedOutcome::Written, 3)
     );
-    assert_eq!(store.len(), before + 2);
+    assert_eq!(store.len(), before + 4);
     let kb = PluginBindingKey::binding(bucket(), BindingId::from_bytes([0x88; 16]).unwrap(), 1)
         .unwrap()
         .encode_in(&scope())
@@ -154,7 +162,7 @@ fn an_absent_bucket_or_a_refused_binding_writes_nothing() {
     bad.subscriptions[0].mode = HookMode::Async as i32;
     bad.subscriptions[0].deadline_ms = 0;
     let mut t = MemTxn::new(&mut store);
-    assert!(block_on(seed_binding_in(&mut t, &bad)).is_err());
+    assert!(block_on(seed_binding_in(&mut t, &bad, event())).is_err());
     assert!(t.reads.is_empty() && t.inserts.is_empty());
     drop(t);
     assert_eq!(store, snapshot);

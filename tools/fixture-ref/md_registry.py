@@ -37,7 +37,15 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
                 tuple=["bucket_id:id128", "key:esc", "family:u8"], alt=[], shape="object-group", optional=False),
            # D37 K2 (K-2): a record's RecordOwner intent row, the object its grouped directory entry lives under
            dict(domain="namespace", tag=0x2B, name="RecordOwner",
-                tuple=["record_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["record_id:id128"], alt=[], shape="plain", optional=False),
+           # q90 Q1 (XO ruling under the operator's standing order, 10 Nov 2026): one node's NodeWindow row, the
+           # buckets its one-sync window has pending and its mark; the §3.4.4 row follows in the daily docs PR
+           dict(domain="namespace", tag=0x1B, name="NodeWindow",
+                tuple=["node_id:id128"], alt=[], shape="plain", optional=False),
+           # P9 9b-1: the system-scope first-tenant bootstrap latch (tuple none); tag cleared with nv-stx5 and nv-stx
+           # (10 Nov 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2B, name="ClusterBootstrap",
+                tuple=[], alt=[], shape="plain", optional=False)]
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -114,10 +122,11 @@ def rows(exact=True):
     out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
     # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with
-    # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR). --check-lead lets the document lead: more rows there than in the
-    # code is not an error.
+    # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
+    # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1). --check-lead lets
+    # the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 137, f"expected 137 families, found {len(out)}"
+        assert len(out) == 139, f"expected 139 families, found {len(out)}"
     return out
 
 

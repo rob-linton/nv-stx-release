@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
@@ -61,6 +63,8 @@ use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
@@ -889,9 +893,21 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
     }
 }
 
-/// The value header a write of `R` carries under `scope`, its revision set at commit.
+/// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
+/// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
+/// own tenant and namespace.
 fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
-    let (t, n) = owner(scope)?;
+    let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
+        // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
+        // the key header (`value::check_ownership`)
+        (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
+            ([0u8; 16], [0u8; 16])
+        }
+        _ => {
+            let (t, n) = owner(scope)?;
+            (*t.as_bytes(), *n.as_bytes())
+        }
+    };
     Ok(ValueHeader {
         domain: R::DOMAIN,
         family: R::FAMILY,
@@ -900,8 +916,8 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         schema_version: R::SCHEMA_VERSION,
         flags: 0,
         // SEAM-03 INV-MD-03: the owner stamp is the scope's, never a caller's field
-        owner_tenant: *t.as_bytes(),
-        owner_namespace: *n.as_bytes(),
+        owner_tenant: t,
+        owner_namespace: n,
         record_revision: 0,
         required_caps: Vec::new(),
         ext: Vec::new(),
@@ -1356,6 +1372,105 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
+/// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
+#[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_PAGE: u32 = 256;
+/// BED ONLY (q90 Q3): the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
+#[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_MAX: usize = 4096;
+
+/// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
+/// page (the range is exhausted), else just past its last key. A full page is never the end of the read (Q1 review L3).
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`] rows or for a page longer than [`NODE_WINDOW_PAGE`]; a row that does not
+/// decode.
+#[cfg(feature = "bed-config-source")]
+fn node_window_page(
+    page: Vec<(Vec<u8>, Vec<u8>)>,
+    out: &mut Vec<NodeWindow>,
+) -> Result<Option<Vec<u8>>, MdError> {
+    let limit = usize::try_from(NODE_WINDOW_PAGE).unwrap_or(usize::MAX);
+    // SEAM-03 INV-MD-08: bounded; INV-MD-19: never a short answer in place of the whole range
+    if page.len() > limit || out.len().saturating_add(page.len()) > NODE_WINDOW_MAX {
+        return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+    }
+    let full = page.len() == limit;
+    let mut next = None;
+    for (k, v) in page {
+        out.push(decode_record::<NodeWindow>(&k, &v)?.record);
+        next = Some(k);
+    }
+    Ok(match next {
+        Some(mut k) if full => {
+            k.push(0x00);
+            Some(k)
+        }
+        _ => None,
+    })
+}
+
+/// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
+/// must be `expected`, and the row is put at the next revision.
+#[cfg(feature = "bed-config-source")]
+async fn node_window_put_in(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    expected: Option<u64>,
+) -> Result<u64, MdError> {
+    let current = match txn
+        .get(key.to_vec())
+        .await
+        .map_err(|e| map_client_error(&e, None))?
+    {
+        None => None,
+        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?.revision),
+    };
+    // SEAM-03 INV-MD-16: the row is written only over the state its writer read
+    let revision = next_revision(current, expected.map_or(Expect::Absent, Expect::Revision))?;
+    let value = node_window_value(scope, key, row, revision)?;
+    txn.put(key.to_vec(), value)
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    Ok(revision)
+}
+
+/// BED ONLY (q90 Q2): the stored value of `row` at `key` and `revision`, owner-stamped to `scope`, read back through
+/// [`decode_record`] before it is used (a writer never stores what the reader refuses).
+///
+/// # Errors
+/// The key or body codec's refusal, or the reader's.
+#[cfg(feature = "bed-config-source")]
+fn node_window_value(
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    revision: u64,
+) -> Result<Vec<u8>, MdError> {
+    let (kh, _) = validate_key(key)?;
+    let mut body = Vec::new();
+    row.encode_body(&mut body)?;
+    let header = ValueHeader {
+        domain: NodeWindow::DOMAIN,
+        family: NodeWindow::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: NodeWindow::SCHEMA_ID,
+        schema_version: NodeWindow::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *scope.tenant.as_bytes(),
+        owner_namespace: *scope.namespace.as_bytes(),
+        record_revision: revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = encode_value(&kh, &header, &body)?;
+    // SEAM-03 INV-MD-05: the owner stamp and R9 are the reader's, checked before the write
+    decode_record::<NodeWindow>(key, &v)?;
+    Ok(v)
+}
+
 /// BED ONLY: one lock of a lock census ([`TikvAuthority::bed_sweep_locks`]): key classes and numbers, never key bytes
 /// (SEAM-18, INV-MD-41).
 #[cfg(feature = "bed-config-source")]
@@ -1609,6 +1724,98 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?
             .version())
+    }
+
+    /// BED ONLY (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
+    /// fresh timestamp through [`decode_record`] (the §3.5 owner check, and R9: a body naming another node is refused);
+    /// `None` when the node has no row.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; a row that does not decode; the metadata store's.
+    pub async fn bed_node_window(
+        &self,
+        scope: &NamespaceScope,
+        node: nv_stx_types::id::NodeId,
+    ) -> Result<Option<(NodeWindow, u64)>, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = NodeWindowKey { node }.encode_in(scope)?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        match PolicySnapshot::get(&mut snap, key.clone()).await? {
+            None => Ok(None),
+            Some(v) => {
+                let r = decode_record::<NodeWindow>(&key, &v)?;
+                Ok(Some((r.record, r.revision)))
+            }
+        }
+    }
+
+    /// BED ONLY (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
+    /// snapshot's timestamp (the barrier's `T_R`). The rows are read in pages of [`NODE_WINDOW_PAGE`] and each passes
+    /// [`decode_record`] (owner check, R9); more than [`NODE_WINDOW_MAX`] rows is `MD_BOUND_EXCEEDED`, never a short
+    /// answer (Q1 review L3: a full page is never taken as the whole namespace).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
+    pub async fn bed_node_windows(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<(u64, Vec<NodeWindow>), MdError> {
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_NODE_WINDOW,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let (ts, mut snap) = self.snapshot_at(None).await?;
+        let mut rows = Vec::new();
+        let mut from = Some(start);
+        while let Some(f) = from {
+            let page = PolicySnapshot::scan(&mut snap, f, end.clone(), NODE_WINDOW_PAGE).await?;
+            from = node_window_page(page, &mut rows)?;
+        }
+        Ok((ts, rows))
+    }
+
+    /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
+    /// writer last wrote (`expected`; `None`: no row yet), in one optimistic transaction. Another revision, or another
+    /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
+    /// overwrite each other's listing silently. Returns the new revision.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
+    pub async fn bed_put_node_window(
+        &self,
+        scope: &NamespaceScope,
+        row: &NodeWindow,
+        expected: Option<u64>,
+    ) -> Result<u64, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = row.key()?.encode_in(scope)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        match node_window_put_in(&mut txn, scope, &key, row, expected).await {
+            Ok(revision) => match txn.commit().await {
+                Ok(_) => Ok(revision),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    Err(map_client_error(&e, None))
+                }
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// BED ONLY (the bench (A) crash replay's lock sweep, XO 9 November 2026): every lock of `scope`'s key range of a
@@ -2879,8 +3086,13 @@ impl GuardedTxn for TikvTxn<'_> {
         {
             return Err(self.abort(e).await);
         }
-        let commit_id = marker.as_ref().map(|m| m.key().commit());
-        if marker.is_none() && !self.buf.is_empty() {
+        // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
+        let commit_id = marker
+            .as_ref()
+            .map(|m| m.key().commit())
+            .or_else(|| self.scope.self_marked_commit().copied());
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();

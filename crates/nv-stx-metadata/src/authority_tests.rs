@@ -1282,7 +1282,8 @@ struct RogueKey {
 
 impl RecordKey for RogueKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = KeyBuf::namespace(scope.tenant.as_bytes(), &[self.namespace; 16], self.family)?;
+        let (t, _) = scope.ns_header()?;
+        let mut k = KeyBuf::namespace(t.as_bytes(), &[self.namespace; 16], self.family)?;
         k.id(&[0x30; 16])?.esc(b"k");
         Ok(k.finish()?)
     }
@@ -2148,6 +2149,48 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
             "{purpose:?}"
         );
     }
+}
+
+/// q90 Q1 (TEST-ONLY double; CP-019's owner and R9 checks are its `node_window_rows_*` test): a node writes its own
+/// NodeWindow `0x1B` row and reads it back by key, and one family scan answers every node's row of the transaction's
+/// namespace in node order (ALLOW). DENY (tenancy): another namespace's row never appears.
+#[test]
+fn q90_node_window_rows_round_trip_and_scan_only_the_scope() {
+    use crate::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let mem = Mem::default();
+    let (a, b) = (
+        scope(0x2A, ScopePurpose::ObjectIo).unwrap(),
+        scope(0x2B, ScopePurpose::ObjectIo).unwrap(),
+    );
+    let key = |n: u8| NodeWindowKey {
+        node: NodeId::from_bytes([n; 16]).unwrap(),
+    };
+    let window = |n: u8, mark: u64| NodeWindow {
+        node: vec![n; 16],
+        s: 500,
+        mark,
+        buckets: vec![vec![0x30; 16]],
+        epoch: 1,
+        seen: 0,
+    };
+    let write = |s: &MetadataScope, n: u8, mark: u64| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        t.put(&key(n), &window(n, mark)).unwrap();
+        block_on(t.commit(None)).unwrap();
+    };
+    write(&a, 0x20, 400);
+    write(&a, 0x10, 300);
+    write(&b, 0x30, 100);
+    let mut t = block_on(mem.begin(&a, TxnOptions::publication(a.deadline()))).unwrap();
+    let own = block_on(t.get::<NodeWindow>(&key(0x10))).unwrap().unwrap();
+    assert_eq!(own.record, window(0x10, 300));
+    assert_eq!(own.record.key().unwrap(), key(0x10));
+    let rows = block_on(t.scan(&ScopedRange::<NodeWindow>::family(), MAX_SCAN_READ)).unwrap();
+    block_on(t.rollback()).unwrap();
+    let seen: Vec<(NodeWindowKey, u64)> =
+        rows.into_iter().map(|(k, v)| (k, v.record.mark)).collect();
+    assert_eq!(seen, vec![(key(0x10), 300), (key(0x20), 400)]);
 }
 
 /// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)

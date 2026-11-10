@@ -145,6 +145,8 @@ pub(crate) struct MemTxn<'a> {
     pub(crate) reads: Vec<Vec<u8>>,
     /// Every key an insert was attempted on, in order (also the refused ones).
     pub(crate) inserts: Vec<Vec<u8>>,
+    /// Stored keys this transaction deleted (a later put or insert of the key takes it out again).
+    deleted: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl<'a> MemTxn<'a> {
@@ -154,26 +156,73 @@ impl<'a> MemTxn<'a> {
             staged: Stored::new(),
             reads: Vec::new(),
             inserts: Vec::new(),
+            deleted: std::collections::BTreeSet::new(),
         }
     }
-    /// Applies the staged inserts to the store.
+    /// Applies the staged deletes, then the staged writes, to the store.
     pub(crate) fn commit(self) {
+        for k in &self.deleted {
+            self.base.remove(k);
+        }
         self.base.extend(self.staged);
+    }
+    fn visible(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        self.staged.get(key).or_else(|| {
+            if self.deleted.contains(key) {
+                None
+            } else {
+                self.base.get(key)
+            }
+        })
     }
 }
 
 impl SeedTxn for MemTxn<'_> {
     async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, MdError> {
         self.reads.push(key.to_vec());
-        Ok(self.staged.get(key).or_else(|| self.base.get(key)).cloned())
+        Ok(self.visible(key).cloned())
     }
     async fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), MdError> {
         self.inserts.push(key.clone());
-        if self.staged.contains_key(&key) || self.base.contains_key(&key) {
+        if self.visible(&key).is_some() {
             return Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
         }
+        self.deleted.remove(&key);
         self.staged.insert(key, value);
         Ok(())
+    }
+}
+
+impl nv_stx_cp_019_tikv_metadata::bed_source::BindingChangeTxn for MemTxn<'_> {
+    async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), MdError> {
+        self.deleted.remove(&key);
+        self.staged.insert(key, value);
+        Ok(())
+    }
+    async fn delete(&mut self, key: Vec<u8>) -> Result<(), MdError> {
+        self.staged.remove(&key);
+        self.deleted.insert(key);
+        Ok(())
+    }
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        let mut keys: Vec<Vec<u8>> = self
+            .base
+            .range(start.clone()..end.clone())
+            .map(|(k, _)| k.clone())
+            .chain(self.staged.range(start..end).map(|(k, _)| k.clone()))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| self.visible(&k).cloned().map(|v| (k, v)))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
     }
 }
 

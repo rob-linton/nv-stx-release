@@ -451,6 +451,26 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
 
 /// DeleteBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
 /// with.
+/// q90 Q3: `others`' window rows read for update in `txn`; `MD_BUCKET_NOT_EMPTY` when one lists `bucket`. An absent
+/// row is locked too, so a node's first listing also conflicts.
+async fn fence_windows<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    others: &[nv_stx_types::id::NodeId],
+) -> Result<(), MdError> {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    for node in others {
+        let row = txn
+            .get_for_update::<NodeWindow>(&NodeWindowKey { node: *node })
+            .await?;
+        if row.is_some_and(|r| r.record.lists(bucket.as_bytes())) {
+            return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     txn: &mut T,
     req: &DeleteBucketRequest<'_>,
@@ -878,11 +898,36 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
+    delete_bucket_fenced(authority, req, &[]).await
+}
+
+/// [`delete_bucket`] fenced against the other storage nodes' one-sync windows (q90 Q3, XO ruling on review M2): the
+/// same transaction first reads `others`' NodeWindow `0x1B` rows for update, and refuses with `MD_BUCKET_NOT_EMPTY`
+/// (nothing written) when one lists the bucket. A node lists a bucket in a committed row before it stamps a PUT
+/// there, so a PUT another node answers is either listed before this read (refused here), or its listing conflicts
+/// with this transaction's lock, or it is stamped after this commit and sees the bucket `Deleting`: never an answered
+/// PUT in a bucket this deletes. `others` empty is [`delete_bucket`].
+///
+/// # Errors
+/// As [`delete_bucket`]; `MD_BUCKET_NOT_EMPTY` also when another node's row lists the bucket.
+pub async fn delete_bucket_fenced<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
     check_scope(req.scope, OP_DELETE_BUCKET)?;
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    match stage_delete(&mut txn, req).await {
+    let staged = match fence_windows(&mut txn, req.bucket, others).await {
+        Ok(()) => stage_delete(&mut txn, req).await,
+        Err(e) => Err(e),
+    };
+    match staged {
         // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
         Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {

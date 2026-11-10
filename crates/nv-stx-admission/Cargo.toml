@@ -6,6 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# the SEAM-21 §3.5 JSON form of `LimitValue`, shared with SEAM-17 (nv-stx-mgmt-api, nv-stxctl)
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# enables the `serde` feature for this crate's own tests, so `cargo test --workspace` and clippy `--all-targets`
+# build and run the JSON paths (CT-ADM-01)
+nv-stx-admission = { path = ".", features = ["serde"] }
+
 [lints]
 workspace = true
 
