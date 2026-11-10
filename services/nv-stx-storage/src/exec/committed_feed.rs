@@ -186,6 +186,8 @@ pub(crate) struct CommittedFeed {
     jobs: Option<Jobs>,
     /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
     pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
+    /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -195,14 +197,19 @@ impl core::fmt::Debug for CommittedFeed {
 }
 
 impl CommittedFeed {
-    pub(crate) fn new(deliver: Box<dyn Deliver>, spans: Arc<ExecSpans>) -> Self {
+    pub(crate) fn new(
+        deliver: Box<dyn Deliver>,
+        spans: Arc<ExecSpans>,
+        stamp: crate::stamp::StampClock,
+    ) -> Self {
         Self {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
             only: None,
-            jobs: Jobs::new(super::jobs::bed_now_ms),
+            jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
         }
     }
 
@@ -429,7 +436,13 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
-        let now = self.jobs.as_ref().map_or(0, Jobs::clock);
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return FeedRun::default();
+        }
+        let Some(now) = self.jobs.as_ref().map_or(Some(0), Jobs::clock) else {
+            return FeedRun::default();
+        };
         let revive_due = |s: &Space| self.jobs.is_some() && s.revive_at.is_some_and(|t| now >= t);
         // no type alias over RequestContext: CT-WS-64 refuses one (INV-WS-40, INV-DM-32)
         let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>, bool, bool)> =
@@ -575,7 +588,10 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let now = jobs.clock();
+        // P3b-2 S2: no reading, no look (the next tick's look retries)
+        let Some(now) = jobs.clock() else {
+            return;
+        };
         let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
         let scope =
             MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
@@ -651,7 +667,13 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let at = jobs.clock().saturating_add(super::jobs::REVIVE_BASE_MS);
+        // P3b-2 S2: no reading, no revive scheduled (the next recorded job schedules it)
+        let Some(at) = jobs
+            .clock()
+            .map(|c| c.saturating_add(super::jobs::REVIVE_BASE_MS))
+        else {
+            return;
+        };
         if let Ok(mut spaces) = self.spaces.lock()
             && let Some(s) = spaces.get_mut(&ns)
         {
@@ -848,9 +870,7 @@ impl CommittedFeed {
             if acked != from {
                 return Err(internal("the cursor moved while its events were delivered"));
             }
-            let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1_000_000);
+            let now_ns = self.stamp.unix_ns()?;
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {

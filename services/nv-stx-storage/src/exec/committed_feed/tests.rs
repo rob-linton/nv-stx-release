@@ -60,7 +60,11 @@ const TAKEN: (Delivery, &str) = (Delivery::Delivered, ACK);
 fn feed() -> (CommittedFeed, Arc<Script>) {
     let s = Arc::new(Script::default());
     (
-        CommittedFeed::new(Box::new(Port(s.clone())), Arc::default()),
+        CommittedFeed::new(
+            Box::new(Port(s.clone())),
+            Arc::default(),
+            crate::stamp::StampClock::Bed,
+        ),
         s,
     )
 }
@@ -341,8 +345,12 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
     }
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone())
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(s.clone())),
+        sink.clone(),
+        crate::stamp::StampClock::Bed,
+    )
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
     // the retry, once its `ext.job` backoff (at most 1.2 s) is due
@@ -385,7 +393,11 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     );
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink.clone());
+    let bare = CommittedFeed::new(
+        Box::new(Port(Arc::new(Script::default()))),
+        sink.clone(),
+        crate::stamp::StampClock::Bed,
+    );
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
     // synced first, so "no new line" is not read before a line could land
@@ -429,8 +441,12 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         });
         let only = GateBuckets::parse(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
             .unwrap();
-        let f = CommittedFeed::new(Box::new(Port(port.clone())), sink.clone())
-            .with_buckets(Some(Arc::new(only)));
+        let f = CommittedFeed::new(
+            Box::new(Port(port.clone())),
+            sink.clone(),
+            crate::stamp::StampClock::Bed,
+        )
+        .with_buckets(Some(Arc::new(only)));
         (f, port)
     };
     // unlisted: k1 is consumed, the provider is never called, nothing is written

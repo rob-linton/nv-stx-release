@@ -211,7 +211,7 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
     let ((ok, refused), log) = captured(|| {
         let a = fx.admit_principal(&env, CARRIED, fx.t0).expect("admitted");
         let md = MetadataScope::for_principal_admin(&a.ctx).expect("a principal scope");
-        let ok = create_principal_with(&md, |req| {
+        let ok = create_principal_with(&md, crate::stamp::StampClock::Bed, |req| {
             seen = Some((
                 req.principal,
                 req.credential,
@@ -225,7 +225,7 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
                 commit_ts: 1,
             })
         });
-        let refused = create_principal_with(&md, |_| {
+        let refused = create_principal_with(&md, crate::stamp::StampClock::Bed, |_| {
             Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
         });
         (ok, refused)
@@ -287,4 +287,60 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
         log.contains("CreateTenantPrincipal committed"),
         "the capture saw the handler: {log}"
     );
+}
+
+/// P3b-2 S2 (XO ruling, 10 November 2026: informational stamps only from the synced kernel clock). ALLOW: with the
+/// product's clock (`StampClock::Synced`, an injected synchronised reading) an admitted create stamps the principal
+/// record's `created_at_ms` with that reading's realtime and answers `PrincipalDone`. DENY: an unsynchronised reading
+/// refuses the create `AuthorityUnavailable` + `AUZ_TIME_UNTRUSTED` (retryable) before CP-019's transaction runs, never
+/// stamping it from another clock. (End to end over a product `ExecHost`: P3b-2 S4/S5.)
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn product_informational_stamps_come_from_the_synced_kernel_clock() {
+    use crate::stamp::{StampClock, tests as clock};
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = principal_env(A, &principal_claim(A), "token-principal-create-a", g);
+    let a = fx.admit_principal(&env, CARRIED, fx.t0).expect("admitted");
+    let md = MetadataScope::for_principal_admin(&a.ctx).expect("a principal scope");
+    let mut stamped = None;
+    let ok = create_principal_with(
+        &md,
+        StampClock::Synced {
+            read: clock::synced,
+        },
+        |req| {
+            stamped = Some(req.created_at_ms);
+            Ok(CreatedPrincipal {
+                principal: req.principal,
+                credential: req.credential,
+                mirror_generation: 1,
+                commit_ts: 1,
+            })
+        },
+    );
+    assert!(principal_done(&ok).is_some(), "answered PrincipalDone");
+    assert_eq!(
+        stamped,
+        Some(u64::try_from(clock::AT_NS / 1_000_000).unwrap()),
+        "the reading's realtime, not the upper bound"
+    );
+    let mut ran = false;
+    let refused = create_principal_with(
+        &md,
+        StampClock::Synced {
+            read: clock::unsync_status,
+        },
+        |_| {
+            ran = true;
+            Err(NvStxError::builder(err::ERR_INTERNAL).build())
+        },
+    );
+    assert!(!ran, "nothing reaches CP-019 without a stamp");
+    assert_eq!(refused.status, RpcStatus::AuthorityUnavailable.to_wire());
+    assert_eq!(
+        refused.error.as_ref().map(|e| e.code),
+        Some(auz::AUZ_TIME_UNTRUSTED.get())
+    );
+    assert!(refused.body.is_none());
 }

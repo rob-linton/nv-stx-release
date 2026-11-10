@@ -1632,7 +1632,8 @@ fn a_transient_fault_on_a_record_never_quarantines_it() {
 /// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
 #[test]
 fn a_segment_the_replay_holds_is_never_reclaimed() {
-    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1));
+    let reclaim =
+        super::reclaim::Reclaimer::new(Duration::from_secs(1), crate::stamp::StampClock::Bed);
     let (_, poison) = meta(BUCKET, b"b", 2, 101);
     let held = poison.locator.segment_id;
     reclaim.hold([held]);

@@ -19,6 +19,15 @@
 mod acceptor;
 // S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
 mod product_start;
+// S1.23 P3b-2 S2: the exec path's informational stamps (the bed's system clock, or the synced kernel clock)
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "the exec server compiles in a product build from P3b-2 S4"
+    )
+)]
+mod stamp;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;

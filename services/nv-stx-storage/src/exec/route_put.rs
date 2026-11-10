@@ -416,6 +416,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// answered before its publication ([`bench_permit`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
+    /// (P3b-2 S2) The clock of a two-sync PUT's `Last-Modified` with option (A) off: the bed's, or the synced kernel
+    /// clock (none: the PUT is refused retryable before its publication).
+    pub(crate) stamp: crate::stamp::StampClock,
     /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
     /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
     pub(crate) early_windows: u32,
@@ -498,6 +501,7 @@ where
         meters: a.meters,
         #[cfg(feature = "bed-config-source")]
         bench: a.bench.as_ref(),
+        stamp: a.stamp,
         early: a.early_windows,
     };
     let out = serve_put(&mut put, &drive, io);
@@ -564,6 +568,7 @@ struct Drive<'a, S, G, Pb> {
     meters: &'a PutMeters,
     #[cfg(feature = "bed-config-source")]
     bench: Option<&'a super::bench_ack::BenchPut>,
+    stamp: crate::stamp::StampClock,
     early: u32,
 }
 
@@ -795,11 +800,11 @@ where
                 let ordered = a.bench.is_some_and(|b| b.ack.object_meta());
                 #[cfg(not(feature = "bed-config-source"))]
                 let ordered = false;
-                let Some(at_ns) = commit_time(a.reads, a.rt, &put.read_scope().0, ordered) else {
-                    return Err(failure(
-                        RpcStatus::AuthorityUnavailable,
-                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-                    ));
+                // P3b-2 S2: no TSO, or no synced stamp, refuses retryable here, before any metadata write
+                let at_ns = match commit_time(a.reads, a.rt, &put.read_scope().0, ordered, a.stamp)
+                {
+                    Ok(at) => at,
+                    Err(code) => return Err(failure(RpcStatus::AuthorityUnavailable, code)),
                 };
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
@@ -973,13 +978,12 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: the bed's system clock (this
-/// module exists only in a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's
-/// [`COMMIT_CLOCK`], so it never goes backwards. With option (A) configured every commit time is [`ordered_at_ns`]
-/// instead ([`commit_time`]).
-pub(crate) fn committed_at_ns() -> i64 {
-    let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: an informational stamp from
+/// `stamp` (the bed's system clock, or in a product the synced kernel clock, P3b-2 S2) through the process's
+/// [`COMMIT_CLOCK`], so it never goes backwards; `None` when `stamp` gives none (never another clock). With option (A)
+/// configured every commit time is [`ordered_at_ns`] instead ([`commit_time`]).
+pub(crate) fn committed_at_ns(stamp: crate::stamp::StampClock) -> Option<i64> {
+    stamp.unix_ns().map(|ns| COMMIT_CLOCK.issue(ns))
 }
 
 /// S6.22 slice A: PD TSO `ts` as a commit time in ns: its physical milliseconds × 10⁶ plus its logical count (18 bits,
@@ -1011,28 +1015,36 @@ pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
 
 /// The commit time of a write with no view TSO of its own (a two-sync PUT, whose view is folded into its publication):
 /// with option (A) configured (`ordered`), one fresh TSO from `reads` ([`ordered_at_ns`]); otherwise
-/// [`committed_at_ns`]. `None` when option (A) is configured and no TSO was read: the write is refused retryable (no
-/// TSO means no publication either), never stamped from the wall clock.
+/// [`committed_at_ns`] from `stamp`. The error is the code the write is refused with, retryable
+/// (`AuthorityUnavailable`), before its publication: `MD_AUTHORITY_UNAVAILABLE` when option (A) is configured and no TSO
+/// was read (no TSO means no publication either), `AUZ_TIME_UNTRUSTED` when `stamp` gives none. Never stamped from
+/// another clock.
 pub(crate) fn commit_time<S, G>(
     reads: &ExecReads<S, G>,
     rt: &tokio::runtime::Handle,
     scope: &nv_stx_types::scope::NamespaceScope,
     ordered: bool,
-) -> Option<i64>
+    stamp: crate::stamp::StampClock,
+) -> Result<i64, nv_stx_errors::ErrorCode>
 where
     S: PolicyStateStore,
     G: GuardStandIns,
 {
     if !ordered {
-        return Some(committed_at_ns());
+        return committed_at_ns(stamp).ok_or_else(|| {
+            tracing::warn!(
+                "no synchronised clock for a write's commit time; the write is refused (retryable)"
+            );
+            nv_stx_errors::auz::AUZ_TIME_UNTRUSTED
+        });
     }
     match rt.block_on(reads.fresh_ts(scope)) {
-        Ok(Some(ts)) => Some(ordered_at_ns(ts)),
+        Ok(Some(ts)) => Ok(ordered_at_ns(ts)),
         Ok(None) | Err(_) => {
             tracing::warn!(
                 "OPTION (A): no TSO for a write's commit time; the write is refused (retryable)"
             );
-            None
+            Err(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
         }
     }
 }

@@ -633,7 +633,7 @@ fn chain(mem: &Mem, c: &RequestContext, p: u16) -> (u64, Vec<(u64, u64, u64, usi
 /// The sealer with every partition of the test namespace already seen once (its first `committed` queues all of them,
 /// the restart resume), and the counters zeroed.
 fn primed(mem: &Mem, c: &RequestContext) -> AuditSealer {
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::StampClock::Bed);
     sealer.committed(c, bucket(), P);
     let run = block_on(sealer.run_once(mem));
     assert_eq!((run.batches, run.failed), (0, 0));

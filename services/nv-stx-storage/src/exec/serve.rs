@@ -458,6 +458,9 @@ pub(crate) struct ExecHost {
     /// S4.6 (XO ruling, 9 November 2026): a writer-lock acquire is served ([`ExecHost::with_writer_lock_acquire`]);
     /// false (the default) refuses every acquire until slice 3. Heartbeat and release are served either way.
     writer_lock_acquire: bool,
+    /// P3b-2 S2: the clock of every informational stamp this host writes (the bed's system clock in [`Self::new`]);
+    /// with no stamp a request is refused retryable before any metadata write, and a background tick skips.
+    stamp: crate::stamp::StampClock,
 }
 
 impl ExecHost {
@@ -508,10 +511,12 @@ impl ExecHost {
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
         );
+        let stamp = crate::stamp::StampClock::Bed;
         let sealer = Arc::new(AuditSealer::new(
             *service.issuer.node.as_bytes(),
             seal_key,
             SealFailpoint::from_env(),
+            stamp,
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
@@ -535,7 +540,7 @@ impl ExecHost {
             data: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
-            reclaim: Arc::new(Reclaimer::from_env()),
+            reclaim: Arc::new(Reclaimer::from_env(stamp)),
             failpoints: Arc::new(Failpoints::from_env()),
             sealer,
             spans: Arc::default(),
@@ -552,6 +557,7 @@ impl ExecHost {
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
             writer_lock_acquire: false,
+            stamp,
         }
     }
 
@@ -560,7 +566,7 @@ impl ExecHost {
     /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
     pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
         if enabled {
-            let index = Arc::new(IndexFeed::default());
+            let index = Arc::new(IndexFeed::new(self.stamp));
             spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
             self.index = Some(index);
             tracing::info!("exec: the content_type index consumer runs");
@@ -577,7 +583,8 @@ impl ExecHost {
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
         let feed = Arc::new(
-            CommittedFeed::new(deliver, self.spans.clone()).with_buckets(self.gate_buckets.clone()),
+            CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
+                .with_buckets(self.gate_buckets.clone()),
         );
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
@@ -1535,6 +1542,14 @@ fn writer_lock_switch(
     })
 }
 
+/// P3b-2 S2 (XO ruling, 10 November 2026: writer locks are refused in a product until SEAM-06 `TrustedClock`): with no
+/// trusted time (`trusted_time`, the host's [`crate::stamp::StampClock::trusted_time`]) every writer-lock op (Acquire,
+/// Heartbeat, Release) is refused FAILED `ERR_FEATURE_UNQUALIFIED` (not retryable), ahead of [`writer_lock_switch`] and
+/// before anything is read or verified: a lease's expiry is a decision, never read from an unauthenticated clock.
+fn writer_lock_time_gate(trusted_time: bool) -> Option<proto::ResponseEnvelope> {
+    (!trusted_time).then(|| code(RpcStatus::Failed, err::ERR_FEATURE_UNQUALIFIED))
+}
+
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
 /// is the shape CP-019 checks).
 fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
@@ -1554,6 +1569,7 @@ fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
 /// `STORAGE_PILOT_ISSUED` for the principal and credential), never taken from the request, which names none.
 pub(crate) fn create_principal_with(
     md_scope: &MetadataScope,
+    stamp: crate::stamp::StampClock,
     create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
 ) -> proto::ResponseEnvelope {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
@@ -1565,6 +1581,10 @@ pub(crate) fn create_principal_with(
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {
         return code(RpcStatus::Internal, err::ERR_INTERNAL);
+    };
+    // P3b-2 S2: the record's creation time is informational (no decision reads it); no stamp, nothing is created
+    let Some(created_at_ms) = stamp.unix_ms() else {
+        return time_untrusted();
     };
     let rng = SystemRandom::new();
     // SEAM-14 INV-AUZ-42: the secret comes from the OS CSPRNG alone, held wiped-on-drop; an RNG failure creates nothing
@@ -1579,8 +1599,7 @@ pub(crate) fn create_principal_with(
         credential,
         access_key_id: &access_key_id,
         secret: &secret,
-        // the record's creation time is informational; no decision reads it
-        created_at_ms: unix_ns() / 1_000_000,
+        created_at_ms,
         commit_id,
     };
     match create(&req) {
@@ -2134,6 +2153,7 @@ impl SessionExec {
                     #[cfg(feature = "dev-failpoints")]
                     failpoints: Arc::clone(&self.host.failpoints),
                 }),
+            stamp: self.host.stamp,
             early_windows,
         };
         match route_put(args, io) {
@@ -2239,8 +2259,11 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
-        // the record's creation time is informational (S3 CreationDate); no decision reads it
-        let created_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
+        // the record's creation time is informational (S3 CreationDate); no decision reads it. P3b-2 S2: no stamp,
+        // refused retryable before the bucket's rows are written
+        let Some(created_at_ns) = self.host.stamp.unix_ns() else {
+            return time_untrusted();
+        };
         let req = CreateBucketRequest {
             scope: &md_scope,
             bucket,
@@ -2315,7 +2338,7 @@ impl SessionExec {
             Err(e) => return failure(engine_status(&e), &e),
         };
         let host = &self.host;
-        create_principal_with(&md_scope, |req| {
+        create_principal_with(&md_scope, host.stamp, |req| {
             host.rt
                 .block_on(create_principal(host.meta.authority(), &host.source, req))
         })
@@ -2338,6 +2361,13 @@ impl SessionExec {
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
+            tracing::info!(
+                op = t.op,
+                "exec: a writer-lock op refused: no SEAM-06 trusted time on this storage"
+            );
+            return refused;
+        }
         let replayed = self
             .host
             .replayed
@@ -2662,8 +2692,10 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
-        // the bed's system clock (this module exists only in a bed build), at least 1 (the body's rule)
-        let created_ms = crate::acceptor::bed_system_clock().0.max(1);
+        // the host's stamp (P3b-2 S2), at least 1 (the body's rule); none: refused retryable, nothing written
+        let Some(created_ms) = self.host.stamp.unix_ms().map(|ms| ms.max(1)) else {
+            return time_untrusted();
+        };
         let req = CreateDestinationGrantRequest {
             scope: md_scope,
             bucket,
@@ -2707,11 +2739,14 @@ impl SessionExec {
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        let Some(now_ms) = self.host.stamp.unix_ms() else {
+            return time_untrusted();
+        };
         let req = RevokeDestinationGrantRequest {
             scope: md_scope,
             bucket,
             grant,
-            now_ms: crate::acceptor::bed_system_clock().0,
+            now_ms,
             commit_id,
         };
         match self
@@ -2830,6 +2865,10 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
+        let Some(now_ns) = self.host.stamp.unix_ns() else {
+            return time_untrusted();
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -2837,7 +2876,7 @@ impl SessionExec {
             generation,
             commit_id,
             handoff_event_id,
-            now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+            now_ns,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -3025,6 +3064,15 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // `initiated_ns`: informational only (SEAM-06 INV-LK-31); P3b-2 S2: none refuses before the upload's transaction
+        let Some(now_ns) = self
+            .host
+            .stamp
+            .unix_ns()
+            .and_then(|ns| u64::try_from(ns).ok())
+        else {
+            return time_untrusted();
+        };
         let req = UploadRequest {
             ctx: &a.ctx,
             bucket,
@@ -3032,7 +3080,7 @@ impl SessionExec {
             upload_id,
             generation,
             commit_id,
-            now_ns: unix_ns(),
+            now_ns,
             placement_generation: a.placement,
             checksum_alg: t.checksum_alg,
             handoff_event_id,
@@ -3099,13 +3147,15 @@ impl SessionExec {
         let ordered = self.host.bench.as_ref().is_some_and(|b| b.object_meta());
         #[cfg(not(feature = "bed-config-source"))]
         let ordered = false;
-        let Some(committed_at_ns) =
-            super::route_put::commit_time(&self.host.reads, &self.host.rt, a.ctx.scope(), ordered)
-        else {
-            return code(
-                RpcStatus::AuthorityUnavailable,
-                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-            );
+        let committed_at_ns = match super::route_put::commit_time(
+            &self.host.reads,
+            &self.host.rt,
+            a.ctx.scope(),
+            ordered,
+            self.host.stamp,
+        ) {
+            Ok(at) => at,
+            Err(c) => return code(RpcStatus::AuthorityUnavailable, c),
         };
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
         // (S4.2 (d): an enabled content-type index consumes the same event)
@@ -3290,11 +3340,16 @@ fn upload_answer(
     }
 }
 
-/// `initiated_ns`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
-/// bed build).
-fn unix_ns() -> u64 {
-    let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    unix_ms.saturating_mul(1_000_000)
+/// P3b-2 S2: a request whose informational stamp (SEAM-06 INV-LK-31) the host's clock cannot give is refused
+/// AUTHORITY_UNAVAILABLE `AUZ_TIME_UNTRUSTED` (retryable), before any metadata write; never stamped from another clock.
+fn time_untrusted() -> proto::ResponseEnvelope {
+    tracing::warn!(
+        "exec: no synchronised clock for a record's stamp; the request is refused (retryable)"
+    );
+    failure(
+        RpcStatus::AuthorityUnavailable,
+        &crate::stamp::time_untrusted(),
+    )
 }
 
 fn event(e: px::stream_event::Event) -> px::StreamEvent {
@@ -3335,7 +3390,9 @@ impl ExecConn for SessionExec {
         // WP-D0-11 PR-4a: one span per answered Dispatch; the answer itself is never changed
         // EX-D0-11: the provider calls it makes become child spans under its own span ID
         // the span start in ns, from the span clock its children use too (record times stay on `unix_ns`)
-        let (start_ns, started) = (super::spans::now_unix_ns(), Instant::now());
+        // (P3b-2 S2) read only when spans are attached: a host without spans reads no wall clock per Dispatch
+        let attached = self.host.spans.attached();
+        let (start_ns, started) = (attached.then(super::spans::now_unix_ns), Instant::now());
         // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B)
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
@@ -3345,9 +3402,9 @@ impl ExecConn for SessionExec {
         let children = super::spans::close();
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
         // D36 / SEAM-18 §3.14: nothing is formatted for a span that is not recorded
-        if !self.host.spans.attached() || !super::spans::keep(env, &answer) {
+        let Some(start_ns) = start_ns.filter(|_| super::spans::keep(env, &answer)) else {
             return answer;
-        }
+        };
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let span = super::spans::span_id();
         self.host.spans.record(&super::spans::dispatch_lines(
@@ -3744,6 +3801,44 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// P3b-2 S2 (XO ruling, 10 November 2026: writer locks are refused in a product until SEAM-06 `TrustedClock`).
+    /// DENY: with no trusted time (the synced kernel clock's host) Acquire, Heartbeat and Release are each refused
+    /// FAILED `ERR_FEATURE_UNQUALIFIED` (not retryable) by the gate the arm runs first, even where the switch would let
+    /// the op through (acquire enabled, replay finished). ALLOW: the bed's clock (its trusted-time stand-in) passes the
+    /// gate, and the switch then decides as before. (Through a product `ExecHost` Dispatch: P3b-2 S4/S5.)
+    #[test]
+    fn product_writer_lock_ops_are_refused_feature_unqualified() {
+        use crate::stamp::{StampClock, tests as clock};
+        let product = StampClock::Synced {
+            read: clock::synced,
+        };
+        assert!(!product.trusted_time());
+        assert!(StampClock::Bed.trusted_time());
+        for op in [
+            px::WRITER_LOCK_OP_ACQUIRE,
+            px::WRITER_LOCK_OP_HEARTBEAT,
+            px::WRITER_LOCK_OP_RELEASE,
+        ] {
+            assert!(
+                writer_lock_switch(op, true, true).is_none(),
+                "harness: the switch passes op {op}"
+            );
+            let refused = writer_lock_time_gate(product.trusted_time())
+                .expect("refused without trusted time");
+            assert_eq!(refused.status, RpcStatus::Failed.to_wire());
+            let e = refused.error.as_ref().expect("an error");
+            assert_eq!(e.code, err::ERR_FEATURE_UNQUALIFIED.get());
+            assert_eq!(
+                NvStxError::builder(err::ERR_FEATURE_UNQUALIFIED)
+                    .build()
+                    .kind(),
+                nv_stx_errors::ErrorKind::UnsupportedFeature
+            );
+            assert!(refused.body.is_none());
+            assert!(writer_lock_time_gate(StampClock::Bed.trusted_time()).is_none());
         }
     }
 

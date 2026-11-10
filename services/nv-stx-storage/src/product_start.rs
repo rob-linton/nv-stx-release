@@ -48,11 +48,18 @@ pub(crate) fn synced_clock() -> (u64, UnixTime) {
         .unwrap_or((0, UnixTime::since_unix_epoch(core::time::Duration::ZERO)))
 }
 
+/// The one sync predicate: the kernel calls the clock synchronised and its maximum error is within
+/// [`SYNC_MAX_ERROR_US`]. The start's gate ([`gate`]) and the exec path's informational stamps
+/// ([`crate::stamp::StampClock`]) both read time only through it.
+pub(crate) fn synced(r: &KernelClockReading) -> bool {
+    r.synchronised() && (0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us)
+}
+
 /// The upper bound, `ms + ceil(maxerror) + 1`, from one reading; `None` unless synchronised within the bound.
 fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
     // SEAM-06 OD-LK-25: unauthenticated time, gated on the kernel's own sync state and bound (widened, storage start)
     let r = r.ok()?;
-    if !r.synchronised() || !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) {
+    if !synced(&r) {
         return None;
     }
     let ms = u64::try_from(r.realtime_ns.div_euclid(1_000_000)).ok()?;

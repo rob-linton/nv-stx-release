@@ -2024,6 +2024,25 @@ mod bed_rerun {
             meters: &PutMeters,
             live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_stamped(
+                script,
+                publisher,
+                bucket,
+                meters,
+                live,
+                crate::stamp::StampClock::Bed,
+            )
+        }
+
+        /// [`serve_metered`] with the host's stamp clock `stamp` (P3b-2 S2).
+        fn serve_stamped(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            stamp: crate::stamp::StampClock,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2063,6 +2082,7 @@ mod bed_rerun {
                     limits: RECORD_PATH,
                     #[cfg(feature = "bed-config-source")]
                     bench: None,
+                    stamp,
                     early_windows: script.early,
                 },
                 script,
@@ -2189,6 +2209,56 @@ mod bed_rerun {
             let (r, _) = serve_metered(&mut s, &publisher, None, &refused, None);
             assert!(r.is_err());
             assert_eq!(refused.publish.snapshot().ops, 0);
+        }
+
+        /// P3b-2 S2 (XO ruling, 10 November 2026: informational stamps only from the synced kernel clock, never a
+        /// silent fallback). DENY: a two-sync PUT whose host clock is the kernel clock while it is unsynchronised is
+        /// refused `AuthorityUnavailable` + `AUZ_TIME_UNTRUSTED` (retryable) at its permit, before its publication:
+        /// nothing is published and nothing is answered `Completed`. ALLOW: the same PUT with a synced reading
+        /// publishes once and is answered, its `Last-Modified` stamp from that reading (the process's commit clock may
+        /// lift it, never lower it).
+        #[test]
+        fn product_put_with_an_unsynced_clock_is_refused_retryable() {
+            use crate::stamp::{StampClock, tests as clock};
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let unsynced = StampClock::Synced {
+                read: clock::unsync_status,
+            };
+            let (r, _) = serve_stamped(
+                &mut s,
+                &publisher,
+                None,
+                &PutMeters::default(),
+                None,
+                unsynced,
+            );
+            let f = r.unwrap_err();
+            assert_eq!(f.status, RpcStatus::AuthorityUnavailable);
+            assert_eq!(f.error.code(), nv_stx_errors::auz::AUZ_TIME_UNTRUSTED);
+            assert_eq!(
+                f.error.kind(),
+                nv_stx_errors::ErrorKind::FreshnessUnavailable
+            );
+            assert_eq!(publisher.count(), 0, "nothing published");
+            // ALLOW: the synced reading
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let synced = StampClock::Synced {
+                read: clock::synced,
+            };
+            let (r, _) = serve_stamped(
+                &mut s,
+                &publisher,
+                None,
+                &PutMeters::default(),
+                None,
+                synced,
+            );
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
         }
 
         /// SEAM-15 INV-KEY-01 / WP-D0-13 task 7, ALLOW: with the `Absent` key provider a PUT to a raw bucket (profile
@@ -2499,6 +2569,7 @@ mod bed_rerun {
                         live: None,
                         limits,
                         bench,
+                        stamp: crate::stamp::StampClock::Bed,
                         early_windows: 0,
                     },
                     script,
@@ -2514,7 +2585,10 @@ mod bed_rerun {
             #[test]
             fn an_eligible_put_is_answered_before_its_publication_commits() {
                 let rt = runtime();
-                let live = Arc::new(Reclaimer::new(Duration::from_secs(3600)));
+                let live = Arc::new(Reclaimer::new(
+                    Duration::from_secs(3600),
+                    crate::stamp::StampClock::Bed,
+                ));
                 let held = Arc::new(Held {
                     live: Some(Arc::clone(&live)),
                     ..Held::default()
@@ -4925,8 +4999,8 @@ mod bed_rerun {
 
             /// S6.22 slice A, DENY (XO): a PUT whose permit view took no TSO of its own is refused retryable
             /// (`AuthorityUnavailable`, `MD_AUTHORITY_UNAVAILABLE`), never answered and never stamped from a clock; and
-            /// with option (A) configured a two-sync PUT or Complete with no TSO gets no commit time (`commit_time` is
-            /// `None`: refused, never the wall clock). PRESERVE: the same PUT over a store that takes a TSO is answered
+            /// with option (A) configured a two-sync PUT or Complete with no TSO gets no commit time (`commit_time`
+            /// answers `MD_AUTHORITY_UNAVAILABLE`: refused, never the wall clock). PRESERVE: the same PUT over a store that takes a TSO is answered
             /// early (`a_precondition_put_is_never_answered_early`), and with option (A) off the commit time is
             /// answered as before.
             #[test]
@@ -4957,13 +5031,14 @@ mod bed_rerun {
                 assert_ne!(put.state(), PutState::Committed);
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 let scope = put.read_scope().0;
+                let bed = crate::stamp::StampClock::Bed;
                 assert_eq!(
-                    super::route_put::commit_time(&reads, rt.handle(), &scope, true),
-                    None,
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, true, bed),
+                    Err(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
                     "option (A) configured: no TSO, no commit time"
                 );
                 assert!(
-                    super::route_put::commit_time(&reads, rt.handle(), &scope, false).is_some(),
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, false, bed).is_ok(),
                     "option (A) off: the commit time as before"
                 );
             }
@@ -5482,4 +5557,35 @@ fn deny_pilot_part_upload_missing_or_commit_ambiguous() {
         io::IO_COMMIT_AMBIGUOUS,
     );
     assert_eq!(put.outcome(), Outcome::Publishing);
+}
+
+/// P3b-2 S2 (XO ruling, 10 November 2026: background loops never stamp without the synced kernel clock). DENY: a
+/// reclaimer timed by the kernel clock while it is unsynchronised skips its pass: no handoff is consumed, no sweep is
+/// planned (the namespace it noted is never visited), nothing is retired or unlinked. ALLOW: the same reclaimer with a
+/// synchronised reading runs the pass and visits the namespace. (The tick thread of a product host: P3b-2 S4/S5.)
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn background_tick_skips_without_a_synced_stamp() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on, ctx};
+    use crate::exec::reclaim::{ReclaimRun, Reclaimer};
+    use crate::stamp::{StampClock, tests as clock};
+    let (md, store) = (Mem::default(), MemStore::default());
+    for (read, visits) in [
+        (clock::unsync_status as crate::stamp::ReadKernelClock, false),
+        (clock::synced, true),
+    ] {
+        let r = Reclaimer::new(Duration::from_secs(3600), StampClock::Synced { read });
+        r.note(&ctx(), [0x5A; 16]);
+        let visited = std::cell::Cell::new(0);
+        let run = block_on(r.run_once(&md, &store, |_, _, _| {
+            visited.set(visited.get() + 1);
+            None
+        }));
+        assert_eq!(run, ReclaimRun::default(), "nothing retired or unlinked");
+        assert_eq!(
+            visited.get() > 0,
+            visits,
+            "the noted namespace's sweep visits"
+        );
+    }
 }

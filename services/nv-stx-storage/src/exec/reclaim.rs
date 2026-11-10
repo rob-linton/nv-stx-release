@@ -100,12 +100,9 @@ pub(crate) struct Reclaimer {
     /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
     /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
     held: Mutex<std::collections::HashSet<[u8; 16]>>,
-}
-
-/// The bed's system clock (SEAM-13 §3.15a, `bed_system_clock`): this module is bed-only. It times only the
-/// reclamation delay, never anything on disk (SEAM-04 INV-PF-41).
-fn now_ms() -> u64 {
-    crate::acceptor::bed_system_clock().0
+    /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
+    /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
+    clock: crate::stamp::TickStamp,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -115,8 +112,8 @@ fn mint() -> Result<CommitId, NvStxError> {
 }
 
 impl Reclaimer {
-    /// A reclaimer whose rows become reclaimable `delay` after they are retired.
-    pub(crate) fn new(delay: Duration) -> Self {
+    /// A reclaimer whose rows become reclaimable `delay` after they are retired, timed by `clock`.
+    pub(crate) fn new(delay: Duration, clock: crate::stamp::StampClock) -> Self {
         Self {
             delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             inner: Mutex::new(Inner {
@@ -124,6 +121,7 @@ impl Reclaimer {
             }),
             live: LiveLeases::default(),
             held: Mutex::new(std::collections::HashSet::new()),
+            clock: crate::stamp::TickStamp::new(clock, "reclaim"),
         }
     }
 
@@ -160,7 +158,7 @@ impl Reclaimer {
     }
 
     /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds).
-    pub(crate) fn from_env() -> Self {
+    pub(crate) fn from_env(clock: crate::stamp::StampClock) -> Self {
         let delay = std::env::var("NVSTX_BED_RECLAIM_DELAY_S")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -169,7 +167,7 @@ impl Reclaimer {
             delay_s = delay.as_secs(),
             "exec: reclaimer ready (basic CP-017: whole dead segments)"
         );
-        Self::new(delay)
+        Self::new(delay, clock)
     }
 
     /// The pass interval: [`RECLAIM_TICK`], or the delay when a bed shortens it below that (at least 1 s).
@@ -187,7 +185,10 @@ impl Reclaimer {
         store: &S,
         scope_of: impl Fn(&RequestContext, [u8; 16], StoreOps) -> Option<StoreScope>,
     ) -> ReclaimRun {
-        let now = now_ms();
+        // P3b-2 S2: no reading, no pass (nothing is retired or unlinked); the next tick retries
+        let Some(now) = self.clock.unix_ms() else {
+            return ReclaimRun::default();
+        };
         let spaces = match self.inner.lock() {
             Ok(inner) => inner.namespaces.values().cloned().collect::<Vec<_>>(),
             Err(_) => return ReclaimRun::default(),

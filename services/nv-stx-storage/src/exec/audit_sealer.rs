@@ -399,6 +399,8 @@ pub(crate) struct AuditSealer {
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl AuditSealer {
@@ -406,6 +408,7 @@ impl AuditSealer {
         node: [u8; 16],
         signer: Option<SealSigner>,
         failpoint: Option<SealFailpoint>,
+        stamp: crate::stamp::StampClock,
     ) -> Self {
         if signer.is_none() {
             // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
@@ -416,6 +419,7 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
@@ -466,6 +470,10 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return SealRun::default();
+        }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
@@ -655,9 +663,7 @@ impl AuditSealer {
             return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
             tenant,
