@@ -27,8 +27,8 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, OutboxClassPage,
-    OutboxEventKey, TxnOptions, outbox_class_page,
+    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
+    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_class_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
