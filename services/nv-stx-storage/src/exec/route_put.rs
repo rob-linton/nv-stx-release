@@ -605,7 +605,7 @@ where
         a.rt,
         a.quota_ceilings,
         Instant::now(),
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         a.bench.as_ref(),
     );
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
@@ -675,7 +675,7 @@ pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
     rt: &tokio::runtime::Handle,
     ceilings: &QuotaCeilingCache,
     now: Instant,
-    #[cfg(feature = "bed-config-source")] bench: Option<&super::bench_ack::BenchPut>,
+    #[cfg(feature = "data-path")] bench: Option<&super::bench_ack::BenchPut>,
 ) -> Result<(), PutRefused> {
     // SEAM-21 INV-ADM-01: (R1/R6, #1743-stack pilot review HIGH 1) the reserve (and, under a bench start, the bucket gate) only for
     // a LIMITED bucket. An unlimited bucket's PUTs never queue behind each other and make no reserve (it would answer
@@ -685,7 +685,7 @@ pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
     if !rt.block_on(put.quota_limited(publisher, ceilings, now)) {
         return Ok(());
     }
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     if let Some(b) = bench {
         let gate = b.ack.quota_gate(put.read_scope().1);
         let mut pending = gate

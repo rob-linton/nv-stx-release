@@ -531,7 +531,7 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     quota_reservation: Option<ReservationId>,
     /// R6: the bytes this PUT holds in its bucket's in-process pending total (an in-process admission), from W1 until
     /// its publication ends (moved into the background job when it is answered early).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     quota_hold: Option<super::bench_ack::QuotaHold>,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]); its token says the
     /// early answer's publication is `publish_settled` (C1), so the answer may carry a T1 carried ref.
@@ -704,7 +704,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             lease,
             quota: None,
             quota_reservation: None,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             quota_hold: None,
             ingest: Some(ingest),
             ready: None,
@@ -874,7 +874,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
 
     /// R6: counts this PUT's declared length in its bucket's in-process `pending` total (the caller holds `gate`'s
     /// lock, as `pending`) until its publication ends.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn hold_quota(&mut self, gate: &Arc<std::sync::Mutex<u64>>, pending: &mut u64) {
         self.quota_hold = Some(super::bench_ack::QuotaHold::take(
             gate,
@@ -885,7 +885,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
 
     /// The W1 decision.
     #[cfg_attr(
-        not(any(test, feature = "bed-config-source")),
+        not(any(test, feature = "data-path")),
         allow(dead_code, reason = "read by the bench arm and the tests")
     )]
     pub(crate) fn quota(&self) -> Option<QuotaCommit> {

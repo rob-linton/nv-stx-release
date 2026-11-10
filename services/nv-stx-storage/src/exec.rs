@@ -136,7 +136,7 @@ pub(crate) mod versioning;
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
 // Slice 1 of SEAM-21: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) mod bucket_limits;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
