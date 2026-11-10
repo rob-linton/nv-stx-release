@@ -1798,6 +1798,12 @@ impl BedConfigSource {
         self.holders.len()
     }
 
+    /// The storage nodes the bed names as record holders (`holders[]`), in file order: q90's DeleteBucket fences every
+    /// other one's window row.
+    pub fn holder_nodes(&self) -> Vec<NodeId> {
+        self.holders.iter().map(|(n, _)| *n).collect()
+    }
+
     /// The namespaces `node` holds a ServiceAssignment for (`assignments[]`, OD-MD-29 stand-in), in file order: the
     /// bed's expansion of a `pool` service scope (D9-4 pilot). Empty for a node the file does not assign.
     // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from, never a wider set
