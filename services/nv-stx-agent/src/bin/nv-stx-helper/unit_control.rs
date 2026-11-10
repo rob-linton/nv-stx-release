@@ -27,7 +27,9 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. Steps 1-3 and 6 are shared.
+//! `install.rs`; `ActivateGeneration` also applies the release's own account fragment, validated closed, with
+//! `systemd-sysusers` through the same port before it moves the link (`provider_account.rs`, S2.2 task 5d-b). Steps
+//! 1-3 and 6 are shared.
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
@@ -43,7 +45,7 @@ use std::time::Duration;
 use nv_stx_config::bootstrap::{
     INTERIM_CP023_SOCKET_GROUP, interim_provider_entrypoint, interim_provider_service_account,
 };
-use nv_stx_config::core_layout::AGENT_HOME;
+use nv_stx_config::core_layout::{AGENT_HOME, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
@@ -65,6 +67,7 @@ use crate::exec_start;
 use crate::fsview::{self, Kind};
 use crate::install::{self, InstallPorts, NoFailpoints, Owners};
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
+use crate::provider_account;
 use crate::queue::{self, HELPER_REL, Refusal, Taken, errno};
 use crate::release::{self, CARD_STATE, ReleaseRoot};
 
@@ -87,13 +90,20 @@ pub(crate) fn provider_service(instance: HostedInstance) -> String {
     format!("nv-stx-provider@{}.service", instance.as_str())
 }
 
-/// The fixed systemctl calls; nothing else is ever run. The instance is an entry of the closed hostable list.
+/// The fixed systemctl calls, and `ActivateGeneration`'s one `systemd-sysusers` call; nothing else is ever run. The
+/// instance is an entry of the closed hostable list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
     StartSocket(HostedInstance),
     StopSocket(HostedInstance),
     StopService(HostedInstance),
+    /// `systemd-sysusers /var/lib/nv-stx/releases/<hex>/sysusers.d/<account>.conf`: the release-tree fragment
+    /// `provider_account::apply` validated, `account` from the compiled table (S2.2 task 5d-b).
+    Sysusers {
+        release: ArtifactDigest,
+        account: &'static str,
+    },
 }
 
 impl Call {
@@ -105,11 +115,17 @@ impl Call {
             Self::StartSocket(i) => v("start", provider_run::provider_socket(i)),
             Self::StopSocket(i) => v("stop", provider_run::provider_socket(i)),
             Self::StopService(i) => v("stop", provider_service(i)),
+            // SEAM-19 INV-DEP-34: one path, the validated release-tree file; never --remove, --root or a request path
+            Self::Sysusers { release, account } => vec![
+                SYSTEMD_SYSUSERS.to_owned(),
+                provider_account::fragment_path(&release, account),
+            ],
         }
     }
 }
 
-/// Runs systemctl. Production runs the fixed argv; tests record the calls.
+/// Runs systemctl (and `ActivateGeneration`'s `systemd-sysusers`). Production runs the fixed argv; tests record the
+/// calls.
 pub(crate) trait Systemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal>;
 }
@@ -463,7 +479,7 @@ impl Host {
 }
 
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
-fn account_files(
+pub(crate) fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
@@ -884,7 +900,15 @@ fn act(
             artifact,
             generation,
         } => epoch_current(req, journal).and_then(|()| {
-            install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
+            install::activate_generation(
+                &h.root,
+                &owners,
+                *instance,
+                artifact,
+                *generation,
+                ports,
+                sys,
+            )
         }),
     }
 }

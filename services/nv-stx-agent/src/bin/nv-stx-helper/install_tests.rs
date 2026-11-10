@@ -1202,3 +1202,292 @@ fn ct_dep_40_a_release_not_owned_by_root_is_refused() {
     assert_eq!(super::verify_release(&rel, &exp, &own), Ok(()));
     assert_eq!(reader_as(b.uid), Ok(d));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// S2.2 task 5d-b: the provider release's own account fragment (provider_account.rs). Every DENY shows
+// systemd-sysusers was never invoked and nothing changed; the ALLOW shows it invoked once with exactly the release-tree
+// path, then Start's account check passing; a re-activation invokes nothing.
+// ---------------------------------------------------------------------------------------------------------------
+
+const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+    daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+    nvstx-agent:x:990:990::/var/lib/nv-stx/agent:/usr/sbin/nologin\n";
+const GROUP: &str = "root:x:0:\ndaemon:x:1:\nnvstx-agent:x:990:\nnvstx-admin:x:991:nvstx-agent\n";
+const CP023_FRAGMENT: &str = "# the cp-023 service account (SEAM-19 3.4)\nu nvstx-cp023 - - /nonexistent /usr/sbin/nologin\n";
+const FRAGMENT_REL: &str = "sysusers.d/nvstx-cp023.conf";
+
+/// `/etc/passwd` and `/etc/group` beneath the bed's root (0644, the bed's owner).
+fn etc(b: &Bed, passwd: &str, group: &str) {
+    std::fs::create_dir_all(b.dir.join("etc")).unwrap();
+    mode(&b.dir.join("etc"), 0o755);
+    for (f, t) in [("etc/passwd", passwd), ("etc/group", group)] {
+        std::fs::write(b.dir.join(f), t).unwrap();
+        mode(&b.dir.join(f), 0o644);
+    }
+}
+
+fn etc_unchanged(b: &Bed, passwd: &str, group: &str) {
+    assert_eq!(
+        std::fs::read_to_string(b.dir.join("etc/passwd")).unwrap(),
+        passwd
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.dir.join("etc/group")).unwrap(),
+        group
+    );
+}
+
+/// The command double: records every call; a successful `systemd-sysusers` adds what the tool would for the cp-023
+/// fragment, unless `create` is off. Any systemctl call fails the test.
+struct Sysusers {
+    calls: Vec<Call>,
+    root: PathBuf,
+    status: ChildStatus,
+    create: bool,
+}
+
+impl Sysusers {
+    fn new(b: &Bed) -> Self {
+        Self {
+            calls: Vec::new(),
+            root: b.dir.clone(),
+            status: ChildStatus::Exited(0),
+            create: true,
+        }
+    }
+}
+
+impl Systemctl for Sysusers {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        assert!(
+            matches!(call, Call::Sysusers { .. }),
+            "ActivateGeneration ran systemctl: {call:?}"
+        );
+        self.calls.push(call);
+        if self.status == ChildStatus::Exited(0) && self.create {
+            for (f, line) in [
+                (
+                    "etc/passwd",
+                    "nvstx-cp023:x:989:989::/nonexistent:/usr/sbin/nologin\n",
+                ),
+                ("etc/group", "nvstx-cp023:x:989:\n"),
+            ] {
+                let p = self.root.join(f);
+                let mut t = std::fs::read_to_string(&p).unwrap();
+                t.push_str(line);
+                std::fs::write(&p, t).unwrap();
+            }
+        }
+        Ok(self.status)
+    }
+}
+
+/// A CP-023 release listing `extra` files beside the usual ones, staged and installed.
+fn installed_with(b: &Bed, extra: &[(&'static str, &str)]) -> ArtifactDigest {
+    let mut fs = files(CP023.1);
+    for &(p, t) in extra {
+        fs.push((p, t.as_bytes().to_vec(), "0444"));
+    }
+    let m = manifest("provider", "product-service-provider", CP023.1, &fs);
+    let d = stage_as(b, &m, &fs);
+    executed(b, &op(80), run(b, &op(80), &install(&d)));
+    d
+}
+
+fn activate_with(
+    b: &Bed,
+    id: &str,
+    d: &ArtifactDigest,
+    generation: u64,
+    sys: &mut Sysusers,
+) -> Result<Done, Refusal> {
+    put(b, id, &activate("cp-023", d, generation));
+    drain_queue_with(&b.host, sys, &mut Epoch(3), &mut NoFailpoints)
+}
+
+/// A refused activation: no sysusers call, no link, no generation, the account files as they were.
+fn refused_untouched(b: &Bed, sys: &Sysusers, r: Result<Done, Refusal>, cause: &str) {
+    refused(b, &op(1), r, "DEP_HELPER_REFUSED", cause);
+    assert!(sys.calls.is_empty(), "{cause}: systemd-sysusers ran");
+    assert_eq!(read_link(b, "cp-023"), None, "{cause}");
+    assert_eq!(generation(b, "cp-023"), None, "{cause}");
+}
+
+#[test]
+fn s22_5db_deny_a_closed_fragment_rule_refuses_before_sysusers_runs() {
+    let u = "u nvstx-cp023 - - - /usr/sbin/nologin\n";
+    let cases: Vec<(String, &str)> = vec![
+        (
+            "u nvstx-agent - - - /usr/sbin/nologin\n".into(),
+            "reserved_name",
+        ),
+        (format!("{u}m nvstx-cp023 nvstx-admin\n"), "extra_group"),
+        (
+            format!("{u}u nvstx-cp023x - - - /usr/sbin/nologin\n"),
+            "second_user",
+        ),
+        ("u nvstx-cp023 0 - - /usr/sbin/nologin\n".into(), "uid_zero"),
+        (
+            "u nvstx-cp023 989 - - /usr/sbin/nologin\n".into(),
+            "fixed_id",
+        ),
+        // an existing system user (daemon is in /etc/passwd) that is not this account
+        ("u daemon - - - /usr/sbin/nologin\n".into(), "foreign_name"),
+        (format!("{u}g nvstx-extra -\n"), "group_line"),
+        (
+            "u nvstx-cp020 - - - /usr/sbin/nologin\n".into(),
+            "foreign_name",
+        ),
+        ("u nvstx-cp%i - - - /usr/sbin/nologin\n".into(), "specifier"),
+        (
+            "u nvstx-cp023 - - /var/%h /usr/sbin/nologin\n".into(),
+            "specifier",
+        ),
+        ("u nvstx-cp023 - - - /bin/bash\n".into(), "shell"),
+        ("u nvstx-cp023 - - /root /usr/sbin/nologin\n".into(), "home"),
+        (format!("{u}r - 500-900\n"), "range"),
+    ];
+    for (text, rule) in cases {
+        let b = bed();
+        etc(&b, PASSWD, GROUP);
+        let d = installed_with(&b, &[(FRAGMENT_REL, &text)]);
+        let mut sys = Sysusers::new(&b);
+        let r = activate_with(&b, &op(1), &d, 0, &mut sys);
+        refused_untouched(&b, &sys, r, rule);
+        etc_unchanged(&b, PASSWD, GROUP);
+    }
+}
+
+#[test]
+fn s22_5db_deny_a_foreign_declaration_or_an_existing_non_service_account_refuses_before_sysusers_runs()
+ {
+    let cp020 = "u nvstx-cp020 - - - /usr/sbin/nologin\n";
+    // the manifest declares another instance's account, or two fragments
+    for (extra, cause) in [
+        (
+            vec![("sysusers.d/nvstx-cp020.conf", cp020)],
+            "declares account fragment sysusers.d/nvstx-cp020.conf",
+        ),
+        (
+            vec![(FRAGMENT_REL, CP023_FRAGMENT), ("sysusers.d/x.conf", cp020)],
+            "more than one sysusers.d/ fragment",
+        ),
+    ] {
+        let b = bed();
+        etc(&b, PASSWD, GROUP);
+        let d = installed_with(&b, &extra);
+        let mut sys = Sysusers::new(&b);
+        let r = activate_with(&b, &op(1), &d, 0, &mut sys);
+        refused_untouched(&b, &sys, r, cause);
+    }
+    // nvstx-cp023 already exists but is not a service account: uid 0, gid 0, or a login shell
+    for (pw, gr, cause) in [
+        (
+            "nvstx-cp023:x:0:989::/nonexistent:/usr/sbin/nologin\n",
+            "nvstx-cp023:x:989:\n",
+            "service_user_uid_zero",
+        ),
+        (
+            "nvstx-cp023:x:989:989::/nonexistent:/usr/sbin/nologin\n",
+            "nvstx-cp023:x:0:\n",
+            "service_group_gid_zero",
+        ),
+        (
+            "nvstx-cp023:x:989:989::/nonexistent:/bin/sh\n",
+            "nvstx-cp023:x:989:\n",
+            "service_user_shell",
+        ),
+        ("", "nvstx-cp023:x:989:\n", "service_user_missing"),
+    ] {
+        let b = bed();
+        let (passwd, group) = (format!("{PASSWD}{pw}"), format!("{GROUP}{gr}"));
+        etc(&b, &passwd, &group);
+        let d = installed_with(&b, &[(FRAGMENT_REL, CP023_FRAGMENT)]);
+        let mut sys = Sysusers::new(&b);
+        let r = activate_with(&b, &op(1), &d, 0, &mut sys);
+        refused_untouched(&b, &sys, r, cause);
+        etc_unchanged(&b, &passwd, &group);
+    }
+}
+
+#[test]
+fn s22_5db_allow_the_cp023_fragment_is_applied_from_the_release_tree_then_start_passes_the_account_check()
+ {
+    let b = bed();
+    etc(&b, PASSWD, GROUP);
+    let d = installed_with(&b, &[(FRAGMENT_REL, CP023_FRAGMENT)]);
+    // before: Start's account check refuses (no account yet)
+    assert!(crate::unit_control::service_account(&b.host.root, b.uid, "cp-023").is_err());
+    let mut sys = Sysusers::new(&b);
+    executed(&b, &op(1), activate_with(&b, &op(1), &d, 0, &mut sys));
+    // exactly one call, with exactly the release-tree path (written out here, not taken from the helper)
+    assert_eq!(sys.calls.len(), 1);
+    assert_eq!(
+        sys.calls[0].argv(),
+        vec![
+            "/usr/bin/systemd-sysusers".to_owned(),
+            format!(
+                "/var/lib/nv-stx/releases/{}/sysusers.d/nvstx-cp023.conf",
+                hex(&d.0)
+            ),
+        ]
+    );
+    // that path beneath the bed's root is the verified release file, holding the signed bytes
+    let f = release(&b, &d).join(FRAGMENT_REL);
+    assert_eq!(std::fs::read(&f).unwrap(), CP023_FRAGMENT.as_bytes());
+    assert_eq!(perm(&f), 0o444);
+    assert_eq!(
+        read_link(&b, "cp-023"),
+        Some(format!("../../releases/{}", hex(&d.0)))
+    );
+    assert_eq!(generation(&b, "cp-023").as_deref(), Some("1\n"));
+    assert_eq!(reader(&b, CP023), Ok(d));
+    // the following Start's account check passes
+    assert_eq!(
+        crate::unit_control::service_account(&b.host.root, b.uid, "cp-023"),
+        Ok(("nvstx-cp023", "nvstx-cp023"))
+    );
+    // idempotent: re-activating the active generation is a no-op, with no second sysusers call
+    executed(&b, &op(2), activate_with(&b, &op(2), &d, 0, &mut sys));
+    assert!(
+        result(&b, &op(2))["detail"]
+            .as_str()
+            .unwrap()
+            .contains("already active")
+    );
+    assert_eq!(sys.calls.len(), 1);
+    assert_eq!(generation(&b, "cp-023").as_deref(), Some("1\n"));
+}
+
+#[test]
+fn s22_5db_allow_an_existing_cp023_account_is_kept_and_a_failed_sysusers_changes_nothing() {
+    // the account already exists as a service account: sysusers runs (a no-op for it) and the activation completes
+    let b = bed();
+    let pw = format!("{PASSWD}nvstx-cp023:x:989:989::/nonexistent:/usr/sbin/nologin\n");
+    let gr = format!("{GROUP}nvstx-cp023:x:989:\n");
+    etc(&b, &pw, &gr);
+    let d = installed_with(&b, &[(FRAGMENT_REL, CP023_FRAGMENT)]);
+    let mut sys = Sysusers::new(&b);
+    sys.create = false;
+    executed(&b, &op(1), activate_with(&b, &op(1), &d, 0, &mut sys));
+    assert_eq!(sys.calls.len(), 1);
+    etc_unchanged(&b, &pw, &gr);
+    // DENY: sysusers fails, or exits 0 without creating the account: the link and generation stay absent
+    for (status, create, cause) in [
+        (ChildStatus::Exited(1), true, "ended Exited(1)"),
+        (ChildStatus::Signaled(9), true, "ended Signaled(9)"),
+        (ChildStatus::Exited(0), false, "is not in /etc/passwd"),
+    ] {
+        let b = bed();
+        etc(&b, PASSWD, GROUP);
+        let d = installed_with(&b, &[(FRAGMENT_REL, CP023_FRAGMENT)]);
+        let mut sys = Sysusers::new(&b);
+        sys.status = status;
+        sys.create = create;
+        let r = activate_with(&b, &op(1), &d, 0, &mut sys);
+        refused(&b, &op(1), r, "DEP_HELPER_REFUSED", cause);
+        assert_eq!(sys.calls.len(), 1);
+        assert_eq!(read_link(&b, "cp-023"), None);
+        assert_eq!(generation(&b, "cp-023"), None);
+    }
+}

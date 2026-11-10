@@ -21,6 +21,7 @@ mod exec_start;
 mod fsview;
 mod install;
 mod prepare;
+mod provider_account;
 mod queue;
 mod release;
 #[cfg(test)]

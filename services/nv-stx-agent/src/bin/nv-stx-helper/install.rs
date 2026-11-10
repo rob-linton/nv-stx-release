@@ -31,7 +31,11 @@
 //!    `DEP_GENERATION_CONFLICT` and nothing changes. A state already at (`generation + 1`, `<hex>`) is Executed. A link
 //!    with no generation file is refused, except the one state a crashed first activation leaves: the link already at
 //!    `<hex>` and an expected generation of 0, which the re-run finishes (Q3 "a re-run after a crash is idempotent on
-//!    the identical release"). A generation file with no link is refused;
+//!    the identical release"). A generation file with no link is refused. Then the release's own account fragment,
+//!    when its manifest lists one below `sysusers.d/`, is read beneath the verified release directory, validated
+//!    closed and applied with `systemd-sysusers` on that same file (`provider_account::apply`, S2.2 task 5d-b); a
+//!    refusal leaves the link, the generation and the accounts as they were, and a state already at
+//!    (`generation + 1`, `<hex>`) has returned before it and runs nothing;
 //! 6. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, renamed over `active`,
 //!    the directory `fsync`ed;
 //! 7. then `generation` written `n + 1` through `write_atomic` (0444). Link first, generation second: a crash between
@@ -61,8 +65,10 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use crate::fsview;
+use crate::provider_account;
 use crate::queue::{self, Refusal, errno};
 use crate::release::CARD_STATE;
+use crate::unit_control::Systemctl;
 
 /// The agent's staged trees, relative to `/` (SEAM-19 §3.9).
 const STAGED_REL: &str = "var/lib/nv-stx/packages/staged";
@@ -727,6 +733,7 @@ pub(crate) fn activate_generation(
     artifact: &ArtifactDigest,
     expected: u64,
     ports: &mut dyn InstallPorts,
+    sys: &mut dyn Systemctl,
 ) -> Result<String, Refusal> {
     let inst = instance.as_str();
     let Some(entrypoint) = interim_provider_entrypoint(inst) else {
@@ -810,6 +817,9 @@ pub(crate) fn activate_generation(
             format!("expected generation {expected}, but {inst} is at generation {cur}"),
         ));
     }
+    // SEAM-19 INV-DEP-34: the provider's own account exists before the link moves, so before its first Start; a
+    // refused fragment changes nothing (S2.2 task 5d-b)
+    provider_account::apply(root, o, &rel, m.files(), inst, artifact, sys)?;
     match unlinkat(&dir, ACTIVE_TMP, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(e) => {
