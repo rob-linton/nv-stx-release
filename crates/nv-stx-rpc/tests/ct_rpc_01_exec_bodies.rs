@@ -292,9 +292,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
         n += 1;
     }
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
-    // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases
+    // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
+    // 120 before S4.6 Object Lock slice 2's five bucket-target cases (BucketTarget.object_lock_enabled, tag 7)
     assert_eq!(
-        n, 120,
+        n, 125,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -418,6 +419,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // WP-D2-05 task 2 PR-2 (pilot): the destination-grant writes
     ("exec", "BucketTarget", "release_digest", 5),
     ("exec", "BucketTarget", "grant_id", 6),
+    // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the CREATE-only lock flag (bit 23)
+    ("exec", "BucketTarget", "object_lock_enabled", 7),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),

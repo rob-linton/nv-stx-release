@@ -39,8 +39,8 @@
 use nv_stx_errors::{NvStxError, err, lk, s3};
 use nv_stx_extension_api::version_lifecycle::{
     DefaultRetention, DeleteDisposition, LegalHold, LockConfig, LockOwner, PublicVersion,
-    PublishDisposition, RetentionMode, RetentionPeriod, Supersede, VersionLifecycleProvider,
-    VersioningState,
+    PublishDisposition, QualifiedTime, Retention, RetentionMode, RetentionPeriod, Supersede,
+    VersionLifecycleProvider, VersioningState,
 };
 use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::{ArtifactDigest, ProviderRef};
@@ -246,6 +246,27 @@ impl VersionLifecycleProvider for ReferenceVersioning {
         encode_config(next)
     }
 
+    /// S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7): no configuration or no rule, no retention; a rule
+    /// without qualified time, `LK_TIME_UNQUALIFIED`. A rule with qualified time is not reachable in any build today
+    /// (no qualified time exists); per-version retention is deferred, so it is refused `ERR_FEATURE_NOT_INSTALLED`
+    /// rather than computed, and no retention state is ever written.
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<Retention>, NvStxError> {
+        let Some(b) = bucket_lock else {
+            return Ok(None);
+        };
+        match (decode_config(b)?.default_retention, now) {
+            (None, _) => Ok(None),
+            // SEAM-06 OD-LK-07: a default is qualified.upper + period (§3.14.2), so with no qualified "now" it cannot
+            // be applied
+            (Some(_), None) => Err(NvStxError::builder(lk::LK_TIME_UNQUALIFIED).build()),
+            (Some(_), Some(_)) => Err(NvStxError::builder(err::ERR_FEATURE_NOT_INSTALLED).build()),
+        }
+    }
+
     fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
         hold_of(lock)
     }
@@ -350,6 +371,46 @@ mod tests {
         }
     }
 
+    /// A qualified time sample (no build has one; the provider is pure over it).
+    const T: QualifiedTime = QualifiedTime {
+        lower_ms: 1_000,
+        upper_ms: 2_000,
+    };
+
+    /// S4.6 Object Lock slice 2 step 2d, `effective_retention` (owner ruling nv-stx-8c 7; oracle: the rows written
+    /// out here from the ruling, the bytes by hand from the module doc). ALLOW: no attachment and a lock-enabled bucket
+    /// with no rule take no retention, with or without time (7(v): unchanged). DENY: a rule (each mode and unit) with no
+    /// qualified time is `LK_TIME_UNQUALIFIED`, never "no retention"; a rule with qualified time is not reachable today
+    /// and is refused `ERR_FEATURE_NOT_INSTALLED` (per-version retention deferred), never a computed retention.
+    #[test]
+    fn a_default_rule_is_never_applied_without_qualified_time() {
+        let p = &PROVIDER;
+        let no_rule = [0xB1, 0, 0, 0, 0, 0, 0];
+        for now in [None, Some(T)] {
+            assert_eq!(p.effective_retention(None, now).unwrap(), None);
+            assert_eq!(p.effective_retention(Some(&no_rule), now).unwrap(), None);
+        }
+        for rule in [
+            [0xB1, 1, 1, 0, 0, 0, 30],
+            [0xB1, 2, 1, 0, 0, 0, 1],
+            [0xB1, 1, 2, 0, 0, 0, 1],
+            [0xB1, 2, 2, 0, 0, 0, 7],
+        ] {
+            assert_eq!(
+                p.effective_retention(Some(&rule), None).unwrap_err().code(),
+                lk::LK_TIME_UNQUALIFIED,
+                "{rule:?}"
+            );
+            assert_eq!(
+                p.effective_retention(Some(&rule), Some(T))
+                    .unwrap_err()
+                    .code(),
+                err::ERR_FEATURE_NOT_INSTALLED,
+                "{rule:?}"
+            );
+        }
+    }
+
     fn rule(mode: RetentionMode, period: RetentionPeriod) -> LockConfig {
         LockConfig {
             default_retention: Some(DefaultRetention { mode, period }),
@@ -444,6 +505,16 @@ mod tests {
                 .is_err(),
                 "{b:?}"
             );
+        }
+        // S4.6 Object Lock slice 2 step 2d: nor is any of them read as "no rule" at publication
+        for b in bad {
+            for now in [None, Some(T)] {
+                assert_eq!(
+                    p.effective_retention(Some(b), now).unwrap_err().code(),
+                    err::ERR_INTERNAL,
+                    "{b:?}"
+                );
+            }
         }
         // a bucket's configuration is never a version's lock state
         let enabled = [0xB1, 0, 0, 0, 0, 0, 0];

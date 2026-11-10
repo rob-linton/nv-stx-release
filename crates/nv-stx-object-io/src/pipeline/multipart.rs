@@ -135,6 +135,10 @@ pub struct UploadRequest<'a> {
     /// bucket with no provider refuses at Create, as the Complete would. `None` serves only an unversioned bucket.
     /// Unused by Abort.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 Object Lock slice 2 step 2d: Create's time sample for the bucket's default retention rule, taken before
+    /// its transaction (`None`: unqualified, every build today). Create judges it as Complete will (advisory, as its
+    /// versioning decision: Complete decides again). Unused by Abort.
+    pub retention_time: Option<super::versioning::QualifiedTime>,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -382,6 +386,13 @@ pub async fn create_upload<Md: MetadataAuthority>(
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
         super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
+        // S4.6 Object Lock slice 2 step 2d: a default rule Complete could not apply refuses here first (advisory, as
+        // the versioning decision above; Complete's G11 is authoritative)
+        super::versioning::default_retention_gate(
+            req.versioning,
+            &b.record.provider_attachment,
+            req.retention_time,
+        )?;
         if txn
             .get_for_update::<MultipartUpload>(&upload_key)
             .await?
@@ -650,6 +661,9 @@ pub struct CompleteRequest<'a> {
     /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
     /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 Object Lock slice 2 step 2d: the time sample G11 judges the bucket's default retention rule with, taken
+    /// once before the transaction (`None`: unqualified, every build today).
+    pub retention_time: Option<super::versioning::QualifiedTime>,
 }
 
 /// A committed CompleteMultipartUpload.
@@ -1038,6 +1052,14 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // any write, as for a PUT; with none, a versioned record fails closed (501). Pure (SEAM-16 INV-EXT-17)
         let disposition =
             super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
+        // SEAM-05 INV-IO-32: G11 (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(ii)), the bucket's
+        // default rule on the field 64 this attempt read, before any write; a refusal publishes nothing and the upload
+        // stays Initiated. SEAM-06 INV-LK-22 OD-LK-07: no qualified time, no rule
+        super::versioning::default_retention_gate(
+            req.versioning,
+            &b.record.provider_attachment,
+            req.retention_time,
+        )?;
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort or Complete conflicts (a part
         // commit reads it without a lock; C3's locks on the listed parts are what conflict a re-upload of one)
         let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;

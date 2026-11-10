@@ -818,6 +818,7 @@ impl Case {
             committed_event_id: None,
             gate: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
         }
     }

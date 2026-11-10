@@ -191,6 +191,117 @@ impl VersionPolicy for Locking {
             }
         }
     }
+    /// S4.6 Object Lock slice 2 step 2d, as the ruling's table: no rule none; a rule without time
+    /// `LK_TIME_UNQUALIFIED`; a rule with time a retention from `upper` (a double that computes one, so core's refusal
+    /// of any retention is exercised; the reference provider refuses instead).
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<Retention>, NvStxError> {
+        let Some(b) = bucket_lock else {
+            return Ok(None);
+        };
+        match (decode_config(b)?.default_retention, now) {
+            (None, _) => Ok(None),
+            (Some(_), None) => {
+                Err(NvStxError::builder(nv_stx_errors::lk::LK_TIME_UNQUALIFIED).build())
+            }
+            (Some(r), Some(t)) => Ok(Some(Retention {
+                mode: r.mode,
+                retain_until_ms: t.upper_ms.saturating_add(86_400_000),
+            })),
+        }
+    }
+}
+
+/// A bucket's field 64 with a `GOVERNANCE` 1-day default rule, as [`Locking`] writes it.
+pub(crate) fn rule_field64() -> Vec<u8> {
+    bucket_field64(&LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(1),
+        }),
+    })
+}
+
+/// S4.6 Object Lock slice 2 step 2d, `default_retention_gate` (owner ruling nv-stx-8c 7; oracle: the ruling's rows).
+/// ALLOW (7(v)): an unlocked bucket passes with no provider at all, an unavailable one, or one keeping no lock state;
+/// a lock-enabled bucket with no rule passes, with or without time. DENY: a rule with no qualified time is
+/// `LK_TIME_UNQUALIFIED`; a retention answered with time is refused `ERR_FEATURE_NOT_INSTALLED` (per-version retention
+/// deferred: core never writes one); a lock-enabled bucket with no provider, one keeping no lock state, or another
+/// schema's attachment is `ERR_FEATURE_NOT_INSTALLED`, an unavailable provider `ERR_PROVIDER_UNAVAILABLE`, malformed
+/// bytes `ERR_INTERNAL`, and a provider without the method refuses (fail closed), never "no retention".
+#[test]
+fn a_default_rule_is_never_applied_without_qualified_time() {
+    let t = QualifiedTime {
+        lower_ms: 10,
+        upper_ms: 20,
+    };
+    let unlocked: [Option<&dyn VersionPolicy>; 4] = [
+        None,
+        Some(&Down),
+        Some(&Aws { attachment: false }),
+        Some(&Locking),
+    ];
+    for p in unlocked {
+        for now in [None, Some(t)] {
+            assert!(
+                default_retention_gate(p, &[], now).is_ok(),
+                "PRESERVE unlocked"
+            );
+        }
+    }
+    for now in [None, Some(t)] {
+        assert!(default_retention_gate(Some(&Locking), &lock_enabled_field64(), now).is_ok());
+    }
+    let rule = rule_field64();
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &rule, None)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &rule, Some(t))
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+    for (p, field64, want) in [
+        (None, rule.clone(), err::ERR_FEATURE_NOT_INSTALLED),
+        (None, lock_enabled_field64(), err::ERR_FEATURE_NOT_INSTALLED),
+        (
+            Some(&Aws { attachment: false } as &dyn VersionPolicy),
+            lock_enabled_field64(),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (Some(&Down), rule.clone(), err::ERR_PROVIDER_UNAVAILABLE),
+        (
+            Some(&Liar),
+            lock_enabled_field64(),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (Some(&Locking), vec![0xA5; 4], err::ERR_INTERNAL),
+        (Some(&Locking), held_field64(), err::ERR_INTERNAL),
+    ] {
+        for now in [None, Some(t)] {
+            assert_eq!(
+                default_retention_gate(p, &field64, now).unwrap_err().code(),
+                want
+            );
+        }
+    }
+    let o = lock_owner();
+    let other_schema = ProviderAttachment::new(o.provider, 3, vec![0xB1, 0, 0, 0])
+        .unwrap()
+        .to_cbe_vec();
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &other_schema, None)
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
 }
 
 /// ALLOW: no lock state is always removable, with or without a provider; the owner's held state refuses removal and

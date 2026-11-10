@@ -57,6 +57,7 @@ mod tests {
             document: Vec::new(),
             release_digest: digest,
             grant_id: grant,
+            object_lock_enabled: false,
         }
     }
 

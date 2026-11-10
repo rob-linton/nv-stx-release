@@ -351,8 +351,7 @@ pub struct BucketTarget {
     #[prost(bytes = "vec", tag = "3")]
     pub bucket: Vec<u8>,
     /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; PUT_VERSIONING: one
-    /// byte; PUT_LOCK_CONFIG (S4.6 Object Lock slice 2): the 6-byte configuration; CREATE: empty, or the one byte
-    /// `exec::CREATE_OBJECT_LOCK_ENABLED`; empty otherwise.
+    /// byte; PUT_LOCK_CONFIG (S4.6 Object Lock slice 2): the 6-byte configuration; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
     /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
@@ -361,6 +360,11 @@ pub struct BucketTarget {
     /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
     #[prost(bytes = "vec", tag = "6")]
     pub grant_id: Vec<u8>,
+    /// CREATE only (S4.6 Object Lock slice 2; SEAM-08 co-owner ruling of 10 November 2026): an Object Lock enabled
+    /// bucket (S3 `x-amz-bucket-object-lock-enabled: true`). Set on any other op it is refused; sent only on a session
+    /// that negotiated `Feature::EXEC_OBJECT_LOCK_CONFIG`.
+    #[prost(bool, tag = "7")]
+    pub object_lock_enabled: bool,
 }
 
 /// `BucketTarget.op`: CreateBucket.

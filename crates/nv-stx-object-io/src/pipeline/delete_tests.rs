@@ -1101,3 +1101,141 @@ fn a_foreign_bucket_attachment_or_an_unavailable_provider_changes_no_hold() {
     assert_eq!(after.revision, held.revision, "nothing written");
     assert_eq!(after.record.provider_attachment, held_field64());
 }
+
+// ---- S4.6 Object Lock slice 2 step 2d: G11, a default rule is never applied without qualified time ----
+
+use crate::pipeline::publication::RetentionJudgement;
+use crate::pipeline::versioning::tests::rule_field64;
+
+/// Publishes a 5-byte PUT at generation `g` (commit `c`) with [`Locking`] bound, judged `retention`.
+fn publish_locked(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    c: u8,
+    retention: RetentionJudgement,
+) -> Result<crate::pipeline::publication::PublishOutcome, NvStxError> {
+    let case = Case::new(g, c, &[5]);
+    let req = PublishRequest {
+        versioning: Some(&Locking),
+        retention,
+        ..case.req(ctx)
+    };
+    block_on(publish(md, &req))
+}
+
+/// Owner ruling nv-stx-8c 7(ii) and 8. DENY: a PUT into a lock-enabled bucket whose default rule needs a qualified
+/// "now" (none: `InTransaction(None)`, every build today) is refused `LK_TIME_UNQUALIFIED` by G11 inside the
+/// publication transaction, and nothing is written: no head, no version, not one row more. ALLOW (7(v)): the same
+/// bucket with no rule publishes, as an Enabled bucket's version.
+#[test]
+fn g11_refuses_a_put_under_a_default_rule_without_qualified_time() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, rule_field64());
+    let rows_before = md.0.lock().unwrap().rows.len();
+    let e = publish_locked(
+        &md,
+        &ctx,
+        GEN_A,
+        0x41,
+        RetentionJudgement::InTransaction(None),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_TIME_UNQUALIFIED);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None, "nothing committed");
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    assert_eq!(
+        md.0.lock().unwrap().rows.len(),
+        rows_before,
+        "no row written"
+    );
+    // ALLOW: a lock-enabled bucket with no rule publishes; the version carries no lock state of its own
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, lock_enabled_field64());
+    publish_locked(
+        &md,
+        &ctx,
+        GEN_A,
+        0x41,
+        RetentionJudgement::InTransaction(None),
+    )
+    .unwrap();
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).unwrap();
+    assert!(v.record.provider_attachment.is_empty());
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
+}
+
+/// The race of owner ruling nv-stx-8c 8: a rule set between admission and W6. Admission judged the bucket's field 64 as
+/// its view read it (lock-enabled, no rule: admitted); the rule then commits; G11 judges the field 64 the publication
+/// transaction reads, refuses `LK_TIME_UNQUALIFIED`, and nothing is published (the storage caller then abandons the
+/// candidate). PRESERVE: an unlocked bucket publishes with no provider bound and keeps field 64 absent.
+#[test]
+fn g11_refuses_when_a_rule_lands_between_admission_and_publication() {
+    use crate::pipeline::versioning::default_retention_gate;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, lock_enabled_field64());
+    // admission (W1), on what it read: no rule
+    assert!(default_retention_gate(Some(&Locking), &lock_enabled_field64(), None).is_ok());
+    // a PutObjectLockConfiguration with a rule commits before W6
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, rule_field64());
+    let e = publish_locked(
+        &md,
+        &ctx,
+        GEN_A,
+        0x41,
+        RetentionJudgement::InTransaction(None),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_TIME_UNQUALIFIED);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    // PRESERVE: an unlocked (unversioned) bucket, no provider bound: published, field 64 stays absent on the bucket
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    let b = read::<BucketRecord>(
+        &md,
+        &ctx,
+        &BucketRecordKey {
+            bucket: bucket_ctx().bucket,
+        },
+    )
+    .unwrap();
+    assert!(b.record.provider_attachment.is_empty(), "field 64 absent");
+}
+
+/// The reconciled D1 condition (nv-stx5): a one-sync PUT answered before a rule was added is judged at its order stamp
+/// and never refused at publication (refusing it would lose an acknowledged PUT). ALLOW: `DecidedAtStamp` publishes
+/// although the bucket now has a rule. DENY (the same store, the same rule): the two-sync judgement refuses.
+#[test]
+fn a_put_decided_at_its_stamp_is_never_re_judged_at_publication() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, rule_field64());
+    let e = publish_locked(
+        &md,
+        &ctx,
+        GEN_B,
+        0x42,
+        RetentionJudgement::InTransaction(None),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_TIME_UNQUALIFIED);
+    publish_locked(&md, &ctx, GEN_A, 0x41, RetentionJudgement::DecidedAtStamp).unwrap();
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
+}

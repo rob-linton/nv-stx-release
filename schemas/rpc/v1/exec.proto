@@ -184,13 +184,16 @@ message BucketTarget {
                                               // S4.6 Object Lock slice 2 (the Dispatch's op is S3OperationId 40 or
                                               // 41): PUT_LOCK_CONFIG: 6 bytes, mode u8 (0 no rule, 1 GOVERNANCE,
                                               // 2 COMPLIANCE), unit u8 (0 no rule, 1 Days, 2 Years), amount u32 BE
-                                              // (0 no rule, else >= 1); CREATE: empty, or 1 byte 1 (Object Lock
-                                              // enabled: versioning Enabled and the provider's configuration in the
-                                              // create transaction); empty otherwise
+                                              // (0 no rule, else >= 1); empty otherwise
   // WP-D2-05 task 2 PR-2 (pilot; the SEAM-08 §3.10 rows are owed in lane nv-stx's docs PR): the destination-grant
   // writes of SEAM-14 §3.16. The Dispatch's op is S3OperationId 56 (CREATE_GRANT) or 57 (REVOKE_GRANT).
   bytes release_digest = 5;                   // CREATE_GRANT: the extension release's 32-byte digest; empty otherwise
   bytes grant_id = 6;                         // REVOKE_GRANT: the 16-byte DestinationGrantId; empty otherwise
+  // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026; append-only): CREATE only,
+  // S3 x-amz-bucket-object-lock-enabled: true. Storage creates the bucket versioning Enabled with the provider's
+  // configuration in the create transaction. Set on any other op it is refused (PROTOCOL_VIOLATION). Sent only on a
+  // session that negotiated feature bit 23 exec.object-lock-config.
+  bool object_lock_enabled = 7;
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot

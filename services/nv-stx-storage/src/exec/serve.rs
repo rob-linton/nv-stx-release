@@ -2336,8 +2336,10 @@ impl SessionExec {
         let created_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
         // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled create takes the provider's configuration
         // (no default rule) on the same 0x03 put as the create; with no provider bound it is 501, with one unavailable
-        // 503, before anything is read: never a plain bucket in its place
-        let lock = if t.document.as_slice() == [nv_stx_rpc::exec::CREATE_OBJECT_LOCK_ENABLED] {
+        // 503, before anything is read: never a plain bucket in its place. The flag is BucketTarget.object_lock_enabled
+        // (tag 7, feature bit 23; SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026), which validate_target
+        // refuses on every op but CREATE
+        let lock = if t.object_lock_enabled {
             let field64 = match nv_stx_object_io::pipeline::versioning::lock_enabled_at_create(
                 super::versioning::object_policy(),
             ) {
@@ -3567,6 +3569,8 @@ impl SessionExec {
             handoff_event_id,
             // S4.6 slice 2b: a Create on a versioned bucket needs the bound provider, as the Complete does
             versioning: super::versioning::object_policy(),
+            // S4.6 Object Lock slice 2 step 2d: Create judges the default rule as Complete will (advisory)
+            retention_time: super::put::retention_time_sample(),
         };
         let md = self.host.meta.authority();
         let done = match op {
@@ -3666,6 +3670,9 @@ impl SessionExec {
             committed_event_id,
             // S4.6 slice 2b: the assembled version is published under the bound provider's disposition, as a PUT's
             versioning: super::versioning::object_policy(),
+            // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
+            // this publication's one time sample (7(iii)), taken here, before it
+            retention_time: super::put::retention_time_sample(),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -4167,6 +4174,17 @@ impl SessionExec {
                 )
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
+                // SEAM-05 INV-IO-32: W1 admission (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(i)), a
+                // bucket whose default retention rule cannot be applied now (no qualified time) refuses the PUT here,
+                // before Accepted, so nothing is staged and nothing answered. Judged on field 64 as this Dispatch's view
+                // read it from 0x03 (storage's own read; the lb never sees it); G11 at publication is authoritative
+                if let Err(e) = super::versioning::admit_put_retention(
+                    super::versioning::object_policy(),
+                    view.as_ref(),
+                ) {
+                    tracing::info!(code = %e.code(), "exec: PUT refused at admission by the bucket's Object Lock default");
+                    return failure(engine_status(&e), &e);
+                }
                 // S4.6 slice 3: the holder's own PUT. admit matched the token with the capability's io fingerprint, so
                 // only that proof is opened here, before Accepted; the publication is then guarded by this exact lock
                 if let Some(proof) = admitted.lock.take() {

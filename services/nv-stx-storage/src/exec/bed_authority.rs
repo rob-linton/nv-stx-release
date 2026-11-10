@@ -278,6 +278,8 @@ pub(crate) struct ExecView {
     /// The namespace's read-audit policy (SEAM-18 OD-TEL-05), from the same snapshot; `None` when no namespace answers.
     read_audit: Option<ReadAudit>,
     bucket: Option<(BucketId, BucketContext)>,
+    /// The bucket's field 64 ([`ExecView::bucket_lock`]).
+    bucket_lock: Vec<u8>,
     endpoints: Vec<(EndpointId, EndpointGeneration)>,
 }
 
@@ -301,6 +303,7 @@ impl ExecView {
             namespace: None,
             read_audit: None,
             bucket: None,
+            bucket_lock: Vec::new(),
             endpoints: Vec::new(),
         }
     }
@@ -320,9 +323,21 @@ impl ExecView {
             peer_admission,
             namespace,
             read_audit,
+            // with no bucket asked there is none, and so no field 64
+            bucket_lock: if bucket.is_some() && facts.bucket.is_some() {
+                facts.bucket_lock
+            } else {
+                Vec::new()
+            },
             bucket: bucket.zip(facts.bucket),
             endpoints: facts.endpoints,
         }
+    }
+
+    /// S4.6 Object Lock slice 2 step 2d: the asked bucket's BucketRecord field 64, read in this view's snapshot (empty:
+    /// not lock-enabled, or no bucket). Storage's own read, never the lb's (owner ruling nv-stx-8c condition 3).
+    pub(crate) fn bucket_lock(&self) -> &[u8] {
+        &self.bucket_lock
     }
 }
 

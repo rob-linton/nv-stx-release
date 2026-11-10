@@ -630,9 +630,6 @@ pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
 pub const BUCKET_OPERATION_PUT_LOCK_CONFIG: u16 = 40;
 /// SEAM-07 §3.9 `S3OperationId` of GetObjectLockConfiguration: a `Bucket` Dispatch's `op` for `GET_LOCK_CONFIG`.
 pub const BUCKET_OPERATION_GET_LOCK_CONFIG: u16 = 41;
-/// A `CREATE`'s one-byte `document` asking for an Object Lock enabled bucket (S3 `x-amz-bucket-object-lock-enabled:
-/// true`); a plain create carries no document.
-pub const CREATE_OBJECT_LOCK_ENABLED: u8 = 1;
 /// The length of a bucket Object Lock configuration on the wire (`PUT_LOCK_CONFIG`'s `document`, `GET_LOCK_CONFIG`'s
 /// `BucketDone.object_lock`): `mode` u8, `unit` u8, `amount` u32 big-endian. All three 0: no default rule; otherwise
 /// `mode` [`LOCK_MODE_GOVERNANCE`] or [`LOCK_MODE_COMPLIANCE`], `unit` [`LOCK_UNIT_DAYS`] or [`LOCK_UNIT_YEARS`] and
@@ -1452,13 +1449,6 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                             field: "target.bucket",
                         });
                     }
-                    // S4.6 Object Lock slice 2: a plain create carries no document, a lock-enabled one exactly the
-                    // one flag byte; anything else is refused, so no other request is ever read as either
-                    if !matches!(b.document.as_slice(), [] | [CREATE_OBJECT_LOCK_ENABLED]) {
-                        return Err(ExecError::Inconsistent {
-                            rule: "CREATE's document is empty or the one Object Lock flag byte",
-                        });
-                    }
                 }
                 // S4.6 Object Lock slice 2: a configuration write names its bucket and carries the 6-byte
                 // configuration; the read names its bucket only (no document: the shared rule below)
@@ -1542,11 +1532,17 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if b.op != px::BUCKET_OP_PUT_POLICY
                 && b.op != px::BUCKET_OP_PUT_VERSIONING
                 && b.op != px::BUCKET_OP_PUT_LOCK_CONFIG
-                && b.op != px::BUCKET_OP_CREATE
                 && !b.document.is_empty()
             {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
+                });
+            }
+            // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the Object Lock flag only on a
+            // CREATE, refused on every other op, so no other request is ever read as a lock-enabled create
+            if b.op != px::BUCKET_OP_CREATE && b.object_lock_enabled {
+                return Err(ExecError::Unexpected {
+                    field: "target.object_lock_enabled",
                 });
             }
             // WP-D2-05 task 2 PR-2: each grant field only on its own op, refused on every other

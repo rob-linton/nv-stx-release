@@ -122,6 +122,26 @@ pub struct LockConfig {
     pub default_retention: Option<DefaultRetention>,
 }
 
+/// A qualified time sample: SEAM-06 `QualifiedNow`'s interval in Unix milliseconds (`lower_ms <= upper_ms`). Core
+/// builds one only from `TrustedTime::now()` while time is `Qualified`, once per publication, before the publication
+/// transaction (owner ruling nv-stx-8c 7(iii), 10 November 2026); no build has one today, so core passes `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedTime {
+    /// The earliest the true time can be.
+    pub lower_ms: u64,
+    /// The latest the true time can be (a default retention runs from here, SEAM-06 §3.14.2).
+    pub upper_ms: u64,
+}
+
+/// The retention a new version takes from its bucket's default rule (S3 `ObjectLockRetention`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// The rule's mode.
+    pub mode: RetentionMode,
+    /// The instant the retention runs to, Unix milliseconds.
+    pub retain_until_ms: u64,
+}
+
 fn not_installed() -> NvStxError {
     NvStxError::builder(err::ERR_FEATURE_NOT_INSTALLED).build()
 }
@@ -268,6 +288,35 @@ pub trait VersionLifecycleProvider: Send + Sync {
         let _ = (bucket_lock, next);
         Err(not_installed())
     }
+
+    // ---- S4.6 Object Lock slice 2 step 2d: the default rule at publication (owner ruling nv-stx-8c 7, 10 November
+    // 2026) ----
+
+    /// The retention a version published now into a bucket whose configuration is `bucket_lock` takes, judged with
+    /// the qualified time sample `now` (`None`: time is not qualified). Pure over its two arguments (7(iii), SEAM-16
+    /// INV-EXT-17): core calls it inside the publication transaction on the configuration that transaction read.
+    ///
+    /// - No attachment: `Ok(None)`. An attachment with no default rule: `Ok(None)`.
+    /// - A rule and no qualified time: `LK_TIME_UNQUALIFIED`, never `Ok(None)`: the version is not published
+    ///   unprotected (SEAM-06 §3.14.2 needs "now" for a default; OD-LK-07 interim).
+    /// - A rule with qualified time: the provider's decision. Per-version retention is deferred, so core writes no
+    ///   retention state and refuses any `Some` it is given.
+    ///
+    /// The default fails closed (nv-stx6 condition 2): `Ok(None)` only with no attachment; with one, refused.
+    ///
+    /// # Errors
+    /// `LK_TIME_UNQUALIFIED` as above; bytes this provider cannot read; with the default, every attachment.
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<Retention>, NvStxError> {
+        let _ = now;
+        match bucket_lock {
+            None => Ok(None),
+            Some(_) => Err(not_installed()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +375,19 @@ mod tests {
             );
             assert_eq!(
                 p.admit_legal_hold(b).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+        // S4.6 Object Lock slice 2 step 2d: the default rule's decision fails closed the same way. ALLOW: no
+        // attachment is no retention, with or without time. DENY: an attachment is refused, never "no retention"
+        let t = QualifiedTime {
+            lower_ms: 1,
+            upper_ms: 2,
+        };
+        for now in [None, Some(t)] {
+            assert_eq!(p.effective_retention(None, now).unwrap(), None);
+            assert_eq!(
+                p.effective_retention(Some(some), now).unwrap_err().code(),
                 err::ERR_FEATURE_NOT_INSTALLED
             );
         }
