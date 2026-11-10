@@ -254,7 +254,7 @@ impl GateOutcome {
 /// `callbacks[]`, not as hooks, and are not in the catalogue, so they have no [`HookId`]; the broker puts the code in
 /// `InvocationContext.hook` of the callback's `INVOKE`. Management plane only, side-effect free (INV-EXT-47).
 pub mod callbacks {
-    /// `config.validate`: semantic validation of a candidate configuration (not served yet).
+    /// `config.validate`: semantic validation of a candidate configuration, answered with an explicit verdict.
     pub const CONFIG_VALIDATE: u16 = 0x0100;
     /// `config.options`: one page of scoped dynamic choices for one field.
     pub const CONFIG_OPTIONS: u16 = 0x0101;

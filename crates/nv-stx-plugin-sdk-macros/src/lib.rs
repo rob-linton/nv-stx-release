@@ -1,5 +1,5 @@
-//! `nv-stx-plugin-sdk-macros`: the `#[hook("…")]` and `#[callback("config.options")]` attributes (SEAM-16 0.3 §3.13,
-//! §3.22.5; `#[callback]` since WP-D2-02 task 3).
+//! `nv-stx-plugin-sdk-macros`: the `#[hook("…")]` and `#[callback("config.options" | "config.validate")]` attributes
+//! (SEAM-16 0.3 §3.13, §3.22.5; `#[callback]` since WP-D2-02 task 3).
 //!
 //! Written on the raw `proc_macro` API, with no `syn` or `quote` dependency. `#[hook("put.admit")]` on
 //! `fn name(ctx: &MetadataContext) -> Decision` keeps the function unchanged and adds a hidden module `name` with
@@ -72,12 +72,34 @@ const CATALOGUED: [&str; 27] = [
     "list.completed",
 ];
 
-/// The configuration callbacks the worker runtime serves, with their SEAM-16 §3.9 callback codes (range
-/// 0x0100-0x01FF; WP-D2-02 task 3).
-const SUPPORTED_CALLBACKS: [(&str, u16); 1] = [("config.options", 0x0101)];
+/// A configuration callback the worker runtime serves: its name, its SEAM-16 §3.9 callback code (range
+/// 0x0100-0x01FF), the `__private` dispatch function whose parameter type pins the author's signature, and the runtime
+/// `Handler` variant (WP-D2-02 task 3).
+struct CallbackSpec {
+    name: &'static str,
+    code: u16,
+    dispatch: &'static str,
+    handler: &'static str,
+    signature: &'static str,
+}
 
-/// Every configuration callback name (SEAM-16 §3.22.5), for a precise diagnostic.
-const KNOWN_CALLBACKS: [&str; 2] = ["config.validate", "config.options"];
+/// Every configuration callback (SEAM-16 §3.22.5); the runtime serves all of them.
+const SUPPORTED_CALLBACKS: [CallbackSpec; 2] = [
+    CallbackSpec {
+        name: "config.validate",
+        code: 0x0100,
+        dispatch: "dispatch_validate",
+        handler: "Validate",
+        signature: "fn name(q: &ValidateQuery) -> Result<ValidateVerdict, Reason>",
+    },
+    CallbackSpec {
+        name: "config.options",
+        code: 0x0101,
+        dispatch: "dispatch_options",
+        handler: "Options",
+        signature: "fn name(q: &OptionsQuery) -> Result<OptionsPage, Reason>",
+    },
+];
 
 /// Registers a function as the handler of one hook: `#[hook("put.admit")]`.
 #[proc_macro_attribute]
@@ -90,11 +112,12 @@ pub fn hook(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Registers a function as a configuration callback: `#[callback("config.options")]` on
-/// `fn name(q: &OptionsQuery) -> Result<OptionsPage, Reason>` (WP-D2-02 task 3). Like `#[hook]`, it keeps the function
-/// and adds a hidden module `name` with `ENTRY`, which `plugin!` takes with the hooks. The adapter hands the function
-/// to `nv_stx_plugin_sdk::__private::dispatch_options`, whose parameter type pins the signature. The callback gets the
-/// query alone, no host handle, so it is side-effect free (SEAM-16 INV-EXT-47).
+/// Registers a function as a configuration callback (WP-D2-02 task 3): `#[callback("config.options")]` on
+/// `fn name(q: &OptionsQuery) -> Result<OptionsPage, Reason>`, or `#[callback("config.validate")]` on
+/// `fn name(q: &ValidateQuery) -> Result<ValidateVerdict, Reason>`. Like `#[hook]`, it keeps the function and adds a
+/// hidden module `name` with `ENTRY`, which `plugin!` takes with the hooks. The adapter hands the function to
+/// `nv_stx_plugin_sdk::__private::dispatch_options` or `dispatch_validate`, whose parameter type pins the signature. The
+/// callback gets the query alone, no host handle, so it is side-effect free (SEAM-16 INV-EXT-47).
 #[proc_macro_attribute]
 pub fn callback(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_callback(attr, item) {
@@ -105,20 +128,16 @@ pub fn callback(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// The callback code for `name`, or why it cannot be a callback of this runtime.
-fn validate_callback(name: &str) -> Result<u16, String> {
-    if let Some((_, code)) = SUPPORTED_CALLBACKS.iter().find(|(n, _)| *n == name) {
-        return Ok(*code);
-    }
-    if KNOWN_CALLBACKS.contains(&name) {
-        Err(format!(
-            "#[callback(\"{name}\")]: a SEAM-16 callback, but this SDK runtime serves only config.options"
-        ))
-    } else {
-        Err(format!(
-            "#[callback(\"{name}\")]: not a SEAM-16 §3.22.5 callback name (config.validate, config.options)"
-        ))
-    }
+/// The callback named `name`, or why it cannot be a callback of this runtime.
+fn validate_callback(name: &str) -> Result<&'static CallbackSpec, String> {
+    SUPPORTED_CALLBACKS
+        .iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| {
+            format!(
+                "#[callback(\"{name}\")]: not a SEAM-16 §3.22.5 callback name (config.validate, config.options)"
+            )
+        })
 }
 
 fn expand_callback(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
@@ -138,20 +157,27 @@ fn expand_callback(attr: TokenStream, item: TokenStream) -> Result<TokenStream, 
         }
         _ => return Err(usage.to_owned()),
     };
-    let code = validate_callback(&name)?;
+    let spec = validate_callback(&name)?;
     let fn_name = fn_name(&item).map_err(|_| {
-        "#[callback] applies to a plain `fn name(q: &OptionsQuery) -> Result<OptionsPage, Reason>` \
-         (not async, const, unsafe, extern or generic)"
-            .to_owned()
+        format!(
+            "#[callback(\"{name}\")] applies to a plain `{}` (not async, const, unsafe, extern or generic)",
+            spec.signature
+        )
     })?;
+    let CallbackSpec {
+        code,
+        dispatch,
+        handler,
+        ..
+    } = spec;
     let entry = format!(
         "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
          fn adapter(input: &::nv_stx_plugin_sdk::__private::ConfigCallbackRequest) \
              -> ::nv_stx_plugin_sdk::__private::WireResult {{ \
-             ::nv_stx_plugin_sdk::__private::dispatch_options(input, super::{fn_name}) }} \
+             ::nv_stx_plugin_sdk::__private::{dispatch}(input, super::{fn_name}) }} \
          pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
          hook: {name:?}, code: {code:#06x}, \
-         handler: ::nv_stx_plugin_sdk::__private::Handler::Options(adapter) }}; }}"
+         handler: ::nv_stx_plugin_sdk::__private::Handler::{handler}(adapter) }}; }}"
     );
     let entry: TokenStream = entry
         .parse()
@@ -322,16 +348,25 @@ mod tests {
     #[test]
     fn callback_names_and_codes() {
         use nv_stx_extension_api::hooks::callbacks;
-        // the served callback carries the code the broker sends (SEAM-16 §3.9 callback range)
-        for (name, code) in SUPPORTED_CALLBACKS {
-            assert_eq!(callbacks::from_name(name), Some(code), "{name}");
-            assert_eq!(validate_callback(name), Ok(code));
+        // every SEAM-16 callback is served, under the code the broker sends (SEAM-16 §3.9 callback range)
+        let served: Vec<(&str, u16)> = SUPPORTED_CALLBACKS
+            .iter()
+            .map(|c| (c.name, c.code))
+            .collect();
+        assert_eq!(served, callbacks::ALL.to_vec());
+        for c in &SUPPORTED_CALLBACKS {
+            assert_eq!(validate_callback(c.name).map(|s| s.code), Ok(c.code));
         }
-        let known: Vec<&str> = callbacks::ALL.iter().map(|(n, _)| *n).collect();
-        assert_eq!(known, KNOWN_CALLBACKS.to_vec());
-        // config.validate is a callback this runtime does not serve yet; a hook name or a typo is no callback
-        assert!(validate_callback("config.validate").is_err_and(|e| e.contains("serves only")));
+        // each name dispatches through its own typed adapter
+        let route = |n: &str| validate_callback(n).map(|s| (s.dispatch, s.handler));
+        assert_eq!(
+            route("config.validate"),
+            Ok(("dispatch_validate", "Validate"))
+        );
+        assert_eq!(route("config.options"), Ok(("dispatch_options", "Options")));
+        // a hook name or a typo is no callback
         assert!(validate_callback("put.admit").is_err_and(|e| e.contains("not a SEAM-16")));
+        assert!(validate_callback("config.valid").is_err_and(|e| e.contains("not a SEAM-16")));
         assert!(validate_callback("config.option").is_err_and(|e| e.contains("not a SEAM-16")));
         assert!(validate_callback("").is_err());
         // and a callback name is no hook

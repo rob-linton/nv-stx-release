@@ -87,6 +87,47 @@ fn choose(q: &OptionsQuery) -> Result<OptionsPage, Reason> {
     }
 }
 
+/// WP-D2-02 task 3: a test plugin's `config.validate` callback, written against the public SDK prelude only. A `level`
+/// of 1-9 is valid (at most 3 under the dependency `family` = "fast"), another number is one finding; `"echo"` reports
+/// every value and the dependency back as findings; `"loud"` and `"none"` answer verdicts outside the SDK bounds (an
+/// oversized message, an invalid verdict without a finding); no `level` or any other text is an author error.
+#[callback("config.validate")]
+fn judge(q: &ValidateQuery) -> Result<ValidateVerdict, Reason> {
+    let level = q
+        .value("level")
+        .ok_or_else(|| Reason::new("the candidate has no level"))?;
+    match level {
+        "\"echo\"" => Ok(ValidateVerdict::invalid(
+            q.values().map(|(f, v)| Finding::new(f, "SEEN", v)).chain(
+                q.dependency("family")
+                    .map(|v| Finding::new("family", "DEP", v)),
+            ),
+        )),
+        "\"loud\"" => Ok(ValidateVerdict::invalid([Finding::new(
+            "level",
+            "TOO_LOUD",
+            "m".repeat(257),
+        )])),
+        "\"none\"" => Ok(ValidateVerdict::Invalid(Vec::new())),
+        n => match n.parse::<u32>() {
+            Ok(4..=9) if q.dependency("family") == Some("\"fast\"") => {
+                Ok(ValidateVerdict::invalid([Finding::new(
+                    "level",
+                    "TOO_SLOW_FOR_FAMILY",
+                    "a fast family takes a level of 1-3",
+                )]))
+            }
+            Ok(1..=9) => Ok(ValidateVerdict::Valid),
+            Ok(_) => Ok(ValidateVerdict::invalid([Finding::new(
+                "level",
+                "OUT_OF_RANGE",
+                "level is 1-9",
+            )])),
+            Err(_) => Err(Reason::new("level is not a number")),
+        },
+    }
+}
+
 /// A slow hook for the timeout test.
 #[hook("get.admit")]
 fn slow_get(_ctx: &MetadataContext) -> Decision {
@@ -988,7 +1029,10 @@ fn wp_d2_02_config_options_runtime_refusals() {
         Some(recv::ResultView::ConfigCallback(recv::ConfigCallbackView {
             options: 2,
             next_cursor: "p2",
-            options_revision: 3
+            options_revision: 3,
+            // no verdict and no finding in a page
+            field_errors: 0,
+            verdict: 0,
         }))
     );
     // a query of another kind, a callback query on a gate, and a gate input on the callback are refused
@@ -1022,8 +1066,7 @@ fn item(value: &str, label: &str) -> wp::OptionItem {
 fn page_of(items: Vec<wp::OptionItem>) -> wp::hook_result::Result {
     wp::hook_result::Result::ConfigCallback(wp::ConfigCallbackResponse {
         options: items,
-        next_cursor: String::new(),
-        options_revision: 0,
+        ..Default::default()
     })
 }
 
@@ -1042,7 +1085,16 @@ fn wp_d2_02_config_options_page_from_a_rogue_worker_is_checked() {
         R::ConfigCallback(wp::ConfigCallbackResponse {
             options: vec![item("a", "A")],
             next_cursor: c.to_owned(),
-            options_revision: 0,
+            ..Default::default()
+        })
+    };
+    // a page carrying what only a config.validate verdict carries is an answer of the other kind
+    let with_verdict = |verdict: wp::Verdict, field_errors: Vec<wp::FieldError>| {
+        R::ConfigCallback(wp::ConfigCallbackResponse {
+            options: vec![item("a", "A")],
+            field_errors,
+            verdict: verdict as i32,
+            ..Default::default()
         })
     };
     let refused: Vec<(&str, Vec<u8>)> = vec![
@@ -1074,6 +1126,23 @@ fn wp_d2_02_config_options_page_from_a_rogue_worker_is_checked() {
                 code: String::new(),
                 detail: "x".into(),
             })
+            .encode_body(),
+        ),
+        // WP-D2-02 task 3 (config.validate slice): a verdict or a finding makes it no page
+        (
+            "a page with a valid verdict",
+            with_verdict(wp::Verdict::Valid, Vec::new()).encode_body(),
+        ),
+        (
+            "a page with a finding",
+            with_verdict(
+                wp::Verdict::Unspecified,
+                vec![wp::FieldError {
+                    field_id: "f".into(),
+                    code: "C".into(),
+                    message: "m".into(),
+                }],
+            )
             .encode_body(),
         ),
     ];
@@ -1161,4 +1230,457 @@ fn wp_d2_02_sdk_and_broker_page_bounds_agree() {
         let body = nv_stx_extension::rpc::session::DEFAULT_MAX_CONTROL_BODY as usize;
         assert!(sdk::MAX_PAGE_BYTES < body && body <= cb::MAX_OUTPUT_BYTES);
     }
+}
+
+/// WP-D2-02 task 3: the SDK's verdict bounds are the broker's, and the largest verdict the SDK sends (every finding at
+/// its bounds, with 16 bytes of framing each) fits the broker's default control body.
+#[test]
+fn wp_d2_02_sdk_and_broker_verdict_bounds_agree() {
+    use nv_stx_plugin_sdk::validate as sdk;
+    assert_eq!(sdk::MAX_FIELD_ERRORS, cb::MAX_FIELD_ERRORS);
+    assert_eq!(sdk::MAX_FIELD_ID_BYTES, cb::MAX_FIELD_ID_BYTES);
+    assert_eq!(sdk::MAX_FINDING_CODE_BYTES, cb::MAX_FINDING_CODE_BYTES);
+    assert_eq!(
+        sdk::MAX_FINDING_MESSAGE_BYTES,
+        cb::MAX_FINDING_MESSAGE_BYTES
+    );
+    const {
+        let body = nv_stx_extension::rpc::session::DEFAULT_MAX_CONTROL_BODY as usize;
+        let largest = sdk::MAX_FIELD_ERRORS
+            * (sdk::MAX_FIELD_ID_BYTES
+                + sdk::MAX_FINDING_CODE_BYTES
+                + sdk::MAX_FINDING_MESSAGE_BYTES
+                + 16)
+            + 16;
+        assert!(largest < body && body <= cb::MAX_OUTPUT_BYTES);
+    }
+}
+
+fn validate_query(pairs: &[(&str, &str)]) -> cb::ValidateQuery {
+    let (first, rest) = pairs.split_first().unwrap();
+    rest.iter().fold(
+        cb::ValidateQuery::new(first.0, first.1).unwrap(),
+        |q, (f, v)| q.value(f, v).unwrap(),
+    )
+}
+
+fn finding(field_id: &str, code: &str, message: &str) -> cb::Finding {
+    cb::Finding {
+        field_id: field_id.into(),
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// WP-D2-02 task 3 (SEAM-16 §3.22.5, SEAM-17 §3.16.6 step 8 and §3.16.7): a test plugin's
+/// `#[callback("config.validate")]` served by the SDK worker loop over a real `SOCK_SEQPACKET` pair, asked by
+/// `BrokerSession::config_validate`. Allow: a valid candidate is `Valid`; an invalid one is `Invalid` with its
+/// field-scoped findings in order; the candidate values and the dependency reach the callback. Deny (fail closed, never
+/// valid): an author error, a verdict outside the SDK bounds (an oversized message, an invalid verdict without a
+/// finding), and a worker with no validation callback. The callback adds no effect: the same worker still answers its
+/// options callback and its gate.
+#[test]
+fn wp_d2_02_config_validate_callback_end_to_end() {
+    assert_eq!(
+        judge::ENTRY.code,
+        nv_stx_extension_api::hooks::callbacks::CONFIG_VALIDATE
+    );
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            &w,
+            &[
+                judge::ENTRY,
+                choose::ENTRY,
+                sample::require_dataset_id::ENTRY,
+            ],
+            &cfg(),
+        )
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let two_s = Duration::from_secs(2);
+    let mut ask = |q: &cb::ValidateQuery| s.config_validate(ctx(), q, DIGEST, two_s);
+
+    // allow: valid, and invalid with the field-scoped finding
+    assert_eq!(
+        ask(&validate_query(&[("level", "5")])),
+        Ok(cb::ValidateVerdict::Valid)
+    );
+    assert_eq!(
+        ask(&validate_query(&[("level", "12")])),
+        Ok(cb::ValidateVerdict::Invalid(vec![finding(
+            "level",
+            "OUT_OF_RANGE",
+            "level is 1-9"
+        )]))
+    );
+    // allow: the dependency reaches the callback and changes the verdict
+    let fast = validate_query(&[("level", "5")])
+        .dependency("family", "\"fast\"")
+        .unwrap();
+    assert_eq!(
+        ask(&fast),
+        Ok(cb::ValidateVerdict::Invalid(vec![finding(
+            "level",
+            "TOO_SLOW_FOR_FAMILY",
+            "a fast family takes a level of 1-3"
+        )]))
+    );
+    // allow: every candidate value and the dependency the broker sent are what the callback sees, in order
+    let echo = validate_query(&[("level", "\"echo\""), ("mode", "\"small\"")])
+        .dependency("family", "\"lossless\"")
+        .unwrap();
+    assert_eq!(
+        ask(&echo),
+        Ok(cb::ValidateVerdict::Invalid(vec![
+            finding("level", "SEEN", "\"echo\""),
+            finding("mode", "SEEN", "\"small\""),
+            finding("family", "DEP", "\"lossless\""),
+        ]))
+    );
+
+    // deny: an author error (no level, a level that is no number) is an unavailable validator, never valid
+    for q in [
+        validate_query(&[("mode", "\"small\"")]),
+        validate_query(&[("level", "\"high\"")]),
+    ] {
+        assert_eq!(ask(&q), Err(ExtError::HookError), "{q:?}");
+    }
+    // deny: verdicts outside the SDK bounds never leave the worker as verdicts
+    for level in ["\"loud\"", "\"none\""] {
+        assert_eq!(
+            ask(&validate_query(&[("level", level)])),
+            Err(ExtError::HookError),
+            "{level}"
+        );
+    }
+    // the session stays usable, and neither the options callback nor the gate saw an effect
+    assert_eq!(
+        s.config_options(ctx(), &options_query("compression", 5), DIGEST, two_s)
+            .map(|p| p.options.len()),
+        Ok(2)
+    );
+    assert_eq!(
+        s.invoke(
+            hook("put.admit"),
+            ctx(),
+            md(&[("dataset-id", "ds-1")]),
+            two_s
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(!s.is_closed());
+    s.goaway("test done");
+    assert_eq!(worker.join().unwrap(), Ok(Exit::GoAway));
+
+    // deny: a worker with no config.validate callback (only config.options) answers a typed error, never valid
+    let (b, w) = pair();
+    let worker = thread::spawn(move || session::run(&w, &[choose::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    assert_eq!(
+        s.config_validate(ctx(), &validate_query(&[("level", "5")]), DIGEST, two_s),
+        Err(ExtError::HookError)
+    );
+    s.goaway("test done");
+    assert_eq!(worker.join().unwrap(), Ok(Exit::GoAway));
+}
+
+/// WP-D2-02 task 3: the worker side refuses a query of another kind on the validation callback and a hook input on
+/// it; its own wire verdict is read alike by prost and the broker's reader.
+#[test]
+fn wp_d2_02_config_validate_runtime_refusals() {
+    use wp::hook_result::Result as R;
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            &w,
+            &[judge::ENTRY, sample::require_dataset_id::ENTRY],
+            &cfg(),
+        )
+    });
+    handshake(&b);
+    let request = |kind: wp::CallbackKind, level: &str| wp::ConfigCallbackRequest {
+        kind: kind as i32,
+        candidate_values: vec![wp::Dependency {
+            field_id: "level".to_owned(),
+            value_json: level.to_owned(),
+        }],
+        ..Default::default()
+    };
+    let input = |kind, level| wp::hook_input::Input::ConfigCallback(request(kind, level));
+
+    // the verdicts, read alike by prost and the in-place reader
+    let (p, v) = call(&b, 1, 0x0100, input(wp::CallbackKind::Validate, "12"));
+    let Some(R::ConfigCallback(answer)) = p else {
+        panic!("a verdict, got {p:?}")
+    };
+    assert_eq!(
+        (answer.verdict, answer.field_errors.len()),
+        (wp::Verdict::Invalid as i32, 1)
+    );
+    assert_eq!(
+        v,
+        Some(recv::ResultView::ConfigCallback(recv::ConfigCallbackView {
+            field_errors: 1,
+            verdict: wp::Verdict::Invalid as i32,
+            ..Default::default()
+        }))
+    );
+    let (_, v) = call(&b, 3, 0x0100, input(wp::CallbackKind::Validate, "5"));
+    assert_eq!(
+        v,
+        Some(recv::ResultView::ConfigCallback(recv::ConfigCallbackView {
+            verdict: wp::Verdict::Valid as i32,
+            ..Default::default()
+        }))
+    );
+    // a query of another kind, an options-kind query to an unregistered options code, a validate query on a gate, and
+    // a gate input on the callback are refused
+    for (stream, code, inp) in [
+        (5, 0x0100, input(wp::CallbackKind::Options, "5")),
+        (7, 0x0100, input(wp::CallbackKind::Unspecified, "5")),
+        (9, 0x0101, input(wp::CallbackKind::Validate, "5")),
+        (11, 0x0001, input(wp::CallbackKind::Validate, "5")),
+        (
+            13,
+            0x0100,
+            wp::hook_input::Input::Metadata(wp::MetadataInput::default()),
+        ),
+    ] {
+        let (p, _) = call(&b, stream, code, inp);
+        assert!(matches!(&p, Some(R::Error(_))), "{stream}: {p:?}");
+    }
+    drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn wire_finding(field_id: &str, code: &str, message: &str) -> wp::FieldError {
+    wp::FieldError {
+        field_id: field_id.to_owned(),
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn verdict_of(verdict: i32, field_errors: Vec<wp::FieldError>) -> wp::hook_result::Result {
+    wp::hook_result::Result::ConfigCallback(wp::ConfigCallbackResponse {
+        field_errors,
+        verdict,
+        ..Default::default()
+    })
+}
+
+/// WP-D2-02 task 3, the broker's own check (fail closed: SEAM-17 §3.16.6 step 8 "never accept"): a worker that
+/// bypasses the SDK cannot make the broker accept a missing, unknown or contradictory verdict (a "valid" with extra
+/// findings, sent whole or merged from two responses), an "invalid" without a finding or with too many, a finding out
+/// of its bounds (an oversized message among them) or repeated, an options page in or instead of a verdict, or a non-
+/// verdict answer. Each refusal is paired with an accepted verdict from the same rogue worker: valid, invalid with two
+/// findings, invalid with 64 findings at every bound, and responses merged as prost merges them.
+#[test]
+fn wp_d2_02_config_validate_verdict_from_a_rogue_worker_is_checked() {
+    use wp::hook_result::Result as R;
+    let (valid, invalid) = (wp::Verdict::Valid as i32, wp::Verdict::Invalid as i32);
+    let ok = || wire_finding("level", "OUT_OF_RANGE", "level is 1-9");
+    let one = |f: wp::FieldError| verdict_of(invalid, vec![f]);
+    let decision = R::Decision(wp::Decision {
+        kind: wp::decision::Kind::Continue as i32,
+        reason: String::new(),
+    });
+    let with_page = |r: wp::ConfigCallbackResponse| R::ConfigCallback(r).encode_body();
+    let refused: Vec<(&str, Vec<u8>)> = vec![
+        ("no verdict", verdict_of(0, Vec::new()).encode_body()),
+        (
+            "no verdict, with a finding",
+            verdict_of(0, vec![ok()]).encode_body(),
+        ),
+        (
+            "an unknown verdict",
+            verdict_of(3, Vec::new()).encode_body(),
+        ),
+        (
+            "a valid verdict with an extra finding",
+            verdict_of(valid, vec![ok()]).encode_body(),
+        ),
+        (
+            "an invalid verdict without a finding",
+            verdict_of(invalid, Vec::new()).encode_body(),
+        ),
+        (
+            "65 findings",
+            verdict_of(
+                invalid,
+                (0..65)
+                    .map(|i| wire_finding(&format!("f{i}"), "C", "m"))
+                    .collect(),
+            )
+            .encode_body(),
+        ),
+        (
+            "an oversized finding message",
+            one(wire_finding("level", "C", &"m".repeat(257))).encode_body(),
+        ),
+        (
+            "an empty message",
+            one(wire_finding("level", "C", "")).encode_body(),
+        ),
+        (
+            "a control character in the message",
+            one(wire_finding("level", "C", "red\u{1b}[31m")).encode_body(),
+        ),
+        (
+            "an empty field",
+            one(wire_finding("", "C", "m")).encode_body(),
+        ),
+        (
+            "a long field",
+            one(wire_finding(&"f".repeat(129), "C", "m")).encode_body(),
+        ),
+        (
+            "an empty code",
+            one(wire_finding("level", "", "m")).encode_body(),
+        ),
+        (
+            "a long code",
+            one(wire_finding("level", &"C".repeat(65), "m")).encode_body(),
+        ),
+        (
+            "a code with a space",
+            one(wire_finding("level", "OUT OF RANGE", "m")).encode_body(),
+        ),
+        (
+            "a repeated (field, code)",
+            verdict_of(
+                invalid,
+                vec![ok(), wire_finding("level", "OUT_OF_RANGE", "again")],
+            )
+            .encode_body(),
+        ),
+        (
+            "a valid verdict carrying a choice",
+            with_page(wp::ConfigCallbackResponse {
+                verdict: valid,
+                options: vec![item("a", "A")],
+                ..Default::default()
+            }),
+        ),
+        (
+            "a valid verdict carrying a next cursor",
+            with_page(wp::ConfigCallbackResponse {
+                verdict: valid,
+                next_cursor: "p2".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "a valid verdict carrying an options revision",
+            with_page(wp::ConfigCallbackResponse {
+                verdict: valid,
+                options_revision: 1,
+                ..Default::default()
+            }),
+        ),
+        (
+            "an options page",
+            page_of(vec![item("a", "A")]).encode_body(),
+        ),
+        (
+            "a valid verdict merged with a later finding",
+            [
+                verdict_of(valid, Vec::new()).encode_body(),
+                verdict_of(0, vec![ok()]).encode_body(),
+            ]
+            .concat(),
+        ),
+        ("a decision", decision.clone().encode_body()),
+        ("an ack", R::Ack(wp::Ack {}).encode_body()),
+        (
+            "an error",
+            R::Error(wp::WorkerError {
+                code: String::new(),
+                detail: "x".into(),
+            })
+            .encode_body(),
+        ),
+    ];
+    // paired positives
+    let at_bounds: Vec<wp::FieldError> = (0..64)
+        .map(|i| wire_finding(&format!("{i:0>128}"), &"C".repeat(64), &"m".repeat(256)))
+        .collect();
+    let accepted: Vec<(&str, Vec<u8>, cb::ValidateVerdict)> = vec![
+        (
+            "valid",
+            verdict_of(valid, Vec::new()).encode_body(),
+            cb::ValidateVerdict::Valid,
+        ),
+        (
+            "invalid with two findings",
+            verdict_of(
+                invalid,
+                vec![ok(), wire_finding("mode", "UNKNOWN_MODE", "fast or small")],
+            )
+            .encode_body(),
+            cb::ValidateVerdict::Invalid(vec![
+                finding("level", "OUT_OF_RANGE", "level is 1-9"),
+                finding("mode", "UNKNOWN_MODE", "fast or small"),
+            ]),
+        ),
+        (
+            "64 findings at every bound",
+            verdict_of(invalid, at_bounds.clone()).encode_body(),
+            cb::ValidateVerdict::Invalid(
+                at_bounds
+                    .iter()
+                    .map(|f| finding(&f.field_id, &f.code, &f.message))
+                    .collect(),
+            ),
+        ),
+        (
+            "a response replaced by a decision, then two responses merged",
+            [
+                verdict_of(invalid, vec![wire_finding("x", "X", "dropped")]).encode_body(),
+                decision.encode_body(),
+                verdict_of(0, vec![wire_finding("y", "Y", "kept")]).encode_body(),
+                verdict_of(invalid, vec![wire_finding("z", "Z", "kept too")]).encode_body(),
+            ]
+            .concat(),
+            cb::ValidateVerdict::Invalid(vec![
+                finding("y", "Y", "kept"),
+                finding("z", "Z", "kept too"),
+            ]),
+        ),
+    ];
+    let mut bodies: Vec<Vec<u8>> = refused.iter().map(|(_, b)| b.clone()).collect();
+    bodies.extend(accepted.iter().map(|(_, b, _)| b.clone()));
+
+    let (b, w) = pair();
+    let script = bodies;
+    let fake = fake_worker(w, good_hello, move |s| {
+        consume_ack(s);
+        for body in script {
+            let (h, _) = read(s).unwrap();
+            assert_eq!(h.frame_type, FrameType::Invoke);
+            s.send(&frame(FrameType::InvokeResult, h.stream_id, &body))
+                .unwrap();
+        }
+        let _ = read(s);
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let query = validate_query(&[("level", "12")]);
+    for (why, _) in &refused {
+        assert_eq!(
+            s.config_validate(ctx(), &query, DIGEST, Duration::from_secs(2)),
+            Err(ExtError::HookError),
+            "{why}"
+        );
+    }
+    for (why, _, want) in accepted {
+        assert_eq!(
+            s.config_validate(ctx(), &query, DIGEST, Duration::from_secs(2)),
+            Ok(want),
+            "{why}"
+        );
+    }
+    assert!(!s.is_closed());
+    s.goaway("test done");
+    fake.join().unwrap();
 }

@@ -30,6 +30,8 @@ pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
 /// What [`LocalDevWorker::config_options`] asks and accepts (WP-D2-02 task 3).
 pub use crate::rpc::callback::{Choice, OptionsPage, OptionsQuery, QueryError};
+/// What [`LocalDevWorker::config_validate`] asks and accepts (WP-D2-02 task 3).
+pub use crate::rpc::callback::{Finding, ValidateQuery, ValidateVerdict};
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
 pub use nv_stx_extension_api::errors::ExtError;
@@ -277,16 +279,35 @@ impl LocalDevWorker {
         query: &OptionsQuery,
         deadline: Duration,
     ) -> Result<OptionsPage, ExtError> {
+        let context = self.callback_context();
+        self.session
+            .config_options(context, query, self.digest, deadline)
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (cut to the 2 s callback wall time;
+    /// WP-D2-02 task 3), bound to the digest the worker was executed from. `Ok` is the verdict the worker stated
+    /// explicitly; an `Err` (an author error, a missing or contradictory verdict, an answer of another kind, a finding
+    /// out of bounds, a timeout or a crash) is an unavailable validator, never valid.
+    pub fn config_validate(
+        &mut self,
+        query: &ValidateQuery,
+        deadline: Duration,
+    ) -> Result<ValidateVerdict, ExtError> {
+        let context = self.callback_context();
+        self.session
+            .config_validate(context, query, self.digest, deadline)
+    }
+
+    /// The invocation context of the next callback: a fresh invocation ID; the session sets the code and deadline.
+    fn callback_context(&mut self) -> proto::InvocationContext {
         let n = self.next_invocation;
         self.next_invocation = n.saturating_add(1);
-        let context = proto::InvocationContext {
+        proto::InvocationContext {
             invocation_id: n.to_be_bytes().to_vec(),
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-        };
-        self.session
-            .config_options(context, query, self.digest, deadline)
+        }
     }
 
     /// Ends the session (`GOAWAY`) and waits for the worker; a worker still running after `grace` is killed.

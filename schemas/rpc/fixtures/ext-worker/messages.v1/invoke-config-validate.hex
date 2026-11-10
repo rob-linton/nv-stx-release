@@ -1,0 +1,27 @@
+# INVOKE body: the config.validate callback (code 0x0100, SEAM-16 §3.9 callback range) asked to judge a candidate of
+# two field values, level=12 and mode="fast" (JSON text each), with the declared dependency family="lossless"
+# (WP-D2-02 task 3; HookInput field 4 config_callback, SEAM-17 §3.16.7 ConfigCallbackRequest, candidate_values field
+# 13). No scope, schema digest or generation is stated (local development). No host handle travels with it
+# (INV-EXT-47)
+# message: Invoke
+# expect: ok
+0A 0D                    # field 1 context, length 13
+0A 04 DE AD BE EF        #   field 1 invocation_id (4 bytes)
+10 80 02                 #   field 2 hook 0x0100 config.validate (varint 256)
+18 07                    #   field 3 binding_set_generation 7
+20 32                    #   field 4 deadline_ms 50
+12 59                    # field 2 input (HookInput), length 89
+22 57                    #   field 4 config_callback (ConfigCallbackRequest), length 87
+08 01                    #     field 1 kind VALIDATE (1)
+12 20                    #     field 2 release_digest, 32 bytes of 0x22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+42 14                    #     field 8 dependencies (Dependency), length 20
+0A 06 66 61 6D 69 6C 79  #       field 1 field_id "family"
+12 0A 22 6C 6F 73 73 6C 65 73 73 22  # field 2 value_json "\"lossless\"" (10 bytes)
+6A 0B                    #     field 13 candidate_values (Dependency), length 11
+0A 05 6C 65 76 65 6C     #       field 1 field_id "level"
+12 02 31 32              #       field 2 value_json "12"
+6A 0E                    #     field 13 candidate_values (Dependency), length 14
+0A 04 6D 6F 64 65        #       field 1 field_id "mode"
+12 06 22 66 61 73 74 22  #       field 2 value_json "\"fast\"" (6 bytes)

@@ -29,12 +29,14 @@ pub mod context;
 pub mod decision;
 pub mod options;
 pub mod prepublish;
+pub mod validate;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext};
 pub use nv_stx_plugin_sdk_macros::{callback, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
+pub use validate::{Finding, ValidateQuery, ValidateVerdict};
 
 use decision::{Decision, Reason};
 
@@ -53,6 +55,12 @@ pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
 /// field; `Err` is a typed author error, which the broker reports as an unavailable resolver, never as an empty list.
 /// The query is all it sees: no host handle, so it cannot cause an effect (SEAM-16 INV-EXT-47).
 pub type OptionsFn = fn(&OptionsQuery) -> Result<OptionsPage, Reason>;
+
+/// The signature of a `config.validate` callback (WP-D2-02 task 3): `Ok` is the verdict on the candidate, valid or
+/// invalid with field-scoped findings; `Err` is a typed author error, which the broker reports as an unavailable
+/// validator, never as valid. The query is all it sees: no host handle, so it cannot cause an effect (SEAM-16
+/// INV-EXT-47).
+pub type ValidateFn = fn(&ValidateQuery) -> Result<ValidateVerdict, Reason>;
 
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
@@ -75,7 +83,7 @@ macro_rules! plugin {
 pub mod __private {
     use crate::{
         CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext, OptionsFn,
-        OptionsQuery,
+        OptionsQuery, ValidateFn, ValidateQuery,
     };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
@@ -91,6 +99,20 @@ pub mod __private {
         let query = OptionsQuery::from_wire(input);
         match f(&query) {
             Ok(page) => page.to_wire(&query),
+            Err(r) => WireResult::Error(WorkerError {
+                code: String::new(),
+                detail: r.as_str().to_owned(),
+            }),
+        }
+    }
+
+    /// Runs the typed `config.validate` callback `f` on the broker's query: `Ok` becomes its checked wire verdict,
+    /// stated explicitly (a verdict outside the SDK bounds becomes a typed error), `Err` a typed author error carrying
+    /// the reason. The parameter type pins the callback signature, as for [`dispatch`].
+    pub fn dispatch_validate(input: &ConfigCallbackRequest, f: ValidateFn) -> WireResult {
+        let query = ValidateQuery::from_wire(input);
+        match f(&query) {
+            Ok(verdict) => verdict.to_wire(),
             Err(r) => WireResult::Error(WorkerError {
                 code: String::new(),
                 detail: r.as_str().to_owned(),
@@ -131,8 +153,8 @@ pub mod __private {
 pub mod prelude {
     pub use crate::decision::{Decision, Reason};
     pub use crate::{
-        CandidateContext, Choice, CommittedEvent, HookEntry, MetadataContext, OptionsPage,
-        OptionsQuery, PrePublish,
+        CandidateContext, Choice, CommittedEvent, Finding, HookEntry, MetadataContext, OptionsPage,
+        OptionsQuery, PrePublish, ValidateQuery, ValidateVerdict,
     };
     pub use crate::{callback, hook};
 }

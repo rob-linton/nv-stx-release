@@ -102,7 +102,7 @@ message HookInput {
     CommittedInput committed = 2;
     CandidateInput candidate = 3;
     // A configuration callback (SEAM-16 §3.22.5, SEAM-17 §3.16.7; WP-D2-02 task 3): `InvocationContext.hook` is the
-    // callback code (0x0101 config.options). Side-effect free: no host handle (INV-EXT-47).
+    // callback code (0x0100 config.validate, 0x0101 config.options). Side-effect free: no host handle (INV-EXT-47).
     nvstx.mgmt.v1.ConfigCallbackRequest config_callback = 4;
   }
 }

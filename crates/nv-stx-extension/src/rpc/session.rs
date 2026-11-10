@@ -244,6 +244,30 @@ impl<T: Transport> BrokerSession<T> {
         )
     }
 
+    /// Runs the worker's `config.validate` callback on `query` (WP-D2-02 task 3; SEAM-16 §3.22.5, SEAM-17 §3.16.6
+    /// step 8 and §3.16.7), bound to the release the worker was launched from, within `deadline` cut to the 2 s callback
+    /// wall time. `Ok` is a verdict the worker stated explicitly: valid with no finding, or invalid with findings within
+    /// the bounds. Every other answer is an error the caller reports as an unavailable validator (`EXT_HOOK_ERROR` for an
+    /// author error, a missing, unknown or contradictory verdict, an answer of another kind or a finding out of bounds;
+    /// `EXT_HOOK_TIMEOUT`; `EXT_WORKER_CRASHED`), never as valid.
+    pub fn config_validate(
+        &mut self,
+        context: proto::InvocationContext,
+        query: &callback::ValidateQuery,
+        release_digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<callback::ValidateVerdict, ExtError> {
+        // SEAM-16 INV-EXT-47: the callback receives the broker's query alone; no host handle travels with it
+        let input = proto::hook_input::Input::ConfigCallback(query.to_wire(release_digest));
+        self.exchange(
+            callbacks::CONFIG_VALIDATE,
+            context,
+            input,
+            deadline.min(callback::CALLBACK_WALL_TIME),
+            callback::accept_verdict,
+        )
+    }
+
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
     /// author error, a decision or an empty result is `EXT_HOOK_ERROR`, and a timeout or crash fails as for a gate.
     /// SEAM-16 INV-EXT-24: the caller delivers after the PUT is acknowledged, so no outcome here can alter it.

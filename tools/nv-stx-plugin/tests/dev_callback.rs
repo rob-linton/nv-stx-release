@@ -1,9 +1,11 @@
-//! WP-D2-02 task 3: `nv-stx-plugin dev --callback config.options` on a real scaffolded project whose worker declares a
-//! `#[callback("config.options")]`, through the built binary. The worker runs under the local-development sandbox
-//! plan (SEAM-16 §3.21 "Local development launch": local development, never isolation evidence) and answers the
-//! broker's query over `nvwk/1` (SEAM-17 §3.16.7). Allow: a field the callback resolves gets its page, narrowed by the
-//! declared dependency and the search text. Deny: a field it refuses, and a page larger than the query's `page_size`,
-//! are an unavailable resolver (exit 10, `dependency_unavailable`), never an empty page. Exit numbers are SEAM-20 §3.26
+//! WP-D2-02 task 3: `nv-stx-plugin dev --callback config.options` and `--callback config.validate` on a real scaffolded
+//! project whose worker declares a `#[callback("config.options")]` and a `#[callback("config.validate")]`, through the
+//! built binary. The worker runs under the local-development sandbox plan (SEAM-16 §3.21 "Local development launch":
+//! local development, never isolation evidence) and answers the broker's query over `nvwk/1` (SEAM-17 §3.16.7). Allow:
+//! a field the callback resolves gets its page, narrowed by the declared dependency and the search text; a candidate
+//! gets its verdict, valid or invalid with field-scoped findings. Deny: a field it refuses, a page larger than the
+//! query's `page_size`, an author error on a candidate and a finding over its bounds are an unavailable resolver or
+//! validator (exit 10, `dependency_unavailable`), never an empty page and never valid. Exit numbers are SEAM-20 §3.26
 //! literals (0; 2 for usage; 10 for dependency_unavailable), not values computed by the code under test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
@@ -59,7 +61,30 @@ fn choices(q: &OptionsQuery) -> Result<OptionsPage, Reason> {
     }
 }
 
-nv_stx_plugin_sdk::plugin!("callback-demo", require_dataset_id, choices);
+/// Verdict on `level`: 1-9 is valid (1-3 under the dependency family "fast"), another number is a finding, the text
+/// "loud" is a finding whose message is over the SDK bound (refused before sending), and no level or a level that is no
+/// number is an author error.
+#[callback("config.validate")]
+fn verdict(q: &ValidateQuery) -> Result<ValidateVerdict, Reason> {
+    let level = q.value("level").ok_or_else(|| Reason::new("the candidate has no level"))?;
+    if level == "\"loud\"" {
+        return Ok(ValidateVerdict::invalid([Finding::new("level", "TOO_LOUD", "m".repeat(300))]));
+    }
+    let n: u32 = level.parse().map_err(|_| Reason::new("level is not a number"))?;
+    let fast = q.dependency("family") == Some("\"fast\"");
+    Ok(match n {
+        1..=3 => ValidateVerdict::Valid,
+        4..=9 if !fast => ValidateVerdict::Valid,
+        4..=9 => ValidateVerdict::invalid([Finding::new(
+            "level",
+            "TOO_SLOW_FOR_FAMILY",
+            "a fast family takes a level of 1-3",
+        )]),
+        _ => ValidateVerdict::invalid([Finding::new("level", "OUT_OF_RANGE", "level is 1-9")]),
+    })
+}
+
+nv_stx_plugin_sdk::plugin!("callback-demo", require_dataset_id, choices, verdict);
 "#;
 
 fn shared_target() -> PathBuf {
@@ -175,11 +200,133 @@ fn dev_callback_config_options_answers_a_page_and_fails_closed() {
     std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
 }
 
+/// WP-D2-02 task 3, `config.validate` (SEAM-17 §3.16.6 step 8): the verdict is printed whether valid or invalid (the
+/// callback answered: exit 0), and a callback that cannot answer is an unavailable validator (exit 10,
+/// `dependency_unavailable`), never valid.
+#[test]
+fn dev_callback_config_validate_prints_the_verdict_and_fails_closed() {
+    let p = scaffold("validate");
+    let cb = [
+        "--callback",
+        "config.validate",
+        "--field",
+        "level",
+        "--value",
+    ];
+
+    // ALLOW: a valid candidate
+    let (code, j, err) = dev(&p, &[&cb[..], &["5"]].concat());
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["label"], LABEL);
+    assert_eq!(j["callback"], "config.validate");
+    assert_eq!(j["fields"], json!(["level"]));
+    assert_eq!(
+        j["result"],
+        json!({"valid": true, "field_errors": []}),
+        "{j}"
+    );
+    assert_eq!(j["worker_exit"], "Exited(0)", "{j}");
+    assert!(err.contains(LABEL), "{err}");
+
+    // ALLOW: an invalid candidate, with its field-scoped finding
+    let (code, j, err) = dev(&p, &[&cb[..], &["12"]].concat());
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"],
+        json!({"valid": false, "field_errors": [
+            {"field_id": "level", "code": "OUT_OF_RANGE", "message": "level is 1-9"}
+        ]}),
+        "{j}"
+    );
+    // ALLOW: the declared dependency and a second candidate value reach the callback
+    let (code, j, err) = dev(
+        &p,
+        &[
+            &cb[..],
+            &[
+                "5",
+                "--field",
+                "mode",
+                "--value",
+                "\"small\"",
+                "--dep",
+                "family=\"fast\"",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["fields"], json!(["level", "mode"]), "{j}");
+    assert_eq!(j["result"]["valid"], false, "{j}");
+    assert_eq!(
+        j["result"]["field_errors"][0]["code"], "TOO_SLOW_FOR_FAMILY",
+        "{j}"
+    );
+
+    // DENY: an author error is an unavailable validator, never valid and never a verdict on stdout
+    let (code, j, err) = dev(&p, &[&cb[..], &["\"high\""]].concat());
+    assert_eq!(code, 10, "{err}\n{j}");
+    assert_eq!(j, Value::Null, "no verdict on stdout");
+    assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
+    let (code, j, err) = dev(
+        &p,
+        &[
+            "--callback",
+            "config.validate",
+            "--field",
+            "mode",
+            "--value",
+            "1",
+        ],
+    );
+    assert_eq!(code, 10, "{err}\n{j}");
+    assert_eq!(j, Value::Null, "no verdict on stdout");
+    // DENY: a finding over the bounds never leaves the worker as a verdict
+    let (code, j, err) = dev(&p, &[&cb[..], &["\"loud\""]].concat());
+    assert_eq!(code, 10, "{err}\n{j}");
+    assert_eq!(j, Value::Null, "no verdict on stdout");
+    assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
+
+    // the same worker still answers its options callback: the verdict added no state and no effect
+    let (code, j, err) = dev(
+        &p,
+        &["--callback", "config.options", "--field", "compression"],
+    );
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"]["options"].as_array().map(Vec::len),
+        Some(3),
+        "{j}"
+    );
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn dev_callback_refuses_a_bad_query_before_any_build() {
     let missing = std::env::temp_dir().join(format!("nvstx-dev-cb-none-{}", std::process::id()));
     for bad in [
+        // a config.validate field without its value, a value without a field, and paging on a verdict
         &["--callback", "config.validate", "--field", "f"][..],
+        &["--callback", "config.validate", "--value", "1"][..],
+        &[
+            "--callback",
+            "config.validate",
+            "--field",
+            "f",
+            "--value",
+            "1",
+            "--page-size",
+            "5",
+        ][..],
+        // a config.validate value that is no JSON text at all (empty) is out of the query's bounds
+        &[
+            "--callback",
+            "config.validate",
+            "--field",
+            "f",
+            "--value",
+            "",
+        ][..],
         &["--callback", "config.options"][..],
         &[
             "--callback",

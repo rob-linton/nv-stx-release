@@ -211,6 +211,37 @@ fn ct_ext_21_message_golden_fixtures() {
                             (q.scope, q.schema_digest.len(), q.cursor.as_str()),
                             (None, 0, "")
                         );
+                        assert!(q.candidate_values.is_empty());
+                    }
+                    // WP-D2-02 task 3: a config.validate query under callback code 0x0100, with the candidate's
+                    // values in field 13 and a dependency
+                    (
+                        "invoke-config-validate.hex",
+                        Some(proto::hook_input::Input::ConfigCallback(q)),
+                    ) => {
+                        assert_eq!(ctx.hook, 0x0100);
+                        assert_eq!(q.kind, proto::CallbackKind::Validate as i32);
+                        assert_eq!(q.release_digest, vec![0x22; 32]);
+                        let pairs = |v: &[proto::Dependency]| -> Vec<(String, String)> {
+                            v.iter()
+                                .map(|d| (d.field_id.clone(), d.value_json.clone()))
+                                .collect()
+                        };
+                        assert_eq!(
+                            pairs(&q.candidate_values),
+                            [
+                                ("level".to_owned(), "12".to_owned()),
+                                ("mode".to_owned(), "\"fast\"".to_owned())
+                            ]
+                        );
+                        assert_eq!(
+                            pairs(&q.dependencies),
+                            [("family".to_owned(), "\"lossless\"".to_owned())]
+                        );
+                        assert_eq!(
+                            (q.field_id.as_str(), q.page_size, q.candidate_json.as_str()),
+                            ("", 0, "")
+                        );
                     }
                     (n, other) => panic!("{n}: unexpected input {other:?}"),
                 }
@@ -257,6 +288,27 @@ fn ct_ext_21_message_golden_fixtures() {
                             ]
                         );
                         assert_eq!((p.next_cursor.as_str(), p.options_revision), ("p2", 3));
+                        assert_eq!((p.verdict, p.field_errors.len()), (0, 0));
+                    }
+                    ("invoke-result-config-validate.hex", Some(R::ConfigCallback(v))) => {
+                        assert_eq!(v.verdict, proto::Verdict::Invalid as i32);
+                        let got: Vec<_> = v
+                            .field_errors
+                            .iter()
+                            .map(|e| (e.field_id.as_str(), e.code.as_str(), e.message.as_str()))
+                            .collect();
+                        assert_eq!(
+                            got,
+                            [
+                                ("level", "OUT_OF_RANGE", "level is 1-9"),
+                                ("mode", "UNKNOWN_MODE", "mode is fast or small")
+                            ]
+                        );
+                        assert!(v.options.is_empty() && v.next_cursor.is_empty());
+                    }
+                    ("invoke-result-config-validate-valid.hex", Some(R::ConfigCallback(v))) => {
+                        assert_eq!(v.verdict, proto::Verdict::Valid as i32);
+                        assert!(v.field_errors.is_empty() && v.options.is_empty());
                     }
                     // the undefined field is skipped: no result at all, which the broker reads as Indeterminate
                     ("invoke-result-wrong-field.hex", None) => {}
@@ -358,6 +410,24 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     }
                     (Some(R::ConfigCallback(p)), Some(recv::ResultView::ConfigCallback(r))) => {
                         assert_eq!(p.options.len(), r.options, "{}", f.name);
+                        assert_eq!(
+                            (p.field_errors.len(), p.verdict),
+                            (r.field_errors, r.verdict),
+                            "{}",
+                            f.name
+                        );
+                        // the in-place walk of the findings agrees with prost's, in order
+                        let mut findings = Vec::new();
+                        recv::read_config_field_errors(&f.bytes, |e| {
+                            findings.push((e.field_id, e.code, e.message))
+                        })
+                        .unwrap();
+                        let want: Vec<_> = p
+                            .field_errors
+                            .iter()
+                            .map(|e| (e.field_id.as_str(), e.code.as_str(), e.message.as_str()))
+                            .collect();
+                        assert_eq!(findings, want, "{}", f.name);
                         assert_eq!(
                             (p.next_cursor.as_str(), p.options_revision),
                             (r.next_cursor, r.options_revision),

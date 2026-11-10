@@ -239,6 +239,9 @@ pub struct ConfigCallbackRequest {
     /// 1..200.
     #[prost(uint32, tag = "12")]
     pub page_size: u32,
+    /// `VALIDATE`: the candidate's field values, each as JSON text.
+    #[prost(message, repeated, tag = "13")]
+    pub candidate_values: Vec<Dependency>,
 }
 
 /// `CallbackKind` (SEAM-17 §3.16.7).
@@ -270,9 +273,41 @@ pub struct OptionItem {
     pub reason: String,
 }
 
-/// `ConfigCallbackResponse` (SEAM-17 §3.16.7), carried in `HookResult.config_callback`; fields 1-2 are reserved.
+/// `Verdict` (`config-callback.proto`): whether a `VALIDATE` answer accepts the candidate; unspecified is never valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Verdict {
+    /// No verdict: refused.
+    Unspecified = 0,
+    /// The candidate passes; no field errors.
+    Valid = 1,
+    /// The candidate fails; one or more field errors.
+    Invalid = 2,
+}
+
+/// One field-scoped finding of a `VALIDATE` answer.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FieldError {
+    /// The field the finding is about.
+    #[prost(string, tag = "1")]
+    pub field_id: String,
+    /// The author's code.
+    #[prost(string, tag = "2")]
+    pub code: String,
+    /// What is wrong.
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// `ConfigCallbackResponse` (SEAM-17 §3.16.7), carried in `HookResult.config_callback`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConfigCallbackResponse {
+    /// `VALIDATE`: the findings, in order.
+    #[prost(message, repeated, tag = "1")]
+    pub field_errors: Vec<FieldError>,
+    /// `VALIDATE`: [`Verdict`].
+    #[prost(enumeration = "Verdict", tag = "2")]
+    pub verdict: i32,
     /// The page's choices, in order.
     #[prost(message, repeated, tag = "3")]
     pub options: Vec<OptionItem>,
@@ -306,7 +341,7 @@ pub mod hook_input {
         /// `object.pre-publish` gates.
         #[prost(message, tag = "3")]
         Candidate(super::CandidateInput),
-        /// Configuration callbacks (`config.options`).
+        /// Configuration callbacks (`config.validate`, `config.options`).
         #[prost(message, tag = "4")]
         ConfigCallback(super::ConfigCallbackRequest),
     }

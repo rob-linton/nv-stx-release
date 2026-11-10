@@ -302,6 +302,9 @@ impl OptionsPage {
                 .collect(),
             next_cursor: self.next_cursor.clone().unwrap_or_default(),
             options_revision: self.revision.unwrap_or(0),
+            // a page states no verdict and no finding (those are config.validate's)
+            field_errors: Vec::new(),
+            verdict: 0,
         })
     }
 }

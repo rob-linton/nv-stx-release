@@ -39,6 +39,10 @@ pub type WireCandidateFn = fn(&proto::CandidateInput) -> proto::hook_result::Res
 /// cause an effect (SEAM-16 INV-EXT-47).
 pub type WireOptionsFn = fn(&proto::ConfigCallbackRequest) -> proto::hook_result::Result;
 
+/// A `config.validate` callback on the wire (WP-D2-02 task 3): the broker's query in, a checked
+/// `ConfigCallbackResponse` verdict or a typed error out. No host handle, as for [`WireOptionsFn`] (INV-EXT-47).
+pub type WireValidateFn = fn(&proto::ConfigCallbackRequest) -> proto::hook_result::Result;
+
 /// The generated adapter around the author's handler, by hook kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Handler {
@@ -50,12 +54,14 @@ pub enum Handler {
     Candidate(WireCandidateFn),
     /// A `config.options` configuration callback (`#[callback("config.options")]`, WP-D2-02 task 3).
     Options(WireOptionsFn),
+    /// A `config.validate` configuration callback (`#[callback("config.validate")]`, WP-D2-02 task 3).
+    Validate(WireValidateFn),
 }
 
 /// One registered hook or configuration callback, emitted by `#[hook("…")]` or `#[callback("…")]`.
 #[derive(Clone, Copy, Debug)]
 pub struct HookEntry {
-    /// Catalogued hook name, or the callback name (`config.options`).
+    /// Catalogued hook name, or the callback name (`config.validate`, `config.options`).
     pub hook: &'static str,
     /// Catalogued hook code (SEAM-16 §3.9), or the callback code (0x0100-0x01FF).
     pub code: u16,

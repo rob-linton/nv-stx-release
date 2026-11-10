@@ -232,10 +232,21 @@ fn o5_body(t: FrameType, body: &[u8]) {
                         .iter()
                         .map(|o| (o.value.as_str(), o.label.as_str(), o.available, o.reason.as_str()))
                         .collect();
+                    // and the config.validate verdict and the walk of its findings
+                    let mut found = Vec::new();
+                    let ok_found = recv::read_config_field_errors(body, |e| found.push((e.field_id, e.code, e.message)));
+                    let want_found: Vec<_> = c
+                        .field_errors
+                        .iter()
+                        .map(|e| (e.field_id.as_str(), e.code.as_str(), e.message.as_str()))
+                        .collect();
                     ok.is_ok()
                         && c.options.len() == x.options
                         && (c.next_cursor.as_str(), c.options_revision) == (x.next_cursor, x.options_revision)
                         && walked == want
+                        && ok_found.is_ok()
+                        && (c.field_errors.len(), c.verdict) == (x.field_errors, x.verdict)
+                        && found == want_found
                 }
                 _ => false,
             };

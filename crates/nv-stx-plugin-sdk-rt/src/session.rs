@@ -221,6 +221,15 @@ impl<T: Transport> WorkerSession<'_, T> {
             (Some(Handler::Options(_)), proto::hook_input::Input::ConfigCallback(_)) => {
                 refuse("the callback query is not of the options kind")
             }
+            // SEAM-16 INV-EXT-47: likewise the validation callback, which answers a verdict only
+            (Some(Handler::Validate(f)), proto::hook_input::Input::ConfigCallback(r))
+                if r.kind == proto::CallbackKind::Validate as i32 =>
+            {
+                f(r)
+            }
+            (Some(Handler::Validate(_)), proto::hook_input::Input::ConfigCallback(_)) => {
+                refuse("the callback query is not of the validate kind")
+            }
             // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
             // never treats as success.
             (None, _) => refuse("no handler registered for this hook"),

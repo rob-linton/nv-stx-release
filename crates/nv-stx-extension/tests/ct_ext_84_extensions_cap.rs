@@ -449,6 +449,23 @@ fn same_as_prost_result(name: &str, b: &[u8]) {
                         (x.next_cursor, x.options_revision),
                         "{name}"
                     );
+                    assert_eq!(
+                        (c.field_errors.len(), c.verdict),
+                        (x.field_errors, x.verdict),
+                        "{name}"
+                    );
+                    // WP-D2-02 task 3: the in-place walk of the findings is prost's list, in order
+                    let mut walked = Vec::new();
+                    recv::read_config_field_errors(b, |e| {
+                        walked.push((e.field_id, e.code, e.message))
+                    })
+                    .unwrap();
+                    let want: Vec<_> = c
+                        .field_errors
+                        .iter()
+                        .map(|e| (e.field_id.as_str(), e.code.as_str(), e.message.as_str()))
+                        .collect();
+                    assert_eq!(walked, want, "{name}");
                 }
                 (Some(Some(R::Error(e))), Some(Some(recv::ResultView::Error(x)))) => {
                     assert_eq!(
@@ -659,7 +676,78 @@ fn ct_ext_84_the_reader_reads_as_prost_does() {
         .concat();
         [vec![0x0A, u8::try_from(body.len()).unwrap()], body].concat()
     };
+    // HookResult field 6 (WP-D2-02 task 3) and one config.validate FieldError (field 1) inside it
+    let callback = |body: Vec<u8>| [vec![0x32, u8::try_from(body.len()).unwrap()], body].concat();
+    let finding = |field: &[u8], code: &[u8], message: &[u8]| {
+        let body = [
+            vec![0x0A, u8::try_from(field.len()).unwrap()],
+            field.to_vec(),
+            vec![0x12, u8::try_from(code.len()).unwrap()],
+            code.to_vec(),
+            vec![0x1A, u8::try_from(message.len()).unwrap()],
+            message.to_vec(),
+        ]
+        .concat();
+        [vec![0x0A, u8::try_from(body.len()).unwrap()], body].concat()
+    };
     let results: Vec<(&str, Vec<u8>)> = vec![
+        ("verdict valid", outcome(callback(vec![0x10, 0x01]))),
+        (
+            "verdict invalid with a finding",
+            outcome(callback(
+                [finding(b"f", b"C", b"m"), vec![0x10, 0x02]].concat(),
+            )),
+        ),
+        (
+            "verdict: last wins",
+            outcome(callback(vec![0x10, 0x01, 0x10, 0x02])),
+        ),
+        (
+            "verdict keeps the low 32 bits",
+            outcome(callback(vec![0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F])),
+        ),
+        (
+            "findings merged across two responses",
+            outcome(
+                [
+                    callback(finding(b"a", b"A", b"1")),
+                    callback([finding(b"b", b"B", b"2"), vec![0x10, 0x02]].concat()),
+                ]
+                .concat(),
+            ),
+        ),
+        (
+            "response replaced by a decision, then a second response",
+            outcome(
+                [
+                    callback(finding(b"a", b"A", b"1")),
+                    decision(d(1, b"c")),
+                    callback(finding(b"z", b"Z", b"9")),
+                ]
+                .concat(),
+            ),
+        ),
+        (
+            "finding: last string wins, unknown field skipped",
+            outcome(callback({
+                let mut f = finding(b"f", b"C", b"m");
+                f[1] += 5;
+                f.extend([0x0A, 0x01, b'g', 0x20, 0x01]);
+                f
+            })),
+        ),
+        (
+            "finding not UTF-8",
+            outcome(callback(finding(b"f", b"C", &[0xFF]))),
+        ),
+        (
+            "finding, wrong wire type",
+            outcome(callback(vec![0x08, 0x01])),
+        ),
+        (
+            "verdict, wrong wire type",
+            outcome(callback(vec![0x12, 0x00])),
+        ),
         ("prepublish", outcome(prepublish(entry(b"k", b"v")))),
         ("empty prepublish", outcome(prepublish(vec![]))),
         (

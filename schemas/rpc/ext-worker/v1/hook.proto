@@ -19,7 +19,8 @@ message HookResult {
     Decision decision = 1;   // metadata gates; also object.pre-publish's DENY / INDETERMINATE
     PrePublish prepublish = 3;  // object.pre-publish: publish, proposing custom metadata (WP-D2-02 slice 1)
     Ack ack = 5;             // observers and notifications (object.committed, WP-D1-07 task 5)
-    // a configuration callback's answer (config.options, WP-D2-02 task 3); never a decision, a grant or a receipt
+    // a configuration callback's answer (config.validate, config.options; WP-D2-02 task 3); never a decision, a grant
+    // or a receipt
     nvstx.mgmt.v1.ConfigCallbackResponse config_callback = 6;
     WorkerError error = 15;  // typed author error
   }
