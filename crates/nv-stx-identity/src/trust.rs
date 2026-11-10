@@ -91,6 +91,8 @@ pub enum Capability {
     IssueMeta,
     /// Issues `kms` leaves.
     IssueKms,
+    /// Signs the cluster's one first-tenant bootstrap statement ([`crate::bootstrap`]); the cluster root never does.
+    TenantBootstrap,
 }
 
 impl Capability {
@@ -102,6 +104,7 @@ impl Capability {
             Capability::IssueSvc => "issue-svc",
             Capability::IssueMeta => "issue-meta",
             Capability::IssueKms => "issue-kms",
+            Capability::TenantBootstrap => "tenant-bootstrap",
         }
     }
     fn of(s: &str) -> Option<Self> {
@@ -111,6 +114,7 @@ impl Capability {
             Capability::IssueSvc,
             Capability::IssueMeta,
             Capability::IssueKms,
+            Capability::TenantBootstrap,
         ]
         .into_iter()
         .find(|c| c.name() == s)

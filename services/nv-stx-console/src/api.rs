@@ -42,7 +42,9 @@ use nv_stx_auth::session::{
     Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
     VerifiedSession,
 };
-use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+use nv_stx_errors::map::problem::{
+    CONCEALED_CODES, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry, http_status_for,
+};
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
     CURRENT_SESSION_PATH, LOGIN_CREDENTIALS_PATH, LoginCredentialChange, LoginRequest,
@@ -147,8 +149,14 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// `core_upgrade.reconnect_timeout_s` (SEAM-23 §3.26; WP-D1-02 task 6): 600 s unless `serve` was given another
+    /// value in 60-3 600 ([`rollout::upgrade`]).
+    reconnect_timeout_s: std::sync::atomic::AtomicU64,
     /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
     state_dir: std::path::PathBuf,
+    /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
+    /// INV-CON-48; [`crate::release_keys`]).
+    release_points: crate::release_keys::ConsolePoints,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -185,8 +193,9 @@ impl Console {
         self.packages.cache_file(artifact)
     }
 
-    /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
-    /// throttle key cannot be made.
+    /// The console over `store`, verifying passwords under `policy`, refusing trust policies that list one of
+    /// `release_points`; `None` if the CSPRNG, the dummy verifier or the throttle key cannot be made.
+    #[allow(clippy::too_many_arguments, reason = "the console's parts, one each")]
     pub(crate) fn new(
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
@@ -195,6 +204,7 @@ impl Console {
         issuer: issuer::Issuer,
         packages: packages::Packages,
         state_dir: std::path::PathBuf,
+        release_points: crate::release_keys::ConsolePoints,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -227,7 +237,11 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
+                rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+            ),
             state_dir,
+            release_points,
         })
     }
 
@@ -604,11 +618,17 @@ pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     console: &Arc<Console>,
 ) {
+    // one RequestId per request: every problem document's `request_id` and every C1 record its handler builds
+    let Ok(rq) = RequestId::generate(&mut entropy()) else {
+        let _ = s.shutdown().await;
+        return;
+    };
+    let scope = audit::RequestScope::new(rq);
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source, console).await,
+        Ok(head) => audit::scoped(Arc::clone(&scope), route(s, head, source, console)).await,
         Err(a) => a,
     };
-    if let Some(bytes) = render(answer) {
+    if let Some(bytes) = render(answer, &scope) {
         let _ = s.write_all(&bytes).await;
     }
     let _ = s.shutdown().await;
@@ -1227,16 +1247,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
 /// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
-/// not, the session stays ended and the answer is 503 (as the agent's logout).
+/// not, the session stays ended and the answer is 503 (as the agent's logout); when the record's batch may be durable,
+/// `ERR_OUTCOME_UNKNOWN` (SEAM-20 INV-ERR-13), never a 503 that says it was not written.
 async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let (principal, sid) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    let done = audit::blocking(move || {
         match c.sessions.revoke(sid, RevokeReason::Logout) {
             Ok(Some(_)) => {}
             // revoked or expired by another request since this one was verified: nothing to record
             Ok(None) => return Ok(()),
-            Err(_) => return Err(()),
+            Err(_) => return Err(unavailable()),
         }
         let console_id = c.store.console_id_bytes();
         let wall = c.wall_ms();
@@ -1244,7 +1266,13 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
         c.store
             .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
             .map_err(|e| {
-                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written or its outcome is unknown");
+                match e {
+                    crate::store::TxnError::Store(
+                        nv_stx_auth::local::StoreError::OutcomeUnknown,
+                    ) => Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None),
+                    _ => unavailable(),
+                }
             })
     })
     .await;
@@ -1253,7 +1281,8 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
             tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
             Answer::NoContent
         }
-        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Ok(Err(a)) => a,
+        Err(_) => unavailable(),
     }
 }
 
@@ -1287,7 +1316,7 @@ async fn change_password(
     };
     let c = Arc::clone(console);
     let (principal, session) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = audit::blocking(move || {
         let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
         let change = audit::Verifying::CredentialChange {
             principal: *principal.as_bytes(),
@@ -1339,6 +1368,11 @@ async fn change_password(
             }
             Err(crate::store::TxnError::Refused(code)) if code == auz::AUZ_STALE_GENERATION => {
                 Answer::Problem(auz::AUZ_DENIED, None)
+            }
+            // the batch may be durable: never a 503 that says nothing happened (SEAM-20 INV-ERR-13)
+            Err(crate::store::TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+                tracing::warn!(f.principal_id = %principal.to_text(), "console password change: the batch's outcome is unknown");
+                Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, f.principal_id = %principal.to_text(), "console password change not written");
@@ -1414,8 +1448,21 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 /// The SEAM-20 §3.21 problem document of `code`, or `None` (nothing rendered) for an unregistered code or a failed
 /// request-ID mint.
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
+    let request_id = RequestId::generate(&mut entropy()).ok()?;
+    problem_of(code, status, &request_id, None)
+}
+
+/// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or
+/// `None` when the code is unregistered or the document fails its check (an unknown effect without `reconcile`
+/// included, SEAM-20 INV-ERR-13).
+fn problem_of(
+    code: ErrorCode,
+    status: Option<u16>,
+    request_id: &RequestId,
+    reconcile: Option<ProblemReconcile>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
-    let request_id = RequestId::generate(&mut entropy()).ok()?.to_text();
+    let request_id = request_id.to_text();
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
     let p = Problem {
@@ -1432,7 +1479,7 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
             after_ms: None,
         },
         effect: entry.effect(),
-        reconcile: None,
+        reconcile,
         operation_id: None,
         field_errors: Vec::new(),
         params: None,
@@ -1443,7 +1490,29 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     Some((status, serde_json::to_vec(&p).ok()?))
 }
 
-fn render(a: Answer) -> Option<Vec<u8>> {
+/// The `reconcile` of an `ERR_OUTCOME_UNKNOWN` answer to the request of `scope`: `{kind: request, id: <its
+/// request_id>}`, only when the failed batch carried a C1 record holding that ID (SEAM-20 owner ruling, 8 November
+/// 2026); otherwise none, and the answer is not rendered (logged).
+fn reconcile_of(code: ErrorCode, scope: &audit::RequestScope) -> Option<ProblemReconcile> {
+    if code != err::ERR_OUTCOME_UNKNOWN {
+        return None;
+    }
+    if scope.audited_unknown() {
+        return Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: scope.request_id().to_text(),
+        });
+    }
+    tracing::error!(
+        f.request_id = %scope.request_id().to_text(),
+        "console: a store batch's outcome is unknown and it carried no C1 record of this request; no reconcile \
+         identity exists, so the connection closes without an answer"
+    );
+    None
+}
+
+fn render(a: Answer, scope: &audit::RequestScope) -> Option<Vec<u8>> {
+    let rq = scope.request_id();
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
         Answer::Tagged(status, tag, body) => Some(response(
@@ -1455,10 +1524,9 @@ fn render(a: Answer) -> Option<Vec<u8>> {
         Answer::ProblemBody(status, body) => {
             Some(response(status, "application/problem+json", "", &body))
         }
-        Answer::Problem(code, status) => {
-            problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
-        }
-        Answer::Unauthenticated(code) => problem(code, Some(401)).map(|(st, b)| {
+        Answer::Problem(code, status) => problem_of(code, status, rq, reconcile_of(code, scope))
+            .map(|(st, b)| response(st, "application/problem+json", "", &b)),
+        Answer::Unauthenticated(code) => problem_of(code, Some(401), rq, None).map(|(st, b)| {
             response(
                 st,
                 "application/problem+json",

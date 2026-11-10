@@ -651,8 +651,8 @@ fn a_production_build_refuses_the_topology_table() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
-/// the seam document must name exactly the constants storage binds. A seam edit turns this red.
+/// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
+/// independent source: the 0x0021 and 0x0022 rows of the seam document must name exactly what storage binds.
 #[test]
 fn the_local_sockets_are_the_seam_12_rows() {
     let doc = std::fs::read_to_string(
@@ -667,20 +667,16 @@ fn the_local_sockets_are_the_seam_12_rows() {
             .unwrap_or_else(|| panic!("SEAM-12 §3.3 has no row {id}"));
         line.split('|').map(|c| c.trim().to_owned()).collect()
     };
-    for (id, name, path, kind) in [
-        (
-            "0x0021",
-            "storage.rpc.local",
-            STORAGE_RPC_SOCKET,
-            STORAGE_RPC_KIND,
-        ),
+    for (id, name, listener, kind) in [
+        ("0x0021", "storage.rpc.local", STORAGE_RPC, STORAGE_RPC_KIND),
         (
             "0x0022",
             "storage.payload.local",
-            STORAGE_PAYLOAD_SOCKET,
+            STORAGE_PAYLOAD,
             STORAGE_PAYLOAD_KIND,
         ),
     ] {
+        let path = registry_socket(listener, kind).expect("the generated registry has the row");
         let cells = row(id);
         // | id | name | binder | plane | transport | path ... |
         assert_eq!(cells[2], format!("`{name}`"), "{id} name");
@@ -697,6 +693,20 @@ fn the_local_sockets_are_the_seam_12_rows() {
             cells[6]
         );
     }
+}
+
+/// `registry_socket` serves a row only as the socket type storage's binder opens, and only a registered row.
+#[test]
+fn a_registry_row_of_another_type_or_id_is_refused() {
+    assert_eq!(registry_socket(STORAGE_RPC, LocalKind::Stream), None);
+    assert_eq!(registry_socket(STORAGE_PAYLOAD, LocalKind::Seqpacket), None);
+    // 0x0010 `lb.s3` is a TCP row of nv-stx-lb, never a storage socket
+    assert_eq!(registry_socket(ListenerId(0x0010), LocalKind::Stream), None);
+    assert_eq!(registry_socket(ListenerId(0xFFFF), LocalKind::Stream), None);
+    assert_eq!(
+        registry_socket(STORAGE_RPC, STORAGE_RPC_KIND),
+        Some("storage/rpc.sock")
+    );
 }
 
 #[test]
@@ -896,10 +906,12 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
-/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
-/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
-/// loads; the default config (acquire off, one-sync on) loads as before.
+/// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
+/// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
+/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
+/// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn s625_writer_lock_acquire_with_one_sync_on_starts() {
@@ -1095,16 +1107,87 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     );
 }
 
-/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
-/// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
-/// keeps one-sync.
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
+/// one-sync under the cross-node window (never a refused start), and a single node needs no window.
 #[cfg(feature = "bed-config-source")]
 #[test]
-fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
+fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
         .expect("valid")
         .object_meta_one_sync;
     assert!(on, "q76: absent is on");
-    assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
-    assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
+    assert!(crate::exec::bench_ack::cluster_window(on, 2));
+    assert!(!crate::exec::bench_ack::cluster_window(on, 1));
+}
+
+/// WP-D1-07 task 2 t2b: `[dev_worker]` (bed `dev-worker` builds). ALLOW: absolute paths and a 64-digit lower-case hex
+/// digest; absent, no worker. DENY (exit 78): a relative exe or scratch, an upper-case or short digest, an unknown key,
+/// and the table beside `[dev_gate]` (a process has one put.admit gate).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
+    let d = "5a".repeat(32);
+    let ok = json!({"exe": "/opt/w/worker", "scratch": "/var/tmp/w", "release_digest": d});
+    let mut v = values("dw");
+    v["dev_worker"] = ok.clone();
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(
+        (c.exe, c.scratch, c.release_digest),
+        (
+            PathBuf::from("/opt/w/worker"),
+            PathBuf::from("/var/tmp/w"),
+            [0x5A; 32]
+        )
+    );
+    assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
+    for uid in [1_000_000u32, 1_001_023] {
+        let mut v = values("dw-slot");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        let c = parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present");
+        assert_eq!(
+            c.slot.map(nv_stx_config::worker_slots::SlotUid::get),
+            Some(uid)
+        );
+    }
+    for uid in [0u32, 999_999, 1_001_024] {
+        let mut v = values("dw-slot-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "slot_uid {uid} was accepted"
+        );
+    }
+    assert!(
+        parse_t(&file(values("dw-absent"), ROLE))
+            .expect("valid")
+            .dev_worker
+            .is_none()
+    );
+    for bad in [
+        json!({"exe": "w", "scratch": "/s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5A".repeat(32)}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5a"}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pid": 1}),
+    ] {
+        let mut v = values("dw-bad");
+        v["dev_worker"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
+    let mut v = values("dw-both");
+    v["dev_worker"] = ok;
+    v["dev_gate"] = json!({"socket": "/run/dev.sock", "release_digest": d, "provider_uid": 1000});
+    assert!(
+        matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+        "both gates were accepted"
+    );
 }

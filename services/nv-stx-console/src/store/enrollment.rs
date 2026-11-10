@@ -821,8 +821,11 @@ pub(crate) struct DeploymentJob {
     pub(crate) artifact: String,
     /// SEAM-19 `artifact_kind` of the cache entry at create (empty when the digest was not cached).
     pub(crate) artifact_kind: String,
-    /// `stage` (the only action this slice runs).
+    /// `stage`, or `core_upgrade` (WP-D1-02 task 6: SEAM-23 §3.19 `JobAction::CoreUpgrade`).
     pub(crate) action: String,
+    /// `core_upgrade` only: whether the plan requires a drain (`JobAction::CoreUpgrade { drain }`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drain: Option<bool>,
     /// The frozen targets, `nd_…` (exactly one in this slice).
     pub(crate) targets: Vec<String>,
     /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist).
@@ -867,6 +870,27 @@ pub(crate) struct DeviceRollout {
     pub(crate) verified_bytes: u64,
     /// Unix milliseconds.
     pub(crate) updated_unix_ms: u64,
+    /// When the card staged the artifact (`verifying` → `staged`), Unix milliseconds: a later `waiting` of a
+    /// `core_upgrade` job resumes at `installing`, never at `downloading` (SEAM-23 §3.18.2 "reason cleared
+    /// (post-staging)").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged_unix_ms: Option<u64>,
+    /// `core_upgrade`: the card's `CoreUpgrade` operation, `op_…` (canonical text only), once `POST S/upgrades`
+    /// answered it (SEAM-17 §3.15, OD-MGT-18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upgrade_id: Option<String>,
+    /// `core_upgrade`: whether the card accepted `POST S/upgrades/{id}/start`, or its answer was lost after it was
+    /// sent (the card's record then decides; the start is replayed under the same key only while the record is
+    /// `planned`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) upgrade_started: bool,
+    /// `core_upgrade`: the loaded core digest the card reported after its restart (`sha256:…`), once read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) loaded_digest: Option<String>,
+    /// `core_upgrade`: when the console last saw the card's channel go away after the start (the expected restart),
+    /// Unix milliseconds; `core_upgrade.reconnect_timeout_s` runs from here. Cleared by a reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disconnected_unix_ms: Option<u64>,
 }
 
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
