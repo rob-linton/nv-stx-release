@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,16 +30,16 @@ use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
 use nv_stx_encoded_store::pool::{
     Attachment, AttachmentClass, PoolLifecycle, PoolRegistration, StorageDiscovery,
 };
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_encoded_store::store::EncodedStore;
 use nv_stx_encoded_store::store::PfError;
 use nv_stx_errors::NvStxError;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::buffers::PoolConfig;
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_kernel::resources::buffers::{HostPool, Reuse};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
 use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
@@ -51,8 +51,8 @@ use tokio::time::Instant;
 
 use crate::engines::{Hosted, OpenDriver, Sources};
 
-/// The read runtime's worker threads (built by `serve::run` only in a bed-config-source build with `bed_source`).
-#[cfg(any(test, feature = "bed-config-source"))]
+/// The read runtime's worker threads (built by `serve::run` for a bed source or, P3b-2 S5, a product META credential).
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
@@ -182,11 +182,11 @@ impl ConfiguredRow {
         }
     }
 
-    /// A bed file's pool row (SEAM-03 0.28 §3.16 item (e)).
-    #[cfg(feature = "bed-config-source")]
-    fn from_bed(
+    /// A bed file's or a signed catalog's pool row (SEAM-03 0.28 §3.16 item (e); `BedPoolRow` is `CatalogPoolRow`).
+    #[cfg(any(feature = "bed-config-source", feature = "provider-cp-019"))]
+    fn from_row(
         cluster: [u8; 16],
-        r: &nv_stx_cp_019_tikv_metadata::bed_source::BedPoolRow,
+        r: &nv_stx_cp_019_tikv_metadata::catalog::CatalogPoolRow,
     ) -> Self {
         Self {
             mount: r.mount.clone(),
@@ -322,15 +322,51 @@ impl PoolRowSource for Vec<ConfiguredRow> {
     }
 }
 
-/// P7 STUB until P6 (q88): the product catalog's pool rows. No product catalog source exists yet, so it refuses: no
-/// configured pool opens in a product build, and nothing stands in for the rows.
+/// S1.23 P7b: the pool rows of the signed catalog accepted at start (`product_start`, SEAM-03 OD-MD-36 C1), with its
+/// cluster for discovery. No catalog ([`Self::NONE`]: none configured, one refused, or no product identity) refuses
+/// every configured mount (`no-registration-source`), and nothing stands in for the rows.
 #[cfg(any(test, not(feature = "bed-config-source")))]
-pub(crate) struct CatalogPoolRows;
+pub(crate) struct CatalogPoolRows {
+    #[cfg_attr(
+        feature = "bed-config-source",
+        allow(dead_code, reason = "a bed build has no product opening")
+    )]
+    cluster: [u8; 16],
+    rows: Option<Vec<ConfiguredRow>>,
+}
+
+#[cfg(any(test, not(feature = "bed-config-source")))]
+impl CatalogPoolRows {
+    /// No catalog: the cluster is unknown (IDs are never zero, so discovery owns no descriptor) and every mount refuses.
+    pub(crate) const NONE: Self = Self {
+        cluster: [0; 16],
+        rows: None,
+    };
+
+    /// The stand-ins' catalog rows under the catalog's cluster; [`Self::NONE`] without a catalog.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) fn of(stand_ins: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns) -> Self {
+        use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+        let ProductStandIns::Catalog(c) = stand_ins else {
+            return Self::NONE;
+        };
+        let cluster = *c.cluster().as_bytes();
+        Self {
+            cluster,
+            rows: Some(
+                c.pools()
+                    .iter()
+                    .map(|r| ConfiguredRow::from_row(cluster, r))
+                    .collect(),
+            ),
+        }
+    }
+}
 
 #[cfg(any(test, not(feature = "bed-config-source")))]
 impl PoolRowSource for CatalogPoolRows {
     fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str> {
-        Err("DEP_CONFIG_INVALID")
+        self.rows.clone().ok_or("DEP_CONFIG_INVALID")
     }
 }
 
@@ -631,32 +667,40 @@ pub(crate) trait Host<P> {
     fn host(&mut self, pools: Vec<P>) -> Hosted;
 }
 
+/// P3b-2 S5: a product start chooses its host at run time (`ProductHost`).
+impl<P, H: Host<P> + ?Sized> Host<P> for Box<H> {
+    fn host(&mut self, pools: Vec<P>) -> Hosted {
+        (**self).host(pools)
+    }
+}
+
 /// WP-D0-11 PR-1: the bed build's stage meters to the pool's spool.
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spool;
 
-/// Hosts object-io's GET engine over the one open pool, on the read runtime.
-#[cfg(any(test, feature = "bed-config-source"))]
+/// Hosts object-io's GET engine over the one open pool, on the read runtime. P3b-2 S4: in every `data-path` build (a
+/// product start with an exec server hosts it from S5); the spool stays the bed's.
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) struct GetHost<M> {
     meta: Option<M>,
     read: Handle,
     slots: PoolConfig,
     /// D9-4 PILOT: the exec server, given the engine and the opened store once hosted.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
     /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's one pool).
     #[cfg(feature = "bed-config-source")]
     spool_mount: Option<PathBuf>,
 }
 
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 impl<M> GetHost<M> {
     pub(crate) fn new(meta: M, read: Handle) -> Self {
         Self {
             meta: Some(meta),
             read,
             slots: GET_POOL,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
@@ -671,7 +715,7 @@ impl<M> GetHost<M> {
     }
 
     /// D9-4 PILOT: hands the hosted engine and store to `sink` (the exec server).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn with_sink(mut self, sink: Option<Arc<dyn crate::exec::serve::DataSink>>) -> Self {
         self.sink = sink;
         self
@@ -684,7 +728,7 @@ impl<M> GetHost<M> {
             meta: Some(meta),
             read,
             slots,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
@@ -692,7 +736,7 @@ impl<M> GetHost<M> {
     }
 }
 
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 'static> Host<P>
     for GetHost<M>
 {
@@ -727,10 +771,11 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
             Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, GET_READ))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         if let Some(sink) = &self.sink {
             sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
-            // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines
+            // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines (the bed's)
+            #[cfg(feature = "bed-config-source")]
             if let Some(mount) = self.spool_mount.as_deref() {
                 sink.attach_spans(mount);
             }
@@ -807,7 +852,7 @@ pub(crate) fn bed_opening(
 ) -> Opening<
     nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
     HostDiscovery,
-    GetHost<crate::meta_host::SharedAuthority>,
+    GetHost<crate::meta_serve::SharedAuthority>,
 > {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
@@ -818,7 +863,7 @@ pub(crate) fn bed_opening(
     let rows: Vec<ConfiguredRow> = src
         .pools()
         .iter()
-        .map(|r| ConfiguredRow::from_bed(cluster, r))
+        .map(|r| ConfiguredRow::from_row(cluster, r))
         .collect();
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
@@ -855,8 +900,8 @@ pub(crate) fn bed_opening(
     }
 }
 
-/// P7: hosts nothing over the open pools (no metadata connection before P5): they are kept open for the process and
-/// the role reports no engine.
+/// P7: hosts nothing over the open pools (a product start with no exec server, P3b-2 S5: no META credential): they are
+/// kept open for the process and the role reports no engine.
 #[cfg(any(test, not(feature = "bed-config-source")))]
 pub(crate) struct Unhosted;
 
@@ -870,22 +915,32 @@ impl<P: Send + 'static> Host<P> for Unhosted {
     }
 }
 
-/// P7 (product data path, G3): a product build's opening, CP-014's lifecycle and the host's discovery over the P6
-/// catalog's pool rows ([`CatalogPoolRows`], which refuses until P6 is ruled under q88), the open pools [`Unhosted`]
-/// until P5. Called after `READY=1`: the pass is spawned on `rt` here; while the stub stands it refuses every mount
-/// before the host is read, so the start is not refused and the role reads `pools_not_open`.
+/// P3b-2 S5: what a product opening hosts over its open pool: [`GetHost`] handing the engine and store to the product
+/// exec server (whose crash replay runs then, before any write is served), or [`Unhosted`] with no exec server.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) type ProductHost =
+    Box<dyn Host<<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle as PoolLifecycle>::Pool> + Send>;
+
+/// P7 (product data path, G3): a product build's opening, CP-014's lifecycle and the host's discovery over the signed
+/// catalog's pool rows ([`CatalogPoolRows`], S1.23 P7b), the open pools given to `host` ([`ProductHost`], P3b-2 S5).
+/// `own_node` is the product identity's verified node, against which each row's node is checked (`foreign-node`).
+/// Called after `READY=1`: the pass is spawned on `rt` here; without a catalog it refuses every mount before the host
+/// is read, so the start is not refused and the role reads `pools_not_open`.
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) fn product_opening(
     mounts: &[PathBuf],
     rt: Handle,
-) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, Unhosted> {
+    rows: CatalogPoolRows,
+    own_node: Option<[u8; 16]>,
+    host: ProductHost,
+) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
     use nv_stx_cp_014_xfs_store::store::BaselineRepr;
-    // no product identity (P2) or catalog (P6) yet: the node and cluster are unknown, and IDs are never zero, so a row
-    // checked against this node is `foreign-node` and discovery owns no descriptor (fail closed if the stub is lifted
-    // without them)
+    // no product identity: the node is unknown, and IDs are never zero, so a row checked against it is `foreign-node`
+    // (no catalog loads without one either, so every mount refuses first)
     const UNKNOWN: [u8; 16] = [0; 16];
+    let cluster = rows.cluster;
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
@@ -897,13 +952,13 @@ pub(crate) fn product_opening(
     Opening {
         opener: Opener::start(
             XfsLifecycle::new(lcc),
-            HostDiscovery { cluster: UNKNOWN },
+            HostDiscovery { cluster },
             mounts.to_vec(),
-            CatalogPoolRows,
-            UNKNOWN,
+            rows,
+            own_node.unwrap_or(UNKNOWN),
             rt,
         ),
-        host: Unhosted,
+        host,
     }
 }
 
