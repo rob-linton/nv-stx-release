@@ -826,6 +826,14 @@ pub enum TargetIdentity {
 `ByteRange` is SEAM-02 `ByteRange { start, end_exclusive }`, constructed only through checked conversions
 (checked arithmetic, MVP §8 L582); this seam defines no range type of its own.
 
+[PROPOSED] Destination-grant bucket ops (#1682, WP-D2-05 task 2 PR-2; `schemas/rpc/v1/exec.proto`,
+`nv_stx_rpc::exec`). `BucketTarget.op` gains 6 `CREATE_GRANT` and 7 `REVOKE_GRANT`, whose `Dispatch` op is SEAM-07
+`S3OperationId` 56 or 57. Both name the bucket (16 bytes) and no `name`. `CREATE_GRANT` carries `release_digest` = 5,
+the extension release's 32-byte digest, and storage mints the grant ID. `REVOKE_GRANT` carries `grant_id` = 6, the
+16-byte `DestinationGrantId`. Each field is refused on every other op. `BucketDone.grant_id` = 3 returns
+`CREATE_GRANT`'s storage-minted ID, 16 bytes when present and empty for every other op; the lb requires it exactly for
+that op.
+
 ### 3.11 Worker selection procedure
 
 The procedure runs in `services/nv-stx-lb/src/route/` once per request (never cached as an assignment) and
@@ -1632,7 +1640,7 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   - Operator visibility (the SEAM-08 owner's condition): on the refusal the lb logs one `tracing::warn!` and
     increments one metric. Both carry the encoded sizes (the request target within `op`, `op` as a whole, signed
     headers, `policy_guards` and the total envelope) and the pair count, never a folder name, prefix, key or ID. No metric fits in `schemas/telemetry/` today
-    (`metrics.v1.yaml` is not yet created), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
+    (`metrics.v1.toml`, created by #1396, has no row for it), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
     names no metric.
   - The receiver path stays as it is: an over-bound frame is §6.1 row 21 `PROTOCOL_VIOLATION`, which closes the
     session of a non-compliant sender.

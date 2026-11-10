@@ -1317,6 +1317,23 @@ The worker never creates a receipt: the broker converts a `CoverageReport` into 
 (§3.16.1) and records authorship from the session it arrived on [PROPOSED] (implements [ARCH] core services
 validate receipt authorship and scope, MKT §7 L263).
 
+`object.pre-publish` as built (WP-D2-02 slice 1, #1585) [PROPOSED]:
+
+- **Result.** `hook.proto` carries `PrePublish { repeated MetadataProposal metadata = 1 }` and `MetadataProposal { string
+  name = 1; string value = 2 }`. The name is the author's suffix, never a full header name. The kernel prefix
+  `x-nvstx-plugin-<binding>-` and the kernel's recheck before the commit are owed by WP-D2-03 and are not on main:
+  today the broker reads every `PrePublish` answer as `Indeterminate` (`nv-stx-extension` `rpc/session.rs`), so no
+  proposed metadata is applied. WP-D2-03 must add the kernel recheck before it applies any; the SDK bounds below are
+  the author side only, never the enforcement. Entries are repeated, not a map, so
+  the broker sees a duplicate name, and a second `prepublish` merges by appending its entries. The hook's DENY and
+  INDETERMINATE answers are a `Decision`.
+- **SDK bounds.** The SDK refuses, as a `WorkerError`, a proposal outside its bounds: at most 16 entries; distinct
+  names of 1-64 bytes matching `[a-z0-9][a-z0-9-]*` and not starting `x-amz-` or `x-nvstx-`; values of at most 256
+  printable ASCII bytes; at most 2,048 bytes in all (SEAM-07 INV-S3-36).
+- **Input.** `worker.proto` `HookInput.candidate = 3` is `CandidateInput { bucket = 1, key = 2, size = 3, content_type
+  = 4, user_metadata = 5 }`. There is no body handle (byte access none, INV-EXT-32). The candidate's validation
+  receipts arrive with WP-D2-03 as a later field.
+
 #### 3.12.6 Remote and external workers
 
 [ARCH] External SDKs add claim/heartbeat/checkpoint/complete with idempotency and lease generations; large
@@ -1381,6 +1398,12 @@ pub trait Host {
     async fn request_native_operation(&self, op: ApprovedOperation, handles: &[OpaqueHandle]) -> Result<TaskHandle>;
 }
 ```
+
+Handler shape as built (#1585) [PROPOSED]: `nv_stx_plugin_sdk::CandidateFn` is `fn(&CandidateContext) ->
+Result<PrePublish, Reason>`. It is synchronous, takes the context by reference and has no `Settings` parameter yet.
+`CandidateContext` holds bucket, key, size, content type and user metadata. The sketch's `CandidateContext<Settings>`
+by value, with binding state (`state_get`, §3.12.4 0x0006) and the candidate's validation receipts, arrives with the
+host-call runtime and WP-D2-03.
 
 | SDK element | Rule | Tag |
 |---|---|---|
@@ -1767,6 +1790,32 @@ stateDiagram-v2
 Lease default 60 s, heartbeat every 15 s, takeover after expiry plus 5 s skew allowance (OD-EXT-13,
 OD-EXT-14). Output publication presents `JobFence { job, fence }` to `PublicationSink`, which the kernel
 checks in the same transaction as the publication (SEAM-05 guard set).
+
+Implemented subset (WP-D2-04 task 2 slice 1, #1632) [PROPOSED]. nv-stx-storage's job coordinator
+(`exec::jobs::Jobs`) keeps each job as a Job `0x82` record and one JobQueueIndex `0x83` entry (SEAM-03 §3.6.11),
+written in one CP-019 transaction; every step is its own transaction that locks the job row and writes it under its
+revision. `enqueue` makes a `queued` job (a fresh `JobId`, fence 0). `claim` is the leaderless conditional claim
+(OD-EXT-13 default (a)): a `queued` job, a due `retryable` one, or a leased one whose lease ended more than the 5 s
+skew ago becomes `leased` with `fence + 1`, one more attempt and a 60 s lease; a live lease refuses the claim.
+`heartbeat` (`leased` to `running`), `checkpoint` (progress ≤ 4 KiB) and `finish` act only under the lease they name
+(same holder, same fence, unexpired); anything else is refused explicitly with nothing written. The lease refusal is
+coded `MD_LEASE_FENCED` (kind `fenced`) until `EXT_LEASE_FENCED` is registered (interim). §3.18.4 as built in the bed:
+the storage `object.committed` consumer delivers each event as a HookDelivery job. Not yet: the idempotency key,
+binding, dependencies, outputs, authorised replay and a user-facing cancel route.
+
+Slices 2-4 (#1642) [PROPOSED]:
+- **Restart resume (§3.18.2).** A restarted coordinator pages the JobQueueIndex state by state (SEAM-03
+  `GuardedTxn::job_queue_after`) and resumes the namespace's unfinished HookDelivery jobs (queued, leased, running,
+  retryable) instead of enqueuing their events again; a job whose record no longer holds the indexed state is skipped.
+- **Retry (§3.18).** A retryable `finish` sets `next_due_ms` = now + the SEAM-20 §3.12 `ext.job` delay
+  (`nv_stx_errors::backoff::EXT_JOB`), and the index entry follows.
+- **Dead letter and cancel (§3.18.1).** A job ends `dead-letter` after `EXT_JOB.max_attempts` or at once on a
+  definitive refusal (under one-sync, a gate's refusal after the PUT's ack), with the code recorded as its `outcome`
+  (SEAM-03 Job field 15). Cancel is durable and needs no lease: `queued` → `cancelled` with no fence change (as the
+  diagram), `leased`, `running` or `retryable` → `cancelled` with `fence + 1`, so the old holder's checkpoint or finish
+  is refused; an ended job's cancel is refused with nothing written. The feed's `Settled::Recorded` moves the consumer's
+  cursor past an event whose job ended `dead-letter` or `cancelled`: the event is accounted for by that durable job.
+  `EXT_JOB_DEAD_LETTER` and `EXT_LEASE_FENCED` are still to register when first raised.
 
 #### 3.18.3 Idempotency key
 
@@ -2282,6 +2331,16 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
   in `main`, before any other thread starts; a second call finds no activation. Limit: a unit that passes two sockets
   (a data-service-hosted handler's `nvpv` and `mgmt`, OD-EXT-27) is refused today; adopting a named one of several is
   a later SDK function. Tests: CT-EXT-99. [PROPOSED] (1.0; XO ruling (i) of 8 November 2026; #1364)
+
+  The CP-023 provider's `main` (#1387) runs in a fixed order:
+  1. It adopts the `nvpv` listener first. A refusal exits 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr.
+  2. It reads its environment (`ProviderConfig::from_env`). A bad value exits 78, naming the variable and never the
+     value.
+  3. It serves `nvpv/1` on the listener.
+
+  Exit 69 here means that activation was refused (`EXT_PROVIDER_UNAVAILABLE`), not SEAM-19 §3.5's "platform
+  unsupported". The provider takes only that status's never-restarted class from SEAM-19 INV-DEP-30
+  (`nv_stx_runtime::exit::UNAVAILABLE`, in `NEVER_RESTARTED`).
 
 A provider process reaches other services only with its own admitted service identity through their
 existing APIs (for example the CP-019 broker endpoint of SEAM-03); it never receives TiKV credentials,
@@ -3883,4 +3942,5 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 1.0 | 8 November 2026 | OD-EXT-36 closed (a) (XO ruling (i), 8 November 2026): §3.19.5 "Socket activation" states `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, with `LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES` and a listening `AF_UNIX` `SOCK_STREAM` socket checked in safe code, close-on-exec, called first in `main`, and two-socket units refused for now (#1364); CT-EXT-99 added. §3.19.5 "Fail closed" adds that an all-zero expected release digest is refused before any connection as `EXT_PROVIDER_MISSING` (INV-EXT-42; #1360). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | 1.0 clarifications (pilot, row from #1586; written by nv-stx8 as the SEAM-07 routing owner): §3.19.2 family `nv-stx.version-lifecycle.v1` (`VersionLifecycleProvider` in `nv-stx-extension-api::version_lifecycle`), static in nv-stx-storage, at most one per node, none installed in any build until the SEAM-05 coupling lands (operator directive of 3 November 2026); clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | §3.19.5 admission: the `nvpv/1` provider account comes from the `HELLO`'s `SCM_CREDENTIALS`, never `SO_PEERCRED`, which names systemd for a socket-unit provider (the XO's ruling (a) of 8 November 2026 on nv-stx3's finding; code #1388). `connect` = `dial` (`SO_PASSCRED` before `connect`, opaque `Dialled`) + `handshake_dialled`. Credentials are read only on a `Dialled` stream and only after a data byte is peeked without ancillary data: at end of file the kernel hands over a pid-0 credentials message (INV-EXT-85). One `HELLO` deadline covers the peek. Exactly one credentials message, nothing else, a non-zero pid and the expected uid pass. The uid proves the account for a provider without `CAP_SETUID`. `peer_pid()` is diagnostic only. Owed to SEAM-19 §3.5: provider units grant neither `CAP_SETUID` nor `CAP_SYS_ADMIN` and restrict user namespaces. CT-EXT-87 (d) gains the deny and allow cases. Lane nv-stx6. |
+| 1.0 | 10 November 2026 | Merged #1655 (d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6). §3.18.3 "As built" covers four rules. The development-gate feed keys a delivery with binding zeros and generation 0, resolved through SEAM-03 `0x86` JobIdempotencyIndex, which is never removed. Exhausted availability dead-letters are replayed automatically: 60 s × 2^replays, capped at 64×, at most 24 times, by cursor rewind. The dead-letter keeps a state-8 `0x83` entry. Refusals dead-letter at once and are never replayed automatically. §6.1: `EXT_BINDING_SUSPENDED` (9) and `EXT_BINDING_REVOKED` (10) are `state_conflict`/`after_change`, and `EXT_CAPABILITY_DENIED` (11) is `permission_denied`/`no`, as registered in `ext.v1.toml`. At `put.admit` they now refuse with their own code (S3 kind defaults `400 InvalidRequest` / `403 AccessDenied`; before, `503` as `EXT_PROVIDER_UNAVAILABLE`). `EXT_HOOK_ERROR`/`EXT_HOOK_INDETERMINATE` are untouched (#1592). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

@@ -187,7 +187,7 @@ SEAM-19 §3.9 owns socket paths, owners and modes. This seam fixes which route c
 | `agent.mgmt` | 0x0001 | `nv-stx-agent` | `node`, `node_id` = this card | HTTPS (TLS 1.3, no 0-RTT) on the configured management address only | Core enabled [ARCH] (MVP §3 L185) | Built-in host routes (§3.12), node subresources, `/v1/recovery` only if `recovery_https = true` (§3.19) |
 | `agent.mgmt.cluster` | 0x0007 (SEAM-12 §3.3, port 7445; OD-MGT-01) | `nv-stx-agent` | `cluster`, `cluster_id` | HTTPS (TLS 1.3, no 0-RTT) | CP-023 installed, cluster association present, cluster authority reachable [ARCH basis] (ADMIN §1.1 L34) [PROPOSED] gating | Same OpenAPI operations marked `x-nv-stx-authority: cluster`, product-dispatched families (§3.20) |
 | `agent.mgmt.local` | 0x0002 | `nv-stx-agent` | `node` | `AF_UNIX` stream, HTTP/1.1, `/run/nv-stx/agent/mgmt.sock`, `nvstx-agent:nvstx-admin` 0660 (SEAM-19 §3.9) | Core enabled | Node routes for users authenticated by local login (group membership does not authenticate); `LocalOnly` routes (`/local/v1/*` except development enable/disable) only for a peer with uid 0, mapped to `node-root` (§3.10.4) [PROPOSED] |
-| `agent.admin.local` | 0x0006 | `nv-stx-agent` | `node` | `AF_UNIX` stream, HTTP/1.1, `/run/nv-stx/agent/admin.sock`, owner `nvstx-agent`, mode 0600 (SEAM-19 §3.9, §3.21) | Core enabled | Only `POST /local/v1/development/enable` and `/disable`, accepted only when `SO_PEERCRED.uid == 0` (SEAM-19 §3.21, OD-DEP-13; SEAM-12 0x0006) [ARCH] local-only rule (ADMIN §9.5 L332); [PROPOSED] socket |
+| `agent.admin.local` | 0x0006 | `nv-stx-agent` | `node` | `AF_UNIX` stream, HTTP/1.1, `/run/nv-stx/agent/admin.sock`, owner `nvstx-agent`, mode 0600 (SEAM-19 §3.9, §3.21) | Core enabled | Only `POST /local/v1/development/enable` and `/disable`, `POST /local/v1/core/update` (#1473, §3.15 "Local start") and `POST /local/v1/trust/reprovision` (#1249, S6-R27), each accepted only when `SO_PEERCRED.uid == 0` (the last two also only with the agent in the initial pid namespace) (SEAM-19 §3.21, OD-DEP-13; SEAM-12 0x0006) [ARCH] local-only rule (ADMIN §9.5 L332); [PROPOSED] socket |
 | `agent.recovery.local` | 0x0003 | `nv-stx-agent` | `node` (recovery audience) | `AF_UNIX` stream, HTTP/1.1, `/run/nv-stx/agent/recovery.sock`, `nvstx-agent:nvstx-recovery` 0660 (SEAM-19 §3.9); group membership authenticates nothing, a recovery session is required | Core enabled | Only the `Recovery` route class (§3.19), authenticated by the recovery identity [ARCH] authenticated local transport (ADMIN §9.4 L320) |
 | `console-channel` | none (outbound; SEAM-12 §3.5 egress) | `nv-stx-agent` (client side of a card-initiated connection) | `node` (requests arrive from the bound console) | mTLS outbound from the card, framing SEAM-23 | Console binding exists and channel explicitly enabled [ARCH] (ADMIN §1.1 L29; ADMIN §1.2 L54) | Node routes whose `channel_group` is in the binding's effective set (§3.17.4); `dev.*` card operations in development mode (§3.18) |
 | `console.api` | 0x0050 | `nv-stx-console` | `console` | HTTPS | Console deployed | Console routes (SEAM-23); `/dev/v1` in PDK role (§3.18.5) |
@@ -287,6 +287,7 @@ pub struct RouteSpec {
     pub authorities: AuthoritySet,            // {node, cluster} subsets; recovery and local are separate classes
     pub class: RouteClass,
     pub action: ActionSelector,               // SEAM-14 permission action(s), grammar `<plane>:<Name>` (below)
+    pub roles: &'static [&'static str],       // node roles the caller must hold, any one; empty = none (below)
     pub body: BodyKind,                       // None | Json{max_bytes} | ConfigPatch | Chunk{max_bytes}
     pub idempotency: IdempotencyRule,         // Required | Optional | NotApplicable
     pub revision: RevisionRule,               // IfMatchRequired | None
@@ -317,6 +318,22 @@ pub enum ActionSelector {
 }
 
 pub static ROUTES: &[RouteSpec] = &[ /* generated from schemas/openapi/route-registry.v1.json */ ];
+```
+
+[PROPOSED] `RouteSpec.roles` as built (#1370 and #1377, S0.7 WP-M0-07 task 7; `crates/nv-stx-mgmt-api/src/route.rs`,
+`services/nv-stx-agent/src/mgmt/session.rs`):
+- **The column.** `roles` is the action/resource matrix's role column: the SEAM-14 node roles a caller must hold, any
+  one of them. Empty means no role beyond the route's own rule (any verified session, the login entry point or the
+  local root peer). The claim's restricted host-maintenance session never satisfies a role. `GET /v1/openapi` publishes
+  it per operation as `x-nv-stx-roles`.
+- **Reserved rows.** A `Reserved` row has no handler, so the router applies its `roles` column before the planned 501:
+  a caller without the role gets 403 `AUZ_DENIED` and learns nothing of the family. Exactly `node.admin` is the
+  host's node-admin check, and any other role is refused (fail closed). The registry generator admits only
+  `node.admin`, each role once (`tools/xtask/src/route_registry.rs` `NODE_ROLES`).
+  `system.upgrades.list` (`GET /v1/system/upgrades`, Reserved until M1, roles `["node.admin"]`) lists 403 among its
+  problems (401, 403, 501, 503).
+
+```rust
 ```
 
 [PROPOSED] Operation-name spelling: lowercase segments joined by `.`. A hyphenated path segment is written with
@@ -1073,7 +1090,7 @@ rules as remote operations (MVP §15 L1071; ADMIN §3 L106).
 | Socket | Who can connect | Authentication | Serves |
 |---|---|---|---|
 | `agent.mgmt.local` (`agent/mgmt.sock`, `nvstx-agent:nvstx-admin` 0660) | root and members of `nvstx-admin` | (1) a normal access token from local login (same rules as remote; group membership alone authenticates nothing, SEAM-19 §3.4); (2) `SO_PEERCRED` uid 0 maps to `node-root` | Node routes; `LocalOnly` routes for `node-root` only |
-| `agent.admin.local` (`agent/admin.sock`, owner `nvstx-agent`, 0600) | root | `SO_PEERCRED` uid 0 only | Only `POST /local/v1/development/enable` and `/disable` (SEAM-19 §3.21, OD-DEP-13) |
+| `agent.admin.local` (`agent/admin.sock`, owner `nvstx-agent`, 0600) | root | `SO_PEERCRED` uid 0 only | Only `POST /local/v1/development/enable` and `/disable` (SEAM-19 §3.21, OD-DEP-13); since #1473 also `POST /local/v1/core/update` (§3.15 "Local start") |
 | `agent.recovery.local` (`agent/recovery.sock`, `nvstx-agent:nvstx-recovery` 0660, SEAM-19 §3.9) | root and members of `nvstx-recovery`; group membership authenticates nothing | Recovery session (§3.19) only; the peer uid confers nothing | Only the `Recovery` route class |
 
 `node-root` is the built-in principal with the node-administrator role at node authority only. The audit record
@@ -1304,6 +1321,13 @@ agent unit's service state, read over its existing operator session, and on a co
   "journal": {"state": "writable", "used_bytes": 412311, "budget_bytes": 16777216}
 }
 ```
+
+[PROPOSED] (#1387, lane nv-stx3) API-B04's member of `features` follows the hosted CP-023 provider (role
+`product_admin`; `host_facts` from the supervisor's `ProviderState`). When CP-023 is not hosted the member is
+`unavailable` with `feature_not_installed`. When it is hosted but down, the member is `unavailable` with
+`provider_unavailable`, `missing` names `product_admin`, and it is never reported as served or not installed. When
+it is running, the member has the row's own state, `planned` (API-B04 has no rows yet), with no `code` and no
+`missing`.
 
 [PROPOSED] When a single-card development profile is active, `profile.single_node_development` lists the
 limitations from MVP §3 L232 as stable codes: `no_node_failure_tolerance`, `no_independent_successor`,
@@ -1630,7 +1654,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |
@@ -1889,6 +1913,11 @@ which follows SEAM-19 §3.18.2's gate rule (INV-DEP-64):
 - no start, a clock that ran backwards, or the deadline passed gives `Expired`;
 - readiness within the gate gives `Ready`;
 - otherwise the gate is `Pending`.
+
+**Local start (WP-D1-03, #1473)** [PROPOSED]. `agent.admin.local` serves `POST /local/v1/core/update`
+`{"artifact"}`, root-only (uid 0 in the initial pid namespace), answering 202
+`{upgrade_id, journal_seq, state, request}`; the CLI is `nv-stxctl core update --artifact`. It runs SEAM-19 §3.18's
+`PackageHost::start_core_update`. Its `audit_code` is owed: a refused peer is audited `unrouted` (1).
 
 ### 3.16 Configuration engine (PCFG)
 
@@ -2305,6 +2334,13 @@ SEAM-17 owner assigns or retires it (open).
 append-only and never reused. The next free code is the register's (22 at 8 Nov 2026: 12 local.trust.reprovision,
 13-18 console bindings and grants, 19 auth.sessions.expire, 20 me.login_credentials.change, 21
 system.registered_devices.desired_state.update).
+
+[PROPOSED] (#1254, WP-D1-01 C1a; #1287, T5; on main through #1316 at 6685fa674) The console's audit codes as built
+(`services/nv-stx-console/src/api/audit.rs`): 13 `system.console_bindings.revoke` (`con.binding.revoked`), 14
+`system.console_bindings.delete` (`con.binding.admin_removed`), 15 `console.enrollment_grants.create`, 16
+`console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem` (both `grant_consumed` and
+`grant_mismatch`), 18 `system.console_bindings.update_delegation` (`con.delegation.updated`, which used 10 before) and
+21 `system.registered_devices.desired_state.update` (`con.desired_state.updated`).
 
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2, slice-1 interim (R2).**
 
@@ -3007,6 +3043,19 @@ SEAM-22's draft `:rotate` spelling, and op codes are SEAM-22 §3.19's:
 `RestoreAuthority` runs through `/v1/recovery` (§3.19) and `ImportNamespaceSection` through SEAM-24 restore; neither
 has a route here.
 
+Bundle verification (S4.14 slice 1, #1619) [PROPOSED]: `nv-stx-kms backup verify --in BUNDLE --ausk-public PUBKEY` is
+local to the service binary, with no management route. Its stdout is one line, `backup verify authority=<hex>
+backup_id=<hex> recovery_generation=N sections=N signatures=ecdsa-p384-sha384 verdict=VERIFIED` or `backup verify
+verdict=REFUSED reason=<kind>` (a SEAM-22 §3.21 `RefusalKind` string), with the detail on stderr; exit codes are
+SEAM-20 §3.26's.
+
+Bundle export (S4.14 slice 2, #1641) [PROPOSED]: `nv-stx-kms backup export --state DIR --out FILE --share-fd N
+[--share-fd N ...]` is also local to the service binary, with no management route. Shares come only from the
+inherited descriptors that `--share-fd` names, never from an argument (SEAM-22 INV-KMS-13). Its stdout is one line,
+`backup export ... verdict=EXPORTED` or `backup export verdict=REFUSED reason=<kind>` (a SEAM-22 §3.21
+`ExportRefusalKind` string). Exit codes are SEAM-20 §3.26's. This is not the `nv-stxctl keys backup export` route
+verb of SEAM-22 §3.21's destination (a).
+
 ### 3.22 Desired configuration documents
 
 [ARCH] After enrollment the agent receives signed, versioned desired state covering networking,
@@ -3100,7 +3149,8 @@ fields [PROPOSED]:
 | `mgt.local_only.refused` | 0x00070003 | every local-only refusal, folded per key: peer uid, TCP `SourceKey` or console binding (§3.10.4) | `MgtLocalOnlyRefused` {1 `common`, 2 `route`, 3 `transport`, 4 `suppressed`} |
 
 - **`MgtCommon`.** This seam owns it, and every `mgt.*` member carries it as field 1. Its fields are 1 `origin`
-  (`MgtOrigin`: `http_node` 1, `http_cluster` 2, `local_socket` 3, `console_channel` 4, `recovery` 5), 2
+  (`MgtOrigin`: `http_node` 1, `http_cluster` 2, `local_socket` 3, `console_channel` 4, `recovery` 5,
+  `http_console` 6, the console's own `console.api` on its C1 store (#1254)), 2
   `operation_name` (1-64 bytes, the §3.2 name), 3 `route_registry_version` and 4 `accepted_async`.
 - **Where the bytes live.** The members' bytes are SEAM-18 0.10's, held in `schemas/telemetry/audit-event.v1.proto`.
   S4c-2 moves them to this seam's `schemas/telemetry/mgt-audit-details.v1.proto` (header `x-nv-stx-seam: SEAM-17`)
@@ -4196,4 +4246,5 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 1.0 | 8 November 2026 | #1260 (S1.6 S6j, lane nv-stx3): §3.12's Node row records `GET /v1/system/nodes/{node_id}/resource-ownership` (`system.nodes.resource_ownership.get`) as served, with the authority of `/roles` and 503 when no registry is attached; body SEAM-26 §3.26 view v1; CLI `node ownership list`; CT-MGT-35 counts 25. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Lane nv-stx3's pilot row of merged #1310 (S1.6 S6m): §3.12 Evidence row, `GET /v1/system/audit` (`system.audit.list`) served on agent.mgmt, node.admin, not channel-delegable in v1, query v1 `page_size` 1..=500 (default 100) and `cursor`, 422 `MGT_FIELD_INVALID` for any other parameter, the identical 400 `MGT_INVALID_CURSOR` for every bad cursor; CT-MGT-35 counts 28; CLI `system audit list`. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Lane nv-stx3's row, as SEAM-17 owner: §3.23 `GET /v1/system/metrics`, operation `system.metrics.get`, node authority, `Builtin`, `node.admin`, the SEAM-18 §3.29 text exposition format at system scope only, not channel-delegable in v1. The namespace-scoped `/metrics` stays planned with the cluster endpoint, and the registry row lands with the code. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | All via combined B 6685fa674, lane nv-stx4, except `me show`. §3.2 audit codes 23 `dev.sessions.start` and 24 `dev.sessions.invalidate` (#1303 T6b). §3.18.4: `DevBinding.principal` is `PrincipalId`, `binding_generation` is non-zero, and a stale epoch is `CON_MODE_EPOCH_STALE` (nv-stx3's T6 ruling of 8 November 2026). §3.18.4 also gains the as-built `DEV_OPS` table and the `dev.capabilities.get` / `dev.state.snapshot` bodies (#1313 T6c, #1316 T6d). §3.18.5: `D/start` and `D/cards/{node_id}/capabilities` and `/state` as built. §3.24.1: the verb `me show` (`me.get`; #1492 ebd125aed). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
