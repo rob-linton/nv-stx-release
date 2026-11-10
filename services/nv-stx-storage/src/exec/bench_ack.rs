@@ -236,6 +236,21 @@ pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
+/// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
+/// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
+/// #1830, plus the in-transaction `0x1B` check). This is separate from [`single_node_fallback`] on purpose: it must
+/// survive q90 removing that one (nv-stx5, 10 November 2026). `true` means the fallback applies.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn writer_lock_multi_node_fallback(
+    one_sync: bool,
+    acquire: bool,
+    holders: usize,
+) -> bool {
+    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock it was not drained for
+    one_sync && acquire && holders > 1
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
