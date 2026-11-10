@@ -33,7 +33,10 @@
 //!   job, its wait reason or error code and the card's upload session, JSON. WP-D1-02 task 6 adds optional members
 //!   (absent in older records, read as absent): `staged_unix_ms`, and for a `core_upgrade` job the card's
 //!   `upgrade_id`, `upgrade_started`, the `loaded_digest` it reported and `disconnected_unix_ms`; `0xC00E` gains
-//!   `drain` (a `core_upgrade` job only).
+//!   `drain` (a `core_upgrade` job only). WP-D1-02 task 5 adds optional members the same way: `0xC00E`
+//!   `target_instance` and `expected_generation` (`install`, `update`), `installation_id`, `desired_state` and
+//!   `expected_revision` (`set_state`); `0xC00F` the card's `installation_id`, `operation_id`, `effective_generation`
+//!   and `warnings`.
 //! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
 //!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
 //!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write

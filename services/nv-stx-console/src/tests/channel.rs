@@ -2217,6 +2217,7 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
             path: format!("{UPLOADS_PATH}/pu_x/chunks/0"),
             group: ActionGroup::Packages,
             operation_key: Some("ik_chan_deploy_0000000001".to_owned()),
+            expected_revision: None,
             headers: vec![(RequestHeader::ChunkSha256, "ab".repeat(32))],
             body: b"bytes".to_vec(),
         };

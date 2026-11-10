@@ -1004,7 +1004,7 @@ fn ct_con_31_core_via_a_plugin_action_and_a_plugin_via_core_upgrade_are_refused_
         refused(create(&c, &admin, &key(), &drain_stage)),
         mgt::MGT_FIELD_INVALID
     );
-    // a plugin's install is still a later slice
+    // a plugin's install without the card's InstallationCreate (WP-D1-02 task 5) is refused for that field
     assert_eq!(
         refused(create(
             &c,
@@ -1012,7 +1012,7 @@ fn ct_con_31_core_via_a_plugin_action_and_a_plugin_via_core_upgrade_are_refused_
             &key(),
             &action_body(&plugin.artifact, &nd, "install")
         )),
-        err::ERR_UNSUPPORTED
+        mgt::MGT_FIELD_INVALID
     );
     assert_eq!(jobs(&c), 0, "nothing recorded");
     pass(&c, &card);

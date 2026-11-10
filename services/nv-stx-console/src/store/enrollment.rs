@@ -747,14 +747,32 @@ pub(crate) struct DeploymentJob {
     pub(crate) artifact: String,
     /// SEAM-19 `artifact_kind` of the cache entry at create (empty when the digest was not cached).
     pub(crate) artifact_kind: String,
-    /// `stage`, or `core_upgrade` (WP-D1-02 task 6: SEAM-23 §3.19 `JobAction::CoreUpgrade`).
+    /// `stage`, `core_upgrade` (WP-D1-02 task 6: SEAM-23 §3.19 `JobAction::CoreUpgrade`), or `install`, `update`,
+    /// `set_state` (task 5: `JobAction::Install`, `Update`, `SetState`).
     pub(crate) action: String,
     /// `core_upgrade` only: whether the plan requires a drain (`JobAction::CoreUpgrade { drain }`); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drain: Option<bool>,
+    /// `install` and `update` (WP-D1-02 task 5): the hosted provider instance the card's `InstallationCreate` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_instance: Option<String>,
+    /// `install` and `update`: the installation generation `n` the card must hold now (`0` for an install, `≥ 1` for an
+    /// update); the card's activation writes `n + 1`, which is the job's `desired_generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_generation: Option<u64>,
+    /// `set_state`: the card's installation, `in_…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installation_id: Option<String>,
+    /// `set_state`: `enabled` or `disabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_state: Option<String>,
+    /// `set_state`: the installation revision the change is pinned to (the card's `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_revision: Option<String>,
     /// The frozen targets, `nd_…` (exactly one in this slice).
     pub(crate) targets: Vec<String>,
-    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist).
+    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist). An `install` or
+    /// `update` job's is the installation generation the card's activation writes, `expected_generation + 1`.
     pub(crate) desired_generation: u64,
     /// §3.18.4: `created` | `running` | `completed` | `failed`.
     pub(crate) state: String,
@@ -817,6 +835,18 @@ pub(crate) struct DeviceRollout {
     /// Unix milliseconds; `core_upgrade.reconnect_timeout_s` runs from here. Cleared by a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) disconnected_unix_ms: Option<u64>,
+    /// `install`, `update`, `set_state` (WP-D1-02 task 5): the card's installation, `in_…`, once its answer named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installation_id: Option<String>,
+    /// `install`, `update`, `set_state`: the card's `plugin_installation` operation, `op_…`, read for the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<String>,
+    /// `install`, `update`: the installation generation the card reported active (`n + 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_generation: Option<u64>,
+    /// The warning codes the card's installation answer carried (SEAM-23 INV-CON-50: copied, never acknowledged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
 }
 
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
