@@ -49,7 +49,7 @@ use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
 use crate::acceptor::{
-    BedIdentity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
+    Identity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
 };
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 
@@ -436,7 +436,7 @@ fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
 /// The META host of this configuration (see the module note): `None` when `[metadata] bed_source` is absent.
 pub(crate) async fn build(
     cfg: &StorageConfig,
-    ident: &BedIdentity,
+    ident: &Identity,
 ) -> Result<Option<BedMeta>, HostRefused> {
     let Some(path) = cfg.bed_source.as_deref() else {
         return Ok(None);
@@ -452,29 +452,33 @@ pub(crate) async fn build(
     )?;
     let source = BedConfigSource::load(path, &domain)
         .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
-    // option (A)'s single-node rule (XO, 9 November 2026): its read barrier is per process, so with more than one
-    // storage node every PUT takes two-sync; S6.19: an automatic fallback, never a refused start (§9.12.4 item 2)
+    // q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; Rob may reverse): more than one storage
+    // node no longer sends every PUT to two-sync; the exec host keeps this node's window rows and every read waits on
+    // the other nodes' (`exec::bench_ack::cluster_window`)
     let mut one_sync_fallback = OneSyncFallback::default();
-    if crate::exec::bench_ack::single_node_fallback(cfg.object_meta_one_sync, source.holder_count())
-    {
-        one_sync_fallback.process = Some(format!(
-            "{}: the bed source names {} storage nodes (holders[]); multi-node one-sync is S6.23",
-            crate::config::OBJECT_META_ONE_SYNC_KEY,
-            source.holder_count()
-        ));
+    if crate::exec::bench_ack::cluster_window(cfg.object_meta_one_sync, source.holder_count()) {
+        tracing::info!(
+            key = crate::config::OBJECT_META_ONE_SYNC_KEY,
+            holders = source.holder_count(),
+            "one-sync on a multi-node bed: every read waits on the other nodes' window rows"
+        );
     }
-    // S6.25 interim (XO ruling, 9 November 2026): writer-lock acquire on sends every PUT of the process to two-sync,
-    // never a refused start; S6.25 slice 1 narrows it to the locked keys
+    // S6.25 slice 1 replaces the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November 2026)
+    // with the locked keys only, on ONE storage node: a one-sync PUT reads its key's lock in its permit view
+    // (`KeyLock`), and every lock transaction fences the key's answered PUTs first (`exec::serve::fenced_lock_txn`).
+    // With more than one storage node the fence reaches only this node, so the whole process stays two-sync under
+    // acquire until slice 2b; kept apart from the single-node rule above so that q90 (#1830) lifting that one keeps it
     if one_sync_fallback.process.is_none()
-        && crate::exec::bench_ack::writer_lock_fallback(
+        && crate::exec::bench_ack::writer_lock_multi_node_fallback(
             cfg.object_meta_one_sync,
             cfg.writer_lock_acquire,
+            source.holder_count(),
         )
     {
         one_sync_fallback.process = Some(format!(
-            "writer-lock acquire on ({}): a held lock would refuse an acknowledged one-sync PUT's publication; S6.25 \
-             slice 1 narrows this to the locked keys",
-            crate::config::WRITER_LOCK_ACQUIRE_KEY
+            "{} on with {} storage nodes: a lock fences only its own node's answered PUTs until S6.25 slice 2b",
+            crate::config::WRITER_LOCK_ACQUIRE_KEY,
+            source.holder_count()
         ));
     }
     // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
