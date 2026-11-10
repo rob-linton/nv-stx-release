@@ -873,6 +873,14 @@ pub(crate) struct DeploymentJob {
     /// written before the field decodes and re-encodes to the same bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) target_warnings: Vec<TargetWarning>,
+    /// How many resolved targets the create excluded, written only when that is more than `excluded` lists (the list
+    /// keeps the first `MAX_LISTED_TARGETS` in resolution order, so the record stays inside one journal frame); 0,
+    /// and left out, while the list is complete.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) excluded_total: u64,
+    /// The same for `target_warnings`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) target_warnings_total: u64,
 }
 
 /// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).

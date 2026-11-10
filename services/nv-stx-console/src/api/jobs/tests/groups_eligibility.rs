@@ -12,6 +12,8 @@
 //!   `MGT_FIELD_INVALID` (`rollout.group_size`) and a `stage` group size of 2 is `ERR_UNSUPPORTED`, each with nothing
 //!   recorded.
 //! - A job record written before the new fields decodes and re-encodes to the same bytes.
+//! - `excluded` (and `target_warnings`) list at most `MAX_LISTED_TARGETS` (256) entries, with `*_truncated` and
+//!   `*_total`, so a job over a group of about 900 ineligible members is recorded inside one journal frame.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // a test module; SEAM-01 §3.11
 
@@ -489,4 +491,206 @@ fn a_job_record_written_before_the_new_fields_decodes_and_re_encodes_byte_identi
         "{text}"
     );
     assert_eq!(Rec::decode(REC_DEPLOYMENT_JOB, 1, &new), Some(Rec::Job(j)));
+}
+
+/// A node ID for the `i`-th of many cards (more than `node`'s 255).
+fn wide_node(i: u16) -> String {
+    let mut b = [0xEE; 16];
+    b[..2].copy_from_slice(&i.to_be_bytes());
+    NodeId::from_bytes(b).unwrap().to_text()
+}
+
+/// A group `gp` of one eligible card and `revoked` revoked ones (IDs from `first`), seeded; answers the job view of a
+/// create over the group and the group's resolution order.
+fn create_over_wide_group(
+    c: &Console,
+    admin: &str,
+    key: &str,
+    gp: &str,
+    first: u16,
+    revoked: u16,
+) -> (serde_json::Value, Vec<String>) {
+    let good = wide_node(first);
+    let mut recs = vec![
+        group(gp),
+        member(&good, &["observe", "packages"], "registered", &[gp]),
+    ];
+    for i in 1..=revoked {
+        recs.push(member(
+            &wide_node(first + i),
+            &["observe", "packages"],
+            "revoked",
+            &[gp],
+        ));
+    }
+    seed(c, recs);
+    // one artifact per call (`first` is 1000, 2000, ...)
+    let e = cache(c, &bytes(u8::try_from(first / 1000 + 100).unwrap()));
+    let v = ok(
+        create(c, admin, key, &targets_body(&e.artifact, &[], &[gp])),
+        201,
+    );
+    assert_eq!(
+        v["targets"],
+        serde_json::json!([good]),
+        "the one eligible card"
+    );
+    let order = c
+        .store()
+        .read(|e: &Enrollment| resolve(e, &[], &[gp.to_owned()], &[]).unwrap())
+        .unwrap()
+        .into_iter()
+        .filter(|n| *n != good)
+        .collect();
+    (v, order)
+}
+
+/// At the bound: a group with 256 ineligible members lists all of them, untruncated, and its record carries no total;
+/// with 257 the list keeps the first 256 in resolution order, `excluded_truncated` is true and `excluded_total` 257,
+/// also after a reopen.
+#[test]
+fn the_excluded_list_is_capped_at_its_bound_with_a_flag_and_the_total() {
+    let (d, c, admin) = served("jobs-groups-cap-bound");
+    let (at, order) = create_over_wide_group(
+        &c,
+        &admin,
+        "ik_groups_cap_000001",
+        &group_id(0x51),
+        1000,
+        256,
+    );
+    let listed = excluded_of(&at);
+    assert_eq!(listed.len(), MAX_LISTED_TARGETS);
+    assert_eq!(listed.len(), 256);
+    assert!(listed.iter().all(|(_, r)| r == "target_ineligible"));
+    assert_eq!(
+        listed.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        order
+    );
+    assert_eq!(at["excluded_truncated"], false, "{at}");
+    assert_eq!(at["excluded_total"], 256);
+    // the eligible card reports no role-assignment source: listed once, `roles_unreported` (RE-3)
+    assert_eq!(at["target_warnings_truncated"], false);
+    assert_eq!(at["target_warnings_total"], 1);
+
+    let (over, order) = create_over_wide_group(
+        &c,
+        &admin,
+        "ik_groups_cap_000002",
+        &group_id(0x52),
+        2000,
+        257,
+    );
+    let listed: Vec<String> = excluded_of(&over).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(listed.len(), 256);
+    assert_eq!(
+        listed,
+        order[..256].to_vec(),
+        "the first 256 in resolution order"
+    );
+    assert_eq!(over["excluded_truncated"], true, "{over}");
+    assert_eq!(over["excluded_total"], 257);
+
+    let (dj_at, dj_over) = (
+        at["deployment_job_id"].as_str().unwrap().to_owned(),
+        over["deployment_job_id"].as_str().unwrap().to_owned(),
+    );
+    drop(c);
+    let s = crate::store::ConsoleStore::open(&d).unwrap();
+    let (a, o) = s
+        .read(|e: &Enrollment| {
+            let find = |dj: &str| e.jobs.iter().find(|j| j.id == dj).cloned().unwrap();
+            (find(&dj_at), find(&dj_over))
+        })
+        .unwrap();
+    assert_eq!(
+        (a.excluded.len(), a.excluded_total),
+        (256, 0),
+        "no total while complete"
+    );
+    let (_, _, a_bytes) = Rec::Job(a).encode().unwrap();
+    assert!(
+        !String::from_utf8(a_bytes)
+            .unwrap()
+            .contains("excluded_total")
+    );
+    assert_eq!((o.excluded.len(), o.excluded_total), (256, 257));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// About 900 ineligible members (the size whose uncapped list overflowed the 64 KiB journal frame and was answered
+/// `AUZ_DEPENDENCY_UNAVAILABLE`): the job is recorded, lists 256 of them and says 900 in all.
+#[test]
+fn a_group_of_900_ineligible_members_records_its_job_with_the_list_truncated() {
+    let (d, c, admin) = served("jobs-groups-cap-900");
+    let (v, order) = create_over_wide_group(
+        &c,
+        &admin,
+        "ik_groups_cap_000900",
+        &group_id(0x53),
+        3000,
+        900,
+    );
+    let listed: Vec<String> = excluded_of(&v).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(listed, order[..256].to_vec());
+    assert_eq!(v["excluded_truncated"], true, "{v}");
+    assert_eq!(v["excluded_total"], 900);
+    let dj = v["deployment_job_id"].as_str().unwrap().to_owned();
+    assert_eq!(ok(get(&c, &dj), 200)["excluded_total"], 900);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The worst case fits one frame: both lists full of the longest reasons, with both totals, encode under
+/// `nv_stx_journal::frame::MAX_PAYLOAD`; and the capping helpers count past the bound for either list.
+#[test]
+fn two_full_lists_of_the_longest_entries_fit_one_journal_frame() {
+    let Some(Rec::Job(mut j)) = Rec::decode(
+        REC_DEPLOYMENT_JOB,
+        1,
+        concat!(
+            r#"{"id":"dj_00000000000000000000000001","artifact":"sha256:"#,
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            r#"","artifact_kind":"native-dependency","action":"stage","targets":["nd_00000000000000000000000001"],"#,
+            r#""desired_generation":1,"state":"completed","revision":4,"created_by":"pr_00000000000000000000000001","#,
+            r#""created_unix_ms":1762700000000,"idempotency_key":"ik_old_0000000000001","request_sha256":"ab"}"#
+        )
+        .as_bytes(),
+    ) else {
+        panic!("decode");
+    };
+    let (mut total_x, mut total_w) = (0u64, 0u64);
+    for i in 0..u16::MAX {
+        push_capped(
+            &mut j.excluded,
+            &mut total_x,
+            ExcludedTarget {
+                device: wide_node(i),
+                reason: "action_not_delegated".to_owned(),
+            },
+        );
+        push_capped(
+            &mut j.target_warnings,
+            &mut total_w,
+            TargetWarning {
+                device: wide_node(i),
+                reason: WARNING_ROLES_UNREPORTED.to_owned(),
+            },
+        );
+    }
+    assert_eq!((j.excluded.len(), j.target_warnings.len()), (256, 256));
+    j.excluded_total = recorded_total(&j.excluded, total_x);
+    j.target_warnings_total = recorded_total(&j.target_warnings, total_w);
+    assert_eq!(j.target_warnings_total, u64::from(u16::MAX));
+    assert_eq!(listed_total(256, j.target_warnings_total), (true, 65_535));
+    assert_eq!(listed_total(3, 0), (false, 3));
+    let (_, _, bytes) = Rec::Job(j.clone()).encode().unwrap();
+    assert!(
+        bytes.len() < nv_stx_journal::frame::MAX_PAYLOAD,
+        "{} bytes",
+        bytes.len()
+    );
+    assert_eq!(
+        Rec::decode(REC_DEPLOYMENT_JOB, 1, &bytes),
+        Some(Rec::Job(j))
+    );
 }

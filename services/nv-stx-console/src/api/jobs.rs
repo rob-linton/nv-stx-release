@@ -94,6 +94,12 @@ const JOB_KIND_STAGE: u32 = 1;
 const JOB_KIND_CORE_UPGRADE: u32 = 2;
 /// Jobs the console keeps (no retention policy yet): more is `ERR_LIMIT_EXCEEDED`.
 const MAX_JOBS: usize = 1024;
+/// The most entries a job lists in `excluded`, and separately in `target_warnings`. A longer list keeps its first
+/// entries in resolution order and records the total, so `excluded_truncated` and `excluded_total` (and their
+/// `target_warnings_` pair) say how many are not listed. Two full lists of the longest entries keep the job record
+/// near 40 KiB, inside one 64 KiB journal frame (`nv_stx_journal::frame::MAX_PAYLOAD`); an uncapped list overflowed it
+/// at about 900 entries.
+pub(crate) const MAX_LISTED_TARGETS: usize = 256;
 /// The precheck steps that must have passed (SEAM-19 §3.15 steps the console evaluates whatever its trust policy).
 const MUST_PASS: [u8; 7] = [2, 3, 4, 9, 10, 11, 14];
 /// Steps 12-13 read the trust policy: passed, or not evaluated when the console has none (the card decides them).
@@ -504,8 +510,13 @@ struct JobView<'a> {
     targets: &'a [String],
     /// The resolved targets excluded at create, with their reasons (`[]` when none; INV-CON-45).
     excluded: &'a [ExcludedTarget],
+    /// Whether `excluded` lists fewer than all of them (at most [`MAX_LISTED_TARGETS`]), and how many there are.
+    excluded_truncated: bool,
+    excluded_total: u64,
     /// The eligible targets whose roles could not be checked at create, with their reasons (`[]` when none; RE-3).
     target_warnings: &'a [TargetWarning],
+    target_warnings_truncated: bool,
+    target_warnings_total: u64,
     /// The offline-safety verdict recorded at create (`not_applicable`), absent for `stage` (INV-CON-27).
     #[serde(skip_serializing_if = "Option::is_none")]
     offline_safety: Option<&'a str>,
@@ -532,7 +543,11 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &'a [DeviceRollout]) -> JobView<
         drain: j.drain,
         targets: &j.targets,
         excluded: &j.excluded,
+        excluded_truncated: listed_total(j.excluded.len(), j.excluded_total).0,
+        excluded_total: listed_total(j.excluded.len(), j.excluded_total).1,
         target_warnings: &j.target_warnings,
+        target_warnings_truncated: listed_total(j.target_warnings.len(), j.target_warnings_total).0,
+        target_warnings_total: listed_total(j.target_warnings.len(), j.target_warnings_total).1,
         offline_safety: j.offline_safety.as_deref(),
         desired_generation: j.desired_generation,
         state: &j.state,
@@ -541,6 +556,30 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &'a [DeviceRollout]) -> JobView<
         created_at: Rfc3339Millis::from_unix_millis(j.created_unix_ms),
         counts,
         devices: mine.into_iter().map(rollout_view).collect(),
+    }
+}
+
+/// A capped list's (truncated, total): the recorded total when it was written (only above the listed count), else
+/// the listed count.
+fn listed_total(listed: usize, recorded: u64) -> (bool, u64) {
+    let listed = u64::try_from(listed).unwrap_or(u64::MAX);
+    (recorded > listed, recorded.max(listed))
+}
+
+/// Appends `entry` to a list capped at [`MAX_LISTED_TARGETS`], counting it either way.
+fn push_capped<T>(list: &mut Vec<T>, total: &mut u64, entry: T) {
+    *total += 1;
+    if list.len() < MAX_LISTED_TARGETS {
+        list.push(entry);
+    }
+}
+
+/// The total a capped list records: 0 (left out) while the list holds every entry.
+fn recorded_total<T>(list: &[T], total: u64) -> u64 {
+    if u64::try_from(list.len()).unwrap_or(u64::MAX) < total {
+        total
+    } else {
+        0
     }
 }
 
@@ -731,6 +770,8 @@ pub(crate) fn create_blocking(
     let mut eligible: Vec<String> = Vec::new();
     let mut excluded: Vec<ExcludedTarget> = Vec::new();
     let mut target_warnings: Vec<TargetWarning> = Vec::new();
+    // both lists keep their first MAX_LISTED_TARGETS entries and count all of them (one journal frame per record)
+    let (mut excluded_total, mut target_warnings_total) = (0u64, 0u64);
     for (n, verdict) in resolved {
         let (code, reason) = match verdict {
             CardVerdict::Eligible => {
@@ -740,10 +781,14 @@ pub(crate) fn create_blocking(
             // SEAM-23 INV-CON-45: a card whose roles could not be checked (no role-assignment source) stays eligible
             // and is listed with the reason, never in `excluded` as well (RE-3)
             CardVerdict::RolesUnreported => {
-                target_warnings.push(TargetWarning {
-                    device: n.clone(),
-                    reason: WARNING_ROLES_UNREPORTED.to_owned(),
-                });
+                push_capped(
+                    &mut target_warnings,
+                    &mut target_warnings_total,
+                    TargetWarning {
+                        device: n.clone(),
+                        reason: WARNING_ROLES_UNREPORTED.to_owned(),
+                    },
+                );
                 eligible.push(n);
                 continue;
             }
@@ -752,10 +797,14 @@ pub(crate) fn create_blocking(
         match reason {
             // SEAM-23 INV-CON-45: an ineligible card of a resolved set is listed with its reason, never dropped
             // (`role_ineligible` included: a card with a source whose roles may not execute the kind, RE-3)
-            Some(reason) if !one_card => excluded.push(ExcludedTarget {
-                device: n,
-                reason: reason.to_owned(),
-            }),
+            Some(reason) if !one_card => push_capped(
+                &mut excluded,
+                &mut excluded_total,
+                ExcludedTarget {
+                    device: n,
+                    reason: reason.to_owned(),
+                },
+            ),
             _ => {
                 tracing::info!(
                     f.node_id = %n,
@@ -777,7 +826,7 @@ pub(crate) fn create_blocking(
             };
             tracing::info!(
                 f.eligible = none_or_many.len(),
-                f.excluded = excluded.len(),
+                f.excluded = excluded_total,
                 f.code = %code_name(code),
                 "console: deployment job refused for its resolved targets; nothing recorded"
             );
@@ -812,6 +861,8 @@ pub(crate) fn create_blocking(
         created_unix_ms: now,
         idempotency_key: key.to_owned(),
         request_sha256: request_sha.clone(),
+        excluded_total: recorded_total(&excluded, excluded_total),
+        target_warnings_total: recorded_total(&target_warnings, target_warnings_total),
         excluded,
         // SEAM-23 INV-CON-27: a core upgrade affects active roles; with no cluster association (this console has
         // none, §3.18.3) the offline-safety check is NotApplicable and recorded as such, never treated as Safe
@@ -891,8 +942,8 @@ pub(crate) fn create_blocking(
                 f.artifact = %req.artifact,
                 f.state = job_state,
                 f.code = code.as_deref().unwrap_or(""),
-                f.excluded = job.excluded.len(),
-                f.target_warnings = job.target_warnings.len(),
+                f.excluded = excluded_total,
+                f.target_warnings = target_warnings_total,
                 "console: deployment job recorded"
             );
             answer_job(201, c, &id)
