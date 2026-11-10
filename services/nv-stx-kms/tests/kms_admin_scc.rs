@@ -57,11 +57,12 @@ use nv_stx_identity::signing;
 use nv_stx_kms_client::lease::{Lease, LeaseRequest};
 use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_core::destroy::COOLING_DAYS_DEFAULT;
+use nv_stx_kms_core::hierarchy::kwp_ctx_v1_unwrap;
 use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::policy::{AuditIndex, AuditReserveTier};
 use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
 use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
-use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
+use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
     self as wire, Body as _, DestroySubOp, KeyDestructionBody, RevokeKeyBody, RotateKeyBody,
@@ -83,7 +84,9 @@ use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use test_fixtures::{Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file};
+use test_fixtures::{
+    Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now, write_file,
+};
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
 const REVOKED: Genesis = Genesis {
@@ -91,6 +94,13 @@ const REVOKED: Genesis = Genesis {
     n: 1,
     store: true,
     revoke_v1: true,
+    software: false,
+};
+/// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
+/// under the NRK (S4.14 CP-022).
+const REVOKED_SOFTWARE: Genesis = Genesis {
+    software: true,
+    ..REVOKED
 };
 /// The entries that genesis applies (`src/test_fixtures.rs`: 1..=8, then 9 and 10 for `revoke_v1`).
 const GENESIS_ENTRIES: u64 = 10;
@@ -255,6 +265,10 @@ struct Bed {
 }
 
 fn bed(tag: &str) -> Bed {
+    bed_with(tag, REVOKED)
+}
+
+fn bed_with(tag: &str, g: Genesis) -> Bed {
     let scratch = Scratch::new(tag);
     let dir = scratch.0.clone();
     let mkdir = |name: &str| {
@@ -263,7 +277,7 @@ fn bed(tag: &str) -> Bed {
         p
     };
     let state_dir = mkdir("state");
-    let fixture = genesis(&state_dir, REVOKED);
+    let fixture = genesis(&state_dir, g);
     assert_eq!(fixture.shares.len(), 1, "harness: a 1-of-1 genesis");
     // the oracle of "unchanged": the state as genesis left it, before serve ever opens it
     copy_dir(&state_dir, &dir.join("pristine"));
@@ -1394,6 +1408,88 @@ fn binary_rotate_over_scc_gives_the_new_version_and_the_old_is_decrypt_only() {
     );
     let v2 = version_of(&opened, &b.fixture, 2).unwrap();
     assert_eq!(v2.state, KeyVersionState::DecryptOnly);
+    assert_eq!(version_of(&opened, &b.fixture, 4), None);
+}
+
+/// The genesis namespace's key-domain record in the opened store.
+fn domain_of(opened: &UnsealedStore, f: &Fixture) -> NamespaceKeyDomainRecord {
+    opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap()
+        .domain_record(&f.scope)
+        .unwrap()
+        .unwrap()
+}
+
+/// S4.14 CP-022 slice 3, integrate-first (real binary): on a `local-software` genesis (v1 revoked, v2 `Active`, each
+/// a KEK wrapped under the namespace's NRK), the key admin's `RotateKey` over the SCC makes v3 a fresh KEK that CP-022
+/// generated in serve and wrapped under the NRK serve opened at unseal.
+///
+/// - ALLOW: the rotate answers status 0, and the lease client's `CurrentForWrite` is then v3.
+/// - Oracle (the state store, opened by the test after serve stopped; the NRK comes from that unseal, the contexts
+///   are built by the test field by field): v3 is `Active`, `Software` material wrapped under the domain's NRK with
+///   `kms-kwp-ctx-v1`, and opens to 32 bytes under v3's own context; v2 (`DecryptOnly`) opens too and holds other
+///   material; v3's blob does not open under v2's context; no v4.
+#[test]
+fn binary_rotate_over_scc_wraps_a_fresh_kek_under_the_nrk() {
+    let mut b = bed_with("scc-rotate-sw", REVOKED_SOFTWARE);
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let rw = KeyOps::WRAP.union(KeyOps::UNWRAP);
+    let a = b.scc();
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let mut s = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let got = s
+        .acquire(
+            &mut b.lease_for(KeySelector::CurrentForWrite, rw),
+            [1u8; 32],
+            &clock,
+        )
+        .unwrap();
+    assert_eq!(got.key().version().get(), 3);
+    drop((s, a));
+
+    let opened = b.open_state();
+    let domain = domain_of(&opened, &b.fixture);
+    let v2 = version_of(&opened, &b.fixture, 2).unwrap();
+    let v3 = version_of(&opened, &b.fixture, 3).expect("v3, by the SCC rotate");
+    assert_eq!(v3.state, KeyVersionState::Active);
+    assert_eq!(v2.state, KeyVersionState::DecryptOnly);
+    assert_eq!(v3.wrapped_under, Some(domain.nrk));
+    assert_eq!(v3.wrap_alg, 0x0101);
+    let blob = |v: &KeyVersionRecord| match &v.material {
+        KeyMaterialRef::Software { blob } => blob.clone(),
+        other => panic!("software material expected: {other:?}"),
+    };
+    let (b2, b3) = (blob(&v2), blob(&v3));
+    let (k2, k3, cross) = opened
+        .roots
+        .with_nrk(&b.fixture.scope, |nrk_ref, nrk| {
+            assert_eq!(*nrk_ref, domain.nrk);
+            (
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v2.key, &domain.nrk), &b2).unwrap(),
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v3.key, &domain.nrk), &b3).unwrap(),
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v2.key, &domain.nrk), &b3).is_err(),
+            )
+        })
+        .expect("the genesis namespace has roots");
+    assert_eq!(k3.len(), 32);
+    assert_ne!(
+        k3.as_slice(),
+        k2.as_slice(),
+        "SEAM-22 INV-KMS-04: a fresh KEK"
+    );
+    assert!(cross, "v3's blob is bound to v3's context");
     assert_eq!(version_of(&opened, &b.fixture, 4), None);
 }
 

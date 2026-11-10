@@ -1598,10 +1598,10 @@ impl Store {
         scope: &NamespaceScope,
         key_id: &KeyId,
         nonce: &AdmittedNonce,
-        material: impl FnOnce(&KeyVersionRecord) -> Result<VersionCreate, StoreError>,
+        material: impl FnOnce(&KeyVersionRecord, &KeyRef) -> Result<VersionCreate, StoreError>,
     ) -> Result<(KeyRef, KeyVersion), E> {
         self.write_or(e, |txn| {
-            let current = {
+            let (current, next) = {
                 let lt = Self::open_table(txn, Family::Lineage)?;
                 let lineage: KeyLineageRecord = self
                     .get_in(&lt, &lineage_key(scope, key_id))?
@@ -1613,10 +1613,20 @@ impl Store {
                 let rec: KeyVersionRecord = self
                     .get_in(&vt, &version_key(scope, key_id, v.get()))?
                     .ok_or(StoreError::NotFound("current version"))?;
-                (v, rec)
+                // the successor's reference, which a custody rule binds into its material's wrap context
+                let next = KeyRef::new(
+                    self.authority,
+                    lineage.domain,
+                    *key_id,
+                    lineage.next_version,
+                );
+                ((v, rec), next)
             };
-            let c = material(&current.1)?;
+            let c = material(&current.1, &next)?;
             let key = self.add_version_in(txn, e, scope, key_id, &c)?;
+            if key != next {
+                return Err(StoreError::Invalid("successor reference").into());
+            }
             // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
             self.put_admin_nonce(txn, nonce)
                 .map_err(|_| NonceWriteFailed)?;

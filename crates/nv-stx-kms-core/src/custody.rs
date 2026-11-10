@@ -435,6 +435,24 @@ fn check_operation(scope: &NamespaceScope, op: &ProviderOperation<'_>) -> Result
     }
 }
 
+/// The `NXK1` 0x0301 context of KEK version `key` wrapped under NRK version `root` (SEAM-22 §3.4): the one
+/// [`ProviderOperation::GenerateKekUnderRoot`] accepts for them.
+pub fn kek_wrap_context(key: &KeyRef, root: &KeyRef) -> KekWrapContext {
+    let domain = key.domain();
+    KekWrapContext {
+        authority_id: Id16(*key.authority().as_bytes()),
+        tenant_id: Id16(*domain.scope().tenant.as_bytes()),
+        namespace_id: Id16(*domain.scope().namespace.as_bytes()),
+        security_domain_id: domain
+            .security_domain()
+            .map_or(Id16::ZERO, |d| Id16(*d.as_bytes())),
+        purpose: domain.purpose().code(),
+        kek_key_id: Id16(*key.key_id().as_bytes()),
+        kek_version: key.version().get(),
+        nrk_version: root.version().get(),
+    }
+}
+
 /// A KEK's wrap context binds exactly the KEK's `KeyRef` and the NRK version, and the NRK is of the same namespace
 /// and authority (SEAM-22 INV-KMS-04: a KEK is bound to one namespace, domain and purpose).
 fn kek_context_binds(

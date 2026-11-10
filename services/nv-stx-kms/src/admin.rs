@@ -40,11 +40,12 @@
 //! after verification. No admin destroy over the wire succeeds until that source lands. The other facts the store
 //! cannot supply take their refusing value where one exists (`retention_strict` true); none is an authorization.
 //!
-//! **Rotation material** ([`decision_only_successor`]): serve releases no key material yet (its leases are decisions
-//! only, `crate::session`), and its versions carry the decision-only provider reference [`DECISION_ONLY_HANDLE`]. A
-//! rotation of such a version makes a successor with the same decision-only reference, so the new version is as
-//! empty of key bytes as the old one; any other material is refused `ERR_UNSUPPORTED` until CP-022 generation is
-//! wired into serve (owed).
+//! **Rotation material** ([`successor`]): serve releases no key material (its leases are decisions only,
+//! `crate::session`). A rotation of a decision-only version (provider reference [`DECISION_ONLY_HANDLE`]) makes a
+//! decision-only successor, as empty of key bytes as the old one. A rotation of a `local-software` version wrapped
+//! under its namespace's NRK (`Software` material) gets a fresh KEK from CP-022 (`GenerateKekUnderRoot`, S4.14 CP-022
+//! slice 3), stored wrapped under that NRK, which unseal opened. Any other material, a namespace without roots, or a
+//! custody failure is refused `ERR_UNSUPPORTED` and nothing is written.
 
 use std::path::PathBuf;
 
@@ -58,7 +59,9 @@ use nv_stx_kms_core::admin::{
 };
 use nv_stx_kms_core::state::VersionCreate;
 use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
+use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_proto::admin::{KmsAdminResult, STATUS_OK, STATUS_REFUSED};
+use nv_stx_kms_proto::keyref::KeyRef;
 use nv_stx_types::id::{ClusterId, NodeId};
 
 use crate::serve::{Service, read_input};
@@ -69,8 +72,13 @@ use crate::session::qualified_now;
 pub(crate) const DECISION_ONLY_HANDLE: &[u8] = b"nv-stx-dev:decision-only";
 
 /// Serve's rotation rule (module docs "Rotation material"): a decision-only version's successor is decision-only
-/// under the same provider and construction; any other material has none here.
-pub(crate) fn decision_only_successor(cur: &KeyVersionRecord) -> Option<VersionCreate> {
+/// under the same provider and construction; a `local-software` version wrapped under its namespace's NRK gets a
+/// fresh KEK from CP-022, wrapped under that NRK; any other material has none here.
+pub(crate) fn successor(
+    roots: &NamespaceRoots,
+    cur: &KeyVersionRecord,
+    next: &KeyRef,
+) -> Option<VersionCreate> {
     match &cur.material {
         KeyMaterialRef::Provider { provider, handle }
             if handle.as_slice() == DECISION_ONLY_HANDLE =>
@@ -85,8 +93,74 @@ pub(crate) fn decision_only_successor(cur: &KeyVersionRecord) -> Option<VersionC
                 export_permitted: cur.export_permitted,
             })
         }
+        KeyMaterialRef::Software { .. } => software_successor(roots, cur, next),
         _ => None,
     }
+}
+
+/// The provider ID of the transient `local-software` session a rotation opens (it labels the session only and is
+/// never persisted; the lineage keeps its own `provider`).
+#[cfg(feature = "provider-cp-022")]
+const ROTATION_SESSION_PROVIDER: [u8; 16] = *b"nvstx-kms-rotate";
+
+/// A fresh KEK for `next` under the NRK the current version is wrapped under (SEAM-22 §3.4, INV-KMS-04: generated,
+/// never derived). `None` (refused `ERR_UNSUPPORTED`, nothing written) when the namespace has no roots here, the
+/// current version names another NRK or construction, or custody fails.
+#[cfg(feature = "provider-cp-022")]
+fn software_successor(
+    roots: &NamespaceRoots,
+    cur: &KeyVersionRecord,
+    next: &KeyRef,
+) -> Option<VersionCreate> {
+    use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
+    use nv_stx_kms_core::custody::{
+        CustodyProviderId, KMS_KWP_CTX_V1, NamespaceSession, ProviderCredentialRef,
+        ProviderOperation, ProviderResult, kek_wrap_context,
+    };
+    let scope = next.domain().scope();
+    let (nrk, slot) = roots.nrk_slot(scope)?;
+    if cur.wrapped_under != Some(*nrk) || cur.wrap_alg != KMS_KWP_CTX_V1 {
+        tracing::warn!(
+            code = "ERR_UNSUPPORTED",
+            "rotation: the current version is not wrapped under this namespace's NRK"
+        );
+        return None;
+    }
+    let provider =
+        LocalSoftwareProvider::new(CustodyProviderId::from_bytes(ROTATION_SESSION_PROVIDER).ok()?);
+    let generated = NamespaceSession::open(&provider, scope, &ProviderCredentialRef::None)
+        .and_then(|mut session| {
+            session.execute(ProviderOperation::GenerateKekUnderRoot {
+                key: *next,
+                root: *nrk,
+                nrk: slot,
+                ctx: kek_wrap_context(next, nrk),
+            })
+        });
+    match generated {
+        Ok(ProviderResult::KekWrapped { blob, .. }) => Some(VersionCreate {
+            material: KeyMaterialRef::Software { blob },
+            wrap_alg: KMS_KWP_CTX_V1,
+            wrapped_under: Some(*nrk),
+            export_permitted: cur.export_permitted,
+        }),
+        Ok(_) => None,
+        Err(e) => {
+            // SEAM-22 INV-KMS-30: the custody error names no key byte
+            tracing::warn!(code = "ERR_UNSUPPORTED", error = %e, "rotation: CP-022 KEK generation failed");
+            None
+        }
+    }
+}
+
+/// Without CP-022 linked, no software successor is made (fail closed).
+#[cfg(not(feature = "provider-cp-022"))]
+fn software_successor(
+    _roots: &NamespaceRoots,
+    _cur: &KeyVersionRecord,
+    _next: &KeyRef,
+) -> Option<VersionCreate> {
+    None
 }
 
 /// SEAM-13 §3.16 rule 3: a feed older than this refuses every `KmsAdmin` (`ID_REVOCATION_FEED_STALE`).
@@ -419,7 +493,9 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
     let verified = verify_admin_request(request, &env, replay).map_err(|e| refusal_code(&e))?;
     let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
     // op 0x0225 (destruction), 0x0222 (RevokeKey) or 0x0220 (RotateKey), by the op the verified assertion bound
-    let out = handle_admin(&mut store, verified, &decision_only_successor);
+    let out = handle_admin(&mut store, verified, &|cur, next| {
+        successor(&auth.roots, cur, next)
+    });
     drop(store);
     // the handler wrote at `index` (the op's transaction or its nonce alone); a later entry starts above it
     *applied = index;
@@ -432,6 +508,67 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
     use super::*;
+
+    /// DENY: a `Software` version with no roots held for its namespace, or one not wrapped under an NRK, gets no
+    /// successor (refused `ERR_UNSUPPORTED`, nothing written; never a version without material). PRESERVE: a
+    /// decision-only version still gets its decision-only successor.
+    #[test]
+    fn rotation_rule_fails_closed_without_roots_and_keeps_decision_only() {
+        use nv_stx_kms_core::policy::KeyVersionState;
+        use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
+        use nv_stx_kms_proto::lease_types::AuthorityStamp;
+        use nv_stx_kms_proto::registry::KeyPurpose;
+        use nv_stx_types::id::{
+            CustodyProviderId, KeyAuthorityId, KeyId, KmsMemberId, NamespaceId, TenantId,
+        };
+        use nv_stx_types::scope::NamespaceScope;
+        let id = |b: u8| {
+            let mut a = [0u8; 16];
+            a[0] = 1;
+            a[15] = b;
+            a
+        };
+        let scope = NamespaceScope {
+            tenant: TenantId::from_bytes(id(1)).unwrap(),
+            namespace: NamespaceId::from_bytes(id(2)).unwrap(),
+        };
+        let domain = KeyDomain::new(scope, None, KeyPurpose::MetadataValue).unwrap();
+        let kref = |kid: u8, v: u64| {
+            KeyRef::new(
+                KeyAuthorityId::from_bytes(id(3)).unwrap(),
+                domain,
+                KeyId::from_bytes(id(kid)).unwrap(),
+                KeyVersion::new(v).unwrap(),
+            )
+        };
+        let stamp = AuthorityStamp::new(1, 1, KmsMemberId::from_bytes(id(4)).unwrap());
+        let rec = |material, wrapped_under| KeyVersionRecord {
+            key: kref(5, 1),
+            state: KeyVersionState::Active,
+            state_generation: 1,
+            material,
+            wrap_alg: 0x0101,
+            wrapped_under,
+            created_stamp: stamp,
+            state_stamp: stamp,
+            export_permitted: true,
+            backup_coverage: None,
+            destroy: None,
+        };
+        let none = NamespaceRoots::default();
+        let next = kref(5, 2);
+        let software = KeyMaterialRef::Software {
+            blob: vec![0x11; 40],
+        };
+        assert!(successor(&none, &rec(software.clone(), Some(kref(9, 1))), &next).is_none());
+        assert!(successor(&none, &rec(software, None), &next).is_none());
+        let decision_only = KeyMaterialRef::Provider {
+            provider: CustodyProviderId::from_bytes(id(6)).unwrap(),
+            handle: DECISION_ONLY_HANDLE.to_vec(),
+        };
+        let s = successor(&none, &rec(decision_only.clone(), None), &next).unwrap();
+        assert_eq!(s.material, decision_only);
+    }
 
     /// ALLOW: the members file and the IDs in their one form. DENY: every other form, refused rather than guessed.
     #[test]
