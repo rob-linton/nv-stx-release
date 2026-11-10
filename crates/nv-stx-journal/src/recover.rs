@@ -23,11 +23,12 @@ use crate::frame::{
 use crate::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE};
 use crate::tombstone::{self, RECORD_TYPE as TOMBSTONE_TYPE, Tombstone};
 
-/// The append-only §3.20 record-type registry this version knows (SEAM-19 0.44 adds `0x8002` `CompactionTombstone`).
+/// The append-only §3.20 record-type registry this version knows (SEAM-19 0.44 adds `0x8002` `CompactionTombstone`;
+/// S4.22 S1 adds `0x80B0` `ObservabilityConfig`, the number nv-stx assigned, owner TEL, its §3.20 row owed).
 const KNOWN_TYPES: &[u16] = &[
     0x8001, 0x8002, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031,
     0x8032, 0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070, 0x8080,
-    0x8081, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x0100,
+    0x8081, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x80B0, 0x0100,
 ];
 
 /// Why the journal is read-only.

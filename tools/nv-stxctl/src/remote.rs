@@ -22,6 +22,12 @@
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
 //!   credentials in an endpoint), so any readable regular file of at most 65536 bytes is sent; the answer prints as
 //!   any JSON body, and a refusal exits by its problem;
+//! - `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
+//!   `PUT /v1/system/observability/config` of the file's exact bytes (at most 61440), under the key given (checked by
+//!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
+//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
+//! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
+//!   (never an endpoint);
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
@@ -139,6 +145,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system metrics\n          \
      system observability validate --file <sinks.json>\n          \
+     system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]   (--if-match once a configuration is stored)\n          \
+     system observability show\n          \
      config show\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
@@ -207,6 +215,14 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "system observability validate",
         "system.observability.config.validate",
+    ),
+    (
+        "system observability apply",
+        "system.observability.config.update",
+    ),
+    (
+        "system observability show",
+        "system.observability.config.get",
     ),
     ("config show", "system.config.get"),
     ("me show", "me.get"),
@@ -310,6 +326,18 @@ pub(crate) enum Command {
         /// The candidate `nv-stx.telemetry-sinks.v1` document.
         file: PathBuf,
     },
+    /// `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
+    /// `PUT /v1/system/observability/config` of the file's exact bytes.
+    ObservabilityApply {
+        /// The `nv-stx.telemetry-sinks.v1` document to store.
+        file: PathBuf,
+        /// `If-Match: "<generation>"`, or none (accepted by the node only while no configuration is stored).
+        if_match: Option<u64>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system observability show` (S4.22 S1): `GET /v1/system/observability/config`.
+    ObservabilityShow,
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
@@ -787,6 +815,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             })
         }
         Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
+        Command::ObservabilityShow => Some(nv_stx_mgmt_api::observability::CONFIG_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::MeShow => Some(ME_PATH.to_owned()),
@@ -804,6 +833,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadDelete(_)
         | Command::Search(_)
         | Command::ObservabilityValidate { .. }
+        | Command::ObservabilityApply { .. }
         | Command::Login { .. }
         | Command::Logout
         | Command::TrustUpdate { .. } => None,
@@ -1042,16 +1072,31 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let update = (file, if_match, key);
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    // S4.22 S1: `system observability apply` takes all three
+    let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
     if !matches!(words.as_slice(), ["trust", "update"])
+        && !apply
         && update != (None, None, None)
         && !(validate && if_match.is_none() && key.is_none())
     {
         return Err(
-            "--if-match and --idempotency-key belong to `trust update` only, and --file to `trust update` and \
-             `system observability validate`"
+            "--if-match and --idempotency-key belong to `trust update` and `system observability apply` only, and \
+             --file to those and `system observability validate`"
                 .to_owned(),
         );
     }
+    // the SEAM-20 §3.14 validator, for `trust update` and `system observability apply` alike
+    let valid_key = |k: Option<&str>| {
+        k.map(|k| {
+            nv_stx_mgmt_api::package::idempotency(k)
+                .map(str::to_owned)
+                .map_err(|_| {
+                    "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                        .to_owned()
+                })
+        })
+        .transpose()
+    };
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
@@ -1065,6 +1110,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
             }
         }
+        // S4.22 S1: the document is sent as the file's exact bytes; --if-match is the generation `show` reports
+        (["system", "observability", "apply"], None) => {
+            let (Some(file), g, key) = update else {
+                return Err("system observability apply needs --file <sinks.json>".to_owned());
+            };
+            let if_match = g
+                .map(|g| {
+                    g.parse::<u64>()
+                        .ok()
+                        .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))
+                })
+                .transpose()?;
+            Command::ObservabilityApply {
+                file: PathBuf::from(file),
+                if_match,
+                key: valid_key(key)?,
+            }
+        }
+        (["system", "observability", "show"], None) => Command::ObservabilityShow,
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -1076,16 +1141,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .ok()
                 .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
-            let key = key
-                .map(|k| {
-                    nv_stx_mgmt_api::package::idempotency(k)
-                        .map(str::to_owned)
-                        .map_err(|_| {
-                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                                .to_owned()
-                        })
-                })
-                .transpose()?;
+            let key = valid_key(key)?;
             Command::TrustUpdate {
                 file: PathBuf::from(file),
                 if_match,
@@ -1196,7 +1252,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `system metrics`, \
-                 `system observability validate --file <sinks.json>`, `config show`, `me show`, \
+                 `system observability validate --file <sinks.json>`, \
+                 `system observability apply --file <sinks.json> [--if-match <generation>]`, \
+                 `system observability show`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -1855,6 +1913,42 @@ pub(crate) fn run_paced(
             }
             (client.observability_validate_head(payload.len()), false)
         }
+        // S4.22 S1: the document's exact bytes, within the record's ceiling, under one key for the whole run
+        Command::ObservabilityApply {
+            file,
+            if_match,
+            key,
+        } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(apply_replay_line(&key, *if_match));
+            (
+                client.observability_apply_head(*if_match, &key, payload.len()),
+                true,
+            )
+        }
         // S4.2 c: the search body is the request's JSON
         Command::Search(q) => {
             payload = match serde_json::to_vec(q) {
@@ -1959,6 +2053,17 @@ pub(crate) fn run_paced(
 pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
     format!(
         "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
+         --idempotency-key {key})"
+    )
+}
+
+/// The stderr line a failed `system observability apply` ends with (S4.22 S1): per SEAM-20 §3.26, how to reconcile,
+/// by replaying the same file and generation under the same `key`. A fixed form: the file's path and bytes are never
+/// echoed.
+pub(crate) fn apply_replay_line(key: &str, if_match: Option<u64>) -> String {
+    let tag = if_match.map_or_else(String::new, |g| format!(" --if-match {g}"));
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... system observability apply --file <same sinks.json>{tag} \
          --idempotency-key {key})"
     )
 }

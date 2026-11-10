@@ -7,6 +7,14 @@
 //! is stored, built, connected or audited. A valid document answers [`SinksValidationView`]: each sink's name, kind and
 //! planes, never its endpoint (class S3, SEAM-18 §3.2). The view is a response and tolerates unknown members when
 //! read, so a newer agent's additions never break an older `nv-stxctl`.
+//!
+//! S4.22 S1 stores the document: `PUT /v1/system/observability/config` (`system.observability.config.update`) takes
+//! the same document, checked by the same `SinkSet::configure`, and journals it as the node's one `0x80B0`
+//! `ObservabilityConfig` record with its `tel.observability.config_changed` audit record in one batch, under a decimal
+//! `generation` that starts at 1 (the entity tag is `"<generation>"`; `If-Match` is required once a configuration
+//! exists). `GET /v1/system/observability/config` (`system.observability.config.get`) answers
+//! [`ObservabilityConfigView`]; with no configuration yet it is generation `"0"` and no sinks, never a 404. Sinks are
+//! keyed by name: no `ExportSinkId` exists before S2b.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +26,18 @@ pub const OPERATION: &str = "system.observability.config.validate";
 pub const MAX_BODY_BYTES: usize = 65_536;
 /// The document's `schema` (SEAM-18 owner ruling S4; the owner crate's `export::sink::SCHEMA`).
 pub const SINKS_SCHEMA: &str = "nv-stx.telemetry-sinks.v1";
+/// `GET` and `PUT /v1/system/observability/config` (S4.22 S1).
+pub const CONFIG_PATH: &str = "/v1/system/observability/config";
+/// The read's operation name.
+pub const GET_OPERATION: &str = "system.observability.config.get";
+/// The replace's operation name.
+pub const UPDATE_OPERATION: &str = "system.observability.config.update";
+/// The replace's body bound: the registry row's `max_bytes`, equal to the `0x80B0` record's document ceiling
+/// (`nv_stx_config::observability_record::MAX_DOCUMENT`), so a stored document always fits one journal frame.
+pub const MAX_CONFIG_BYTES: usize = 61_440;
+/// A sink member the v1 document reserves for a secret reference (SEAM-18 §3.29: secrets are references only). It is
+/// refused as `ERR_FEATURE_PLANNED` at validate and apply (owner ruling Q5), and nothing is stored.
+pub const CREDENTIAL_REF: &str = "credential_ref";
 
 /// Whether an audit sink's independent copy is available (SEAM-18 §3.7). A validated document never makes it
 /// available (ruling S8: acceptance is not qualification evidence).
@@ -50,6 +70,32 @@ pub struct SinksValidationView {
     pub sinks: Vec<SinkValidationView>,
 }
 
+/// One sink of the stored configuration (S4.22 S1). Never its endpoint: class S3 (SEAM-18 §3.2), as the validate
+/// route omits it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkConfigView {
+    /// The sink's name, its key until S2b's `ExportSinkId`.
+    pub name: String,
+    /// The kind (`otlp`, `vendor_export`, `nvstx_cluster`, `worm_s3` or `siem`).
+    pub kind: String,
+    /// The planes, in canonical order (`logs`, `metrics`, `traces`, `audit`).
+    pub planes: Vec<String>,
+    /// `durable` or `none`.
+    pub audit_ack: String,
+    /// [`AuditCopy::Unavailable`] for a sink carrying audit; `null` for any other.
+    pub audit_copy: Option<AuditCopy>,
+}
+
+/// `GET` and `PUT /v1/system/observability/config`'s answer: the node's stored export-sink configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservabilityConfigView {
+    /// The configuration's generation as a decimal string (SEAM-17 §3.6): `"0"` while none is stored, then from `"1"`.
+    /// The entity tag is the same number in quotes.
+    pub generation: String,
+    /// The sinks, in document order; empty while none is stored.
+    pub sinks: Vec<SinkConfigView>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +125,100 @@ mod tests {
         assert!(!row.channel_delegable);
         assert_eq!(row.audit_code, None);
         assert!(crate::route::resolve("GET", VALIDATE_PATH).is_none());
+    }
+
+    /// S4.22 S1: the config path resolves to two rows, GET a read and PUT a revision-guarded, idempotent, audited
+    /// replace bounded by the record's ceiling; neither is channel-delegable and the validate subresource stays its own.
+    #[test]
+    fn the_config_path_resolves_to_its_registry_rows() {
+        use crate::route::{ActionName, ActionSelector, BodyKind, IdempotencyRule, RevisionRule};
+        let (get, params) = crate::route::resolve("GET", CONFIG_PATH).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(get.operation.0, GET_OPERATION);
+        assert_eq!(
+            get.action,
+            ActionSelector::Fixed(ActionName("mgmt:system.observability.config.get"))
+        );
+        assert_eq!(get.body, BodyKind::None);
+        assert_eq!(get.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(get.revision, RevisionRule::None);
+        assert_eq!(get.audit_code, None);
+        assert!(!get.channel_delegable);
+        let (put, _) = crate::route::resolve("PUT", CONFIG_PATH).unwrap();
+        assert_eq!(put.operation.0, UPDATE_OPERATION);
+        assert_eq!(
+            put.action,
+            ActionSelector::Fixed(ActionName("mgmt:system.observability.config.update"))
+        );
+        assert_eq!(
+            put.body,
+            BodyKind::Json {
+                max_bytes: u32::try_from(MAX_CONFIG_BYTES).unwrap()
+            }
+        );
+        assert_eq!(put.idempotency, IdempotencyRule::Required);
+        assert_eq!(put.revision, RevisionRule::IfMatchRequired);
+        // the next free MGT audit_code on this base (SEAM-17 §3.2; provisional until the register row lands)
+        assert_eq!(put.audit_code, Some(25));
+        assert!(!put.channel_delegable);
+        for m in ["POST", "DELETE", "PATCH"] {
+            assert!(crate::route::resolve(m, CONFIG_PATH).is_none(), "{m}");
+        }
+        assert_eq!(
+            crate::route::resolve("POST", VALIDATE_PATH)
+                .unwrap()
+                .0
+                .operation
+                .0,
+            OPERATION
+        );
+    }
+
+    /// S4.22 S1: the config view's wire form, with and without a stored configuration; never an endpoint member.
+    #[test]
+    fn the_config_view_is_pinned() {
+        assert_eq!(CONFIG_PATH, "/v1/system/observability/config");
+        assert_eq!(GET_OPERATION, "system.observability.config.get");
+        assert_eq!(UPDATE_OPERATION, "system.observability.config.update");
+        assert_eq!(MAX_CONFIG_BYTES, 61_440);
+        assert_eq!(CREDENTIAL_REF, "credential_ref");
+        let none = ObservabilityConfigView {
+            generation: "0".to_owned(),
+            sinks: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"generation":"0","sinks":[]}"#
+        );
+        let v = ObservabilityConfigView {
+            generation: "2".to_owned(),
+            sinks: vec![
+                SinkConfigView {
+                    name: "worm".to_owned(),
+                    kind: "worm_s3".to_owned(),
+                    planes: vec!["audit".to_owned()],
+                    audit_ack: "durable".to_owned(),
+                    audit_copy: Some(AuditCopy::Unavailable),
+                },
+                SinkConfigView {
+                    name: "otel".to_owned(),
+                    kind: "otlp".to_owned(),
+                    planes: vec!["metrics".to_owned()],
+                    audit_ack: "none".to_owned(),
+                    audit_copy: None,
+                },
+            ],
+        };
+        let text = serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            text,
+            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}]}"#
+        );
+        assert!(!text.contains("endpoint"));
+        assert_eq!(
+            serde_json::from_str::<ObservabilityConfigView>(&text).unwrap(),
+            v
+        );
     }
 
     /// The words, written out.

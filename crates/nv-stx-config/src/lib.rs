@@ -23,6 +23,7 @@ pub mod effective;
 pub mod helper;
 pub mod ip_accounting;
 pub mod layering;
+pub mod observability_record;
 pub mod preset;
 pub mod readiness;
 pub mod staged_artifact;

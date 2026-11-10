@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -618,6 +618,9 @@ pub mod audit_details {
         /// 0x000C0002 `tel.audit.refusal_ceiling_reached` (SEAM-18).
         #[prost(message, tag = "786434")]
         TelAuditRefusalCeilingReached(super::TelAuditRefusalCeilingReached),
+        /// 0x000C0003 `tel.observability.config_changed` (SEAM-18; S4.22 S1).
+        #[prost(message, tag = "786435")]
+        TelObservabilityConfigChanged(super::TelObservabilityConfigChanged),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -971,6 +974,30 @@ pub struct TelAuditRefusalCeilingReached {
     /// At least 1.
     #[prost(uint64, tag = "1")]
     pub ceiling: u64,
+}
+
+/// `TelObservabilityConfigChanged` (S4.22 S1): the node's export-sink configuration replaced. Never a sink's name or
+/// endpoint (class S3, §3.2).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelObservabilityConfigChanged {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced configuration's generation; 0 when none existed.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// Greater than `from_generation`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 64 lowercase hex: SHA-256 of the new document's exact JSON bytes.
+    #[prost(string, tag = "4")]
+    pub document_sha256: String,
+    /// 0..=16.
+    #[prost(uint32, tag = "5")]
+    pub sink_count: u32,
+    /// The sinks carrying the audit plane, at most `sink_count`.
+    #[prost(uint32, tag = "6")]
+    pub audit_sink_count: u32,
 }
 
 /// `TelAuditReserveTierChanged`.

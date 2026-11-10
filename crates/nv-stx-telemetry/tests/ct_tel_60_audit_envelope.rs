@@ -499,6 +499,20 @@ impl Flat {
                         u64::from(x.unreadable_skipped),
                     );
                 }
+                Some(Details::TelObservabilityConfigChanged(x)) => {
+                    let p = f.m("details.tel_observability_config_changed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.s(&format!("{p}document_sha256"), &x.document_sha256);
+                    f.u(&format!("{p}sink_count"), u64::from(x.sink_count));
+                    f.u(
+                        &format!("{p}audit_sink_count"),
+                        u64::from(x.audit_sink_count),
+                    );
+                }
                 Some(Details::TelAuditRefusalCeilingReached(x)) => {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);

@@ -304,6 +304,7 @@ message AuditDetails {
     ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
+    TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
@@ -501,6 +502,17 @@ message TelAuditReserveTierChanged {
 // overflow record per kind per window is written.
 message TelAuditRefusalCeilingReached {
   uint64 ceiling = 1;                           // >= 1
+}
+
+// tel.observability.config_changed (S4.22 S1): the node's export-sink configuration replaced through
+// PUT /v1/system/observability/config, in the batch of its 0x80B0 record. Never a sink's name or endpoint (class S3).
+message TelObservabilityConfigChanged {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // the replaced configuration's generation; 0 when none existed
+  uint64 to_generation = 3;                     // > from_generation
+  string document_sha256 = 4;                   // 64 lowercase hex: SHA-256 of the new document's exact JSON bytes
+  uint32 sink_count = 5;                        // 0..=16
+  uint32 audit_sink_count = 6;                  // the sinks carrying the audit plane, <= sink_count
 }
 
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---

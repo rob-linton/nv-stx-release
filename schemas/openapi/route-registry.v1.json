@@ -456,9 +456,78 @@
       "request_schema": "TelemetrySinksDocument",
       "response_schema": "TelemetrySinksValidation",
       "openapi": {
-        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A sink carrying a credential_ref member (a secret reference, SEAM-18 §3.29) is 501 unsupported_feature with detail_code ERR_FEATURE_PLANNED naming the first such sink (S4.22 ruling Q5), checked after the document's shape and before its values. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
         "success": { "status": 200, "description": "The document is valid for this node's system scope" },
-        "problems": [401, 403, 413, 422, 500, 503]
+        "problems": [401, 403, 413, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.observability.config.get",
+      "method": "GET",
+      "path_template": "/v1/system/observability/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ObservabilityConfigView",
+      "openapi": {
+        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
+        "success": {
+          "status": 200,
+          "description": "The stored configuration, or generation \"0\" with no sinks",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation, `\"<generation>\"` (`\"0\"` while none is stored)"
+            }
+          ]
+        },
+        "problems": [401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.observability.config.update",
+      "method": "PUT",
+      "path_template": "/v1/system/observability/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.update" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 25,
+      "request_schema": "TelemetrySinksDocument",
+      "response_schema": "ObservabilityConfigView",
+      "openapi": {
+        "summary": "Replace this node's export-sink configuration with a nv-stx.telemetry-sinks.v1 document (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29, §3.32, INV-TEL-02, INV-TEL-06, CT-TEL-11 management half). Guard order: an unrestricted node.admin session (401, 403) before the body is read; Idempotency-Key (16-128 of [A-Za-z0-9._~-]); no query (422 MGT_FIELD_INVALID on query); the body at most 61440 bytes, the 0x80B0 record's document ceiling (413); a replay of the same principal and key with the same body answers the first 200 with Idempotent-Replayed: true, another body is 409 ERR_IDEMPOTENCY_KEY_REUSED; If-Match must be the current ETag (412 stale; once a configuration is stored a missing If-Match is 428, while generation is 0 it may be omitted or be \"0\"); then the document, checked as the validate subresource checks it (422 MGT_FIELD_INVALID, 422 TEL_AUDIT_SINK_UNQUALIFIED, 501 ERR_FEATURE_PLANNED for a credential_ref). A refusal stores nothing and journals nothing. Accepted, the next generation's 0x80B0 ObservabilityConfig record and its tel.observability.config_changed audit record are one journal batch, acknowledged only after its fdatasync (INV-MGT-07); at the audit reserve's mutation-floor the change is refused 503 TEL_AUDIT_RESERVE_FULL with nothing written, a journal that refuses the batch is 503 MGT_LOCAL_PERSIST_FAILED and a write whose durability is unknown is 500 ERR_OUTCOME_UNKNOWN. Sinks are keyed by name: no ExportSinkId is minted and nothing is connected or exported (S2a/S2b). Never channel-delegable",
+        "success": {
+          "status": 200,
+          "description": "The stored configuration (or the replay of the same key and body, with Idempotent-Replayed: true)",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation of the stored configuration, `\"<generation>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 501, 503]
       }
     },
     {
