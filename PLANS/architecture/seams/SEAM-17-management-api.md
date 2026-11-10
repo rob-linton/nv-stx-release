@@ -1008,6 +1008,18 @@ Until the 0x0042 reconcile record exists, a mutation whose journal append fails 
 any retry, and a retry with the same Idempotency-Key never applies twice. 0x0042 adds the reference, and the residual
 closes then. (Code today still closes the connection without a body, as the finding above says, so this answer is owed.)
 
+[PROPOSED] (#1874, INV-MGT-07/-10, lane nv-stx3; on main at 682dea928) **§3.6, durable node-local idempotency as
+built.** `PUT /v1/system/trust` and `POST /v1/system/console-bindings` record and replay through the `0x0042`
+`IdempotencyRecord`s of the host journal, the one store (`services/nv-stx-agent/src/mgmt/idempotency.rs`, called
+from `mgmt/package.rs` and `mgmt/console.rs`). The binding is SEAM-20 §3.16's digest; the record goes in the
+mutation's batch, re-checked under the append's lock, and only a committed outcome is recorded. A replay answers the
+recorded status, body and entity tag with `Idempotent-Replayed: true`; a body over 1 KiB is recorded as its SHA-256
+and re-rendered from its resource link, and a rendering that is unavailable or differs is
+`ERR_IDEMPOTENCY_STORE_UNAVAILABLE`, never a second execution. The capacity is 1,024 unexpired records or 1 MiB,
+then `MGT_LOCAL_PERSIST_FAILED` with nothing run. Retention runs on the boot clock (SEAM-20 §3.16); the payload gains
+the optional keys `? 18 boot_id` and `? 19 boottime_ns` (`schemas/records/mgmt/host-journal-mgt.v1.cddl`). Other
+node-authority mutation routes do not use it yet.
+
 ### 3.9 Warnings
 
 [ARCH] Every plugin and provider update, replacement, reconfiguration, disable or removal returns the same
