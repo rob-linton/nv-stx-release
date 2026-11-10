@@ -412,10 +412,41 @@ def validate(ev):
 
 K_REJECTED = 0x000F0001
 FORGED_PEER = 5
+K_SUPERSEDED = 0x00020003  # io.publication.superseded (SEAM-05 details; nv-stx3's rulings, 10 November 2026)
+
+
+def superseded_rules(ev):
+    """io.publication.superseded (nv-stx3's rulings D2/D4 of 10 November 2026; SEAM-05 details, nv-stx's OK): a
+    system-only integrity alarm on S1. Node-scope stream and target, no partition and no resource, outcome denied
+    with the details' refusal_code, the storage service as the system actor, nothing of the PUT but its RequestId
+    (optional: the settler may not hold it) and its CommitId (INV-TEL-55)."""
+    node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
+    st = ev.get("stream", {})
+    need(node(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 3, "stream.stream_kind")
+    need(not st.get("partition", b""), "stream.partition")
+    t = ev.get("target", {})
+    need(node(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    need("denied" in ev.get("outcome", {}), "outcome")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
+    need(not ev.get("reason", "") and all(ev.get(f) is None for f in
+                                          ("diff", "revisions", "effective_permissions", "extension")),
+         "io.publication.superseded fields")
+    s = ev.get("details", {}).get("io_publication_superseded")
+    if s is None:
+        raise Reject("Missing(details)")
+    need(ev["outcome"]["denied"].get("reason", "") == s.get("refusal_code", ""), "outcome.reason")
+    a = ev.get("actor", {})
+    need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
 def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
+    if ev.get("kind_code") == K_SUPERSEDED:
+        superseded_rules(ev)
+        return
     if ev.get("kind_code") != K_REJECTED:
         return
     node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
@@ -572,6 +603,9 @@ def validate_member(name, m):
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "io_publication_superseded":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("refusal_code", "")) is not None, "details.refusal_code")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -827,6 +861,22 @@ def goldens():
     ev = _copy(g["kind-rpc-request-rejected"])
     ev.update(event_id=eid(23), occurred_unix_ns=T0 + 23, actor={"system": {"service": "nv-stx-storage"}})
     g["rpc-request-rejected-storage-peer"] = ev
+    # io.publication.superseded: an acknowledged PUT whose publication the writer-lock fence refused afterwards; its
+    # marker stays Absent and its durable OBJECT_META is not withdrawn (SEAM-05). Storage's system actor, S1, node
+    # scope, the EXEC Dispatch that carried the PUT, outcome denied with the fence code, the PUT's RequestId
+    ev = base(24, K_SUPERSEDED)
+    ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-storage"}}, target={"scope": dict(NODE_SCOPE)},
+              action=EXEC_DISPATCH, outcome={"denied": {"reason": "LK_FENCED"}},
+              details={"io_publication_superseded": {"commit_id": COMMIT, "refusal_code": "LK_FENCED",
+                                                     "unadmitted": 0}})
+    g["kind-io-publication-superseded"] = ev
+    # the settler holds no RequestId, and two earlier occurrences of the key were not admitted (§3.7 visible loss)
+    ev = _copy(g["kind-io-publication-superseded"])
+    ev.update(event_id=eid(25), occurred_unix_ns=T0 + 25, request_id=b"")
+    ev["details"]["io_publication_superseded"].update(unadmitted=2)
+    g["io-publication-superseded-no-request"] = ev
     # WP-D0-11 (d): dep.core.enabled, written by the agent with the first floors; `nv-stxctl core enable` as a system
     # actor, action 1 = core.enable, RuntimeObserved, no details member
     ev = base(24, K_CORE_ENABLED)
@@ -1368,6 +1418,32 @@ def refusals(g):
            lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
     mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
            lambda e: e.pop("details"))
+    sup = "kind-io-publication-superseded"
+    ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    # never a namespace or tenant stream (integrity alarm: system-only, never fanned out)
+    mutate("refuse-superseded-namespace-stream", sup, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(ns_scope)))
+    mutate("refuse-superseded-namespace-target", sup, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope=dict(ns_scope)))
+    mutate("refuse-superseded-t2-stream", sup, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=2, partition=b"\x00\x01"))
+    mutate("refuse-superseded-partition", sup, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x01"))
+    mutate("refuse-superseded-target-resource", sup, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-superseded-succeeded", sup, "Invalid(outcome)", lambda e: e.update(outcome={"succeeded": {}}))
+    mutate("refuse-superseded-trace-id", sup, "Invalid(correlation)", lambda e: e.update(trace_id=REQ))
+    mutate("refuse-superseded-reason-text", sup, "Invalid(io.publication.superseded fields)",
+           lambda e: e.update(reason="the object key"))
+    mutate("refuse-superseded-no-details", sup, "Missing(details)", lambda e: e.pop("details"))
+    mutate("refuse-superseded-code-mismatch", sup, "Invalid(outcome.reason)",
+           lambda e: e.update(outcome={"denied": {"reason": "LK_LOCK_HELD"}}))
+    mutate("refuse-superseded-lb-actor", sup, "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    mutate("refuse-superseded-principal-actor", sup, "Invalid(actor)",
+           lambda e: e.update(actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3"}}))
+    mutate("refuse-superseded-commit-id-short", sup, "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_publication_superseded"].update(commit_id=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

@@ -175,6 +175,24 @@ details_schema = "audit-event.v1.proto#IoObjectPublished"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
 
+# An acknowledged PUT whose publication the writer-lock fence refused afterwards (S6.22 §8; settled as superseded by
+# S6.25): the PUT's PublicationMarker is left Absent and its durable OBJECT_META is NOT withdrawn, so the record never
+# says the version was deleted or abandoned. An integrity alarm: system-only, admitted on the S1 node spool after the
+# fact with a node-scope stream and target, forwarded only into the infrastructure T2 stream, never into or fanned out
+# to a namespace or tenant stream; the SEAM-18 §3.7 "Integrity alarms" rules (answer first, the §3.9 exemption,
+# visible loss through `unadmitted`) apply. Deduplicated by commit_id in an in-memory LRU: at most one record per
+# process lifetime per commit_id (§3.7 "Loss"); a replay after a restart may write a second record for the same
+# commit, so a consumer treats (kind, commit_id) as idempotent. `action` is the SEAM-08 nvrpc/1 code of the EXEC call
+# that carried the acknowledged PUT. Details content is SEAM-05's (nv-stx's OK, nv-stx3's rulings, 10 November 2026).
+[[kind]]
+code           = 0x00020003
+name           = "io.publication.superseded"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoPublicationSuperseded"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.7 Integrity alarms; S6.22 §8"
+
 [[kind]]
 code           = 0x000F0001
 name           = "rpc.request.rejected"

@@ -570,6 +570,9 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00020003 `io.publication.superseded` (SEAM-05; an S1 integrity alarm).
+        #[prost(message, tag = "131075")]
+        IoPublicationSuperseded(super::IoPublicationSuperseded),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -1002,6 +1005,22 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `IoPublicationSuperseded` (SEAM-05 content; nv-stx3's rulings of 10 November 2026): an acknowledged PUT whose
+/// publication the writer-lock fence refused afterwards. Its marker stays Absent and its durable OBJECT_META is not
+/// withdrawn; the record never says the version was deleted or abandoned. Nothing of the PUT but its `CommitId`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoPublicationSuperseded {
+    /// 16 bytes, SEAM-02 `CommitId` of the acknowledged PUT; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// The fence refusal's SEAM-20 code name; required, equal to the envelope's denial reason.
+    #[prost(string, tag = "2")]
+    pub refusal_code: String,
+    /// SEAM-18 §3.7 visible loss: occurrences of this commit not admitted since its last admitted event.
+    #[prost(uint32, tag = "3")]
+    pub unadmitted: u32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -17,5 +17,6 @@ pub mod buffer_seal_cases;
 pub mod ids;
 #[cfg(feature = "object")]
 pub mod placement;
+// `audit-spool` enables `buffers`, so `resources::audit` is compiled exactly when this module is
 #[cfg(feature = "buffers")]
 pub mod resources;

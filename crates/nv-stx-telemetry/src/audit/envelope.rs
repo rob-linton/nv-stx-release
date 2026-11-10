@@ -371,6 +371,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -907,6 +908,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
         }
+        Details::IoPublicationSuperseded(s) => {
+            ensure(id16(&s.commit_id), "details.commit_id")?;
+            ensure(error_code_ok(&s.refusal_code), "details.refusal_code")
+        }
         Details::RpcRequestRejected(r) => {
             ensure(
                 !matches!(
@@ -1060,8 +1065,77 @@ fn position_ok(p: Option<&proto::audit_ref::Position>) -> Result<(), AuditCodecE
     }
 }
 
+/// `io.publication.superseded` (nv-stx3's rulings D2/D4 of 10 November 2026; SEAM-05 details): a system-only
+/// integrity alarm on S1. Node-scope stream and target, no partition and no resource, outcome denied with the details'
+/// `refusal_code`, storage's own system actor, and nothing of the PUT but its `CommitId` and, when the settler holds
+/// it, its `RequestId` (the general rule: absent or 16 bytes).
+// SEAM-18 INV-TEL-55: no foreign identifier anywhere in the envelope; never a namespace or tenant stream
+fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let node_scope = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| {
+            matches!(
+                proto::ScopeKind::try_from(s.kind),
+                Ok(proto::ScopeKind::Node)
+            )
+        })
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        node_scope(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        node_scope(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    let denied = match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => d,
+        _ => return Err(AuditCodecError::Invalid("outcome")),
+    };
+    ensure(
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        ev.reason.is_empty()
+            && ev.diff.is_none()
+            && ev.revisions.is_none()
+            && ev.effective_permissions.is_none()
+            && ev.extension.is_none(),
+        "io.publication.superseded fields",
+    )?;
+    let superseded = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoPublicationSuperseded(s)) => s,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    ensure(denied.reason == superseded.refusal_code, "outcome.reason")?;
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "nv-stx-storage"
+        ),
+        "actor",
+    )
+}
+
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
+        return superseded_rules(ev);
+    }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());
     }

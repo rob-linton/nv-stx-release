@@ -516,6 +516,12 @@ impl Flat {
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
                 }
+                Some(Details::IoPublicationSuperseded(x)) => {
+                    let p = f.m("details.io_publication_superseded");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.u(&format!("{p}unadmitted"), u64::from(x.unadmitted));
+                }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");
                     f.e(&format!("{p}reason"), x.reason);
