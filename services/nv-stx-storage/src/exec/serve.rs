@@ -576,8 +576,16 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
+        // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
+        let grants = BedGrantLive {
+            reads: ExecReads::new(self.meta.clone(), self.source.clone()),
+            local: self.service,
+            admitted: self.admitted.clone(),
+        };
         let feed = Arc::new(
-            CommittedFeed::new(deliver, self.spans.clone()).with_buckets(self.gate_buckets.clone()),
+            CommittedFeed::new(deliver, self.spans.clone())
+                .with_grant_live(Box::new(grants))
+                .with_buckets(self.gate_buckets.clone()),
         );
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
@@ -896,6 +904,11 @@ impl DataSink for ExecHost {
             }
             self.replayed
                 .store(true, std::sync::atomic::Ordering::Release);
+            // S6.25 (F): every replayed namespace is handed to the committed feed, which grants and probes it on its
+            // next pass, so an undelivered event no PUT will note again is delivered with no new commit
+            if let Some(feed) = self.committed.as_ref() {
+                feed.scan_idle(&scopes);
+            }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
@@ -1035,6 +1048,32 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
         });
     if spawned.is_err() {
         tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
+    }
+}
+
+/// S6.25 (F): the committed feed's live view for its idle namespaces' grants: this storage instance's own admission
+/// and the namespace's current values, read as a `Dispatch`'s view is (`ExecReads::recovery_live`, no bucket).
+/// `admitted` is the host's own admitted-now probe (SEAM-13 INV-ID-09): a view built while it answers `None` refuses
+/// every grant.
+struct BedGrantLive {
+    reads: ExecReads<SharedAuthority, SharedBedSource>,
+    local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
+}
+
+impl super::outbox_scan::GrantLive for BedGrantLive {
+    fn local(&self) -> LocalService {
+        self.local
+    }
+
+    fn live(&self, scope: NamespaceScope) -> super::outbox_scan::LiveFuture<'_> {
+        Box::pin(async move {
+            self.reads
+                .recovery_live(self.local, &*self.admitted, scope, &[])
+                .await
+                .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
     }
 }
 

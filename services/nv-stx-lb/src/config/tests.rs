@@ -136,6 +136,9 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
         PathBuf::from("/run/nvstx-bed/storage/payload.sock")
     );
     assert_eq!(c.generation, 3);
+    // the registry serves only storage's Unix rows: lb.s3 (0x0010) and an unregistered ID are no storage socket
+    assert_eq!(storage_socket(LB_S3), None);
+    assert_eq!(storage_socket(ListenerId(0xFFFF)), None);
     // Defaults: port 443 and /run/nv-stx.
     let mut v = values("defaults");
     v["net"].as_object_mut().expect("net").remove("listeners");
