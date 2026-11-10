@@ -2434,6 +2434,65 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
     });
 }
 
+/// WP-D1-02 task 6 (SEAM-23 §3.10.1, §3.19): the live session's view carries what the card's HELLO said about its
+/// core, keys 14-16 and 21 (process, loaded core, core generation, pending operations), which a core-upgrade job reads
+/// after the card's restart. DENY: no session, no view. ALLOW: a new HELLO (a restarted process) replaces the view.
+#[test]
+fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
+    use nv_stx_console_proto::hello::PendingOperation;
+    use nv_stx_types::id::OperationId;
+
+    rt().block_on(async {
+        let b = bed("chan-core-hello").await;
+        let a = Card::new(&b.console, 0x7C, 1);
+        let node = a.node.to_text();
+        assert!(b.console.channels.observed(&node).is_none());
+        let op = OperationId::from_bytes([0x31; 16]).unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.loaded_core = ArtifactDigest([0x5c; 32]);
+        h.core_generation = 7;
+        h.process = ProcessInstance {
+            boot_id: [3; 16],
+            start_counter: 4,
+        };
+        h.pending_operations = vec![PendingOperation {
+            op_id: op,
+            idempotency_key: "ik_core_hello_000000001".to_owned(),
+            state: 9,
+        }];
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &h).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (
+                o.loaded_core,
+                o.core_generation,
+                o.process,
+                o.pending_operations
+            ),
+            (h.loaded_core, 7, h.process, vec![op])
+        );
+
+        // the restarted process dials again: its HELLO is the view now
+        let mut h2 = hello(&a, b.console_id, 1, BINDING);
+        h2.loaded_core = ArtifactDigest([0x6d; 32]);
+        h2.core_generation = 8;
+        h2.process.start_counter = 5;
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h2).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (o.loaded_core, o.core_generation, o.process.start_counter),
+            (ArtifactDigest([0x6d; 32]), 8, 5)
+        );
+        assert!(o.pending_operations.is_empty());
+        drop((s, s2));
+    });
+}
+
 /// WP-D1-01 T6b: marks `node` delegated `dev` (the registry write T5b's PATCH makes once the card answers).
 fn delegate_dev(console: &Console, node: &NodeId) {
     use crate::store::{Rec, RegisteredDevice};

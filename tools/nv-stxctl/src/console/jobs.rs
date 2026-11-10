@@ -1,10 +1,13 @@
 //! `nv-stxctl console deploy …` and `console jobs …` (WP-D1-02 slice 1; SEAM-23 §3.18, §3.22, §3.23): the console's
 //! deployment jobs, through the console client of [`super`].
 //!
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage] [--idempotency-key <key>]`:
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`:
 //!   `POST /v1/system/deployment-jobs` `{artifact, targets: {devices: [nd_…]}, action}` with an `Idempotency-Key`: the
-//!   one given, else one the CLI generates (SEAM-17 §3.24.1), printed on stderr with the replay line. One card and the
-//!   `stage` action in this slice. A job the console recorded `failed` at create (the cached artifact is missing, does
+//!   one given, else one the CLI generates (SEAM-17 §3.24.1), printed on stderr with the replay line. One card, and the
+//!   `stage` action or (WP-D1-02 task 6) `core_upgrade`: a cached `core` artifact staged, then planned and started
+//!   through the card's `S/upgrades` routes; the card is `active` only once it reconnects running that core (SEAM-23
+//!   §3.19), so `console jobs devices <dj_…>` shows its state, wait reason, code and `upgrade_id` meanwhile. A job
+//!   the console recorded `failed` at create (the cached artifact is missing, does
 //!   not hash to its digest, or its precheck is not verified) is printed and exits by its code's kind: nothing was
 //!   sent to the card. A lost answer is `outcome_unknown` (12): replay with the printed key.
 //! - `console jobs list`: `GET /v1/system/deployment-jobs`.
@@ -30,7 +33,7 @@ pub(crate) const DEPLOYMENT_JOBS_PATH: &str = "/v1/system/deployment-jobs";
 /// A deployment-job command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobsCommand {
-    /// `deploy <digest> --targets <nd_…> [--action stage] [--idempotency-key <key>]`.
+    /// `deploy <digest> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`.
     Deploy {
         artifact: String,
         node_id: String,
@@ -88,9 +91,11 @@ pub(crate) fn parse_deploy(
         .map(|_| targets.to_owned())
         .ok_or_else(|| format!("{targets} is not a node ID (nd_…)"))?;
     let action = action.unwrap_or("stage");
-    if action != "stage" {
+    // WP-D1-02 task 6: `core_upgrade` upgrades the card's core through its S/upgrades routes (SEAM-23 §3.19); the
+    // console refuses it for a cached artifact that is not a core, before anything is sent
+    if action != "stage" && action != "core_upgrade" {
         return Err(
-            "--action is `stage` in this release (install and activation are a later slice)"
+            "--action is `stage` or `core_upgrade` in this release (install and activation are a later slice)"
                 .to_owned(),
         );
     }
