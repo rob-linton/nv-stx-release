@@ -13,8 +13,9 @@
 //!   2. no installation may be in flight on the node (an instance whose latest `0x8032` record is `activating`):
 //!      `ERR_FAILED_PREREQUISITE`. The helper drains one request at a time;
 //!      then (nv-stx6's SEAM-16 ruling on 5d-a) a release any `0x8032` record revoked, a `revoked` record or the
-//!      version-3 removal of one, is `DEP_ARTIFACT_REVOKED` (403), with nothing journalled, on every instance. Key 7
-//!      has no comparable release ordinal yet, so the match is the exact artifact digest (never the generation);
+//!      version-3 removal of one, is `DEP_ARTIFACT_REVOKED` (403), with nothing journalled, on every instance, matched
+//!      by the exact artifact digest (never the generation). Key 7 is the revoked release's manifest
+//!      `security_version` + 1; the floor it sets on other releases of its scope is step 4b's;
 //!   3. `expected_generation` must be the instance's current generation `n` (the newest `active` record's, else 0):
 //!      otherwise `DEP_GENERATION_CONFLICT`, with nothing journalled;
 //!   4. the artifact must be a served, eligible staged record (`ERR_CONCEALED_NOT_FOUND`, `DEP_DEV_ONLY_ARTIFACT`),
@@ -63,15 +64,22 @@
 //!   answer and the view), the artifact stays staged (the staged removal then succeeds), and earlier records are kept.
 //! - **The revoke** (SEAM-16 §3.3 `RevocationFloor`, agreed by the SEAM-16 and SEAM-19 owners and the XO):
 //!   `POST …/{installation_id}/revoke` ([`revoke`]) revokes an `active` installation (desired enabled or disabled), in
-//!   group `installations` over the channel. Order as the removal's: the head's `Idempotency-Key`, the body (none:
-//!   read and ignored), the ID (malformed is the concealed 404); then under one hold: a journal-backed replay of the
-//!   key (the revoke's operation and the `revoked` record it batched), a delegate's ownership, an unknown or removed
+//!   group `installations` over the channel. Order: the head's `Idempotency-Key`, the JSON body
+//!   ([`RevokeRequest::check`]: `reason` required, `mode` `drain` (default) or `cancel`; unknown members refused), the
+//!   ID (malformed is the concealed 404); then under one hold: a journal-backed replay of the key (the revoke's
+//!   operation, the `revoked` record it batched and that batch's audit details: the same installation, reason and
+//!   mode replay, anything else is `ERR_IDEMPOTENCY_KEY_REUSED`), a delegate's ownership, an unknown or removed
 //!   installation the concealed 404, and anything not `active` (activating, an install pending, already revoked,
-//!   failed) `409` `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One batch: the `0x8032` `revoked` record with
-//!   key 7 = the node-scope floor, the `plugin_installation` operation (`succeeded`) and `ext.installation.revoked`
-//!   (action 77); the 202 follows its `fdatasync`. The floor is the release's manifest `security_version` + 1, raised
-//!   to the highest floor already in its scope ([`scope_floor`]) and never lowered. No provider unit is stopped: the
-//!   agent has no stop path to the hosted supervisors yet (owed).
+//!   failed) `409` `EXT_INSTALLATION_ACTIVE`, with nothing journalled. The revoked release's kept manifest must
+//!   read, with a `u32` `security_version`: otherwise the revoke is refused `DEP_MANIFEST_UNKNOWN_REQUIRED` and
+//!   nothing is written (no floor is guessed). One batch: the `0x8032` version-4 `revoked` record (key 7 = the
+//!   node-scope floor, key 25 = the reason; version 4 keeps no desired state), the `plugin_installation` operation
+//!   (`succeeded`) and `ext.installation.revoked` (action 77, with the mode; never the reason: free operator text stays
+//!   out of the audit stream); the 202 follows its `fdatasync`. The floor is the release's manifest `security_version`
+//!   plus 1, raised to the highest floor already in its scope ([`scope_floor`]) and never lowered. No provider unit is
+//!   stopped, so the mode has no effect yet beyond being recorded: the agent has no stop path to the hosted
+//!   supervisors (owed). A revoked installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its
+//!   version-4 record has no desired state to change.
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
@@ -95,8 +103,9 @@ use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
     InstallationCreate, InstallationPatch, InstallationRemoved, InstallationRevoked,
-    InstallationView, REVOKE_SUFFIX, STATE_REASON_PENDING_UNIT_EDGE, STATE_REASON_RELEASE_KEPT,
-    TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path, plugin_change_warning,
+    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_REASON_PENDING_UNIT_EDGE,
+    STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path,
+    plugin_change_warning,
 };
 use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
@@ -128,9 +137,6 @@ pub(crate) const ACTION_PLUGIN_INSTALLATION_DELETE: u32 = 76;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.revoke` (the revoke writer; the registry row's
 /// `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION_REVOKE: u32 = 77;
-/// The floor a revoke writes when the release's `security_version` cannot be read: above every `u32` version, so
-/// nothing of that scope installs again (fail closed).
-const UNREADABLE_FLOOR: u64 = 1 << 32;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
 
@@ -448,8 +454,9 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
     // 2b. SEAM-16 owner ruling (5d-a opens the path): a revoked release never installs again, on any instance, whether
-    // its revoked installation was removed (the v3 record keeps key 7) or not. Key 7 has no comparable release ordinal
-    // yet, so the refusal is by the revoked record's exact artifact digest, never by the instance generation
+    // its revoked installation was removed (the v3 record keeps key 7) or not. This refusal is by the revoked record's
+    // exact artifact digest, never by the instance generation; key 7 (the revoked release's security_version + 1) is
+    // the floor step 4b applies to the other releases of its scope
     if let Some(floor) = revoked_floor(&records, &a.artifact.0) {
         tracing::info!(
             f.instance = a.instance.as_str(),
@@ -520,6 +527,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         floor: None,
         desired: DesiredState::Enabled,
         removal: None,
+        reason: None,
     };
     let op = OperationRecord {
         operation_id,
@@ -833,7 +841,8 @@ fn revision_before(
 ///    `DEP_GENERATION_CONFLICT` (409);
 /// 6. an enable is refused on a revoked installation (`DEP_ARTIFACT_REVOKED`), on a failed one (`ERR_UNSUPPORTED`:
 ///    the retry edge is a later slice), on a removed one or one its instance has since replaced
-///    (`ERR_FAILED_PREREQUISITE`). A disable is gated by nothing more;
+///    (`ERR_FAILED_PREREQUISITE`). A disable is gated by nothing more, except on a revoked installation whose record
+///    carries its reason (payload version 4 has no key 8 to record it in): `DEP_ARTIFACT_REVOKED`;
 /// 7. the desired state it already has is a no-op: nothing journalled, the 202 of the operation that set it, with the
 ///    current revision;
 /// 8. an enable needs its pinned release still a staged record (`ERR_FAILED_PREREQUISITE`) eligible under the node's
@@ -907,6 +916,12 @@ fn accept_update(
     // S2.2 task 5d-a: a removed installation takes no desired-state change (its record is the removal's)
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_FAILED_PREREQUISITE);
+    }
+    // the revoke writer: a revoked installation's version-4 record keeps no desired state (the SEAM-19 owner's
+    // ruling: no key 8 beside key 25), so a disable has nothing to record and is refused like an enable, nothing
+    // journalled. Only a version-1 revoked record (no reason; no writer emits one) still takes a disable
+    if latest.state == InstallationState::Revoked && latest.reason.is_some() {
+        return Err(dep::DEP_ARTIFACT_REVOKED);
     }
     // 6. SEAM-16 owner ruling: only an enable is gated by the effective state; a disable never is
     if change == DesiredChange::Enable {
@@ -1098,6 +1113,8 @@ pub(crate) fn view(
             state_reason,
             // Rule (SEAM-16 §3.3 RevocationFloor): key 7 of a revoked record, or of the removal of one (kept)
             revocation_floor: latest.floor.map(DesiredGeneration::new),
+            // key 25 of a version-4 revoked record, exactly as stored (a removal carries none)
+            reason: latest.reason.clone(),
         };
         let body = serde_json::to_vec(&view).map_err(|_| err::ERR_INTERNAL)?;
         Ok((body, tag))
@@ -1311,6 +1328,9 @@ fn remove(
         // the SEAM-19 owner's ruling: version 3 carries no key 8, removed implies the desired state (the view derives
         // `desired_state: removed` from the removal), so the record keeps none
         desired: DesiredState::Enabled,
+        // the SEAM-19 owner's ruling: the version-3 removal is unchanged, so a revoked installation's reason (key 25)
+        // is not carried into it (its key 7 is)
+        reason: None,
         removal: Some(Removal {
             by: a.owner,
             key: a.key.to_owned(),
@@ -1371,6 +1391,10 @@ struct RevokeAsk<'a> {
     admin: bool,
     key: &'a str,
     id: InstallationId,
+    /// The checked `reason` (key 25), exactly as received.
+    reason: &'a str,
+    /// The checked `mode`: recorded in the audit details only (no stop path exists yet).
+    mode: Teardown,
 }
 
 /// What a revoke's store step answers.
@@ -1381,8 +1405,8 @@ enum Revoked {
     Replay(Vec<u8>),
 }
 
-/// `POST …/{installation_id}/revoke` once the caller is authorized: the head's key, the body (read and ignored), the
-/// ID, then [`revoke`].
+/// `POST …/{installation_id}/revoke` once the caller is authorized: the head's key, the JSON body and its checks
+/// ([`RevokeRequest::check`]), the ID, then [`revoke`].
 async fn revoke_route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
@@ -1396,10 +1420,21 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
-    // the row's body is none: one sent is read (so the connection stays framed) and ignored
-    if let Err(r) = read_body(s, &head, MAX_BODY_BYTES).await {
-        return Answer::Refused(r);
-    }
+    // the create's and the update's bounded body reader
+    let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    // Rule (SEAM-17 §3.14.3), RevokeRequest: the strict body (unknown members, deadline_s among them, refused),
+    // then reason and mode, each refused naming its field, before anything is read from the store
+    let Ok(req) = serde_json::from_slice::<RevokeRequest>(&body) else {
+        return Answer::Refused(Refusal::problem(mgt::MGT_FIELD_INVALID));
+    };
+    let asked = match req.check() {
+        Ok(a) => a,
+        Err(CreateRefusal::Unsupported(field)) => return Answer::Refused(unsupported(field)),
+        Err(CreateRefusal::Field(field)) => return Answer::Refused(Refusal::field(field)),
+    };
     // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
     let Some(id) = revoke_id(&head.target).and_then(|t| InstallationId::parse_text(t).ok()) else {
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -1410,6 +1445,8 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         admin,
         key: &key,
         id,
+        reason: &asked.reason,
+        mode: asked.mode,
     };
     match p.install_txn(|t| revoke(p, t, &ask)) {
         Ok(Revoked::New(body, location)) => Answer::Located(202, body, location),
@@ -1436,21 +1473,45 @@ fn revoked_body(
     .map_err(|_| err::ERR_INTERNAL)
 }
 
+/// The mode the audit record of the revoke batch whose operation frame is at `at` holds (the frame right after it,
+/// in the same batch), so a replay compares its `mode` with the first request's.
+fn revoke_mode(frames: &[Frame], at: usize) -> Option<Teardown> {
+    let op = frames.get(at)?;
+    let f = frames.get(at.checked_add(1)?)?;
+    if f.record_type != AUDIT_RECORD || op.seq.checked_add(1) != Some(f.seq) {
+        return None;
+    }
+    let decoded = nv_stx_telemetry::audit::decode(&f.payload).ok()?;
+    match decoded.event().details.as_ref()?.details.as_ref()? {
+        Details::ExtInstallationRevoked(r) => {
+            match proto::ExtTeardownMode::try_from(r.mode).ok()? {
+                proto::ExtTeardownMode::Drain => Some(Teardown::Drain),
+                proto::ExtTeardownMode::Cancel => Some(Teardown::Cancel),
+                proto::ExtTeardownMode::Unspecified => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The store step of a revoke (module doc, "The revoke"), under the store's and the journal's hold.
 /// 1. a key this principal already used on these routes: when its operation is this installation's revoke (the
-///    batch turned it `revoked`), the first answer is recomputed from the journal and nothing is written; any other
-///    use of the key (a create, an update, a removal, a revoke of another installation) is
-///    `ERR_IDEMPOTENCY_KEY_REUSED`;
+///    batch turned it `revoked`) with the same reason (the record's key 25) and mode (the batch's audit details), the
+///    first answer is recomputed from the journal and nothing is written; any other use of the key (another reason
+///    or mode, a create, an update, a removal, a revoke of another installation) is `ERR_IDEMPOTENCY_KEY_REUSED`;
 /// 2. SEAM-17 INV-MGT-09: a delegate's ownership before the lookup; an unknown or removed installation is the
 ///    concealed 404;
 /// 3. only `active` (desired enabled or disabled) with nothing pending is revocable; activating, pending, revoked and
 ///    failed are `EXT_INSTALLATION_ACTIVE` (409), nothing journalled;
-/// 4. the floor: the release's manifest `security_version` + 1 (unreadable: [`UNREADABLE_FLOOR`], fail closed),
-///    raised to the highest floor already in its scope ([`scope_floor`]): never lowered;
-/// 5. one batch: the `0x8032` `revoked` record (key 7 the floor; the desired state kept), the operation
-///    (`succeeded`) and `ext.installation.revoked` (SEAM-17 INV-MGT-07: the 202 only after its `fdatasync`).
+/// 4. the floor: the release's manifest `security_version` + 1, raised to the highest floor already in its scope
+///    ([`scope_floor`]): never lowered. A kept manifest that is missing, unreadable or holds no `u32`
+///    `security_version` refuses the revoke `DEP_MANIFEST_UNKNOWN_REQUIRED`, nothing journalled: no floor is guessed;
+/// 5. one batch: the `0x8032` version-4 `revoked` record (key 7 the floor, key 25 the reason, no desired state), the
+///    operation (`succeeded`) and `ext.installation.revoked` with the mode (SEAM-17 INV-MGT-07: the 202 only after
+///    its `fdatasync`).
 ///
-/// No provider unit is stopped here: the agent has no stop path to the hosted supervisors (owed).
+/// No provider unit is stopped here: the agent has no stop path to the hosted supervisors (owed), so the mode is
+/// recorded and has no other effect yet.
 fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revoked, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
@@ -1470,8 +1531,14 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         })
         .last();
     if let Some((at, first)) = used {
+        // Rule (SEAM-20 §3.17): a replay carries the same body: the same installation, reason and mode
         let rec = revoke_batch(frames, at)
-            .filter(|r| first.target == target && r.installation_id == a.id)
+            .filter(|r| {
+                first.target == target
+                    && r.installation_id == a.id
+                    && r.reason.as_deref() == Some(a.reason)
+                    && revoke_mode(frames, at) == Some(a.mode)
+            })
             .ok_or(err::ERR_IDEMPOTENCY_KEY_REUSED)?;
         let body = revoked_body(&rec, &first, revision_before(&records, &a.id, at))?;
         return Ok(Revoked::Replay(body));
@@ -1510,19 +1577,18 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         );
         return Err(ext::EXT_INSTALLATION_ACTIVE);
     }
-    // 4. SEAM-16 §3.3 RevocationFloor: security_version + 1, the max over the scope, never lowered
-    let sv = p.release_security_version(&ArtifactDigest(latest.artifact));
-    let own = sv.map_or_else(
-        || {
-            tracing::warn!(
-                f.installation_id = %a.id.to_text(),
-                f.instance = latest.instance.as_str(),
-                "installations: the revoked release's security_version is unreadable; the floor is closed"
-            );
-            UNREADABLE_FLOOR
-        },
-        |v| u64::from(v).saturating_add(1),
-    );
+    // 4. SEAM-16 §3.3 RevocationFloor: security_version + 1, the max over the scope, never lowered. The XO's ruling:
+    // an unreadable kept manifest refuses the revoke itself and writes nothing, never a guessed floor
+    let Some(sv) = p.release_security_version(&ArtifactDigest(latest.artifact)) else {
+        tracing::warn!(
+            f.installation_id = %a.id.to_text(),
+            f.instance = latest.instance.as_str(),
+            f.artifact = %ArtifactDigest(latest.artifact),
+            "installations: revoke refused, the release's kept manifest has no readable security_version; nothing journalled"
+        );
+        return Err(dep::DEP_MANIFEST_UNKNOWN_REQUIRED);
+    };
+    let own = u64::from(sv).saturating_add(1);
     let name = t
         .staged
         .get(&latest.artifact)
@@ -1536,10 +1602,13 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         .ok_or(err::ERR_INTERNAL)?;
     let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| err::ERR_INTERNAL)?;
+    // the SEAM-19 owner's ruling: every revoked record is version 4, with key 7 and key 25 and no desired state (key 8)
     let record = InstallationRecord {
         state: InstallationState::Revoked,
         dep_code: None,
         floor: Some(floor),
+        desired: DesiredState::Enabled,
+        reason: Some(a.reason.to_owned()),
         ..latest.clone()
     };
     let op = OperationRecord {
@@ -1577,6 +1646,7 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
             Change::Revoked {
                 prior: latest.state,
                 floor,
+                mode: a.mode,
             },
         )?,
     ];
@@ -1592,8 +1662,9 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         f.operation_id = %operation_id.to_text(),
         f.package = name,
         f.instance = latest.instance.as_str(),
-        f.security_version = sv.map(u64::from),
+        f.security_version = sv,
         f.floor = floor,
+        f.mode = a.mode.name(),
         "plugin installation revoked; its provider unit is not stopped (no stop path)"
     );
     // the revision the batch made: the installation's records before it, plus this one
@@ -1639,10 +1710,12 @@ enum Change<'a> {
         prior: InstallationState,
         teardown: Teardown,
     },
-    /// The revoke writer: revoked from `prior` (active) with the record's key 7 `floor` (`ext.installation.revoked`).
+    /// The revoke writer: revoked from `prior` (active) with the record's key 7 `floor` and the `mode` asked for
+    /// (`ext.installation.revoked`; never the reason).
     Revoked {
         prior: InstallationState,
         floor: u64,
+        mode: Teardown,
     },
 }
 
@@ -1727,8 +1800,9 @@ fn audit_event(
                 } as i32,
             }),
         ),
-        // the installation, its artifact, the prior effective state and the floor its record holds; nothing else
-        Change::Revoked { prior, floor } => (
+        // the installation, its artifact, the prior effective state, the floor its record holds and the mode asked
+        // for; nothing else (the reason is free operator text: it stays in the record, out of the audit stream)
+        Change::Revoked { prior, floor, mode } => (
             kinds::EXT_INSTALLATION_REVOKED,
             AuditOutcome::Succeeded(proto::Succeeded {}),
             Details::ExtInstallationRevoked(proto::ExtInstallationRevoked {
@@ -1736,6 +1810,10 @@ fn audit_event(
                 artifact_digest: s.artifact.0.to_vec(),
                 prior_state: state_code(prior) as i32,
                 revocation_floor: floor,
+                mode: match mode {
+                    Teardown::Drain => proto::ExtTeardownMode::Drain,
+                    Teardown::Cancel => proto::ExtTeardownMode::Cancel,
+                } as i32,
             }),
         ),
     };
@@ -1932,6 +2010,7 @@ fn finish(p: &PackageHost, s: &Started, step: Step) {
             // a create is never in flight beside a desired-state change (the PATCH waits for it: 409)
             desired: DesiredState::Enabled,
             removal: None,
+            reason: None,
         };
         let (op, batch) = match &step {
             Step::Executed => {

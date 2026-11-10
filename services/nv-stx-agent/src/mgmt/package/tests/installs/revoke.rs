@@ -14,9 +14,9 @@
 //!   writes nothing; a second revoke in the scope never lowers the floor; a release at the floor installs; a different
 //!   package on another instance installs.
 
-use nv_stx_config::installation_record::DesiredState;
+use nv_stx_config::installation_record::{self as irec, DesiredState};
 use nv_stx_mgmt_api::installation::InstallationRevoked;
-use nv_stx_telemetry::audit::proto::{ExtInstallationRevoked, InstallStateCode};
+use nv_stx_telemetry::audit::proto::{ExtInstallationRevoked, ExtTeardownMode, InstallStateCode};
 use nv_stx_types::id::InstallationId;
 
 use super::updates::{desired, patch, registry_action, view};
@@ -32,12 +32,31 @@ fn manifest(tag: &str, sv: u32) -> Vec<u8> {
     .into_bytes()
 }
 
-/// `POST …/{id}/revoke` with `token` and `key`, no body.
+/// The reason every revoke here gives unless a test names another.
+const REASON: &str = "credential leak in release 0.5.0";
+
+/// `{"reason": REASON}`, the default body (mode absent: drain).
+pub(super) fn reason_body() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "reason": REASON })).unwrap()
+}
+
+/// `POST …/{id}/revoke` with `token` and `key` and the default body ([`reason_body`]).
 fn revoke(
     h: &Arc<ClaimHost>,
     token: Option<&str>,
     key: Option<&str>,
     id: &str,
+) -> (u16, String, String) {
+    revoke_with(h, token, key, id, &reason_body())
+}
+
+/// `POST …/{id}/revoke` with `token`, `key` and `body`.
+fn revoke_with(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: Option<&str>,
+    id: &str,
+    body: &[u8],
 ) -> (u16, String, String) {
     let extra = key.map_or_else(String::new, |k| format!("idempotency-key: {k}\r\n"));
     ask(
@@ -47,7 +66,7 @@ fn revoke(
             &format!("{INSTALLATIONS_PATH}/{id}/revoke"),
             token,
             &extra,
-            b"",
+            body,
         ),
     )
 }
@@ -189,8 +208,31 @@ fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_pl
             1
         )
     );
+    // the SEAM-19 owner's ruling: the revoked record is version 4 with the reason as received
+    assert_eq!(
+        (last.reason.as_deref(), last.payload_version()),
+        (Some(REASON), irec::PAYLOAD_VERSION_REVOKED)
+    );
+    let frame = journal_frames(&h)
+        .into_iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap();
+    assert_eq!(frame.payload_version, irec::PAYLOAD_VERSION_REVOKED);
     let audits = revoked_audits(&h);
     assert_eq!(audits.len(), 1);
+    // the default mode, and never the reason, in the audit details
+    assert_eq!(audits[0].1.mode, ExtTeardownMode::Drain as i32);
+    assert!(
+        !journal_frames(&h)
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .any(|f| f
+                .payload
+                .windows(REASON.len())
+                .any(|w| w == REASON.as_bytes())),
+        "the reason never reaches the audit stream"
+    );
     assert_eq!(
         audits[0].0,
         registry_action("system.plugin_installations.revoke")
@@ -209,9 +251,10 @@ fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_pl
     assert_eq!(
         (
             json(&v)["state"].as_str(),
-            json(&v)["revocation_floor"].as_str()
+            json(&v)["revocation_floor"].as_str(),
+            json(&v)["reason"].as_str()
         ),
-        (Some("revoked"), Some("6"))
+        (Some("revoked"), Some("6"), Some(REASON))
     );
     // the replay: the same body, nothing written
     let written = journal_frames(&h).len();
@@ -501,16 +544,38 @@ fn only_an_active_installation_is_revoked() {
     assert_eq!(s, 202, "{r}");
     let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
     assert_eq!(s, 202, "{r}");
+    // the SEAM-19 owner's ruling: the revoked record is version 4 and keeps no desired state (no key 8)
     let last = installs(&h).last().cloned().unwrap();
     assert_eq!(
-        (last.state, last.desired, last.floor, last.payload_version()),
+        (
+            last.state,
+            last.desired,
+            last.floor,
+            last.reason.as_deref(),
+            last.payload_version()
+        ),
         (
             InstallationState::Revoked,
-            DesiredState::Disabled,
+            DesiredState::Enabled,
             Some(6),
-            2
+            Some(REASON),
+            irec::PAYLOAD_VERSION_REVOKED
         )
     );
+    // DENY: a revoked installation takes no desired-state change, a disable included: 403, nothing journalled
+    let before = journal_frames(&h).len();
+    for (key, want) in [
+        ("ik_install_disable_03", "disabled"),
+        ("ik_install_enable_03", "enabled"),
+    ] {
+        let (s, _, r) = patch(&h, &admin, Some(key), &id, Some("\"r4\""), &desired(want));
+        assert_eq!(
+            (s, detail(&r)),
+            (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+            "{want}: {r}"
+        );
+    }
+    assert_eq!(journal_frames(&h).len(), before);
     // removed: another installation, disabled and removed, is the concealed 404 to a revoke
     let (s, _, r) = patch(
         &h,
@@ -536,4 +601,247 @@ fn only_an_active_installation_is_revoked() {
     let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0003"), &other);
     assert_eq!((s, json(&r).get("detail_code")), (404, None), "{r}");
     assert_eq!(journal_frames(&h).len(), before);
+}
+
+/// Deletes the kept manifest of staged release `digest` under `d` (the file `release_security_version` reads).
+fn drop_kept_manifest(d: &Path, digest: &ArtifactDigest) {
+    let path = staged_manifest::path(&d.join("packages/staged"), digest);
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+}
+
+/// The XO's ruling (2): an unreadable kept manifest refuses the revoke itself. DENY: an active installation whose
+/// release's kept manifest is gone is refused 422 `DEP_MANIFEST_UNKNOWN_REQUIRED` (non-retryable `validation_failed`:
+/// "the artifact manifest is invalid"), with nothing journalled (no record, no operation, no audit), the installation
+/// still `active` with no floor anywhere; the create-time check is unchanged: a release of a floored scope whose
+/// manifest is unreadable is still refused `DEP_ROLLBACK_REFUSED` (fail closed). PRESERVE: the same revoke on a
+/// release whose manifest reads writes its floor.
+#[test]
+fn a_revoke_whose_kept_manifest_is_unreadable_is_refused_and_writes_nothing() {
+    let d = tmp("install-revoke-unreadable");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let gone = stage_provider(&d.0, &manifest("gone", 7), "nv-stx-fixture", "0.7.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":3}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ia = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let io = install(&h, &admin, "ik_install_other_01", &other, "cp-020", "0");
+    drop(helper);
+    // DENY: the other release's kept manifest is gone
+    drop_kept_manifest(&d.0, &other);
+    let before = journal_frames(&h).len();
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &io);
+    assert_eq!(
+        (s, detail(&r)),
+        (422, "DEP_MANIFEST_UNKNOWN_REQUIRED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "no record, operation or audit"
+    );
+    assert!(revoked_audits(&h).is_empty());
+    assert!(
+        installs(&h)
+            .iter()
+            .all(|r| r.floor.is_none() && r.reason.is_none())
+    );
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.installation_id.to_text(), last.state),
+        (io.clone(), InstallationState::Active)
+    );
+    // PRESERVE: a release whose manifest reads is revoked under a new key, its floor written
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0004"), &ia);
+    assert_eq!(
+        (s, json(&r)["revocation_floor"].as_str()),
+        (202, Some("6")),
+        "{r}"
+    );
+    // the create-time check is unchanged: a release of the floored scope whose manifest is unreadable is refused
+    drop_kept_manifest(&d.0, &gone);
+    refused(
+        &h,
+        &admin,
+        "ik_install_gone_0001",
+        &body(&gone, "cp-023", "1"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+}
+
+/// The revoke body (SEAM-17 §3.14.3 `RevokeRequest`, the XO's ruling (1)). DENY, each 422 with nothing journalled:
+/// `reason` missing, empty, 257 bytes, with a control character, with U+202E (a Cf character), shaped like a token or
+/// a key (field `reason`); `mode` `bogus` (field `mode`); a `deadline_s` member, a non-string mode and an empty body
+/// (`MGT_FIELD_INVALID`, the strict parse). ALLOW: `mode` `cancel` on one installation and the default `drain` on
+/// another, each a version-4 record holding the reason exactly and an audit event holding the mode (never the
+/// reason); the view shows both reason and floor. Replay: the same key and body answers the first revoke and writes
+/// nothing; the same key with another reason or another mode is `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn the_revoke_body_is_checked_and_its_reason_and_mode_recorded() {
+    let d = tmp("install-revoke-body");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":2}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ia = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let io = install(&h, &admin, "ik_install_other_01", &other, "cp-020", "0");
+    drop(helper);
+    let before = journal_frames(&h).len();
+    let j = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+    let long = "r".repeat(257);
+    for (b, field) in [
+        (j(serde_json::json!({})), Some("reason")),
+        (j(serde_json::json!({ "mode": "drain" })), Some("reason")),
+        (j(serde_json::json!({ "reason": "" })), Some("reason")),
+        (j(serde_json::json!({ "reason": long })), Some("reason")),
+        (
+            j(serde_json::json!({ "reason": "leak\r\nX-Injected: 1" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "leak \u{202E}kael" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "nvx1a_0123456789abcdefghijklmnopqrstuv" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "-----BEGIN PRIVATE KEY----- MIIEvQ" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "mode": "bogus" })),
+            Some("mode"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "deadline_s": 30 })),
+            None,
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "mode": { "drain": { "deadline_s": 30 } } })),
+            None,
+        ),
+        (b"".to_vec(), None),
+    ] {
+        let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &b);
+        assert_eq!(
+            (s, detail(&r)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{r}"
+        );
+        assert_eq!(
+            json(&r)["field_errors"][0]["field_id"].as_str(),
+            field,
+            "{r}"
+        );
+        assert_eq!(journal_frames(&h).len(), before, "nothing journalled: {r}");
+    }
+    assert!(revoked_audits(&h).is_empty());
+    // ALLOW: cancel, with a multi-byte reason kept exactly
+    let reason = "clé divulguée — release 0.5.0 withdrawn";
+    let cancel = j(serde_json::json!({ "reason": reason, "mode": "cancel" }));
+    let (s, _, first) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &cancel);
+    assert_eq!(s, 202, "{first}");
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref(), last.payload_version()),
+        (
+            InstallationState::Revoked,
+            Some(reason),
+            irec::PAYLOAD_VERSION_REVOKED
+        )
+    );
+    // the replay: the same key and body
+    let written = journal_frames(&h).len();
+    let (s, head, again) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &cancel);
+    assert_eq!((s, again.as_str()), (202, first.as_str()), "{head}");
+    assert!(head.contains("idempotent-replayed"), "{head}");
+    // DENY: the same key with another reason, or another mode
+    for b in [
+        j(serde_json::json!({ "reason": "another reason", "mode": "cancel" })),
+        j(serde_json::json!({ "reason": reason })),
+        j(serde_json::json!({ "reason": reason, "mode": "drain" })),
+    ] {
+        let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &b);
+        assert_eq!(
+            (s, detail(&r)),
+            (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned()),
+            "{r}"
+        );
+    }
+    assert_eq!(
+        journal_frames(&h).len(),
+        written,
+        "no replay or reuse writes"
+    );
+    // ALLOW: the default mode, drain
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0005"), &io);
+    assert_eq!(s, 202, "{r}");
+    let modes: Vec<i32> = revoked_audits(&h).iter().map(|a| a.1.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            ExtTeardownMode::Cancel as i32,
+            ExtTeardownMode::Drain as i32
+        ]
+    );
+    for text in [reason, REASON] {
+        assert!(
+            !journal_frames(&h)
+                .iter()
+                .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+                .any(|f| f.payload.windows(text.len()).any(|w| w == text.as_bytes())),
+            "the reason never reaches the audit stream"
+        );
+    }
+    // the view: reason and floor
+    let (s, _, v) = view(&h, &admin, &ia);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        (
+            json(&v)["state"].as_str(),
+            json(&v)["reason"].as_str(),
+            json(&v)["revocation_floor"].as_str()
+        ),
+        (Some("revoked"), Some(reason), Some("6"))
+    );
+    let (_, _, v) = view(&h, &admin, &io);
+    assert_eq!(
+        (
+            json(&v)["reason"].as_str(),
+            json(&v)["revocation_floor"].as_str()
+        ),
+        (Some(REASON), Some("3"))
+    );
+}
+
+/// The `0x8032` key 25 rule's Cf table (`nv_stx_config::installation_record::is_format_char`, an L1 copy) equals
+/// SEAM-16 V12's (`nv_stx_package::extension::is_format_char`) over every `char`, so the reason's rule and the plugin
+/// message's rule are one rule.
+#[test]
+fn the_reason_rule_and_v12_share_one_format_character_table() {
+    let mut cf = 0;
+    for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        assert_eq!(
+            irec::is_format_char(c),
+            nv_stx_package::extension::is_format_char(c),
+            "{c:?}"
+        );
+        cf += usize::from(irec::is_format_char(c));
+    }
+    assert_eq!(cf, 170, "Unicode 16.0.0 has 170 Cf code points");
 }

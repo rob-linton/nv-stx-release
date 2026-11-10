@@ -1117,6 +1117,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                     floor: None,
                     desired: irec::DesiredState::Enabled,
                     removal: None,
+                    reason: None,
                 };
                 journal
                     .lock()
