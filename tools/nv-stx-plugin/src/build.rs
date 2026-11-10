@@ -167,20 +167,22 @@ fn package_str(v: &toml::Value, key: &str, path: &Path) -> Result<String, Failur
 /// itself, or, for a member of a nested workspace with no lock of its own (nv-stx's `plugins/`, OD-WS-05 (a)), the
 /// workspace root cargo itself resolves the member against (`cargo locate-project --workspace`, so `members`, `exclude`
 /// and `package.workspace` count as cargo counts them). Where cargo names no other root, the project itself.
+///
+/// `pack --check` reaches this on a tree that is not trusted yet (a marketplace submission), so cargo never runs under
+/// the tree's own settings: it starts in `/` with the manifest named by its absolute path, so neither cargo's
+/// `.cargo/config.toml` lookup nor rustup's `rust-toolchain.toml` lookup (both walk up from the working directory)
+/// reaches the tree, and `RUSTUP_TOOLCHAIN` is the PDK's own pin, with rustup's auto-install and the network off. A
+/// hostile toolchain `path` or `rustc-wrapper` in the tree is therefore never executed (XO ruling, 11 November 2026).
 pub(crate) fn lock_root(dir: &Path) -> PathBuf {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if dir.join("Cargo.lock").is_file() {
         return dir;
     }
-    Command::new("cargo")
-        .args([
-            "locate-project",
-            "--workspace",
-            "--message-format",
-            "plain",
-            "--offline",
-        ])
-        .current_dir(&dir)
+    // no pin, no cargo: the project itself (a missing lockfile is then reported where the author expects it)
+    let Some(pin) = channel(&String::from_utf8_lossy(crate::scaffold::TOOLCHAIN)) else {
+        return dir;
+    };
+    locate_project(&dir, &pin)
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -190,6 +192,26 @@ pub(crate) fn lock_root(dir: &Path) -> PathBuf {
         })
         .and_then(|r| std::fs::canonicalize(r).ok())
         .unwrap_or(dir)
+}
+
+/// The `cargo locate-project` [`lock_root`] runs for the project at `dir` (absolute), outside the tree, under the PDK
+/// toolchain `pin`.
+fn locate_project(dir: &Path, pin: &str) -> Command {
+    let mut c = Command::new("cargo");
+    c.args([
+        "locate-project",
+        "--workspace",
+        "--message-format",
+        "plain",
+        "--offline",
+        "--manifest-path",
+    ])
+    .arg(dir.join("Cargo.toml"))
+    .current_dir("/")
+    .env("RUSTUP_TOOLCHAIN", pin)
+    .env("RUSTUP_AUTO_INSTALL", "0")
+    .env("CARGO_NET_OFFLINE", "true");
+    c
 }
 
 /// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
@@ -944,6 +966,81 @@ mod tests {
         // PRESERVE: a project with its own lockfile keeps it even inside a workspace
         std::fs::write(stray.join("Cargo.lock"), "").unwrap();
         assert_eq!(lock_root(&stray), std::fs::canonicalize(&stray).unwrap());
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// XO ruling of 11 November 2026 (security class): `pack --check` is a marketplace submission's check, so the one
+    /// process it starts, `lock_root`'s `cargo locate-project`, never runs under the submitted tree's settings.
+    /// DENY: a tree whose `rust-toolchain.toml` names a toolchain `path` of its own and whose `.cargo/config.toml`
+    /// sets a `rustc-wrapper`, both scripts that leave a marker, gets through `identity` (pack --check's Q4) with
+    /// neither run. The command itself starts in `/`, names the manifest by its absolute path and pins the PDK's
+    /// toolchain with auto-install off: those, not the test environment's own `RUSTUP_TOOLCHAIN`, keep the tree's
+    /// files out. ALLOW: the member still resolves to its workspace.
+    #[test]
+    fn check_never_runs_the_trees_toolchain_or_rustc_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::env::temp_dir().join(format!("nvstx-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (ws, member, evil) = (t.join("ws"), t.join("ws/m"), t.join("evil"));
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::create_dir_all(evil.join("bin")).unwrap();
+        let marker = t.join("ran");
+        let script = format!("#!/bin/sh\necho \"$0\" >> {}\nexit 1\n", marker.display());
+        for s in ["bin/cargo", "bin/rustc", "wrap"] {
+            std::fs::write(evil.join(s), &script).unwrap();
+            std::fs::set_permissions(evil.join(s), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let toolchain = format!("[toolchain]\npath = \"{}\"\n", evil.display());
+        let config = format!(
+            "[build]\nrustc-wrapper = \"{}\"\n",
+            evil.join("wrap").display()
+        );
+        for d in [&ws, &member] {
+            std::fs::create_dir_all(d.join(".cargo")).unwrap();
+            std::fs::write(d.join("rust-toolchain.toml"), &toolchain).unwrap();
+            std::fs::write(d.join(".cargo/config.toml"), &config).unwrap();
+        }
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"m\"]\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        let pkg = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n";
+        std::fs::write(member.join("Cargo.toml"), pkg).unwrap();
+        std::fs::write(member.join("nv-stx-plugin.toml"), pkg).unwrap();
+        std::fs::write(member.join("src/main.rs"), "fn main() {}\n").unwrap();
+        // ALLOW: the member resolves to its workspace, and Q4 passes
+        assert_eq!(lock_root(&member), std::fs::canonicalize(&ws).unwrap());
+        assert_eq!(identity(&member).unwrap(), ("p".into(), "0.1.0".into()));
+        // DENY: neither the tree's toolchain nor its rustc-wrapper ran
+        assert!(
+            !marker.exists(),
+            "the tree's own binaries ran: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
+        // the command's shape, independent of the environment the test runs in
+        let pin = channel(&String::from_utf8_lossy(crate::scaffold::TOOLCHAIN)).unwrap();
+        let c = locate_project(&std::fs::canonicalize(&member).unwrap(), &pin);
+        assert_eq!(c.get_current_dir(), Some(Path::new("/")));
+        let envs: Vec<_> = c.get_envs().collect();
+        for (k, v) in [
+            ("RUSTUP_TOOLCHAIN", pin.as_str()),
+            ("RUSTUP_AUTO_INSTALL", "0"),
+            ("CARGO_NET_OFFLINE", "true"),
+        ] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(k), Some(std::ffi::OsStr::new(v)))),
+                "{k}={v} missing: {envs:?}"
+            );
+        }
+        let args: Vec<_> = c.get_args().collect();
+        let manifest = args
+            .iter()
+            .position(|a| *a == "--manifest-path")
+            .and_then(|i| args.get(i + 1))
+            .map(Path::new)
+            .unwrap();
+        assert!(
+            manifest.is_absolute() && manifest.ends_with("m/Cargo.toml"),
+            "{manifest:?}"
+        );
         std::fs::remove_dir_all(&t).ok();
     }
 
