@@ -121,3 +121,98 @@ fn the_rule_grants_only_start_stop_kill_to_storage() {
     assert_eq!(code.last(), Some(&"});"));
     assert!(code.contains(&"return polkit.Result.NO;"));
 }
+
+// ---- S2.7 (SEAM-16 OD-EXT-04 (a)): the lb's own rule 51-nv-stx-lbworker.rules and LbSlotUid::parse ----
+
+fn lb_rules() -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/lb/polkit-1/rules.d/51-nv-stx-lbworker.rules");
+    std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {} is not readable (NO DATA): {e}", p.display()))
+}
+
+fn regex_of(text: &str) -> regex::Regex {
+    let mut found = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("var slot = /"))
+        .filter_map(|l| l.strip_suffix("/;"));
+    let re = found.next().expect("one `var slot = /…/;` line");
+    assert!(found.next().is_none(), "exactly one slot regex");
+    regex::Regex::new(re).unwrap()
+}
+
+/// ALLOW nvstx-lbworker@1065536 and @1069631, by the rule and by the lb's parse; DENY @1065535 and @1069632, every
+/// uid outside the range (numeric oracle over both edges), a storage worker unit, and non-canonical names.
+#[test]
+fn the_lb_rule_and_the_lb_parse_agree_with_the_numeric_range() {
+    use nv_stx_config::worker_slots::{LB_SLOT_UID_FIRST, LB_SLOT_UID_LAST, LbSlotUid};
+    let re = regex_of(&lb_rules());
+    let in_range = |n: u32| (LB_SLOT_UID_FIRST..=LB_SLOT_UID_LAST).contains(&n);
+    for n in (1_064_000_u32..=1_066_100).chain(1_068_900..=1_071_000) {
+        let polkit = re.is_match(&format!("nvstx-lbworker@{n}.service"));
+        let lb = LbSlotUid::parse(&n.to_string()).is_some();
+        assert_eq!(polkit, in_range(n), "polkit, uid {n}");
+        assert_eq!(lb, in_range(n), "lb, uid {n}");
+    }
+    // every uid in the range, so no digit-class hole hides in the middle of the regex
+    for n in LB_SLOT_UID_FIRST..=LB_SLOT_UID_LAST {
+        assert!(re.is_match(&format!("nvstx-lbworker@{n}.service")), "{n}");
+    }
+    for (n, ok) in [
+        (1_065_535, false),
+        (1_065_536, true),
+        (1_069_631, true),
+        (1_069_632, false),
+    ] {
+        assert_eq!(re.is_match(&format!("nvstx-lbworker@{n}.service")), ok, "{n}");
+        assert_eq!(LbSlotUid::parse(&n.to_string()).is_some(), ok, "{n}");
+    }
+    for unit in [
+        "nvstx-worker@1000000.service",
+        "nvstx-worker@1065536.service",
+        "nvstx-lbworker@01065536.service",
+        "nvstx-lbworker@+1065536.service",
+        "nvstx-lbworker@1065536.service.d",
+        "nvstx-lbworker@1065536.socket",
+        "nvstx-lbworker@.service",
+        "x-nvstx-lbworker@1065536.service",
+        "nv-stx-lb.service",
+    ] {
+        assert!(!re.is_match(unit), "polkit {unit:?}");
+    }
+}
+
+/// DENY: storage's rule never grants an lb worker unit (its regex is nvstx-worker@ in storage's range only), and the
+/// lb's rule is a separate subject: nvstx-lb only, start/stop/kill only, every other action NO.
+#[test]
+fn the_lb_rule_is_nvstx_lb_only_and_storage_never_reaches_an_lb_worker() {
+    let storage = slot_regex();
+    for n in [1_065_536_u32, 1_069_631] {
+        assert!(!storage.is_match(&format!("nvstx-lbworker@{n}.service")), "{n}");
+        assert!(!storage.is_match(&format!("nvstx-worker@{n}.service")), "{n}");
+    }
+    let text = lb_rules();
+    let code: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    let yes: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.contains("polkit.Result.YES"))
+        .collect();
+    assert_eq!(
+        yes,
+        [
+            &"if (slot.test(unit) && (verb === \"start\" || verb === \"stop\" || verb === \"kill\")) { return polkit.Result.YES; }"
+        ]
+    );
+    assert!(code.contains(
+        &"if (subject.user !== \"nvstx-lb\") { return polkit.Result.NOT_HANDLED; }"
+    ));
+    assert!(code.contains(
+        &"if (action.id !== \"org.freedesktop.systemd1.manage-units\") { return polkit.Result.NO; }"
+    ));
+    assert_eq!(code.last(), Some(&"});"));
+    assert!(code.contains(&"return polkit.Result.NO;"));
+}

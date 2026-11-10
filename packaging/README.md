@@ -142,6 +142,24 @@ as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m
 
 The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
 `crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
-`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it.
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it. Since S2.7 the generator
+also writes the lb slots' records (`nvstx-lw-<uid>`, [1065536, 1069631]; `lb/` below).
 
-Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06.
+## lb/: the lb's worker template, nested slice and polkit rule (S2.7, SEAM-16 OD-EXT-04 (a))
+
+What the lb release carries so that nv-stx-lb (only `CAP_NET_BIND_SERVICE`) can run its own `put.admit` plugin workers,
+with the values the SEAM-19 owner ruled: 4,096 lb slot uids [1065536, 1069631] (records from storage's generator
+above), at most 4 workers of 64 MiB in a 256 MiB nested slice.
+
+| File | Installed as | Rule |
+|---|---|---|
+| `polkit-1/rules.d/51-nv-stx-lbworker.rules` | `/usr/share/polkit-1/rules.d/` | `nvstx-lb` may start, stop and kill an in-range `nvstx-lbworker@<uid>.service`, and nothing else (no transient unit, no storage worker) |
+| `systemd/nvstx-lbworker@.service` | `/usr/local/lib/systemd/system/`, root:root 0444, never enabled | storage's `nvstx-worker@.service` with `PartOf=nv-stx-lb.service`, `Slice=nvstx-data-workers-lb.slice`, `MemoryMax=64M`, the lb's launcher under `roles/lb/active/bin/` and the socket `/run/nv-stx/lbworkers/<uid>.sock` |
+| `systemd/nvstx-data-workers-lb.slice` | `/usr/local/lib/systemd/system/` | the child of `nvstx-data-workers.slice` (by name), `MemoryMax=256M` |
+
+`crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds the rule and `LbSlotUid::parse` to the numeric range, and
+`crates/nv-stx-config/tests/lb_worker_units.rs` holds the template to storage's with the ruled differences only. Not yet
+shipped: the lb's `nv-stx-worker-launch` bin, the lb's launcher (at most 4 workers) and storage's 7-worker ceiling
+with lb gates on (the next part of this slice).
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.

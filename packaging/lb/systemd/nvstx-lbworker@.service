@@ -1,0 +1,47 @@
+# lb release (S2.7, SEAM-16 OD-EXT-04 (a), values ruled by the SEAM-19 owner): /usr/local/lib/systemd/system/
+# nvstx-lbworker@.service, root:root 0444. One instance per running lb plugin worker; the instance is the lb slot's uid in
+# decimal ([1065536, 1069631]). nvstx-worker@.service with three differences: PartOf the lb, the nested
+# nvstx-data-workers-lb.slice, and a 64 MiB per-worker MemoryMax. nv-stx-lb, which keeps only CAP_NET_BIND_SERVICE,
+# starts, kills and stops instances through systemd under the polkit rule 51-nv-stx-lbworker.rules; nothing enables an
+# instance and there is no [Install], so no lb worker unit exists while the lb serves no gate.
+[Unit]
+Description=nv-stx lb plugin worker, uid %i
+# stopping or restarting the lb stops every lb worker
+PartOf=nv-stx-lb.service
+After=nv-stx-lb.service
+
+[Service]
+Type=exec
+# numeric; the slot's static userdb record resolves it (nv-stx-worker-slots.service)
+User=%i
+Group=%i
+Slice=nvstx-data-workers-lb.slice
+# the worker's own leaf only (SEAM-16 §12.2)
+Delegate=yes
+# the trusted launcher (R-20): its first action checks uid = gid = --slot-uid, else exit 78 (never restarted)
+ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-worker-launch --slot-uid %i
+StandardInput=null
+Restart=no
+KillMode=control-group
+# R-13: no privilege, ever
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# R-11: loopback only, private IPC
+PrivateNetwork=yes
+PrivateIPC=yes
+# R-12: an empty root with the runtime-library set, the launcher itself and the slot's own broker socket; the
+# executable arrives as an fd (R-21), never by path
+TemporaryFileSystem=/
+BindReadOnlyPaths=/usr /usr/lib:/lib /usr/bin:/bin
+BindReadOnlyPaths=-/usr/lib64:/lib64
+BindReadOnlyPaths=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-worker-launch
+BindPaths=/run/nv-stx/lbworkers/%i.sock
+# R-14, R-15: the lb per-worker budget (64 MiB; four fill the slice's 256 MiB)
+LimitMEMLOCK=0
+LimitCORE=0
+LimitNOFILE=64
+MemorySwapMax=0
+MemoryMax=64M
+TasksMax=16
+IPAccounting=yes

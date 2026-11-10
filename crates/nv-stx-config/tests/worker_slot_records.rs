@@ -17,7 +17,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nv_stx_config::worker_slots::{SLOT_COUNT, SLOT_UID_FIRST, SLOT_UID_LAST, SlotUid};
+use nv_stx_config::worker_slots::{
+    LB_SLOT_COUNT, LB_SLOT_UID_FIRST, LB_SLOT_UID_LAST, LbSlotUid, SLOT_COUNT, SLOT_UID_FIRST,
+    SLOT_UID_LAST, SlotUid,
+};
 use serde_json::Value;
 
 fn storage_dir() -> PathBuf {
@@ -47,15 +50,49 @@ fn generate(tag: &str) -> PathBuf {
     out
 }
 
+/// A slot's record name prefix and `realName` label: storage's `nvstx-w-`, or (S2.7, OD-EXT-04 (a)) the lb's
+/// `nvstx-lw-`; `None` for a uid in neither range.
+fn pool(n: u32) -> Option<(&'static str, &'static str)> {
+    if SlotUid::new(n).is_some() {
+        Some(("nvstx-w-", "nv-stx worker slot"))
+    } else if LbSlotUid::new(n).is_some() {
+        Some(("nvstx-lw-", "nv-stx lb worker slot"))
+    } else {
+        None
+    }
+}
+
 fn expected_user(n: u32) -> String {
+    let (p, label) = pool(n).expect("an in-range slot");
     format!(
-        "{{\"userName\":\"nvstx-w-{n}\",\"uid\":{n},\"gid\":{n},\"realName\":\"nv-stx worker slot {n}\",\
+        "{{\"userName\":\"{p}{n}\",\"uid\":{n},\"gid\":{n},\"realName\":\"{label} {n}\",\
          \"homeDirectory\":\"/\",\"shell\":\"/usr/sbin/nologin\"}}\n"
     )
 }
 
 fn expected_group(n: u32) -> String {
-    format!("{{\"groupName\":\"nvstx-w-{n}\",\"gid\":{n}}}\n")
+    let (p, _) = pool(n).expect("an in-range slot");
+    format!("{{\"groupName\":\"{p}{n}\",\"gid\":{n}}}\n")
+}
+
+/// The slot an entry stem names: `<prefix><uid>` of its own range, or a bare `<uid>` of either range (canonical
+/// form only); `None` for anything else (a record outside both ranges, or a prefix of the other range).
+fn slot_of(stem: &str) -> Option<(bool, u32)> {
+    if let Some(t) = stem.strip_prefix("nvstx-w-") {
+        return SlotUid::parse(t).map(|s| (false, s.get()));
+    }
+    if let Some(t) = stem.strip_prefix("nvstx-lw-") {
+        return LbSlotUid::parse(t).map(|s| (false, s.get()));
+    }
+    SlotUid::parse(stem)
+        .map(SlotUid::get)
+        .or_else(|| LbSlotUid::parse(stem).map(LbSlotUid::get))
+        .map(|n| (true, n))
+}
+
+/// Every record the generator must write: storage's 1,024 slots and the lb's 4,096, four entries each.
+fn total_entries() -> usize {
+    4 * usize::try_from(SLOT_COUNT + LB_SLOT_COUNT).unwrap()
 }
 
 fn keys(v: &Value) -> BTreeSet<&str> {
@@ -82,18 +119,14 @@ fn deny_a_the_generator_emits_only_in_range_records_with_no_membership() {
             .rsplit_once('.')
             .unwrap_or_else(|| panic!("unexpected entry {name}"));
         assert!(kind == "user" || kind == "group", "unexpected entry {name}");
-        let (numeric, uid_text) = match stem.strip_prefix("nvstx-w-") {
-            Some(t) => (false, t),
-            None => (true, stem),
-        };
-        let slot = SlotUid::parse(uid_text)
-            .unwrap_or_else(|| panic!("entry outside the slot range: {name}"));
-        let n = slot.get();
+        let (numeric, n) =
+            slot_of(stem).unwrap_or_else(|| panic!("entry outside both slot ranges: {name}"));
         assert_ne!(n, 0);
         if numeric {
             assert!(meta.file_type().is_symlink(), "{name} is a symlink");
             let target = std::fs::read_link(entry.path()).unwrap();
-            assert_eq!(target, Path::new(&format!("nvstx-w-{n}.{kind}")), "{name}");
+            let (p, _) = pool(n).unwrap();
+            assert_eq!(target, Path::new(&format!("{p}{n}.{kind}")), "{name}");
         } else {
             assert!(meta.file_type().is_file(), "{name} is a regular file");
             assert_eq!(meta.permissions().mode() & 0o7777, 0o644, "{name} is 0644");
@@ -130,17 +163,32 @@ fn deny_a_the_generator_emits_only_in_range_records_with_no_membership() {
         }
         assert!(seen.insert(name), "duplicate entry");
     }
-    // PRESERVE: every slot has all four entries, the range ends included
-    assert_eq!(seen.len(), 4 * usize::try_from(SLOT_COUNT).unwrap());
-    for n in [SLOT_UID_FIRST, SLOT_UID_LAST] {
+    // PRESERVE: every slot of both ranges has all four entries, every range end included
+    assert_eq!(seen.len(), total_entries());
+    for n in [
+        SLOT_UID_FIRST,
+        SLOT_UID_LAST,
+        LB_SLOT_UID_FIRST,
+        LB_SLOT_UID_LAST,
+    ] {
+        let (p, _) = pool(n).unwrap();
         for e in [
-            format!("nvstx-w-{n}.user"),
+            format!("{p}{n}.user"),
             format!("{n}.user"),
-            format!("nvstx-w-{n}.group"),
+            format!("{p}{n}.group"),
             format!("{n}.group"),
         ] {
             assert!(seen.contains(&e), "{e} missing");
         }
+    }
+    // DENY: nothing just outside either range, and nothing between them
+    for n in [
+        SLOT_UID_FIRST - 1,
+        SLOT_UID_LAST + 1,
+        LB_SLOT_UID_FIRST - 1,
+        LB_SLOT_UID_LAST + 1,
+    ] {
+        assert!(!seen.contains(&format!("{n}.user")), "{n} has a record");
     }
     std::fs::remove_dir_all(&out).unwrap();
 }
@@ -159,7 +207,7 @@ fn a_second_run_rewrites_the_same_records() {
         std::fs::read_to_string(out.join("nvstx-w-1000000.user")).unwrap(),
         expected_user(1_000_000)
     );
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4096);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), total_entries());
     std::fs::remove_dir_all(&out).unwrap();
 }
 
@@ -175,6 +223,8 @@ fn the_generator_range_equals_storage_range() {
     };
     assert_eq!(value("first"), SLOT_UID_FIRST);
     assert_eq!(value("last"), SLOT_UID_LAST);
+    assert_eq!(value("lb_first"), LB_SLOT_UID_FIRST);
+    assert_eq!(value("lb_last"), LB_SLOT_UID_LAST);
     // the default output is /run/userdb; the argument exists for tests only
     assert!(script.contains("dir=${1:-/run/userdb}"));
 }
