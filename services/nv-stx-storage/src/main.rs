@@ -19,6 +19,15 @@
 mod acceptor;
 // S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
 mod product_start;
+// S1.23 P3b-2 S2: the exec path's informational stamps (the bed's system clock, or the synced kernel clock)
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "the exec server compiles in a product build from P3b-2 S4"
+    )
+)]
+mod stamp;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
@@ -28,17 +37,23 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
-// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
-// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+// S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
+// (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
-#[allow(dead_code, reason = "served by the product acceptor at P8")]
 mod product_meta;
+// S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
+#[cfg(feature = "provider-cp-019")]
+mod product_rings;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
+// shared by the bed's host and the product's
+#[cfg(feature = "provider-cp-019")]
+mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
@@ -130,6 +145,13 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     {
         return check_front(rest);
     }
+    // S1.23 P6: `read-latch --config <path>` (nv-stx8's launcher contract): the latched first pair, read through CP-019
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::READ_LATCH
+    {
+        return read_latch(rest);
+    }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
@@ -198,6 +220,40 @@ fn check_front_checked(
     ))
     .map_err(|e| format!("runtime: {e}"))?;
     rt.block_on(first_tenant::check_front_run(&cfg, a.tenant, a.namespace))
+}
+
+/// `nv-stx-storage read-latch --config <path>` (S1.23 P6, nv-stx8's launcher contract): one stdout line and the exit
+/// code of `first_tenant::latch_report` (`latch: <tn_…> <ns_…>` 0, `latch: none` 3, `latch: unchecked <reason>` 1).
+/// It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "read-latch's one output line is its contract with the launcher"
+)]
+fn read_latch(args: &[std::ffi::OsString]) -> u8 {
+    let read = read_latch_read(args);
+    let (line, code) = first_tenant::latch_report(&read);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn read_latch_read(
+    args: &[std::ffi::OsString],
+) -> Result<Option<nv_stx_cp_019_tikv_metadata::first_tenant::BootstrapLatch>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let path = first_tenant::parse_read_latch(&args)?;
+    let cfg =
+        config::load(&path).map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-read-latch",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::read_latch_run(&cfg))
 }
 
 /// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
@@ -274,6 +330,21 @@ mod cli {
             1
         );
         assert_eq!(run(&["--config", "/a", "check-front"]), super::EXIT_USAGE);
+    }
+
+    /// S1.23 P6: `read-latch` is recognised only as the first argument, and a read that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never 0 or 3 and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    fn read_latch_is_a_subcommand_and_unrunnable_reads_are_unchecked() {
+        assert_eq!(run(&["read-latch"]), 1);
+        assert_eq!(run(&["read-latch", "--config"]), 1);
+        assert_eq!(run(&["read-latch", "--config", "/c", "--tenant", "x"]), 1);
+        assert_eq!(
+            run(&["read-latch", "--config", "/nonexistent/nvstx/storage.json"]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "read-latch"]), super::EXIT_USAGE);
     }
 }
 

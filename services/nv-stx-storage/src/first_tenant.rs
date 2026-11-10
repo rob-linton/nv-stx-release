@@ -19,10 +19,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
-use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
-    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front_against_latch,
-    first_tenant_start,
+    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
+    read_latch,
 };
 use nv_stx_errors::{Deadline, md};
 use nv_stx_identity::service_identity::ServiceIdentity;
@@ -38,9 +37,8 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
-use crate::config::{IdentityStore, StorageConfig};
+use crate::config::StorageConfig;
 use crate::exec::entropy::OsEntropy;
-use crate::product_meta::{ProductAdapter, ProductRefused};
 use crate::product_start::Checked;
 
 /// The budget of one first-tenant step: the start's claim or resume, or one `check-front` latch read.
@@ -95,25 +93,8 @@ pub(crate) fn own_admission(si: &ServiceIdentity) -> Result<AdmissionRef, String
     })
 }
 
-/// The product META host (`crate::product_meta`, P5b) for the first-tenant step, at the synchronised kernel clock.
-/// The latch is read and written through the host's store alone and no adapter port is asked, so no catalog is loaded
-/// (`ProductStandIns::None`).
-///
-/// # Errors
-/// [`ProductRefused`]: the identity or meta-plane credential refused (78), PD not reached (70).
-pub(crate) async fn product_host(
-    cfg: &StorageConfig,
-    store: &IdentityStore,
-) -> Result<ProductAdapter<TikvAuthority>, ProductRefused> {
-    let (now_ms, _) = crate::product_start::synced_clock();
-    let id = crate::product_meta::identity(store, now_ms)?;
-    crate::product_meta::build(cfg, &id, ProductStandIns::None).await
-}
-
-/// The `check-front` run (S1.23 P6) for the storage config `cfg`, as the product start reads it: the synchronised
-/// kernel clock, storage's product identity and meta-plane credential, the configured statement (current or expired:
-/// only its digest names the grant), then [`front`] on the product META host's store. It installs no ring and writes
-/// nothing, so it can run beside the service.
+/// The `check-front` run (S1.23 P6) for the storage config `cfg`: [`front`] on the product META host's store, through
+/// [`latch_reader`].
 ///
 /// # Errors
 /// Any step that could not run: [`front_report`] makes it `front: unchecked <reason>`.
@@ -122,6 +103,27 @@ pub(crate) async fn check_front_run(
     tenant: TenantId,
     namespace: NamespaceId,
 ) -> Result<Result<(), FrontRefusal>, String> {
+    let (store, admission, checked) = latch_reader(cfg).await?;
+    front(&store, admission, &checked, tenant, namespace).await
+}
+
+/// The `read-latch` run (S1.23 P6, nv-stx8's launcher contract) for the storage config `cfg`: [`latched`] on the
+/// product META host's store, through [`latch_reader`].
+///
+/// # Errors
+/// Any step that could not run: [`latch_report`] makes it `latch: unchecked <reason>`.
+pub(crate) async fn read_latch_run(cfg: &StorageConfig) -> Result<Option<BootstrapLatch>, String> {
+    let (store, admission, checked) = latch_reader(cfg).await?;
+    latched(&store, admission, &checked).await
+}
+
+/// What `check-front` and `read-latch` read the latch with, for the storage config `cfg` as the product start reads
+/// it: the synchronised kernel clock, storage's product identity and meta-plane credential, the configured statement
+/// (current or expired: only its digest names the grant), this instance's own admission, and the product META host's
+/// store alone (`product_meta::connect`). It installs no ring and writes nothing, so it can run beside the service.
+async fn latch_reader(
+    cfg: &StorageConfig,
+) -> Result<(TikvAuthority, AdmissionRef, Checked), String> {
     let store = cfg
         .identity_store
         .as_ref()
@@ -134,13 +136,23 @@ pub(crate) async fn check_front_run(
     if now_ms == 0 {
         return Err("the kernel clock is unsynchronised (SEAM-06 OD-LK-25 widened)".to_owned());
     }
-    let id = crate::product_meta::identity(store, now_ms).map_err(|e| e.to_string())?;
+    let meta = store.meta.as_ref().ok_or(
+        "no identity.store meta-plane credential: the latch is read through the META host",
+    )?;
+    // the product start's own loads (`product_start::check`): the service identity once, then the META identity half
+    let (_, si) = crate::acceptor::Identity::load_product_with_source(
+        store,
+        crate::product_start::synced_clock,
+        "kernel-synced",
+    )
+    .map_err(|e| format!("product identity refused: {e}"))?;
+    let id = crate::product_meta::identity(si, meta, now_ms).map_err(|e| e.to_string())?;
     let checked = crate::product_start::read_statement(statement, id.service.bundle(), now_ms)?;
     let admission = own_admission(&id.service)?;
-    let host = crate::product_meta::build(cfg, &id, ProductStandIns::None)
+    let authority = crate::product_meta::connect(cfg, &id)
         .await
         .map_err(|e| e.to_string())?;
-    front(&host.ports().store, admission, &checked, tenant, namespace).await
+    Ok((authority, admission, checked))
 }
 
 fn step_deadline() -> Deadline {
@@ -217,13 +229,29 @@ pub(crate) async fn front<A: MetadataAuthority>(
     tenant: TenantId,
     namespace: NamespaceId,
 ) -> Result<Result<(), FrontRefusal>, String> {
+    let latch = latched(authority, admission, checked).await?;
+    Ok(check_front(latch.as_ref(), tenant, namespace))
+}
+
+/// `read-latch`'s read (P6; nv-stx's condition: the launcher takes the first pair from the latch record through a
+/// CP-019 read, never from a log line): the latch on `authority` (CP-019 `read_latch`), read under the
+/// `ClusterBootstrap` scope the kernel mints for the storage instance `admission` names and the configured statement's
+/// digest (the read writes nothing, so its CommitId is never recorded); `None` when nothing is latched yet.
+///
+/// # Errors
+/// The grant refused or the latch not read: [`latch_report`] makes it `latch: unchecked`, never a verdict code.
+pub(crate) async fn latched<A: MetadataAuthority>(
+    authority: &A,
+    admission: AdmissionRef,
+    checked: &Checked,
+) -> Result<Option<BootstrapLatch>, String> {
     let (local, live) = as_admitted(admission);
     let deadline = step_deadline();
     let grant =
         mint_cluster_bootstrap_grant(&live, &local, checked.digest(), fresh_commit()?, deadline)
             .map_err(|e| format!("bootstrap grant refused: {e:?}"))?;
     let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
-    check_front_against_latch(authority, &scope, tenant, namespace)
+    read_latch(authority, &scope)
         .await
         .map_err(|e| format!("latch not read: {}", e.code()))
 }
@@ -389,6 +417,44 @@ pub(crate) fn front_report(checked: &Result<Result<(), FrontRefusal>, String>) -
     }
 }
 
+/// The `read-latch` subcommand (S1.23 P6, nv-stx8's launcher contract; nv-stx's condition (a)): the launcher learns
+/// the latched first pair, to initialise the pool allocation and arm the catalog's `endpoints[].front` row, from the
+/// latch record through CP-019 ([`latched`]), never from a log line (a product build installs no log subscriber). Like
+/// `check-front` it is a storage subcommand, since only the kernel mints the `ClusterBootstrap` scope the read needs.
+/// The name, the flag, the line and the codes are a contract with the launcher.
+pub(crate) const READ_LATCH: &str = "read-latch";
+
+/// Exit code of `read-latch` when a statement holds the latch: `latch: <tn_…> <ns_…>`.
+pub(crate) const LATCH_HELD: i32 = 0;
+/// Exit code of `read-latch` when nothing is latched yet: `latch: none`.
+pub(crate) const LATCH_NONE: i32 = 3;
+/// Exit code when the latch could not be read (bad arguments, a refused grant, no store): `latch: unchecked <reason>`.
+pub(crate) const LATCH_UNCHECKED: i32 = 1;
+
+/// Parses the arguments after `read-latch`: exactly `--config <path>`.
+///
+/// # Errors
+/// A missing, repeated or unknown flag, or a flag without its value.
+pub(crate) fn parse_read_latch(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
+        [flag] if flag == "--config" => Err("--config needs a value".to_owned()),
+        [] => Err("--config is required".to_owned()),
+        _ => Err("read-latch takes exactly --config <path>".to_owned()),
+    }
+}
+
+/// The one output line and the exit code of `read-latch`: `latch: <tn_…> <ns_…>` ([`LATCH_HELD`]), `latch: none`
+/// ([`LATCH_NONE`]); a read that could not run is `latch: unchecked <reason>` ([`LATCH_UNCHECKED`]). The pair is
+/// printed in its public text forms only; the statement digest and every key stay unprinted.
+pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (String, i32) {
+    match read {
+        Ok(Some(l)) => (format!("latch: {} {}", l.tenant, l.namespace), LATCH_HELD),
+        Ok(None) => ("latch: none".to_owned(), LATCH_NONE),
+        Err(reason) => (format!("latch: unchecked {reason}"), LATCH_UNCHECKED),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod check_front_tests {
@@ -512,6 +578,52 @@ mod check_front_tests {
             argv(&["--config", "/c", "--tenant", &t, "--namespace"]),
         ] {
             assert!(parse_check_front(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // ---- `read-latch` (nv-stx8's launcher contract): one test per exit code, and the parser ----
+
+    #[test]
+    fn read_latch_exit_0_prints_the_latched_pair_in_public_text_only() {
+        let l = latched();
+        let (line, code) = latch_report(&Ok(Some(latched())));
+        assert_eq!(code, 0);
+        assert_eq!(line, format!("latch: {} {}", l.tenant, l.namespace));
+        let mut words = line.split(' ');
+        assert_eq!(words.next(), Some("latch:"));
+        assert!(words.next().unwrap().starts_with("tn_"));
+        assert!(words.next().unwrap().starts_with("ns_"));
+        assert_eq!(words.next(), None, "the digest is never printed");
+    }
+
+    #[test]
+    fn read_latch_exit_3_nothing_latched() {
+        assert_eq!(latch_report(&Ok(None)), ("latch: none".to_owned(), 3));
+    }
+
+    #[test]
+    fn read_latch_exit_1_unchecked_is_neither_verdict() {
+        let (line, code) = latch_report(&Err("latch not read: MD_UNAVAILABLE".to_owned()));
+        assert_eq!(line, "latch: unchecked latch not read: MD_UNAVAILABLE");
+        assert_eq!(code, 1);
+        assert!(![LATCH_HELD, LATCH_NONE].contains(&code));
+    }
+
+    #[test]
+    fn read_latch_takes_exactly_config() {
+        assert_eq!(
+            parse_read_latch(&argv(&["--config", "/etc/s.json"])).unwrap(),
+            PathBuf::from("/etc/s.json")
+        );
+        assert_eq!(READ_LATCH, "read-latch");
+        for bad in [
+            argv(&[]),
+            argv(&["--config"]),
+            argv(&["--cfg", "/c"]),
+            argv(&["--config", "/c", "--config", "/d"]),
+            argv(&["--config", "/c", "--tenant", "tn_x"]),
+        ] {
+            assert!(parse_read_latch(&bad).is_err(), "{bad:?}");
         }
     }
 }

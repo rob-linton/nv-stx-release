@@ -697,7 +697,7 @@ fn chain(mem: &Mem, c: &RequestContext, p: u16) -> (u64, Vec<(u64, u64, u64, usi
 /// The sealer with every partition of the test namespace already seen once (its first `committed` queues all of them,
 /// the restart resume), and the counters zeroed.
 fn primed(mem: &Mem, c: &RequestContext) -> AuditSealer {
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     sealer.committed(c, bucket(), P);
     let run = block_on(sealer.run_once(mem));
     assert_eq!((run.batches, run.failed), (0, 0));
@@ -731,7 +731,7 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
 #[test]
 fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
     let (mem, c) = (Mem::default(), ctx());
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     // the first `committed` queues every partition of the namespace (the restart resume); none has an event
     sealer.committed(&c, bucket(), P);
     let run = block_on(sealer.run_once(&mem));
