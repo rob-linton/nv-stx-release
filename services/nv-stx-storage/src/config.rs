@@ -10,16 +10,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
-/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, relative to the runtime directory.
-pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
-/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
-pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_RPC: ListenerId = ListenerId(0x0021);
+/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_PAYLOAD: ListenerId = ListenerId(0x0022);
 /// SEAM-12 §3.3 listener 0x0026 `storage.broker.local` (SEAM-19 §3.9: in `mdbroker/`, never under `storage/`),
 /// relative to the runtime directory.
 pub(crate) const STORAGE_BROKER_SOCKET: &str = "mdbroker/broker.sock";
@@ -35,6 +35,23 @@ pub(crate) enum LocalKind {
 pub(crate) const STORAGE_RPC_KIND: LocalKind = LocalKind::Seqpacket;
 /// 0x0022's socket type.
 pub(crate) const STORAGE_PAYLOAD_KIND: LocalKind = LocalKind::Stream;
+
+/// A storage local listener's socket path, relative to the runtime directory, from nv-stx-net's generated `LISTENERS`
+/// table (SEAM-12 §3.3, WP-D0-16 P4a-2). `None` unless the row exists, nv-stx-storage binds it and its transport is
+/// the socket type `kind` this binder opens: a registry row storage cannot serve refuses the configuration.
+pub(crate) fn registry_socket(id: ListenerId, kind: LocalKind) -> Option<&'static str> {
+    let l = nv_stx_net::registry::listener(id)?;
+    let same_kind = matches!(
+        (l.transport, kind),
+        (ListenerTransport::UnixSeqpacket, LocalKind::Seqpacket)
+            | (ListenerTransport::UnixStream, LocalKind::Stream)
+    );
+    if same_kind && l.service == ServiceKind::Storage {
+        l.default_socket
+    } else {
+        None
+    }
+}
 /// The longest Unix socket path `bind` takes: `sun_path` is 108 bytes on Linux, one of them the NUL.
 pub(crate) const MAX_SOCKET_PATH: usize = 107;
 /// The pool root inside each configured mount (SEAM-04 §3.4: `<mount_ref>/nv-stx/`, owner storage, mode 0700, holding
@@ -59,6 +76,10 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    identity: Option<Identity>,
     /// D9-1b: the SEAM-19 bootstrap `[topology]` keys (SEAM-11 meaning), carried into the effective config as nv-stx8
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
@@ -85,8 +106,8 @@ pub(crate) struct Values {
     bench_ack_before_publish: bool,
     /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
     /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
-    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
+    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
@@ -187,6 +208,11 @@ struct DevWorkerValues {
     scratch: String,
     /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
     release_digest: String,
+    /// WP-D1-07 t2b-2: a worker slot uid. Present: the worker runs as `nvstx-worker@<slot_uid>.service`, started
+    /// through systemd (SEAM-16 §12.2, SEAM-19 §3.5), not under the local-development launch, and `scratch` is not
+    /// used. Absent: the local-development launch.
+    #[serde(default)]
+    slot_uid: Option<u32>,
 }
 
 /// The key path of the supervised worker's table.
@@ -203,6 +229,8 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) scratch: PathBuf,
     /// The digest the executed bytes must have.
     pub(crate) release_digest: [u8; 32],
+    /// The worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -226,10 +254,22 @@ fn dev_worker(
             "exe and scratch must be absolute paths",
         ));
     }
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::SlotUid::new(uid).ok_or_else(|| {
+                field(
+                    DEV_WORKER_KEY,
+                    "slot_uid must be a worker slot uid (SEAM-19 §3.4 slot map)",
+                )
+            })?,
+        ),
+    };
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
+        slot,
     }))
 }
 
@@ -293,7 +333,7 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -358,19 +398,91 @@ struct Metadata {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes";
 
-#[cfg(feature = "bed-file-identity")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[cfg(feature = "bed-file-identity")]
     files: IdentityFiles,
+    /// P3a of the product data path: `[identity.store]`, the product identity source ([`IdentityStore`]), in every
+    /// build. With `identity.files` it refuses (78).
+    #[serde(default)]
+    store: Option<StoreValues>,
     /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
     /// consults no feed (as before).
+    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     feed: Option<FeedValues>,
     /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
     /// (§3.16 rule 3). Read only with `[identity.feed]`.
+    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     max_clock_skew_s: Option<u64>,
+}
+
+/// `[identity.store]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreValues {
+    root_spki_sha256: String,
+    trust_bundle: String,
+    service_cert_chain: String,
+    key_store: String,
+    admission_result: String,
+}
+
+/// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
+/// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
+/// The bundle's held generation is not persisted yet (floor 0, a named residual). A start with it refuses (78,
+/// OD-LK-25) until SEAM-06 trusted time exists (P8).
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityStore {
+    /// `identity.store.root_spki_sha256` (64 hex digits): SHA-256 of the cluster identity root's DER SPKI.
+    pub(crate) root_spki_sha256: [u8; 32],
+    /// `identity.store.trust_bundle`: the signed §3.4 bundle.
+    pub(crate) trust_bundle: PathBuf,
+    /// `identity.store.service_cert_chain`: PEM, leaf first.
+    pub(crate) service_cert_chain: PathBuf,
+    /// `identity.store.key_store`: the role's `FileKeyStore` directory.
+    pub(crate) key_store: PathBuf,
+    /// `identity.store.admission_result`: storage's signed admission decision.
+    pub(crate) admission_result: PathBuf,
+}
+
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> {
+    const PIN: &str = "identity.store.root_spki_sha256";
+    let hex = v.root_spki_sha256.as_bytes();
+    if hex.len() != 64 {
+        return Err(field(PIN, "must be 64 hex digits"));
+    }
+    let mut root_spki_sha256 = [0u8; 32];
+    for (i, b) in root_spki_sha256.iter_mut().enumerate() {
+        *b = hex
+            .get(2 * i..2 * i + 2)
+            .and_then(|d| core::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 16).ok())
+            .ok_or_else(|| field(PIN, "must be 64 hex digits"))?;
+    }
+    Ok(IdentityStore {
+        root_spki_sha256,
+        trust_bundle: normalized_absolute(&v.trust_bundle, "identity.store.trust_bundle")?,
+        service_cert_chain: normalized_absolute(
+            &v.service_cert_chain,
+            "identity.store.service_cert_chain",
+        )?,
+        key_store: normalized_absolute(&v.key_store, "identity.store.key_store")?,
+        admission_result: normalized_absolute(
+            &v.admission_result,
+            "identity.store.admission_result",
+        )?,
+    })
 }
 
 /// `[identity.feed]` as written.
@@ -514,9 +626,15 @@ pub(crate) struct StorageConfig {
     pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) rpc_rel: &'static str,
+    /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) payload_rel: &'static str,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// P3a: the product identity source (`[identity.store]`); `None` when absent.
+    pub(crate) identity_store: Option<IdentityStore>,
     /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity_feed: Option<FeedConfig>,
@@ -566,14 +684,14 @@ pub(crate) struct StorageConfig {
 }
 
 impl StorageConfig {
-    /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
+    /// `<runtime_dir>/<0x0021's registry socket>` (SEAM-12 0x0021, `storage/rpc.sock`).
     pub(crate) fn rpc_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_RPC_SOCKET)
+        self.runtime_dir.join(self.rpc_rel)
     }
 
-    /// `<runtime_dir>/storage/payload.sock` (SEAM-12 0x0022).
+    /// `<runtime_dir>/<0x0022's registry socket>` (SEAM-12 0x0022, `storage/payload.sock`).
     pub(crate) fn payload_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
+        self.runtime_dir.join(self.payload_rel)
     }
 
     /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root, written only after `PoolLifecycle::open` verified the pool;
@@ -707,7 +825,7 @@ pub(crate) fn process_uids(key: &'static str) -> Result<ProcessIds, StorageConfi
 }
 
 /// What [`check_key_facts`] judges about a private file, read without following a symlink.
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyFileFacts {
     /// A regular file (a symlink is not).
@@ -723,7 +841,7 @@ pub(crate) struct KeyFileFacts {
 /// kernel overflow uid, this process runs in a user namespace that does not map it, where every owner the kernel
 /// reports (root's and this process's own included) reads as that same uid, so ownership cannot be established and the
 /// file is refused (fail closed).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 pub(crate) fn check_key_facts(
     f: KeyFileFacts,
     ids: ProcessIds,
@@ -812,12 +930,17 @@ fn parse_inner(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // SEAM-12 INV-NET-05: storage binds only its registry rows, at the registry's socket paths
+    let rpc_rel = registry_socket(STORAGE_RPC, STORAGE_RPC_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage seqpacket socket 0x0021",
+    ))?;
+    let payload_rel = registry_socket(STORAGE_PAYLOAD, STORAGE_PAYLOAD_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage stream socket 0x0022",
+    ))?;
     // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
-    for rel in [
-        STORAGE_RPC_SOCKET,
-        STORAGE_PAYLOAD_SOCKET,
-        STORAGE_BROKER_SOCKET,
-    ] {
+    for rel in [rpc_rel, payload_rel, STORAGE_BROKER_SOCKET] {
         if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
             return Err(field(
                 "runtime_dir",
@@ -827,6 +950,24 @@ fn parse_inner(
     }
     #[cfg(feature = "bed-file-identity")]
     let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
+    // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
+    #[cfg(feature = "bed-file-identity")]
+    let identity_store = match &v.identity.store {
+        Some(_) => {
+            return Err(field(
+                "identity.store",
+                "identity.store and identity.files together: name one identity source",
+            ));
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_store = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.store.as_ref())
+        .map(identity_store)
+        .transpose()?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -922,8 +1063,11 @@ fn parse_inner(
         tikv_connections_per_store,
         tikv_loopback_plaintext,
         runtime_dir,
+        rpc_rel,
+        payload_rel,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        identity_store,
         #[cfg(feature = "bed-file-identity")]
         identity_feed,
         #[cfg(feature = "bed-file-identity")]

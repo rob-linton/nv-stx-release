@@ -254,6 +254,43 @@ details_schema = "none"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.14.2 (upload sessions)"
 
+# Plugin installations (SEAM-18 owner ruling; SEAM-16 owner ruling on the details name): the J1 records of an
+# installation's activation states, written by nv-stx-agent in the same host-journal batch as the 0x8032
+# InstallationRecord of that state (Activating, Active, Failed) of POST /v1/system/plugin-installations, so the state
+# and its audit commit together or not at all. `action` 25 = `system.plugin_installations.create` (SEAM-17's MGT
+# audit_code); the actor is the node.admin principal; the target is the installation (resource_kind
+# "plugin_installation", resource_id the 16-byte InstallationId); claim class RuntimeObserved. One details shape,
+# ExtInstallationChange: the hosted instance, the artifact digest, the generation, and for `failed` the SEAM-20 code.
+# `activating`: the InstallationRecord entered Activating (SEAM-19 §3.17 step 1).
+[[kind]]
+code           = 0x00080004
+name           = "ext.installation.activating"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
+# `activated`: the installation reached Active (its generation is the node's current one).
+[[kind]]
+code           = 0x00080005
+name           = "ext.installation.activated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
+# `failed`: the activation stopped in Failed; `details.code` names the registered SEAM-20 code that failed it.
+[[kind]]
+code           = 0x00080006
+name           = "ext.installation.failed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
@@ -403,6 +440,31 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
+
+# `POST /v1/system/accounts` (`system.accounts.create`, MGT audit_code 39; S0.7 WP-M0-07 task 7): a node.admin created a
+# node-local account holding node.operator and/or node.read-only, written in the one batch of its 0x8060 record. Actor
+# the node.admin principal; target the node; details the new principal and its role set, never the login, the password or
+# its verifier. 0x0007000A/B are held by nv-stx4's open #1290 and 0x0007000C by PR/recovery-policy, so these are D and E.
+[[kind]]
+code           = 0x0007000D
+name           = "mgt.account.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
+
+# `POST /v1/system/accounts/{principal_id}/disable` (`system.accounts.disable`, MGT audit_code 40): a node.admin
+# disabled a node-local account (its next 0x8060 generation, state disabled), in the one batch of that record; its
+# sessions stop at their next use. Details as mgt.account.created: the principal and the roles it held.
+[[kind]]
+code           = 0x0007000E
+name           = "mgt.account.disabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
@@ -598,3 +660,18 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"
+
+# WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
+# an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
+# the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.
+# Target the source (system scope, `package_source`, its `po`); details the source ID and the change as a closed code
+# (1 created, 2 updated, 3 deleted), never the URL, the allowed hosts or the credential reference. Code 0x000B0013, the
+# next free console code: the card receipt PR that held it (#1621) is closed; 0x0016 is reserved for con.package.imported.
+[[kind]]
+code           = 0x000B0013
+name           = "con.source.changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConSourceChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.16.1 (PackageSource), §11 (S/package-sources)"

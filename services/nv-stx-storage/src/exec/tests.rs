@@ -4180,6 +4180,7 @@ mod put_admit_gate {
             exe: dir.join("absent-worker"),
             scratch: dir.clone(),
             release_digest: DIGEST,
+            slot: None,
         })
         .unwrap();
         assert_eq!(
