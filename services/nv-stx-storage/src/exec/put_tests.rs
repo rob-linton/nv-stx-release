@@ -266,6 +266,8 @@ struct Seen {
     inline: Option<Vec<u8>>,
     /// WP-D2-02 slice 2: the metadata the version stores.
     metadata: nv_stx_object_io::pipeline::engine::PutMetadata,
+    /// S4.6 slice 3: the writer lock the publication was asked to hold (`Guard::WriterLockHeld`), if any.
+    writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
     /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
     tso_ordered: bool,
     unconditional: bool,
@@ -412,6 +414,7 @@ impl Publish for Pub {
                 .collect(),
             inline: req.inline.map(|b| b.bytes().to_vec()),
             metadata: req.put.metadata.clone(),
+            writer: req.writer,
             tso_ordered: req.tso_ordered,
             unconditional: matches!(
                 req.put.conditional,
@@ -428,6 +431,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            versioned: false,
             unversioned: self.unversioned.get(),
         };
         match self.then {
@@ -464,6 +468,7 @@ impl Publish for Pub {
             generation: put.generation,
             version_seq: 1,
             commit_ts: 7,
+            versioned: false,
         };
         let mark = match self.then {
             Then::Ambiguous(m) => m,
@@ -2672,6 +2677,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        versioned: false,
                         unversioned: false,
                     })
                 }
@@ -6115,6 +6121,9 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            // an Unversioned bucket: no version provider, no delete marker
+                            versioning: None,
+                            marker_generation: None,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -6257,6 +6266,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        versioned: false,
                         unversioned: false,
                     })
                 }
@@ -7052,6 +7062,12 @@ mod bed_rerun {
                     now: nv_stx_locks::time::UnixMillis::from_millis(0),
                     commit_id: tid(0x5A),
                     marker_generation: tid(0x5B),
+                    occurred_at_ns: 1,
+                    events: nv_stx_object_io::pipeline::writer_lock_events::LockEventIds {
+                        lock_changed: [tid(0x70), tid(0x71)],
+                        audit_outbox: [tid(0x72), tid(0x73)],
+                        audit: [tid(0x74), tid(0x75)],
+                    },
                 };
                 let op = LockOp::Acquire {
                     session: tid(0x5C),
@@ -9374,6 +9390,80 @@ fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
     fx.s.set_bindings(None);
     let env = put_env(&mut fx);
     admitted(fx.admit(&env, fx.at(1)));
+}
+
+/// S4.6 slice 2: the version a Committed names is SEAM-02's text (§3.4, OD-DM-02 (a)): `null` for a null version, and
+/// `1` plus the generation's 26 Crockford base32 digits for a versioned one. The oracle is hand-computed: the generation
+/// 0x00..01 is 25 zero digits and a `1` (128 bits in 26 five-bit digits).
+#[test]
+fn a_committed_version_is_seam_02_text() {
+    let mut b = [0u8; 16];
+    b[15] = 1;
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes(b).unwrap();
+    assert_eq!(crate::exec::put::public_version_text(g, false), b"null");
+    let want = format!("1{}1", "0".repeat(25));
+    assert_eq!(
+        crate::exec::put::public_version_text(g, true),
+        want.as_bytes()
+    );
+}
+
+/// S4.6 slice 3 (SEAM-06 §3.9, nv-stx7's ruling): the holder's PutObject. Its admission matched its token with the
+/// capability's io fingerprint; once the handler opened it (`writer`, set here as `serve` sets it), the PUT is never
+/// answered before its publication (no one-sync) and its publication is asked to hold exactly that lock
+/// (`Guard::WriterLockHeld`). PRESERVE: the unlocked twin stays eligible and publishes with no lock (`NoWriterLock`).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_locked_put_is_never_early_and_publishes_under_its_lock() {
+    use nv_stx_object_io::pipeline::publication::HeldWriter;
+    use nv_stx_types::generation::{FencingCounter, NamespaceEpoch, WriterFenceRef};
+    let held = HeldWriter {
+        fence: WriterFenceRef {
+            identity_digest: [0x1D; 32],
+            fencing_counter: FencingCounter::new(4).unwrap(),
+            session: nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap(),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        },
+        owner: nv_stx_types::id::PrincipalId::from_bytes(raw(0x08)).unwrap(),
+    };
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put_with(
+        A,
+        &lb_put_claim(A),
+        v("token-put-stage-a-io-fp"),
+        GEN,
+        Some(3),
+        g,
+    );
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(px::target_identity::Kind::Put(t)) => t.lock_token = v("put-lock-token"),
+            _ => unreachable!("put_with targets a PUT"),
+        },
+        _ => unreachable!("put_with builds a Dispatch"),
+    }
+    set_attempt(&mut env, 1);
+    let mut a = admitted(fx.admit(&env, fx.at(1)));
+    assert!(a.lock.is_some(), "harness: the fingerprints match");
+    a.writer = Some(held);
+    let mut put = accept(&fx, a, &store, Seq(0xC1));
+    send(&fx, &mut put, b"abc");
+    assert!(!put.early_eligible(), "a locked PUT is two-sync");
+    let publisher = Pub::new(Then::Commit);
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.seen.borrow()[0].writer, Some(held));
+
+    // PRESERVE: the unlocked PUT
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    assert!(put.early_eligible());
+    let publisher = Pub::new(Then::Commit);
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.seen.borrow()[0].writer, None);
 }
 
 /// P3b-2 S2 (XO ruling, 10 November 2026: background loops never stamp without the synced kernel clock). DENY: a

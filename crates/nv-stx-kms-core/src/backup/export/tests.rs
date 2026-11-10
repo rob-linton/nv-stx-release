@@ -49,9 +49,9 @@ use crate::state::store::{EntryContext, LineageCreate, VersionCreate, ViewContex
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(crate) fn new(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "nvstx-kms-export-{}-{tag}-{}",
             std::process::id(),
@@ -61,7 +61,7 @@ impl TempDir {
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -71,7 +71,7 @@ impl Drop for TempDir {
     }
 }
 
-fn software() -> ReleaseFloor {
+pub(crate) fn software() -> ReleaseFloor {
     floor(1)
 }
 
@@ -118,31 +118,31 @@ fn profile(id: &str) -> ProfileRef {
 }
 
 /// One namespace the fixture wrote: its scope, security domain and lineage with the version states it left.
-struct NsFacts {
+pub(crate) struct NsFacts {
     scope: NamespaceScope,
     sd: Option<SecurityDomainId>,
     key_id: KeyId,
     purpose: KeyPurpose,
-    states: Vec<KeyVersionState>,
+    pub(crate) states: Vec<KeyVersionState>,
 }
 
 /// A product genesis: the state directory with the store, the manifest bytes and every fact the tests compare.
-struct Product {
-    dir: TempDir,
-    manifest: Vec<u8>,
-    m: UnsealManifest,
-    shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
-    arr: Zeroizing<[u8; KEY_LEN]>,
+pub(crate) struct Product {
+    pub(crate) dir: TempDir,
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) m: UnsealManifest,
+    pub(crate) shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
+    pub(crate) arr: Zeroizing<[u8; KEY_LEN]>,
     sek: Zeroizing<[u8; KEY_LEN]>,
-    ausk_public: Vec<u8>,
+    pub(crate) ausk_public: Vec<u8>,
     ausk_key_id: Id16,
     ausk_pkcs8: Zeroizing<Vec<u8>>,
     ausk_scalar: Zeroizing<Vec<u8>>,
-    applied: AuthorityStamp,
-    namespaces: Vec<NsFacts>,
+    pub(crate) applied: AuthorityStamp,
+    pub(crate) namespaces: Vec<NsFacts>,
 }
 
-fn genesis(tag: &str, k: u8, n: u8) -> Product {
+pub(crate) fn genesis(tag: &str, k: u8, n: u8) -> Product {
     genesis_with_store_floor(tag, k, n, 1)
 }
 
@@ -397,7 +397,7 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
 }
 
 /// The given share encodings, each read into a locked slot through [`read_share`].
-fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
+pub(crate) fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
     raw.iter()
         .map(|r| read_share(arena, &mut &r[..]).unwrap())
         .collect()
@@ -413,7 +413,7 @@ fn request<'a>(p: &'a Product, manifest: &'a [u8], sw: &'a ReleaseFloor) -> Expo
     }
 }
 
-fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
+pub(crate) fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
     let arena = share_arena().unwrap();
     let sw = software();
     export_bundle(
@@ -485,7 +485,8 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
         )
         .unwrap()
     };
-    let mut want = vec![0, 1];
+    // layout 2 (S4.14 slice 4): layout 1's body, then the records
+    let mut want = vec![0, 2];
     want.extend(p.m.authority_id.0);
     want.extend(1u32.to_be_bytes());
     want.extend(1u64.to_be_bytes());
@@ -503,18 +504,37 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
     }
     want.extend(0u32.to_be_bytes());
     want.extend(1u64.to_be_bytes());
+    let infra_plain = open(1);
+    let tail = infra_plain
+        .strip_prefix(want.as_slice())
+        .expect("infrastructure, layout 2: layout 1's body first");
+    // the tail by hand: one record, family 0x01 at the authority key, then its DM-CBE value
+    let key = crate::state::families::authority_key();
+    let mut head = 1u32.to_be_bytes().to_vec();
+    head.push(0x01);
+    head.extend(u16::try_from(key.len()).unwrap().to_be_bytes());
+    head.extend(&key);
+    let value = tail
+        .strip_prefix(head.as_slice())
+        .expect("one authority record");
+    let (len, value) = value.split_at(4);
     assert_eq!(
-        open(1).as_slice(),
-        want.as_slice(),
-        "infrastructure, layout 1"
+        u32::from_be_bytes(len.try_into().unwrap()) as usize,
+        value.len()
     );
+    let a =
+        <crate::state::records::AuthorityRecord as crate::state::codec::Record>::from_record_bytes(
+            value,
+        )
+        .unwrap();
+    assert_eq!(a.authority_id.as_bytes(), &p.m.authority_id.0);
     for (i, ns) in p.namespaces.iter().enumerate() {
         let e = &h.sections[2 + i];
         assert_eq!(
             (e.tenant.0, e.namespace.0),
             (*ns.scope.tenant.as_bytes(), *ns.scope.namespace.as_bytes())
         );
-        let mut want = vec![0, 1];
+        let mut want = vec![0, 2];
         want.extend(ns.scope.tenant.as_bytes());
         want.extend(ns.scope.namespace.as_bytes());
         want.extend(ns.sd.map_or([0; 16], |s| *s.as_bytes()));
@@ -526,11 +546,21 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
             want.extend(u64::try_from(n + 1).unwrap().to_be_bytes());
             want.extend((*st as u16).to_be_bytes());
         }
-        assert_eq!(
-            open(2 + i).as_slice(),
-            want.as_slice(),
-            "namespace {i}, layout 1"
+        let plain = open(2 + i);
+        assert!(
+            plain.starts_with(want.as_slice()),
+            "namespace {i}, layout 2: layout 1's body first"
         );
+        // the records: each keyed under this namespace, one domain, one lineage, every version
+        let recs = NamespaceLayoutV1::decode(&plain).unwrap().records;
+        let count = |f: u8| recs.iter().filter(|r| r.family == f).count();
+        for r in &recs {
+            assert_eq!(r.key[0], r.family);
+            assert_eq!(&r.key[1..17], ns.scope.tenant.as_bytes());
+            assert_eq!(&r.key[17..33], ns.scope.namespace.as_bytes());
+        }
+        assert_eq!((count(0x10), count(0x13)), (1, 1), "namespace {i}");
+        assert_eq!(count(0x14), ns.states.len(), "namespace {i}");
     }
     // The layout codec reads back what it wrote.
     let infra = InfraLayoutV1::decode(&open(1)).unwrap();

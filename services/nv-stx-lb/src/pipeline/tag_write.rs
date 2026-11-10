@@ -166,6 +166,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .into_iter()
                 .map(|(key, value)| px::Tag { key, value })
                 .collect(),
+            // a tag write sets no hold (S4.6 Object Lock slice 1)
+            legal_hold: 0,
         };
         exec.metadata(&eh, parts, target).await.map_err(exec_err)?;
         let version = plan.public_version.map(|v| v.to_string());
