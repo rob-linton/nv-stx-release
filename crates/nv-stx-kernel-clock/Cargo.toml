@@ -1,0 +1,27 @@
+[package]
+name = "nv-stx-kernel-clock"
+description = "one read-only adjtimex(2): the kernel clock's sync state and error bound, the input of nv-stx-lb's product QualifiedNow (SEAM-06 OD-LK-25 widened)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A crate of its own so the first-party unsafe stays out of every core-only graph (SEAM-01 INV-WS-09: nv-stx-agent
+# reaches nv-stx-runtime, so the call cannot live there) and out of the services, which stay forbid(unsafe_code). Only
+# nv-stx-lb (S1.23 P8) and nv-stx-storage (P9, its start-up identity checks) depend on it.
+
+[dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-06"]
+layer          = "codec"
+role           = "library"
+unsafe-policy  = "restricted"
+unsafe-modules = ["adjtimex"]
+targets        = ["portable"]
+owner          = "framework"

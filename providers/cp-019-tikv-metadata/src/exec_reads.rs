@@ -1,12 +1,14 @@
-//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3, the bed only): the facts nv-stx-storage's
+//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3; every build since S1.23 P3b-2, read-only):
+//! the facts nv-stx-storage's
 //! `ExecAuthority` answers SEAM-08 `Dispatch` admission from, read in **one** snapshot through the same
 //! [`PolicyStateStore`] port and value path `ReadPolicyState` uses. This is not an LB adapter operation: nothing here is
 //! reachable from nv-stx-lb, so INV-MD-34's closed set is unchanged.
 //!
 //! The caller (nv-stx-storage) runs the acceptance rule first: it reads nothing for a namespace the session peer is not
 //! authorized for (SEAM-08 §3.8 row 1). Every answer is for the asked scope only:
-//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36, the sealed fixture or the bed
-//!   source; never a product value) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
+//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36: the sealed fixture, the bed source
+//!   or a product build's [`ProductStandIns`](crate::catalog::ProductStandIns), whose `None` holds no namespace so the
+//!   caller refuses before any namespace read) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
 //!   as `ReadPolicyState` (§3.8 writes all S stripes in one transaction);
 //! - the endpoints: the stand-in's `(EndpointId, EndpointGeneration)` rows of that scope (OD-MD-29 item (1));
 //! - the bucket: BucketRecord `0x03` by ID under the scope's key, through the §3.5 owner check, answered only when its
@@ -32,12 +34,13 @@ use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
-    StripeScope,
+    StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
+use nv_stx_metadata::records::writer_lock::WriterLock;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
@@ -111,18 +114,33 @@ pub enum HeadOrder {
     PreTso,
 }
 
-/// [`read_exec_facts_at`] for a PUT of `key` in `bucket`: the same facts and TSO, plus the key's [`HeadOrder`] from the
-/// same snapshot, its ObjectHead primed in the facts' first batch round (one more key, no extra round trip).
+/// S6.25 slice 1 (SEAM-06 §3.9 rows 9-13): what the key's WriterLock `0x12` record says about a mutation, read in a
+/// one-sync PUT's permit view at its `T`, so a PUT the publication's `Guard::NoWriterLock` would refuse is never
+/// answered before its publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLock {
+    /// No lock record, or a `released` one ([`WriterLock::publish_refusal`] is `None`): the key admits a mutation.
+    Free,
+    /// A record the publication guard refuses, with its code (`LK_LOCK_HELD`, `LK_LOCK_ORPHANED`,
+    /// `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`), or a row that fails its read, decode or the §3.5 owner
+    /// check, with that failure's code: fail-closed, never `Free`.
+    Refuses(nv_stx_errors::ErrorCode),
+}
+
+/// [`read_exec_facts_at`] for a PUT of `key` in `bucket`: the same facts and TSO, plus the key's [`HeadOrder`] and its
+/// [`KeyLock`] from the same snapshot, its ObjectHead and WriterLock rows primed in the facts' first batch round (two
+/// more keys, no extra round trip).
 ///
 /// # Errors
-/// As [`read_exec_facts`]; the head row's own failures are answered [`HeadOrder::PreTso`], never an error.
+/// As [`read_exec_facts`]; the head row's own failures are answered [`HeadOrder::PreTso`] and the lock row's
+/// [`KeyLock::Refuses`], never an error.
 pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
     store: &S,
     stand_ins: &G,
     scope: &NamespaceScope,
     bucket: BucketId,
     key: &ObjectKey,
-) -> Result<(ExecFacts, Option<u64>, HeadOrder), MdError> {
+) -> Result<(ExecFacts, Option<u64>, HeadOrder, KeyLock), MdError> {
     let mut snap = store.snapshot().await?;
     let ts = snap.read_ts();
     let mut snap = Prefetch::new(&mut snap);
@@ -132,10 +150,15 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
         key: key.clone(),
     }
     .encode_in(scope)?;
+    let lock_key = WriterLockKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
     prime_view(
         &mut snap,
         scope,
-        vec![bucket_key, head_key.clone()],
+        vec![bucket_key, head_key.clone(), lock_key.clone()],
         stand_ins.namespace_authority(scope).is_some(),
         &[],
     )
@@ -151,7 +174,17 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
             HeadOrder::PreTso
         }
     };
-    Ok((facts, ts, order))
+    // SEAM-06 INV-LK-47: the lock row is read at the PUT's T like the head (the §3.5 owner check included); any failure,
+    // and any record the publication guard refuses, is Refuses: the PUT is never answered before its publication
+    let lock = match read_record::<WriterLock, _>(&mut snap, lock_key).await {
+        Ok(None) => KeyLock::Free,
+        Ok(Some(l)) => l.publish_refusal().map_or(KeyLock::Free, KeyLock::Refuses),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a PUT's writer-lock row does not read; the key is treated as locked");
+            KeyLock::Refuses(e.code())
+        }
+    };
+    Ok((facts, ts, order, lock))
 }
 
 /// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET
@@ -520,7 +553,8 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
-    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
+    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture, the bed source or the
+    // product catalog)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
         None => None,

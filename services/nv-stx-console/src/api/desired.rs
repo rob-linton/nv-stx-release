@@ -320,7 +320,7 @@ pub(crate) async fn put(
         principal: *session.principal_id.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
