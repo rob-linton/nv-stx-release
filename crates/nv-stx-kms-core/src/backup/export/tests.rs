@@ -45,13 +45,13 @@ use crate::state::records::{
     AuthorityRecord, KeyClass, KeyMaterialRef, NamespaceKeyDomainRecord, OfficerPolicy,
     RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
-use crate::state::store::{EntryContext, LineageCreate, VersionCreate, ViewContext};
+use crate::state::store::{DomainCustody, EntryContext, LineageCreate, VersionCreate, ViewContext};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(crate) fn new(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "nvstx-kms-export-{}-{tag}-{}",
             std::process::id(),
@@ -61,7 +61,7 @@ impl TempDir {
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -71,7 +71,7 @@ impl Drop for TempDir {
     }
 }
 
-fn software() -> ReleaseFloor {
+pub(crate) fn software() -> ReleaseFloor {
     floor(1)
 }
 
@@ -118,37 +118,93 @@ fn profile(id: &str) -> ProfileRef {
 }
 
 /// One namespace the fixture wrote: its scope, security domain and lineage with the version states it left.
-struct NsFacts {
+pub(crate) struct NsFacts {
     scope: NamespaceScope,
     sd: Option<SecurityDomainId>,
     key_id: KeyId,
     purpose: KeyPurpose,
-    states: Vec<KeyVersionState>,
+    pub(crate) states: Vec<KeyVersionState>,
 }
 
 /// A product genesis: the state directory with the store, the manifest bytes and every fact the tests compare.
-struct Product {
-    dir: TempDir,
-    manifest: Vec<u8>,
-    m: UnsealManifest,
-    shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
-    arr: Zeroizing<[u8; KEY_LEN]>,
+pub(crate) struct Product {
+    pub(crate) dir: TempDir,
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) m: UnsealManifest,
+    pub(crate) shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
+    pub(crate) arr: Zeroizing<[u8; KEY_LEN]>,
     sek: Zeroizing<[u8; KEY_LEN]>,
-    ausk_public: Vec<u8>,
+    pub(crate) ausk_public: Vec<u8>,
     ausk_key_id: Id16,
     ausk_pkcs8: Zeroizing<Vec<u8>>,
     ausk_scalar: Zeroizing<Vec<u8>>,
-    applied: AuthorityStamp,
-    namespaces: Vec<NsFacts>,
+    pub(crate) applied: AuthorityStamp,
+    pub(crate) namespaces: Vec<NsFacts>,
+    /// The `local-software` namespace of a [`genesis_software`] product.
+    pub(crate) software: Option<SoftwareNs>,
 }
 
-fn genesis(tag: &str, k: u8, n: u8) -> Product {
-    genesis_with_store_floor(tag, k, n, 1)
+pub(crate) fn genesis(tag: &str, k: u8, n: u8) -> Product {
+    genesis_full(tag, k, n, 1, false)
+}
+
+/// [`genesis`] with its object-record namespace in `local-software` custody (S4.14 CP-022): the domain is created with
+/// its roots under the genesis ARR, and its lineage has v1 (revoked), v2 (`DecryptOnly`) and v3 (`Active`), each a
+/// fresh KEK wrapped under the NRK. The KEKs are kept in [`Product::software`] for the restore oracle.
+pub(crate) fn genesis_software(tag: &str, k: u8, n: u8) -> Product {
+    genesis_full(tag, k, n, 1, true)
 }
 
 /// A genesis whose store (Meta and `AuthorityRecord`) carries release floor `nv-stx-kms@store_floor`; the unseal
 /// manifest's floor stays `nv-stx-kms@1`.
 fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Product {
+    genesis_full(tag, k, n, store_floor, false)
+}
+
+/// The `local-software` namespace of a [`genesis_software`] product: its scope, lineage and the plain KEK of each
+/// version (test-only copies, the oracle).
+pub(crate) struct SoftwareNs {
+    pub(crate) scope: NamespaceScope,
+    pub(crate) key_id: KeyId,
+    pub(crate) keks: Vec<Zeroizing<[u8; KEY_LEN]>>,
+}
+
+/// The NRK of `d`, opened from its family-0x15 record with ARR (the export test's own unwrap, contexts built here).
+fn genesis_nrk(store: &Store, arr: &[u8; KEY_LEN], d: &NamespaceKeyDomainRecord) -> [u8; KEY_LEN] {
+    let rec = store.namespace_roots_record(&d.scope, 1).unwrap().unwrap();
+    let authority_id = Id16(*d.nrk.authority().as_bytes());
+    let ectx = EscrowContext {
+        authority_id,
+        authority_epoch: 1,
+        secret: EscrowSecret::Nsk {
+            tenant_id: Id16(*d.scope.tenant.as_bytes()),
+            namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        },
+        recovery_generation: 1,
+    };
+    let nsk: [u8; KEY_LEN] = crate::hierarchy::kwp_ctx_v1_unwrap(arr, &ectx, &rec.nsk.wrapped)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let sctx = crate::hierarchy::SealContext {
+        authority_id,
+        tenant_id: Id16(*d.scope.tenant.as_bytes()),
+        namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        hierarchy_id: Id16(*d.hierarchy_id.as_bytes()),
+        key_class: 3,
+        key_id: Id16(*d.nrk.key_id().as_bytes()),
+        key_version: d.nrk.version().get(),
+        recovery_generation: 1,
+    };
+    crate::hierarchy::kwp_ctx_v1_unwrap(&nsk, &sctx, &rec.nrk_sealed)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
+fn genesis_full(tag: &str, k: u8, n: u8, store_floor: u32, with_roots: bool) -> Product {
     let rng = SystemRandom::new();
     let dir = TempDir::new(tag);
     let (arr, sek, canary) = (rand32(&rng), rand32(&rng), rand32(&rng));
@@ -283,6 +339,7 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
     // Two namespaces: one with a security domain and an object-record lineage rotated once with v1 revoked; one
     // with no security domain and a namespace-wide metadata-value lineage.
     let mut namespaces = Vec::new();
+    let mut software_ns = None;
     for (sd, purpose) in [
         (
             Some(SecurityDomainId::from_bytes(rand16(&rng)).unwrap()),
@@ -304,27 +361,31 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
             )
         };
         let e = next();
-        store
-            .ensure_domain(
-                &e,
-                &NamespaceKeyDomainRecord {
-                    scope,
-                    hierarchy_id: KeyHierarchyId::from_bytes(rand16(&rng)).unwrap(),
-                    state: DomainState::Active,
-                    custody: profile("kms-custody-colocated-dev"),
-                    required_transport: profile("hybrid-kms"),
-                    revocation_class: RevocationClass::Standard,
-                    recovery_generation: RecoveryGeneration::new(1).unwrap(),
-                    nrk: kref(rand16(&rng)),
-                    nrsk: kref(rand16(&rng)),
-                    security_domains: sd.into_iter().collect::<BTreeSet<_>>(),
-                    provider,
-                    restore: None,
-                    created: e.audit,
-                    state_stamp: e.stamp,
-                },
-            )
-            .unwrap();
+        let domain_rec = NamespaceKeyDomainRecord {
+            scope,
+            hierarchy_id: KeyHierarchyId::from_bytes(rand16(&rng)).unwrap(),
+            state: DomainState::Active,
+            custody: profile("kms-custody-colocated-dev"),
+            required_transport: profile("hybrid-kms"),
+            revocation_class: RevocationClass::Standard,
+            recovery_generation: RecoveryGeneration::new(1).unwrap(),
+            nrk: kref(rand16(&rng)),
+            nrsk: kref(rand16(&rng)),
+            security_domains: sd.into_iter().collect::<BTreeSet<_>>(),
+            provider,
+            restore: None,
+            created: e.audit,
+            state_stamp: e.stamp,
+        };
+        // the object-record namespace of a software genesis holds roots (S4.14 CP-022)
+        let roots = with_roots && sd.is_some();
+        let custody = if roots {
+            DomainCustody::LocalSoftware { arr: Some(&*arr) }
+        } else {
+            DomainCustody::DecisionOnly
+        };
+        assert!(store.ensure_key_domain(&e, &domain_rec, custody).unwrap());
+        let nrk = roots.then(|| genesis_nrk(&store, &arr, &domain_rec));
         let key_id = KeyId::from_bytes(rand16(&rng)).unwrap();
         let domain = KeyDomain::new(scope, sd, purpose).unwrap();
         store
@@ -348,6 +409,52 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
             wrapped_under: None,
             export_permitted: false,
         };
+        if let Some(root) = nrk {
+            // v1..v3, each a fresh KEK wrapped under the NRK; v1 revoked, v2 DecryptOnly, v3 Active
+            let mut keks = Vec::new();
+            for v in 1..=3u64 {
+                let kek = rand32(&rng);
+                let kref_v = KeyRef::new(authority, domain, key_id, KeyVersion::new(v).unwrap());
+                let ctx = crate::custody::kek_wrap_context(&kref_v, &domain_rec.nrk);
+                let c = VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: kwp_ctx_v1_wrap(&root, &ctx, kek.as_slice()).unwrap(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: Some(domain_rec.nrk),
+                    export_permitted: false,
+                };
+                store.add_version(&next(), &scope, &key_id, &c).unwrap();
+                keks.push(kek);
+            }
+            store
+                .transition_version(
+                    &next(),
+                    &scope,
+                    &key_id,
+                    KeyVersion::new(1).unwrap(),
+                    KeyVersionState::Revoked,
+                    Some(RevocationReason::KeyCompromised),
+                )
+                .unwrap();
+            software_ns = Some(SoftwareNs {
+                scope,
+                key_id,
+                keks,
+            });
+            namespaces.push(NsFacts {
+                scope,
+                sd,
+                key_id,
+                purpose,
+                states: vec![
+                    KeyVersionState::Revoked,
+                    KeyVersionState::DecryptOnly,
+                    KeyVersionState::Active,
+                ],
+            });
+            continue;
+        }
         store
             .add_version(&next(), &scope, &key_id, &version())
             .unwrap();
@@ -393,11 +500,12 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
         ausk_scalar,
         applied,
         namespaces,
+        software: software_ns,
     }
 }
 
 /// The given share encodings, each read into a locked slot through [`read_share`].
-fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
+pub(crate) fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
     raw.iter()
         .map(|r| read_share(arena, &mut &r[..]).unwrap())
         .collect()
@@ -413,7 +521,7 @@ fn request<'a>(p: &'a Product, manifest: &'a [u8], sw: &'a ReleaseFloor) -> Expo
     }
 }
 
-fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
+pub(crate) fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
     let arena = share_arena().unwrap();
     let sw = software();
     export_bundle(
@@ -485,7 +593,8 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
         )
         .unwrap()
     };
-    let mut want = vec![0, 1];
+    // layout 2 (S4.14 slice 4): layout 1's body, then the records
+    let mut want = vec![0, 2];
     want.extend(p.m.authority_id.0);
     want.extend(1u32.to_be_bytes());
     want.extend(1u64.to_be_bytes());
@@ -503,18 +612,37 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
     }
     want.extend(0u32.to_be_bytes());
     want.extend(1u64.to_be_bytes());
+    let infra_plain = open(1);
+    let tail = infra_plain
+        .strip_prefix(want.as_slice())
+        .expect("infrastructure, layout 2: layout 1's body first");
+    // the tail by hand: one record, family 0x01 at the authority key, then its DM-CBE value
+    let key = crate::state::families::authority_key();
+    let mut head = 1u32.to_be_bytes().to_vec();
+    head.push(0x01);
+    head.extend(u16::try_from(key.len()).unwrap().to_be_bytes());
+    head.extend(&key);
+    let value = tail
+        .strip_prefix(head.as_slice())
+        .expect("one authority record");
+    let (len, value) = value.split_at(4);
     assert_eq!(
-        open(1).as_slice(),
-        want.as_slice(),
-        "infrastructure, layout 1"
+        u32::from_be_bytes(len.try_into().unwrap()) as usize,
+        value.len()
     );
+    let a =
+        <crate::state::records::AuthorityRecord as crate::state::codec::Record>::from_record_bytes(
+            value,
+        )
+        .unwrap();
+    assert_eq!(a.authority_id.as_bytes(), &p.m.authority_id.0);
     for (i, ns) in p.namespaces.iter().enumerate() {
         let e = &h.sections[2 + i];
         assert_eq!(
             (e.tenant.0, e.namespace.0),
             (*ns.scope.tenant.as_bytes(), *ns.scope.namespace.as_bytes())
         );
-        let mut want = vec![0, 1];
+        let mut want = vec![0, 2];
         want.extend(ns.scope.tenant.as_bytes());
         want.extend(ns.scope.namespace.as_bytes());
         want.extend(ns.sd.map_or([0; 16], |s| *s.as_bytes()));
@@ -526,11 +654,21 @@ fn export_allows_k_right_shares_and_carries_the_store_records() {
             want.extend(u64::try_from(n + 1).unwrap().to_be_bytes());
             want.extend((*st as u16).to_be_bytes());
         }
-        assert_eq!(
-            open(2 + i).as_slice(),
-            want.as_slice(),
-            "namespace {i}, layout 1"
+        let plain = open(2 + i);
+        assert!(
+            plain.starts_with(want.as_slice()),
+            "namespace {i}, layout 2: layout 1's body first"
         );
+        // the records: each keyed under this namespace, one domain, one lineage, every version
+        let recs = NamespaceLayoutV1::decode(&plain).unwrap().records;
+        let count = |f: u8| recs.iter().filter(|r| r.family == f).count();
+        for r in &recs {
+            assert_eq!(r.key[0], r.family);
+            assert_eq!(&r.key[1..17], ns.scope.tenant.as_bytes());
+            assert_eq!(&r.key[17..33], ns.scope.namespace.as_bytes());
+        }
+        assert_eq!((count(0x10), count(0x13)), (1, 1), "namespace {i}");
+        assert_eq!(count(0x14), ns.states.len(), "namespace {i}");
     }
     // The layout codec reads back what it wrote.
     let infra = InfraLayoutV1::decode(&open(1)).unwrap();
