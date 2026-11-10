@@ -75,6 +75,27 @@ enum Failed {
 /// on the card (32 sessions), so a 1,000-key batch costs about 32 round trips' worth of time, not 1,000.
 pub(super) const ENTRY_WINDOW: usize = 32;
 
+/// The tests' count of DeleteObjects entries in flight (#1855): entered with an entry, left when it ends however.
+#[cfg(test)]
+struct LiveEntry<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl<'a> LiveEntry<'a> {
+    fn enter(probe: &'a super::Probe) -> Self {
+        use std::sync::atomic::Ordering;
+        let now = probe.entries_live.fetch_add(1, Ordering::SeqCst) + 1;
+        probe.entries_peak.fetch_max(now, Ordering::SeqCst);
+        Self(&probe.entries_live)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveEntry<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// One boxed unit of [`windowed`] work.
 pub(super) type Unit<'f, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'f>>;
 
@@ -242,6 +263,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         budget: Duration,
         body: &mut R,
     ) -> Result<(), Failed> {
+        #[cfg(test)]
+        let _live = LiveEntry::enter(&self.probe);
         // SEAM-02 INV-DM-24: kernel-minted and random; an entropy failure is an error, never a substitute
         let request_id: RequestId =
             nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut Entropy::new())

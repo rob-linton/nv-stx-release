@@ -7502,14 +7502,14 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     let (c, storage) = case("p-dobj-1000");
     let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
     let started = Instant::now();
-    let (a, held, _) =
+    let ((a, peak), held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
             let mut p = pipeline(directory(NAME), true, client.clone());
             p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(
+            let a = Box::pin(p.answer(
                 &facts(NAME),
                 &head,
                 Root::unsampled(mint()),
@@ -7517,9 +7517,22 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
                 false,
                 &mut conn,
             ))
-            .await
+            .await;
+            (
+                a,
+                p.probe
+                    .entries_peak
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         });
     let took = started.elapsed();
+    // #1855 (the card's ~30 s DeleteObjects, review L2): through the real request path, more than one entry is in flight
+    // at once and never more than the window; a handler back on a serial loop peaks at 1 (or 0, past `delete_entry`)
+    assert!(
+        peak > 1 && peak <= super::delete_objects::ENTRY_WINDOW,
+        "DeleteObjects entries in flight at once: {peak} (window {})",
+        super::delete_objects::ENTRY_WINDOW
+    );
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
     assert_eq!(
         (a.response.status, a.stage, a.op),
