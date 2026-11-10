@@ -84,7 +84,7 @@ pub(crate) struct Values {
 /// worker supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the
 /// release digest its bytes must have. Absent: the zero-plugin gate. Present: every PutObject runs `put.admit` on that
 /// worker before its Dispatch and its first body byte; a worker that cannot run refuses the PUT (INV-EXT-18). The
-/// shape of nv-stx-storage's table without its slot (the lb worker slot route is a later slice).
+/// shape of nv-stx-storage's table, with the lb's own slots.
 #[cfg(feature = "dev-worker")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +95,12 @@ struct DevWorkerValues {
     scratch: String,
     /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
     release_digest: String,
+    /// An lb worker slot uid (OD-EXT-04 (a), [1065536, 1069631]). Present: the worker runs as
+    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd and the polkit rule `51-nv-stx-lbworker.rules`
+    /// (SEAM-16 §12.2), not under the local-development launch, and `scratch` is not used. Absent: the
+    /// local-development launch. A storage slot is refused.
+    #[serde(default)]
+    slot_uid: Option<u32>,
 }
 
 /// The validated `[dev_worker]` table.
@@ -107,9 +113,11 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) scratch: PathBuf,
     /// The digest the executed bytes must have.
     pub(crate) release_digest: [u8; 32],
+    /// The lb worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::LbSlotUid>,
 }
 
-/// The validated `[dev_worker]` table: absolute paths and a 64-digit lower-case hex digest.
+/// The validated `[dev_worker]` table: absolute paths, a 64-digit lower-case hex digest and, if any, an lb slot.
 #[cfg(feature = "dev-worker")]
 fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbConfigError> {
     let Some(v) = v else { return Ok(None) };
@@ -128,10 +136,20 @@ fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbC
         "dev_worker",
         "release_digest must be 64 lower-case hex digits",
     ))?;
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::LbSlotUid::new(uid).ok_or(field(
+                "dev_worker",
+                "slot_uid must be an lb worker slot uid (SEAM-16 OD-EXT-04 (a))",
+            ))?,
+        ),
+    };
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
         release_digest,
+        slot,
     }))
 }
 

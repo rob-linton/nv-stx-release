@@ -8961,3 +8961,25 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
 }
+
+/// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
+/// the lb range have no unit, so no systemctl call is ever made for them. ALLOW: both edges name their
+/// `nvstx-lbworker@` unit and a broker socket under `/run/nv-stx/lbworkers`.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_lb_worker_pool_is_the_lb_slots_only() {
+    use crate::pipeline::put_admit::LB_POOL;
+    for uid in [0, 1_000_000, 1_001_023, 1_065_535, 1_069_632, u32::MAX] {
+        assert_eq!(LB_POOL.unit(uid), None, "{uid}");
+    }
+    for uid in [1_065_536_u32, 1_069_631] {
+        assert_eq!(
+            LB_POOL.unit(uid),
+            Some(format!("nvstx-lbworker@{uid}.service"))
+        );
+        assert_eq!(
+            LB_POOL.socket(uid),
+            std::path::PathBuf::from(format!("/run/nv-stx/lbworkers/{uid}.sock"))
+        );
+    }
+}

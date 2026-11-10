@@ -39,6 +39,10 @@ fn the_lb_template_is_storages_with_the_ruled_differences_only() {
             "After=nv-stx-storage.service" => "After=nv-stx-lb.service".into(),
             "Slice=nvstx-data-workers.slice" => "Slice=nvstx-data-workers-lb.slice".into(),
             "MemoryMax=256M" => "MemoryMax=64M".into(),
+            // the lb's own socket, bound at the launcher's fixed path inside the unit
+            "BindPaths=/run/nv-stx/workers/%i.sock" => {
+                "BindPaths=/run/nv-stx/lbworkers/%i.sock:/run/nv-stx/workers/%i.sock".into()
+            }
             other => other
                 .replace("/roles/storage/", "/roles/lb/")
                 .replace("/run/nv-stx/workers/", "/run/nv-stx/lbworkers/"),

@@ -78,7 +78,7 @@ dev-failpoints = []
 nv-stx-runtime = { workspace = true }
 nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
 nv-stx-object-io = { workspace = true }
-nv-stx-extension = { workspace = true, features = ["full"] }
+nv-stx-extension = { workspace = true, features = ["full", "systemd-units"] }
 nv-stx-extension-api = { workspace = true }
 nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }

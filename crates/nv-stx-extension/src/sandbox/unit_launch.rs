@@ -513,5 +513,8 @@ pub(crate) fn start_checked(
     })
 }
 
+#[cfg(feature = "systemd-units")]
+pub mod systemd;
+
 #[cfg(test)]
 mod tests;

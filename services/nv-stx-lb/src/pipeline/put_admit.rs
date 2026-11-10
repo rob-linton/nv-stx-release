@@ -31,11 +31,29 @@ pub(crate) const PUT_ADMIT_DEADLINE: Duration = Duration::from_secs(2);
 #[cfg(feature = "dev-worker")]
 pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
 
-/// The supervised gate over the `[dev_worker]` executable, launched locally (development, never isolation evidence).
-/// The worker starts on the first PUT, not here.
+/// The directory of the lb's per-slot broker sockets. The lb's unit template binds `<dir>/<uid>.sock` at the
+/// launcher's fixed path `/run/nv-stx/workers/<uid>.sock` inside the unit, so the launcher binary is storage's.
+#[cfg(feature = "dev-worker")]
+pub(crate) const LB_WORKER_SOCKET_DIR: &str = "/run/nv-stx/lbworkers";
+
+/// The lb's slot unit: `nvstx-lbworker@<uid>.service` for an lb slot, nothing for any other uid (a storage slot
+/// included).
+#[cfg(feature = "dev-worker")]
+fn lb_unit(uid: u32) -> Option<String> {
+    nv_stx_config::worker_slots::LbSlotUid::new(uid)
+        .map(nv_stx_config::worker_slots::LbSlotUid::unit_name)
+}
+
+/// The lb's pool of worker slots (OD-EXT-04 (a)); the polkit rule `51-nv-stx-lbworker.rules` is the second check.
+#[cfg(feature = "dev-worker")]
+pub(crate) const LB_POOL: nv_stx_extension::sandbox::unit_launch::systemd::SlotPool =
+    nv_stx_extension::sandbox::unit_launch::systemd::SlotPool::new(lb_unit, LB_WORKER_SOCKET_DIR);
+
+/// The supervised gate over the `[dev_worker]` executable: an lb slot's systemd unit when the table names a slot,
+/// otherwise the local-development launch (never isolation evidence). The worker starts on the first PUT, not here.
 ///
 /// # Errors
-/// The launcher's thread could not be started.
+/// The launcher's thread could not be started, or the slot is not in the lb's pool.
 #[cfg(feature = "dev-worker")]
 pub(crate) fn supervised_gate(
     w: &crate::config::DevWorkerConfig,
@@ -46,6 +64,15 @@ pub(crate) fn supervised_gate(
         generation: 1,
         digest: w.release_digest,
     };
+    // with an lb slot, the worker is an nvstx-lbworker@ unit (SEAM-16 §12.2, OD-EXT-04 (a)), otherwise the
+    // local-development launch
+    if let Some(slot) = w.slot {
+        use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
+        let launcher =
+            SystemdLauncher::new(WorkerUnits::system(LB_POOL), slot.get(), w.exe.clone())
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        return Ok(Arc::new(SupervisedGate::new(launcher, key)));
+    }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
     Ok(Arc::new(SupervisedGate::new(launcher, key)))
 }

@@ -59,7 +59,7 @@ bed-file-identity = [
 # own supervisor starts from the `[dev_worker]` table, under the local-development launch (SEAM-16 §3.21: local
 # development, never isolation evidence). Bed only: in neither `default` nor `generic`; check-layers lets lb forward
 # nv-stx-extension/local-launch only from a feature whose closure reaches bed-file-identity.
-dev-worker = ["bed-file-identity", "nv-stx-extension/local-launch"]
+dev-worker = ["bed-file-identity", "nv-stx-extension/local-launch", "nv-stx-extension/systemd-units"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

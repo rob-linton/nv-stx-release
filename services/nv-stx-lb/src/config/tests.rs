@@ -793,8 +793,21 @@ fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
             exe: PathBuf::from("/opt/nvstx-bed/seccomp_worker"),
             scratch: PathBuf::from("/var/lib/nvstx-bed/w"),
             release_digest: [0x0A; 32],
+            slot: None,
         })
     );
+    // ALLOW: both edges of the lb slot range select the systemd unit route
+    for uid in [1_065_536_u32, 1_069_631] {
+        let mut w = ok.clone();
+        w["slot_uid"] = json!(uid);
+        let mut v = values(&format!("dw-slot-{uid}"));
+        v["dev_worker"] = w;
+        let c = parse_mapped(&file(v, ROLE)).expect("ALLOW: an lb slot");
+        assert_eq!(
+            c.dev_worker.and_then(|d| d.slot).map(|s| s.get()),
+            Some(uid)
+        );
+    }
     let none = parse_mapped(&file(values("dw-none"), ROLE)).expect("valid");
     assert_eq!(none.dev_worker, None, "PRESERVE: absent is no worker");
     type M = fn(&mut Value);
@@ -805,6 +818,11 @@ fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
         ("upper-case digest", |w| w["release_digest"] = json!("0A".repeat(32))),
         ("short digest", |w| w["release_digest"] = json!("0a".repeat(31))),
         ("non-hex digest", |w| w["release_digest"] = json!("zz".repeat(32))),
+        // DENY: a storage slot, root and the uids next to the lb range are not lb slots
+        ("storage slot", |w| w["slot_uid"] = json!(1_000_000)),
+        ("root slot", |w| w["slot_uid"] = json!(0)),
+        ("below the lb range", |w| w["slot_uid"] = json!(1_065_535)),
+        ("above the lb range", |w| w["slot_uid"] = json!(1_069_632)),
     ];
     for (what, m) in deny {
         let mut w = ok.clone();

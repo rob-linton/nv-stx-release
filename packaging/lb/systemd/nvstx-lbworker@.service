@@ -1,7 +1,8 @@
 # lb release (S2.7, SEAM-16 OD-EXT-04 (a), values ruled by the SEAM-19 owner): /usr/local/lib/systemd/system/
 # nvstx-lbworker@.service, root:root 0444. One instance per running lb plugin worker; the instance is the lb slot's uid in
-# decimal ([1065536, 1069631]). nvstx-worker@.service with three differences: PartOf the lb, the nested
-# nvstx-data-workers-lb.slice, and a 64 MiB per-worker MemoryMax. nv-stx-lb, which keeps only CAP_NET_BIND_SERVICE,
+# decimal ([1065536, 1069631]). nvstx-worker@.service with these differences: PartOf the lb, the nested
+# nvstx-data-workers-lb.slice, a 64 MiB per-worker MemoryMax, the lb role's launcher, and the lb's broker socket
+# (/run/nv-stx/lbworkers/<uid>.sock) bound at the launcher's fixed path. nv-stx-lb, which keeps only CAP_NET_BIND_SERVICE,
 # starts, kills and stops instances through systemd under the polkit rule 51-nv-stx-lbworker.rules; nothing enables an
 # instance and there is no [Install], so no lb worker unit exists while the lb serves no gate.
 [Unit]
@@ -36,7 +37,8 @@ TemporaryFileSystem=/
 BindReadOnlyPaths=/usr /usr/lib:/lib /usr/bin:/bin
 BindReadOnlyPaths=-/usr/lib64:/lib64
 BindReadOnlyPaths=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-worker-launch
-BindPaths=/run/nv-stx/lbworkers/%i.sock
+# the lb's socket, at the launcher's fixed path (/run/nv-stx/workers/<uid>.sock) inside the unit
+BindPaths=/run/nv-stx/lbworkers/%i.sock:/run/nv-stx/workers/%i.sock
 # R-14, R-15: the lb per-worker budget (64 MiB; four fill the slice's 256 MiB)
 LimitMEMLOCK=0
 LimitCORE=0
