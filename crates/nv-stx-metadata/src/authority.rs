@@ -15,7 +15,7 @@
 use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
-use nv_stx_types::context::{OperationCode, RequestContext};
+use nv_stx_types::context::{OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
@@ -255,6 +255,14 @@ pub enum ScopePurpose {
     BucketAdmin = 10,
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
+    /// (S6.25 (F), SEAM-14 ruling of 9 November 2026, item 3) A storage instance's read-only scan of one idle
+    /// namespace's outbox under its sealed grant ([`MetadataScope::for_outbox_scan`]): reads of the outbox events and
+    /// the cursor rows only; every other family and every write is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    OutboxScan = 12,
+    /// (S6.25 (F), ruling D2 = R1) The delivery step of one page under that grant
+    /// ([`MetadataScope::for_feed_delivery`]): the scan's reads, the job rows and the feed's own cursor, written
+    /// forward only by compare-and-set ([`crate::scope_gate`]).
+    FeedDelivery = 13,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -313,7 +321,10 @@ pub struct MetadataScope {
     domain: DomainClass,
     tenant: TenantId,
     namespace: NamespaceId,
-    principal: PrincipalContext,
+    /// The context's principal; `None` only for a scope built from an outbox grant (S6.25 (F)), which names none.
+    principal: Option<PrincipalContext>,
+    /// (S6.25 (F)) A `FeedDelivery` scope's own consumer ID: the only cursor rows it may read or write.
+    delivery_consumer: Option<String>,
     authority: AuthorityKind,
     purpose: ScopePurpose,
     policy_generation: PolicyGeneration,
@@ -328,7 +339,7 @@ pub struct MetadataScope {
 struct ScopeParts {
     tenant: TenantId,
     namespace: NamespaceId,
-    principal: PrincipalContext,
+    principal: Option<PrincipalContext>,
     policy_generation: PolicyGeneration,
     namespace_epoch: NamespaceEpoch,
     deadline: Deadline,
@@ -426,13 +437,63 @@ impl MetadataScope {
         Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
     }
 
+    /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
+    /// tenant, namespace, epoch and policy generation, no principal (an event carries its own), the earlier of
+    /// `deadline` and the grant's. The store admits under it reads of the namespace's outbox events and cursor rows
+    /// only ([`crate::scope_gate`]); every other family and every write is `MD_SCOPE_VIOLATION` (INV-MD-02).
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted grant only; SEAM-14: never a principal's authority
+    pub fn for_outbox_scan(grant: &OutboxScanGrant, deadline: Deadline) -> Self {
+        Self::build(
+            Self::parts_of_grant(grant, deadline),
+            ScopePurpose::OutboxScan,
+            None,
+        )
+    }
+
+    /// (S6.25 (F), ruling D2 = R1, condition 1) The `FeedDelivery` scope of ONE page: built only from the
+    /// [`OutboxScanPass`] the kernel's revalidation of the grant answered for that page, which it consumes, so each
+    /// page's delivery scope follows that page's own revalidation. `consumer` is the feed's own consumer ID, the only
+    /// cursor rows it reaches. The store admits under it exactly the ruled set ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when `consumer` is not a valid consumer ID (1..=64 printable ASCII bytes).
+    // SEAM-03 INV-MD-02: scope comes from the kernel's per-page pass only; SEAM-14 (S6.25 (F) condition 1)
+    pub fn for_feed_delivery(
+        pass: OutboxScanPass<'_>,
+        consumer: &str,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        if !outbox::consumer_id_ok(consumer) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut s = Self::build(
+            Self::parts_of_grant(pass.grant(), deadline),
+            ScopePurpose::FeedDelivery,
+            None,
+        );
+        s.delivery_consumer = Some(consumer.to_owned());
+        Ok(s)
+    }
+
+    /// The fields a grant-built scope takes from the grant: no principal.
+    fn parts_of_grant(grant: &OutboxScanGrant, deadline: Deadline) -> ScopeParts {
+        ScopeParts {
+            tenant: grant.tenant(),
+            namespace: grant.namespace(),
+            principal: None,
+            policy_generation: grant.policy_generation(),
+            namespace_epoch: grant.namespace_epoch(),
+            deadline: deadline.earliest(grant.deadline()),
+        }
+    }
+
     /// The fields every product scope takes from a kernel-minted context.
     fn parts_of(ctx: &RequestContext) -> ScopeParts {
         let s = ctx.scope();
         ScopeParts {
             tenant: s.tenant,
             namespace: s.namespace,
-            principal: *ctx.principal(),
+            principal: Some(*ctx.principal()),
             policy_generation: ctx.policy_generation(),
             namespace_epoch: ctx.fencing().namespace_epoch,
             deadline: ctx.deadline(),
@@ -457,7 +518,7 @@ impl MetadataScope {
             ScopeParts {
                 tenant: p.tenant,
                 namespace: p.namespace,
-                principal: p.principal,
+                principal: Some(p.principal),
                 policy_generation: p.policy_generation,
                 namespace_epoch: p.namespace_epoch,
                 deadline: p.deadline,
@@ -465,6 +526,34 @@ impl MetadataScope {
             purpose,
             p.bucket_admin,
         )
+    }
+
+    /// (S6.25 (F)) This crate's and CP-019's tests: a grant-purpose scope with no grant and no principal (neither crate
+    /// can reach the kernel's seal); the kernel's and nv-stx-storage's tests build the real ones from a minted grant.
+    /// Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_grant_test(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        purpose: ScopePurpose,
+        consumer: Option<&str>,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            None,
+        );
+        s.delivery_consumer = consumer.map(str::to_owned);
+        s
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -480,6 +569,7 @@ impl MetadataScope {
             tenant: p.tenant,
             namespace: p.namespace,
             principal: p.principal,
+            delivery_consumer: None,
             authority: AuthorityKind::Kernel,
             purpose,
             policy_generation: p.policy_generation,
@@ -504,8 +594,13 @@ impl MetadataScope {
     pub fn namespace_id(&self) -> Option<NamespaceId> {
         Some(self.namespace)
     }
-    pub fn principal(&self) -> &PrincipalContext {
-        &self.principal
+    /// The context's principal; `None` for a scope built from an outbox grant (S6.25 (F)), which names none.
+    pub fn principal(&self) -> Option<&PrincipalContext> {
+        self.principal.as_ref()
+    }
+    /// (S6.25 (F)) A `FeedDelivery` scope's own consumer ID; `None` for every other scope.
+    pub fn delivery_consumer(&self) -> Option<&str> {
+        self.delivery_consumer.as_deref()
     }
     pub fn authority(&self) -> AuthorityKind {
         self.authority
