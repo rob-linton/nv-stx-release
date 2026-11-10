@@ -1,8 +1,9 @@
 //! WP-D2-01 (S3.1): the reference plugin CP-007, generated into the nested `plugins/` workspace by the real
 //! `nv-stx-plugin new cp-007-validator --template rust-multi-hook` (its manifest and descriptor kept as generated,
 //! MKT §11), then built and invoked by the real `nv-stx-plugin dev` from its own directory (the workspace's committed
-//! lock, `--offline --locked`). Each hook has both answers: `put.admit` continues with `dataset-id` and denies without
-//! it; `head.admit` continues without an embargo and restricts an embargoed version. Exit 0 is a SEAM-20 §3.26
+//! lock, `--offline --locked`). Each hook has both answers: `put.admit` continues on metadata that matches CP-007's
+//! schema and denies a missing required key or a value outside its enum (WP-D2-08); `head.admit` continues without
+//! an embargo and restricts an embargoed version. Exit 0 is a SEAM-20 §3.26
 //! literal. Local development, never isolation evidence (SEAM-16 INV-EXT-68).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
@@ -49,20 +50,45 @@ fn dev(extra: &[&str]) -> (i32, Value, String) {
 }
 
 #[test]
-fn cp007_gates_put_admit_on_dataset_id() {
-    // ALLOW: with dataset-id the gate continues
-    let (code, j, err) = dev(&["--invoke", "put.admit", "--meta", "dataset-id=ds-7"]);
+fn cp007_gates_put_admit_on_its_metadata_schema() {
+    // ALLOW: metadata that matches CP-007's schema continues
+    let (code, j, err) = dev(&[
+        "--invoke",
+        "put.admit",
+        "--meta",
+        "dataset-id=ds-7",
+        "--meta",
+        "classification=internal",
+    ]);
     assert_eq!(code, 0, "{err}\n{j}");
     assert_eq!(j["label"], LABEL);
     assert_eq!(j["hook"], "put.admit");
     assert_eq!(j["result"]["outcome"], "continue", "{j}");
     assert_eq!(j["worker_exit"], "Exited(0)", "{j}");
-    // DENY: without it the gate denies with CP-007's reason
-    let (code, j, err) = dev(&["--invoke", "put.admit", "--meta", "owner=team-a"]);
-    assert_eq!(code, 0, "{err}\n{j}");
-    assert_eq!(j["result"]["outcome"], "deny", "{j}");
-    assert_eq!(j["result"]["reason"], "dataset-id metadata is required");
-    assert_eq!(j["worker_exit"], "Exited(0)", "{j}");
+    // DENY: a missing required key, and a value outside the enum, each with the reason naming key and constraint
+    for (metas, reason) in [
+        (
+            ["owner=team-a", "classification=public"],
+            "dataset-id: required",
+        ),
+        (
+            ["dataset-id=ds-7", "classification=secret"],
+            "classification: must be one of public, internal, restricted",
+        ),
+    ] {
+        let (code, j, err) = dev(&[
+            "--invoke",
+            "put.admit",
+            "--meta",
+            metas[0],
+            "--meta",
+            metas[1],
+        ]);
+        assert_eq!(code, 0, "{err}\n{j}");
+        assert_eq!(j["result"]["outcome"], "deny", "{j}");
+        assert_eq!(j["result"]["reason"], reason, "{j}");
+        assert_eq!(j["worker_exit"], "Exited(0)", "{j}");
+    }
 }
 
 #[test]

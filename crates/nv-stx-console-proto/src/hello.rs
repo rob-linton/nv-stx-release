@@ -15,8 +15,8 @@ use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, ConsoleId, NodeId, Op
 
 use crate::binding::ConsoleRole;
 use crate::cbor::{
-    BodyError, Res, array, body, boolean, bytes, decode_value, encode_body, fixed, id16, need,
-    nested_map, text, u, uint,
+    BodyError, Res, array, body, boolean, bytes, decode_value, encode_body, field, fixed, id16,
+    need, nested_map, text, u, uint,
 };
 use crate::frame::HARD_MAX_FRAME_BODY;
 
@@ -411,8 +411,14 @@ pub struct Readiness {
     pub management_ready: bool,
     /// Key 2.
     pub data_ready: bool,
-    /// Key 3.
+    /// Key 3: the card's assigned SEAM-11 `DeploymentRole`s by their text forms (SEAM-23 owner ruling RE-1, 10 November
+    /// 2026), each with its readiness state code.
     pub roles: Vec<RoleReadiness>,
+    /// Key 4 `role_assignment` (RE-1): `true` only when the card has a role-assignment source, so that key 3 is its
+    /// assignment. Written only when `true`; absent reads as `false` ("no source"), and so does any value other than
+    /// `true` (an encoder older than the key may have put anything under the then-unlisted key 4, which R-C1 ignored).
+    /// An additive nested key: no `proto` minor bump.
+    pub role_assignment: bool,
 }
 
 /// One entry of HELLO key 21: a non-terminal operation started over a channel.
@@ -537,7 +543,7 @@ impl Hello {
     /// `UnknownCriticalKey` when `critical_keys` names a key HELLO does not define.
     pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
         self.check()?;
-        let readiness = DValue::Map(vec![
+        let mut readiness = vec![
             (u(1), DValue::Bool(self.readiness.management_ready)),
             (u(2), DValue::Bool(self.readiness.data_ready)),
             (
@@ -552,7 +558,12 @@ impl Hello {
                         .collect(),
                 ),
             ),
-        ]);
+        ];
+        // RE-1: key 4 only when true, so a card without a role-assignment source sends the bytes it sent before the key
+        if self.readiness.role_assignment {
+            readiness.push((u(4), DValue::Bool(true)));
+        }
+        let readiness = DValue::Map(readiness);
         let ops = DValue::Array(
             self.pending_operations
                 .iter()
@@ -776,10 +787,13 @@ fn decode_readiness(v: &DValue) -> Res<Readiness> {
         })
     })
     .collect::<Res<Vec<_>>>()?;
+    // RE-1: only an explicit `true` names a role-assignment source; absent (and anything else) is "no source"
+    let role_assignment = matches!(field(e, 4), Some(DValue::Bool(true)));
     Ok(Readiness {
         management_ready,
         data_ready,
         roles,
+        role_assignment,
     })
 }
 

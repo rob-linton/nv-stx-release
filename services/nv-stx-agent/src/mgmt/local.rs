@@ -1434,9 +1434,11 @@ async fn read_request<S: AsyncRead + Unpin>(
     Ok(Input::Claim(ClaimInput { admin, password }))
 }
 
-/// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
+/// SEAM-20 §3.16: 16-128 bytes (SEAM-17's bound, `nv_stx_mgmt_api::operation`'s `MIN_IDEMPOTENCY_KEY_BYTES` and
+/// `MAX_IDEMPOTENCY_KEY_BYTES`) of `[A-Za-z0-9._~-]`. A key outside it is refused, never truncated.
 pub(crate) fn valid_idempotency_key(k: &str) -> bool {
-    (16..=128).contains(&k.len())
+    use nv_stx_mgmt_api::operation::{MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES};
+    (MIN_IDEMPOTENCY_KEY_BYTES..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&k.len())
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
@@ -1640,6 +1642,11 @@ pub(crate) fn problem_body_reconciled(
                             "the digest of a verified core artifact staged on this node".to_owned()
                         }
                         "artifact_kind" => "\"core\"".to_owned(),
+                        // S2.2 task 5d-a: the installation removal's query
+                        "teardown" => {
+                            "at most one teardown=drain or teardown=cancel, nothing else in the query"
+                                .to_owned()
+                        }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()

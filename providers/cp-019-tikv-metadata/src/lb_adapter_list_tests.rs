@@ -236,6 +236,7 @@ fn req(prefix: &str, delimiter: &str, max_keys: u16) -> ListObjects {
         continuation: None,
         max_keys,
         encoding_url: false,
+        versions: None,
     }
 }
 
@@ -400,6 +401,287 @@ fn deny_the_acceptance_rule_before_any_read_and_a_moved_policy_after_it() {
         ask(&ad, &lb(), &moved).unwrap_err(),
         nv_stx_errors::auz::AUZ_POLICY_CHANGED
     );
+}
+
+// --- S4.6 slice 3b: the versions mode -------------------------------------------------------------------------------
+
+fn generation(n: u8) -> InternalGenerationId {
+    InternalGenerationId::from_bytes([n; 16]).unwrap()
+}
+
+/// One stored version of `k` with its order row: generation `n`, sequence `seq`, `null` or versioned, a marker or not.
+fn version(
+    m: &mut MemPolicyStore,
+    s: &NamespaceScope,
+    bkt: BucketId,
+    (k, n, seq, null, marker): (&str, u8, u64, bool, bool),
+) {
+    use nv_stx_metadata::authority::FAMILY_OBJECT_VERSION_ORDER;
+    use nv_stx_metadata::key::KeyBuf;
+    let key = ObjectKey::from_wire_bytes(k.as_bytes()).unwrap();
+    let kind = if marker {
+        EntryKind::DeleteMarker
+    } else {
+        EntryKind::Object
+    };
+    let vk = ObjectVersionKey {
+        bucket: bkt,
+        key,
+        generation: generation(n),
+    }
+    .encode_in(s)
+    .unwrap();
+    put(
+        m,
+        s,
+        vk,
+        &ObjectVersion {
+            generation: vec![n; 16],
+            version_seq: seq,
+            public_version: if null {
+                PublicVersionKind::Null
+            } else {
+                PublicVersionKind::Versioned
+            } as i32,
+            kind: kind as i32,
+            commit_id: vec![0x99; 16],
+            committed_at_ns: 1_762_000_000_000_000_000 + i64::from(n) * 1_000_000,
+            logical_length: if marker { 0 } else { u64::from(n) * 10 },
+            etag: if marker {
+                Vec::new()
+            } else {
+                b"\"e\"".to_vec()
+            },
+            manifest_root: (!marker).then(|| ManifestRootRef {
+                manifest_id: vec![0x34; 16],
+                page_count: 1,
+                root_digest: vec![0xAB; 32],
+                page_format_version: 1,
+            }),
+            representation: Some(nv_stx_metadata::records::publication::Representation {
+                encryption_profile: vec![0x36; 16],
+                pipeline_digest_alg: 1,
+                pipeline_digest: vec![0x37; 32],
+                record_format_version: 1,
+            }),
+            policy_generation: 4,
+            placement_generation: 9,
+            owner_principal: vec![6; 16],
+            ..Default::default()
+        },
+    );
+    // the order row's key as the publication writes it: in the object's group (§3.4.4, D37 K1)
+    let mut kb = KeyBuf::object_group(
+        s.tenant.as_bytes(),
+        s.namespace.as_bytes(),
+        bkt.as_bytes(),
+        k.as_bytes(),
+        FAMILY_OBJECT_VERSION_ORDER,
+    )
+    .unwrap();
+    kb.inv_u64(seq);
+    let ok = kb.finish().unwrap();
+    put(
+        m,
+        s,
+        ok,
+        &ObjectVersionOrder {
+            generation: vec![n; 16],
+            kind: kind as i32,
+        },
+    );
+}
+
+/// [`store`], plus a versioned history in A's bucket: `k` has versions 0x61 and 0x62 and the current delete marker
+/// 0x63; `n` has the null version 0x65 (current), which superseded the null version 0x64 whose rows remain; `old` is
+/// an unversioned overwrite's leftover (its head names 0x67 as current and null, the order row also holds 0x66).
+/// Another bucket of A and namespace B hold versions of `k` too.
+fn versioned_store() -> MemPolicyStore {
+    let mut m = store();
+    let heads = [
+        ("k", 0x63, EntryKind::DeleteMarker, vec![]),
+        ("n", 0x65, EntryKind::Object, vec![0x65; 16]),
+        ("old", 0x67, EntryKind::Object, vec![0x67; 16]),
+    ];
+    for (k, cur, kind, null) in heads {
+        let (key, mut h) = head(&a(), bucket(), k, kind, 10);
+        h.current = vec![cur; 16];
+        h.null_version = null;
+        put(&mut m, &a(), key, &h);
+    }
+    for row in [
+        ("k", 0x61, 1, false, false),
+        ("k", 0x62, 2, false, false),
+        ("k", 0x63, 3, false, true),
+        ("n", 0x64, 1, true, false),
+        ("n", 0x65, 2, true, false),
+        ("old", 0x66, 1, true, false),
+        ("old", 0x67, 2, true, false),
+    ] {
+        version(&mut m, &a(), bucket(), row);
+    }
+    let other = BucketId::from_bytes([0x43; 16]).unwrap();
+    version(&mut m, &a(), other, ("k", 0x71, 1, false, false));
+    version(&mut m, &b(), bucket(), ("k", 0x72, 1, false, false));
+    m
+}
+
+fn versions_req(max_keys: u16) -> ListObjects {
+    ListObjects {
+        versions: Some(VersionListing { after: None }),
+        ..req("", "", max_keys)
+    }
+}
+
+/// (key, generation byte, null, latest, delete marker) of each entry.
+fn listed_versions_of(ans: &ListObjectsAnswer) -> Vec<(String, u8, bool, bool, bool)> {
+    ans.entries
+        .iter()
+        .map(|e| {
+            let v = e.version.expect("a versions page names each version");
+            (
+                String::from_utf8(e.key.clone()).unwrap(),
+                v.generation.as_bytes()[0],
+                v.null,
+                v.latest,
+                v.delete_marker,
+            )
+        })
+        .collect()
+}
+
+/// ALLOW: a versioned bucket lists every version of each key, newest first, with its own ID, latest flag and marker
+/// flag; the current delete marker is listed (no length or ETag). DENY on the same fixture: a superseded null
+/// version, another bucket's and another namespace's versions are never listed.
+#[test]
+fn versions_mode_lists_each_live_version_newest_first_and_nothing_else() {
+    let fx = fixture();
+    let ad = adapter(&fx, versioned_store());
+    let ans = ask(&ad, &lb(), &versions_req(1_000)).unwrap();
+    assert_eq!(
+        listed_versions_of(&ans),
+        [
+            ("k".to_owned(), 0x63, false, true, true),
+            ("k".to_owned(), 0x62, false, false, false),
+            ("k".to_owned(), 0x61, false, false, false),
+            ("n".to_owned(), 0x65, true, true, false),
+            ("old".to_owned(), 0x67, true, true, false),
+        ]
+    );
+    assert!(!ans.is_truncated);
+    let marker = &ans.entries[0];
+    assert_eq!((marker.logical_length, marker.etag.len()), (0, 0));
+    assert_eq!(ans.entries[1].logical_length, 0x62 * 10);
+    // the head page of the same bucket is untouched: current objects only, no version facts
+    let heads = ask(&ad, &lb(), &req("", "", 1_000)).unwrap();
+    assert!(heads.entries.iter().all(|e| e.version.is_none()));
+    assert!(!keys(&heads).contains(&"k".to_owned()));
+}
+
+/// PRESERVE: pages follow their `ListVersions` token mid-key; a version marker resumes after that version of the
+/// key-marker's key (`null` included), and a marker naming none of the key's versions resumes after the key. DENY: a
+/// ListObjectsV2 token is refused on a versions page, and a versions token on a head page.
+#[test]
+fn versions_pages_resume_mid_key_and_after_a_version_marker() {
+    let fx = fixture();
+    let ad = adapter(&fx, versioned_store());
+    let mut r = versions_req(2);
+    let p1 = ask(&ad, &lb(), &r).unwrap();
+    assert_eq!(
+        listed_versions_of(&p1)
+            .iter()
+            .map(|v| v.1)
+            .collect::<Vec<_>>(),
+        [0x63, 0x62]
+    );
+    assert!(p1.is_truncated);
+    let token = p1.next_continuation.clone().unwrap();
+    r.continuation = Some(token.clone());
+    let p2 = ask(&ad, &lb(), &r).unwrap();
+    assert_eq!(
+        listed_versions_of(&p2)
+            .iter()
+            .map(|v| v.1)
+            .collect::<Vec<_>>(),
+        [0x61, 0x65]
+    );
+    // a version marker: after k's 0x62 come its 0x61 and the next keys
+    let after = |k: &str, m: Option<VersionMarker>| ListObjects {
+        start_after: k.as_bytes().to_vec(),
+        versions: Some(VersionListing { after: m }),
+        ..req("", "", 1_000)
+    };
+    let gens = |r: &ListObjects| -> Vec<u8> {
+        listed_versions_of(&ask(&ad, &lb(), r).unwrap())
+            .iter()
+            .map(|v| v.1)
+            .collect()
+    };
+    assert_eq!(
+        gens(&after(
+            "k",
+            Some(VersionMarker::Generation(generation(0x62)))
+        )),
+        [0x61, 0x65, 0x67]
+    );
+    // `null`: after n's null version 0x65
+    assert_eq!(gens(&after("n", Some(VersionMarker::Null))), [0x67]);
+    // no version marker: after every version of k
+    assert_eq!(gens(&after("k", None)), [0x65, 0x67]);
+    // a marker naming none of k's versions (another bucket's 0x71): after every version of k
+    assert_eq!(
+        gens(&after(
+            "k",
+            Some(VersionMarker::Generation(generation(0x71)))
+        )),
+        [0x65, 0x67]
+    );
+    // DENY: a head page's token on a versions page, and a versions token on a head page
+    let head_token = ask(&ad, &lb(), &req("", "", 1))
+        .unwrap()
+        .next_continuation
+        .unwrap();
+    let mut crossed = versions_req(2);
+    crossed.continuation = Some(head_token);
+    assert_eq!(
+        ask(&ad, &lb(), &crossed).unwrap_err(),
+        nv_stx_errors::md::MD_TOKEN_INVALID
+    );
+    let mut crossed = req("", "", 2);
+    crossed.continuation = Some(token);
+    assert_eq!(
+        ask(&ad, &lb(), &crossed).unwrap_err(),
+        nv_stx_errors::md::MD_TOKEN_INVALID
+    );
+}
+
+/// S4.6 slice 3b review H1 (XO: the prefix is an authz boundary under a prefix-conditioned list policy). DENY: a
+/// key-marker (with or without a version-id-marker) outside the request's prefix never lists that key's versions:
+/// after the prefix it is an empty page, before it the page is the prefix's own versions. ALLOW: the same marker
+/// inside the prefix resumes after that version.
+#[test]
+fn versions_mode_never_lists_a_marker_key_outside_the_prefix() {
+    let fx = fixture();
+    let ad = adapter(&fx, versioned_store());
+    let gens = |prefix: &str, k: &str, m: Option<VersionMarker>| -> Vec<(String, u8)> {
+        let r = ListObjects {
+            start_after: k.as_bytes().to_vec(),
+            versions: Some(VersionListing { after: m }),
+            ..req(prefix, "", 1_000)
+        };
+        listed_versions_of(&ask(&ad, &lb(), &r).unwrap())
+            .into_iter()
+            .map(|v| (v.0, v.1))
+            .collect()
+    };
+    let k62 = Some(VersionMarker::Generation(generation(0x62)));
+    // DENY: k sorts before prefix "n" and after prefix "a": none of k's versions, either side
+    assert_eq!(gens("n", "k", k62), [("n".to_owned(), 0x65)]);
+    assert!(gens("a", "k", k62).is_empty());
+    assert!(gens("a", "k", Some(VersionMarker::Null)).is_empty());
+    assert!(gens("a", "k", None).is_empty());
+    // ALLOW: inside the prefix the marker resumes after k's 0x62
+    assert_eq!(gens("k", "k", k62), [("k".to_owned(), 0x61)]);
 }
 
 #[test]

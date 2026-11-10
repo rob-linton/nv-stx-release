@@ -518,7 +518,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE              # VIP:443 (SEAM-12 0x008
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecReload=<graceful reload of the pinned HAProxy release, qualified in M0>   # helper UnitOp::Reload (§3.6; SEAM-12 §3.10.4)
 
-# /usr/local/lib/systemd/system/nv-stx-provider@.socket  (SEAM-16 OD-EXT-27 (a); SEAM-12 0x0062)
+# /usr/lib/systemd/system/nv-stx-provider@.socket  (shipped in the core .deb since #1383, packaging/core/systemd/; installed by dpkg, not by the helper's InstallUnit; SEAM-16 OD-EXT-27 (a); SEAM-12 0x0062)
 [Socket]
 ListenStream=/run/nv-stx/providers/%i/nvpv.sock
 FileDescriptorName=nvpv
@@ -1597,6 +1597,13 @@ Statement v1 with one subject whose `digest.sha256` is the artifact digest's hex
 naming `runDetails.builder.id` and `buildDefinition.externalParameters.{source_repository, source_revision}`. The
 trust timestamp is never shipped inside an `.nvx`; the trust route accepts it into `TrustPolicy.freshness`.
 
+[PROPOSED] (#1613, WP-D3-29 task 3; rulings of lane nv-stx3 as SEAM-19 co-owner; on main at c7baa7276) A `profile`
+artifact's pins are its manifest `dependencies[]` entries (§3.14 table: name, `artifact_kind`, `artifact_digest`);
+`nv-stxctl plugins import-dir` matches every bundled `.nvx` against them by digest, name and kind (SEAM-23 §3.16).
+The trust timestamp envelope has no card route of its own: `PUT /v1/system/trust` takes a whole `TrustPolicy`, so a
+card-direct offline bundle's envelope is shape-checked by the CLI and not sent, and the card's step 12 freshness check
+runs against the policy already in force.
+
 Algorithms: ECDSA P-256/SHA-256 and Ed25519 through `aws-lc-rs`; ML-DSA-65 reserved as an optional second
 signature [PROPOSED] (OD-DEP-08). Signature bytes: Ed25519 the raw 64 bytes; ECDSA P-256 ASN.1 DER (Cosign-compatible);
 ML-DSA-65 rejected until a trust-policy generation admits it. Public keys in the trust policy: Ed25519 raw 32 bytes,
@@ -1808,6 +1815,15 @@ streamed artifact with no target.
   card runs the full §3.15 itself.
 
 Tests: `crates/nv-stx-package/tests/dev_pack.rs`.
+
+**Migration, provider socket (#1383).** [PROPOSED] (lane nv-stx3 as SEAM-19 co-owner; XO ruling "document it, build no
+migration", 10 November 2026) The core `.deb` ships `nv-stx-provider@.socket` since #1383 (26770d515): `package-core`
+installs every `packaging/core/systemd/` unit at `/usr/lib/systemd/system/<unit>` (`tools/xtask/src/package_core.rs`).
+An nv-stx-helper older than #1770 (d4ede83e5) accepts only `.service`, `.path` and `.slice` units in a core package, so
+it refuses any core containing #1383 (`DEP_ARTIFACT_LAYOUT_INVALID`). The old helper logs only `status=78`, so this
+cause is a strong hypothesis from the card's T9 run, not a decoded log. Such a node upgrades once by the manual
+bootstrap: `dpkg -i` of the release's core `.deb`, then `systemctl daemon-reload` (c4e17be96). From then on the helper
+(#1770 or later) upgrades normally. No production installs exist, so no automatic migration is built.
 
 ### 3.16 Core-only package
 
@@ -3210,7 +3226,7 @@ Facts from brief §6; decisions [PROPOSED] unless tagged.
 |---|---|
 | Card class / profile | `dev-card`; `dev-combined` first, `dev-combined-kms` when key tests need it [ARCH] (MVP §3 L230) |
 | OS / supervisor | Ubuntu 24.04.4, kernel 6.8.0-1030-bluefield, glibc 2.39, BSP 4.16.0, DOCA 3.5.0098, 4 KiB pages (operator decision, 1 November 2026 (D26)); systemd and cgroup version recorded in the M0 BOM (OD-DEP-23) |
-| Management bind | `oob_net0` 10.9.1.2 (management plane per SEAM-12); never `p0`/`p1`/SF or wildcard |
+| Management bind | `oob_net0` 10.9.1.2 (management plane per SEAM-12); never `p0`/`p1`/SF or wildcard. [PROPOSED] Since the 9-10 November 2026 network move (point-in-time): `oob_net0` is 192.168.20.55/24 and the live bind is 192.168.98.2:7443 on the SF `enp3s0f0s0`, SEAM-12 OD-NET-14's declared Management+Frontend collapse, a development-profile choice (SEAM-12 §3.18's network-move note); never `p0`/`p1` or wildcard |
 | Core package | `.deb` route on Ubuntu (OD-DEP-01); installed by the PDK bootstrap over authenticated SSH/SFTP [ARCH] (PDE §2 L27) |
 | TiKV/PD data | On the 1 TB NVMe `/mnt/kingston1tb`, not the boot SSD (operator decision, 31 October 2026 (D24), which supersedes D5's boot-SSD placement, the one that closed SEAM-03 OD-MD-21, for development data). The TiKV and PD data directories are `nv-stx-meta/{tikv,pd}/` on the same XFS filesystem as the development pool (data-pool row), beside the SEAM-04 pool root `nv-stx/` and never under it, owned `nvstx-tikv` 0700 (§3.9). The pool's `MountPool` mounts them before `nv-stx-pd` and `nv-stx-tikv` start (§3.11). The rendered TiKV/PD configuration (§3.10) points their data directories there, and their units' `ReadWritePaths` name only that subtree, never `/mnt` or the pool root. The subtree is created under the provisioning policy that adopts the pool (SEAM-04 OD-PF-20), which names nv-stx as the disk's only writer. The agent stops `nv-stx-tikv` and `nv-stx-pd` before any `UnmountPool` of that pool [PROPOSED]. Metadata and bulk object writes share one host-exported device, so metadata results are development storage evidence only. `/var/lib/nv-stx/tikv` and `/pd` on the boot SSD hold no state. The boot NVMe (ext4, ≈101 GB free) carries only the OS and the installed nv-stx software, packages, configuration and host journal, plus the colocated development KMS state at `/var/lib/nv-stx/dev/kms` (operator decision, 1 November 2026 (D28 (a))). These stay card-local so the empty host boots without a data disk: with the NVMe-oF disk absent the agent still reaches management readiness and the metadata and storage roles stay not ready (INV-DEP-05, CT-DEP-04). The boot NVMe is never repartitioned or reformatted (D5) |
 | Data pool | `/mnt/kingston1tb` (XFS) is the host's NVMe exported over NVMe-oF/RDMA, so a host storage service sits in the path; like a host-owned HBA behind a host-side proxy it fails the all-on-BlueField condition [ARCH] (MVP §1 L48; MVP §5 L355). Under SEAM-04 OD-PF-20 (referenced by OD-DEP-20; OD-PF-20 closed, D5, D7, D24) it is used for development only: for the BF3 development target DPU-accessible development storage is enough, so it is acceptable BF3 development storage, labelled as such (operator decision, 31 October 2026 (D7)). It holds all nv-stx development storage, the XFS object pool and the TiKV/PD state (row above), and every development milestone completes on it (operator decision, 31 October 2026 (D24)). Its pool record carries SEAM-04's `attachment = host-exported` (transport NVMe-oF) and `qualification = development-only` (flush profile 99), its BOM attachment `qualification_eligible = false` (SEAM-26), and it is never evidence for durability, MVP §1 L48, the M0 "DPU-owned shared XFS pools" deliverable or the M1 "no host storage process" exit evidence. Its mount follows the unit contract: with the operator's go, the existing `/mnt/kingston1tb` mount is removed and the helper's `MountPool` mounts the filesystem by fs UUID at `/srv/nv-stx/pools/<pool-id>/` (0000/immutable mountpoint guard, §3.9), which is its `mount_ref`; no drop-in widens `nv-stx-storage`'s `ReadWritePaths` to `/mnt`. The card's own unused 38.8 GB eMMC is never wiped as part of the plan (operator decision, 31 October 2026 (D24)). D5's permission to wipe and format it for testing stays, but nothing relies on it. Any format would still run only under an explicit provisioning policy through the helper (MVP §5 L367). DPU-owned or card-owned-disk evidence is M0-M3 release-gate evidence on operator-provided hardware and never gates a development milestone (D24) |
