@@ -14,7 +14,8 @@ desired (uint, exactly 2 = disabled, required in version 2). Key 5 state stays t
 versions (the PATCH records the desired state only; the effective one follows the provider unit). Desired enabled is
 key 8 absent and always version 1, so every record has one encoding. The SEAM-19 owner pins the two exact-shape rules:
 key 8 in a version-1 body (any value) is UnknownKey, and a version-2 body without key 8, or with key 8 = 1 (enabled),
-is Malformed (a second encoding of a version-1 record; the Rust codec's NotCanonical), checked before every field rule.
+is DesiredShape (a second encoding of a version-1 record; its own refusal class, SEAM-19 owner ruling), checked before
+every field rule.
 Key 8 with any other value but 2 is Rule. A version-1-only reader refuses every version-2 body as
 UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
@@ -26,7 +27,7 @@ Lines:
   refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion (SEAM-19 §5)
   accept-v2 <label> <state-code> <bytes>    decoded as payload_version 2
-  refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: Malformed, UnknownKey, Rule)
+  refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: DesiredShape, UnknownKey, Rule)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -135,11 +136,11 @@ ACCEPT_V2 = [
 ]
 
 REFUSE_V2 = [
-    # the owner's exact-shape rule: desired enabled is only ever version 1, so these are a second encoding (Malformed),
-    # refused before the field rules (the second line also breaks the dep_code rule, which must not win)
-    ("no-desired-in-v2", "Malformed", rec(ACTIVE)),
-    ("desired-1-in-v2", "Malformed", rec(ACTIVE, {8: ENABLED})),
-    ("no-desired-dep-code-on-active-v2", "Malformed", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
+    # the owner's exact-shape rule: desired enabled is only ever version 1, so these are a second encoding
+    # (DesiredShape), refused before the field rules (the third line also breaks the dep_code rule, which must not win)
+    ("no-desired-in-v2", "DesiredShape", rec(ACTIVE)),
+    ("desired-1-in-v2", "DesiredShape", rec(ACTIVE, {8: ENABLED})),
+    ("no-desired-dep-code-on-active-v2", "DesiredShape", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
     ("desired-0-in-v2", "Rule", rec(ACTIVE, {8: 0})),
     ("desired-3-in-v2", "Rule", rec(ACTIVE, {8: 3})),
     ("desired-as-text", "Rule", rec(ACTIVE, {8: "disabled"})),

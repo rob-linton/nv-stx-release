@@ -86,7 +86,7 @@ installation-record-v1 = {
 ; (disabled). Key 5 stays the effective state (1..5): the PATCH records the desired state only, and the effective one
 ; follows the provider unit. Desired enabled is key 8 absent, always payload_version 1, so a record has one encoding
 ; (the SEAM-19 owner's two exact-shape rules): key 8 in a version-1 frame is an unknown key (UnknownKey), and a
-; version-2 frame without key 8 or with key 8 = 1 is Malformed (NotCanonical, a second encoding), checked before every
+; version-2 frame without key 8 or with key 8 = 1 is DesiredShape (a second encoding), checked before every
 ; field rule. A version-1-only reader refuses a version-2 frame by its version
 ; (UnknownPayloadVersion(2)), so the store opens ReadOnly until compaction drops it. Same golden-vector file
 ; (accept-v2 / refuse-v2 lines).

@@ -211,10 +211,15 @@ fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
 
 /// S2.2 task 5b, the SEAM-19 owner's two exact-shape rules, so a record has exactly one encoding. DENY: a version-1
 /// frame carrying key 8 (enabled or disabled) is `UnknownKey`; a version-2 frame without key 8, or with key 8 = 1
-/// (enabled), is `Malformed` (`NotCanonical`), before any field rule. PRESERVE: the same record as version 1 without
-/// key 8 decodes, as desired enabled.
+/// (enabled), is `DesiredShape`, before any field rule (the owner's ruling: its own variant, its own class and text).
+/// PRESERVE: the same record as version 1 without key 8 decodes, as desired enabled.
 #[test]
 fn ct_dep_76_installation_record_deny_desired_has_one_encoding() {
+    assert_eq!(RecordError::DesiredShape.class(), "DesiredShape");
+    assert_eq!(
+        RecordError::DesiredShape.to_string(),
+        "0x8032 payload: `desired` (key 8) is valid only in payload_version 2 with value disabled"
+    );
     for label in ["desired-disabled-in-v1", "desired-enabled-in-v1"] {
         assert_eq!(
             decode(&vector(label).bytes, PAYLOAD_VERSION),
@@ -229,9 +234,7 @@ fn ct_dep_76_installation_record_deny_desired_has_one_encoding() {
     ] {
         assert_eq!(
             decode(&vector(label).bytes, PAYLOAD_VERSION_DESIRED),
-            Err(RecordError::Malformed(
-                nv_stx_dcbor::DcborError::NotCanonical
-            )),
+            Err(RecordError::DesiredShape),
             "{label}"
         );
     }

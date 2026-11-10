@@ -28,8 +28,8 @@
 //! only for desired `disabled` (code 2): desired `enabled` is key 8 absent, always version 1. So every record has one
 //! encoding, and a journal that never disabled an installation holds no version-2 frame. The SEAM-19 owner pins the
 //! two exact-shape rules: a version-1 frame with key 8 is [`RecordError::UnknownKey`] (as on a version-1-only reader),
-//! and a version-2 frame without key 8, or with key 8 = 1 (enabled), is [`RecordError::Malformed`] (`NotCanonical`:
-//! a second encoding of a version-1 record), checked before any field rule. Key 8 with any other value but 2 is a
+//! and a version-2 frame without key 8, or with key 8 = 1 (enabled), is [`RecordError::DesiredShape`] (a second
+//! encoding of a version-1 record), checked before any field rule. Key 8 with any other value but 2 is a
 //! [`RecordError::Rule`] refusal. A version-1-only reader refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading
 //! a byte ([`decode_up_to`] with [`PAYLOAD_VERSION`]); the journal store then opens `ReadOnly`, never unclaimed.
 //!
@@ -163,11 +163,14 @@ pub struct InstallationRecord {
 /// (SEAM-19 §3.20).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordError {
-    /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), an encoding would pass `MAX_CAP`, or a
-    /// version-2 frame is the second encoding of a version-1 record (key 8 absent or 1; `NotCanonical`).
+    /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), or an encoding would pass `MAX_CAP`.
     Malformed(DcborError),
     /// A top-level key other than uint 1..7 (version 1) or 1..8 (version 2).
     UnknownKey,
+    /// A version-2 frame without key 8, or with key 8 = 1 (enabled): the second encoding of a version-1 record,
+    /// refused before any field rule (module doc, "Version 2"). A refusal like every other: the journal store treats
+    /// it as it treats [`RecordError::Malformed`].
+    DesiredShape,
     /// A `payload_version` the reader does not read: other than [`PAYLOAD_VERSION`] and
     /// [`PAYLOAD_VERSION_DESIRED`], or above the reader's maximum ([`decode_up_to`]).
     UnknownPayloadVersion(u16),
@@ -182,6 +185,7 @@ impl RecordError {
         match self {
             RecordError::Malformed(_) => "Malformed",
             RecordError::UnknownKey => "UnknownKey",
+            RecordError::DesiredShape => "DesiredShape",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
         }
@@ -193,6 +197,10 @@ impl std::fmt::Display for RecordError {
         match self {
             RecordError::Malformed(e) => write!(f, "0x8032 payload: {e}"),
             RecordError::UnknownKey => write!(f, "0x8032 payload: unknown key"),
+            RecordError::DesiredShape => write!(
+                f,
+                "0x8032 payload: `desired` (key 8) is valid only in payload_version 2 with value disabled"
+            ),
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8032 payload: unknown payload_version {v}")
             }
@@ -228,7 +236,7 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
 /// # Errors
 /// [`RecordError::UnknownPayloadVersion`] before any byte is read; [`RecordError::Malformed`] when the bytes are not
 /// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside the version's table (1..7, or 1..8 in
-/// version 2); [`RecordError::Malformed`] (`NotCanonical`) for a version-2 frame without key 8 or with key 8 = 1;
+/// version 2); [`RecordError::DesiredShape`] for a version-2 frame without key 8 or with key 8 = 1;
 /// otherwise [`RecordError::Rule`] for the first rule broken.
 pub fn decode_up_to(
     bytes: &[u8],
@@ -263,11 +271,11 @@ pub fn decode_up_to(
     };
     // SEAM-19 INV-DEP-62: one encoding per record (SEAM-19 owner ruling, S2.2 task 5b): desired enabled is written
     // only as version 1, so a version-2 frame without key 8, or with key 8 = 1 (enabled), is a second encoding of a
-    // version-1 record, refused as not canonical before any field rule (as nvstx-dcbor-v1's D4 refuses a second form)
+    // version-1 record, refused as DesiredShape before any field rule
     if payload_version == PAYLOAD_VERSION_DESIRED
         && matches!(field(K_DESIRED), None | Some(DValue::Uint(1)))
     {
-        return Err(RecordError::Malformed(DcborError::NotCanonical));
+        return Err(RecordError::DesiredShape);
     }
     let need = |key: u64, what: &'static str| field(key).ok_or(RecordError::Rule(what));
 
@@ -309,10 +317,10 @@ pub fn decode_up_to(
         },
         // SEAM-19 INV-DEP-62: one encoding per record: version 2 exactly when desired is disabled (key 8 = 2); a
         // version-1 frame never reaches here with key 8 (refused above as an unknown key), nor a version-2 frame
-        // without it (refused above as not canonical)
+        // without it (refused above as DesiredShape)
         desired: match field(K_DESIRED) {
             None if payload_version == PAYLOAD_VERSION => DesiredState::Enabled,
-            None => return Err(RecordError::Malformed(DcborError::NotCanonical)),
+            None => return Err(RecordError::DesiredShape),
             Some(DValue::Uint(n)) if *n == u64::from(DesiredState::Disabled.code()) => {
                 DesiredState::Disabled
             }
