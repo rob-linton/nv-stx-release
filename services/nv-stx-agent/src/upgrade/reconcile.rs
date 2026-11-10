@@ -2,16 +2,19 @@
 //! "Reconciliation after a restart"; WP-D1-03 T6a). The pure rule is `nv_stx_mgmt_api::upgrade::reconcile`; this module
 //! supplies its inputs from the journal, the updater's step journal and the agent's own facts, and returns the records
 //! to append. `PackageHost::reconcile_upgrades` applies them at agent start over every record, then (once management
-//! is ready, and before each `GET /v1/system/upgrades/{id}`) over `committing` records only: a record this process
-//! planned or started is never reconciled by it (R1 is a restart's rule, never a running upgrade's).
+//! is ready, and before each `GET /v1/system/upgrades/{id}`) over `committing` records and the `installing` and
+//! `restarting` records start deferred under R2 (#1693 review M1): only a reconciliation at start writes those two
+//! states, and they move only once [`UpgradeSources::updater_active`] reads false, so a later pass never fails an
+//! upgrade the updater is still running. A record this process planned or started (`planned`, `started`, `draining`)
+//! is never reconciled by it (R1 is a restart's rule, never a running upgrade's).
 //!
 //! - **The boundary.** A `started` or `draining` record whose updater journal shows `installing` passed the unsafe
 //!   boundary: its `installing` record is appended first (the updater, not the agent, crossed it), then the rule runs
 //!   from `installing`. A `planned` record never reached the updater. An updater journal that cannot be read or trusted
 //!   leaves a pre-boundary record undecided (logged): R1 would claim the boundary was never passed.
-//! - **Inputs with no source yet** fail toward "no decision", never toward success: the loaded digest is
-//!   `Loaded::Unknown` (no installed-release record maps the executable yet), and an unknown updater state counts as
-//!   active (R2 defers). So the product never completes an upgrade it cannot measure.
+//! - **Inputs that cannot be read** fail toward "no decision", never toward success: a loaded digest no staged core
+//!   maps is `Loaded::Unknown`, and an unknown updater state counts as active (R2 defers). So the product never
+//!   completes an upgrade it cannot measure (`upgrade::sources`).
 //! - **The `committing` gate** (INV-DEP-64): its start is this process's monotonic time when it appended `committing`
 //!   (R3), kept in [`UpgradeMem`] only; a record found in `committing` has none, so its gate is expired.
 //!   [`CORE_HEALTH_GATE_S`] is the interim gate.
@@ -21,7 +24,6 @@ use std::collections::HashMap;
 use nv_stx_config::updater_journal::UpdaterProgress;
 use nv_stx_config::upgrade_record::{self as rec, CoreUpgradeRecord, StateCode};
 use nv_stx_journal::frame::Frame;
-use nv_stx_journal::updater::ReadError;
 use nv_stx_mgmt_api::upgrade::{
     CoreUpgradeState, Loaded, ReconcileInputs, Reconciliation, committing_gate, reconcile,
 };
@@ -38,8 +40,9 @@ pub(crate) const MAX_REPLAYS: usize = 64;
 pub(crate) trait UpgradeSources: PlanSources + Send + Sync {
     /// L: the running core's artifact digest, as this process measured it at start.
     fn loaded(&self) -> Loaded;
-    /// Whether `nv-stx-updater.service` still runs; `None` when that cannot be read.
-    fn updater_active(&self) -> Option<bool>;
+    /// Whether the core updater is still working on upgrade `id` (its step journal unsettled, or
+    /// `nv-stx-updater.service` still running); `None` when that cannot be read, which counts as active.
+    fn updater_active(&self, id: OperationId) -> Option<bool>;
     /// The updater step journal's progress of `id`; `None` when the journal cannot be read or trusted.
     fn progress(&self, id: OperationId) -> Option<UpdaterProgress>;
 }
@@ -48,21 +51,11 @@ impl UpgradeSources for NoSources {
     fn loaded(&self) -> Loaded {
         Loaded::Unknown
     }
-    fn updater_active(&self) -> Option<bool> {
+    fn updater_active(&self, _: OperationId) -> Option<bool> {
         None
     }
     fn progress(&self, id: OperationId) -> Option<UpdaterProgress> {
-        match super::updater_journal::read_progress(id) {
-            Ok(p) => Some(p),
-            // no journal: the updater never wrote a step
-            Err(ReadError::Io(e)) if e == rustix::io::Errno::NOENT => {
-                Some(UpdaterProgress::default())
-            }
-            Err(e) => {
-                tracing::warn!(f.upgrade_id = %id.to_text(), error = ?e, "core upgrade: the updater journal cannot be read");
-                None
-            }
-        }
+        super::sources::journal_progress(id, super::updater_journal::read_progress(id))
     }
 }
 
@@ -124,8 +117,13 @@ pub(crate) fn due(
     }
     let mut out = Vec::new();
     for mut r in latest {
-        // after start, only the committing gate moves (module doc)
-        if !at_start && r.state != StateCode::Committing {
+        // after start, only the committing gate and the records start deferred move (module doc)
+        if !at_start
+            && !matches!(
+                r.state,
+                StateCode::Committing | StateCode::Installing | StateCode::Restarting
+            )
+        {
             continue;
         }
         let id = r.upgrade_id;
@@ -162,7 +160,7 @@ pub(crate) fn due(
             from: r.from_digest,
             loaded: s.loaded(),
             // SEAM-19 INV-DEP-63: an updater whose state cannot be read is never taken as finished
-            updater_active: s.updater_active().unwrap_or(true),
+            updater_active: s.updater_active(id).unwrap_or(true),
             reached_installed,
             gate: committing_gate(
                 mem.committing.get(id.as_bytes()).copied(),
@@ -200,7 +198,7 @@ pub(crate) fn due(
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)] // test module; SEAM-01 §3.11
     use super::*;
-    use crate::upgrade::start::Check;
+    use crate::upgrade::start::{Check, PlanInputs};
     use nv_stx_config::upgrade_record::Drain;
 
     /// A test double: every plan check passes for generations `(core, config)`, the restart facts are given.
@@ -213,16 +211,16 @@ pub(crate) mod tests {
     }
 
     impl PlanSources for Facts {
-        fn cpu_bsp_abi(&self) -> Check {
+        fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn generations(&self) -> Result<(u64, u64), Check> {
+        fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
             Ok((self.core, self.config))
         }
-        fn resources(&self) -> Check {
+        fn resources(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn drain(&self) -> Result<Drain, Check> {
+        fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
             Ok(Drain::NotRequired)
         }
     }
@@ -231,7 +229,7 @@ pub(crate) mod tests {
         fn loaded(&self) -> Loaded {
             self.loaded
         }
-        fn updater_active(&self) -> Option<bool> {
+        fn updater_active(&self, _: OperationId) -> Option<bool> {
             self.updater_active
         }
         fn progress(&self, _: OperationId) -> Option<UpdaterProgress> {
@@ -374,28 +372,69 @@ pub(crate) mod tests {
         );
     }
 
+    /// #1693 review M1: a record start deferred under R2 (the updater still active) is revisited by the later passes
+    /// (`PackageHost::upgrade_facts`, before each `GET /v1/system/upgrades/{id}`). DENY: while the updater is active,
+    /// or its state cannot be read, the pass appends nothing (a running upgrade is never failed). ALLOW: once it has
+    /// settled, the next GET's pass reconciles it by the loaded digest (R3 here, R4 for another digest).
+    #[test]
+    fn a_record_deferred_at_start_is_reconciled_once_the_updater_settles() {
+        let started = frames(&record(StateCode::Started));
+        let mem = UpgradeMem::default();
+        // at start: the boundary record, then R2 defers
+        let active = facts(Loaded::Known(TO), Some(true), Some(installed()));
+        let out = due(&started, &active, &mem, 5, true).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.state, StateCode::Installing);
+        let deferred = frames(&out[0].0);
+        // DENY: the next GET while the updater is still active, or unreadable
+        assert!(due(&deferred, &active, &mem, 6, false).unwrap().is_empty());
+        let unread = facts(Loaded::Known(TO), None, Some(installed()));
+        assert!(due(&deferred, &unread, &mem, 6, false).unwrap().is_empty());
+        // ALLOW: the updater settled; the next GET's pass reconciles it
+        let settled = facts(Loaded::Known(TO), Some(false), Some(installed()));
+        let out = due(&deferred, &settled, &mem, 7, false).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.state, out[0].1), (StateCode::Committing, true));
+        let other = facts(Loaded::Known([7; 32]), Some(false), Some(installed()));
+        let out = due(&deferred, &other, &mem, 7, false).unwrap();
+        assert_eq!(out[0].0.state, StateCode::FailedAfterBoundary);
+        // a restarting record deferred at start moves the same way
+        let restarting = frames(&record(StateCode::Restarting));
+        assert!(
+            due(&restarting, &active, &mem, 6, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            due(&restarting, &settled, &mem, 7, false).unwrap()[0]
+                .0
+                .state,
+            StateCode::Committing
+        );
+    }
+
     /// The product's sources with a given updater journal (the real one is a fixed path).
     struct NoSourcesWith(UpdaterProgress);
     impl PlanSources for NoSourcesWith {
-        fn cpu_bsp_abi(&self) -> Check {
-            NoSources.cpu_bsp_abi()
+        fn cpu_bsp_abi(&self, i: &PlanInputs<'_>) -> Check {
+            NoSources.cpu_bsp_abi(i)
         }
-        fn generations(&self) -> Result<(u64, u64), Check> {
-            NoSources.generations()
+        fn generations(&self, i: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
+            NoSources.generations(i)
         }
-        fn resources(&self) -> Check {
-            NoSources.resources()
+        fn resources(&self, i: &PlanInputs<'_>) -> Check {
+            NoSources.resources(i)
         }
-        fn drain(&self) -> Result<Drain, Check> {
-            NoSources.drain()
+        fn drain(&self, i: &PlanInputs<'_>) -> Result<Drain, Check> {
+            NoSources.drain(i)
         }
     }
     impl UpgradeSources for NoSourcesWith {
         fn loaded(&self) -> Loaded {
             NoSources.loaded()
         }
-        fn updater_active(&self) -> Option<bool> {
-            NoSources.updater_active()
+        fn updater_active(&self, id: OperationId) -> Option<bool> {
+            NoSources.updater_active(id)
         }
         fn progress(&self, _: OperationId) -> Option<UpdaterProgress> {
             Some(self.0.clone())
