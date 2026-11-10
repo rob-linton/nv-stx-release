@@ -672,7 +672,7 @@ impl ConsoleHost {
                 groups
             }
         };
-        // SEAM-20 INV-ERR-24 (CT-ERR-14): the binding's body digest is SHA-256 of the RFC 8785 canonical body, so
+        // SEAM-20 INV-ERR-24: (CT-ERR-14) the binding's body digest is SHA-256 of the RFC 8785 canonical body, so
         // whitespace and member order do not matter; a body with no canonical form (not I-JSON: a duplicate member,
         // say) is malformed, never hashed raw. The register body holds no secret input (SEAM-17 §3.10.5).
         let body_digest = match jcs::body_digest_input(body, true, &[]) {
