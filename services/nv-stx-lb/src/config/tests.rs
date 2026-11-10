@@ -789,6 +789,7 @@ impl tracing::Subscriber for StartLog {
 #[cfg(not(feature = "bed-file-identity"))]
 fn captured_start(cfg: &LbConfig, start: &crate::Start) -> (u8, Vec<String>) {
     let log = StartLog::default();
+    crate::log::hold_a_second_dispatcher();
     let code = tracing::subscriber::with_default(log.clone(), || {
         // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached "never"
         // interest; recompute every callsite's interest with this scoped subscriber in place
@@ -825,6 +826,7 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
             ..Default::default()
         };
         let log = StartLog::default();
+        crate::log::hold_a_second_dispatcher();
         let code = tracing::subscriber::with_default(log.clone(), || {
             // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached
             // "never" interest (seen: the producer's INFO missing in one run, the admission INFO in another);
