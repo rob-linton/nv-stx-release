@@ -91,6 +91,10 @@ pub(crate) struct LoginState {
     bound: AtomicBool,
     /// Added to the host clock: moved only by tests.
     skew_ms: AtomicU64,
+    /// The throttle's monotonic instant when frozen (tests only; `None` reads the host clock), so a throttle test never
+    /// depends on how long the test runs.
+    #[cfg(test)]
+    frozen: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for LoginState {
@@ -110,6 +114,23 @@ impl LoginState {
             throttled: Mutex::new(RefusalFold::default()),
             bound: AtomicBool::new(false),
             skew_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            frozen: Mutex::new(None),
+        }
+    }
+    /// The throttle's monotonic instant: the host clock (in tests, the frozen instant when one is set).
+    fn mono(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.frozen.lock().ok().and_then(|f| *f) {
+            return t;
+        }
+        Instant::now()
+    }
+    /// Freezes the throttle's clock at `at` (tests only).
+    #[cfg(test)]
+    pub(crate) fn freeze_throttle_clock(&self, at: Instant) {
+        if let Ok(mut f) = self.frozen.lock() {
+            *f = Some(at);
         }
     }
     /// Records that the socket is bound.
@@ -297,7 +318,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         return Reply::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     };
     // the SEAM-14 §3.5.1 throttle: per (recovery key, source) only, checked before anything is consumed or verified
-    if let Err(t) = limiter.check(&attempt, Instant::now()) {
+    if let Err(t) = limiter.check(&attempt, host.recovery.login.mono()) {
         tracing::info!(
             f.uid = uid,
             "recovery login throttled on agent.recovery.local"
@@ -363,7 +384,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         // SEAM-14 INV-AUZ-41: an attempt without a live challenge of this uid cannot succeed, so it is not counted;
         // counting it would let junk flush the bounded table
         if counted {
-            let _ = limiter.record_failure(&attempt, Instant::now());
+            let _ = limiter.record_failure(&attempt, host.recovery.login.mono());
         }
         tracing::info!(
             f.uid = uid,
@@ -372,7 +393,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         );
         return Reply::LoginFailed { reason };
     };
-    limiter.record_success(&attempt, Instant::now());
+    limiter.record_success(&attempt, host.recovery.login.mono());
     issue(host, &req.key_id, &k, principal, policy_generation, now, rq)
 }
 
