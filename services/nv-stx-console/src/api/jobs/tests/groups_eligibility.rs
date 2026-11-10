@@ -6,7 +6,8 @@
 //!   their reasons, in resolution order (devices first, then group members), each card once; the record survives a
 //!   reopen.
 //! - No eligible card is `CON_TARGET_INELIGIBLE` (409), two are `ERR_UNSUPPORTED`, an unknown or deleted group is
-//!   `MGT_FIELD_INVALID` (`targets.groups`), `roles` is `ERR_UNSUPPORTED`: each with no job recorded.
+//!   `MGT_FIELD_INVALID` (`targets.groups`), an unknown role text `MGT_FIELD_INVALID` (`targets.roles`; t6b, which
+//!   accepts role selectors, `tests/roles.rs`): each with no job recorded.
 //! - A `core_upgrade` job records `offline_safety: not_applicable`; `rollout.group_size` 2 for it, or 0, is
 //!   `MGT_FIELD_INVALID` (`rollout.group_size`) and a `stage` group size of 2 is `ERR_UNSUPPORTED`, each with nothing
 //!   recorded.
@@ -247,10 +248,11 @@ fn a_group_with_no_or_several_eligible_cards_is_refused_with_nothing_recorded() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// DENY: an unknown group, and a deleted one, are `MGT_FIELD_INVALID` naming `targets.groups`; a role selector stays
-/// `ERR_UNSUPPORTED`; nothing recorded. The administrator's right still refuses the whole request first.
+/// DENY: an unknown group, and a deleted one, are `MGT_FIELD_INVALID` naming `targets.groups`; since t6b an unknown
+/// role text is `MGT_FIELD_INVALID` naming `targets.roles` (t6a had every role selector `ERR_UNSUPPORTED`); nothing
+/// recorded. The administrator's right still refuses the whole request first.
 #[test]
-fn an_unknown_group_is_a_field_problem_and_roles_stay_unsupported() {
+fn an_unknown_group_or_role_text_is_a_field_problem() {
     let (d, c, admin) = served("jobs-groups-unknown");
     let (live, gone) = (group_id(0x44), group_id(0x45));
     let nd = node(0x91);
@@ -280,13 +282,14 @@ fn an_unknown_group_is_a_field_problem_and_roles_stay_unsupported() {
         ));
         assert_eq!(f, "targets.groups", "{gp}");
     }
+    // t6b (RE-4) accepts role selectors (tests/roles.rs); an unknown role text is the field problem, nothing recorded
     let roles = serde_json::to_vec(&serde_json::json!({
-        "artifact": e.artifact, "targets": {"groups": [live], "roles": ["storage"]}, "action": "stage"
+        "artifact": e.artifact, "targets": {"groups": [live], "roles": ["Storage"]}, "action": "stage"
     }))
     .unwrap();
     assert_eq!(
-        refused(create(&c, &admin, "ik_groups_00000000022", &roles)),
-        err::ERR_UNSUPPORTED
+        field_refused(create(&c, &admin, "ik_groups_00000000022", &roles)),
+        "targets.roles"
     );
     // the right is the whole request's, never a per-card exclusion
     let p = PrincipalId::parse_text(&admin).unwrap();

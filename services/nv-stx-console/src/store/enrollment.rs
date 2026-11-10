@@ -165,6 +165,20 @@ pub(crate) struct RegisteredDevice {
     /// `desired_state_revision_seen`). Absent while no HELLO carried it, and left out of the JSON while absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) desired_state_revision_seen: Option<u64>,
+    /// The roles the card's last admitted HELLO reported (key 20.3), the SEAM-11 `DeploymentRole` text forms it named
+    /// that this console knows, deduplicated, in code order (WP-D3-29 t6b; SEAM-23 owner rulings RE-1, RE-5, RE-6 of
+    /// 10 November 2026). Display and selection only, never authority (§3.7 DeviceObserved). Written when an accepted
+    /// HELLO changes it; left out of the JSON while empty, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) observed_roles: Vec<String>,
+    /// HELLO key 20.4 as last reported: whether the card has a role-assignment source (so that `observed_roles` is its
+    /// assignment). Deployment-job role eligibility keys off this field only (RE-3). Left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) role_assignment: bool,
+    /// When the console last stored a change of `observed_roles` or `role_assignment`, Unix milliseconds. Absent while
+    /// no HELLO reported a role fact, and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_as_of_unix_ms: Option<u64>,
 }
 
 /// What became of a desired-state receipt (WP-D1-01 T5).
@@ -852,6 +866,23 @@ pub(crate) struct DeploymentJob {
     /// for records written before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offline_safety: Option<String>,
+    /// The eligible targets whose role eligibility the create could not check, each with its reason
+    /// (`roles_unreported`: the card never reported a role-assignment source), in resolution order (WP-D3-29 t6b;
+    /// SEAM-23 owner ruling RE-3, RE-7). Frozen at create; a card is never both here and in `excluded`. Not
+    /// `warnings` (§3.18.1 reserves that for the plugin-change warning). Left out of the JSON while empty, so a record
+    /// written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) target_warnings: Vec<TargetWarning>,
+}
+
+/// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetWarning {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `roles_unreported`.
+    pub(crate) reason: String,
 }
 
 /// One resolved target a deployment job excluded at create, and why (SEAM-23 INV-CON-45: listed, never dropped).
@@ -861,7 +892,8 @@ pub(crate) struct ExcludedTarget {
     /// `nd_…`.
     pub(crate) device: String,
     /// `target_ineligible` (not registered, removed or revoked) | `action_not_delegated` (the artifact kind's channel
-    /// group is not delegated).
+    /// group is not delegated) | `role_ineligible` (the card reported a role-assignment source and none of its roles
+    /// may execute the artifact's kind, WP-D3-29 t6b RE-3).
     pub(crate) reason: String,
 }
 
