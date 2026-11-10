@@ -438,7 +438,7 @@ async fn read_page<T: GuardedTxn + Send>(
                 .await?,
             }
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     let acked = read.acked;
     let full = read.page.more;

@@ -35,11 +35,11 @@ use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
-    OutboxClassPage, OutboxConsumerKey, TxnOptions, commit_placed,
+    OutboxClassPage, OutboxConsumerKey, OutboxEventKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_telemetry::audit::batch::{
     AuditBatch, MAX_BATCH_EVENTS, OutboxRange, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
@@ -696,7 +696,7 @@ impl AuditSealer {
                 consumer_fence: fence,
                 updated_ns: now_ns,
                 // outbox byte budget: the partition's running byte count through the last event passed (any class)
-                bytes_acked: through(&events, last_order),
+                bytes_acked: through(&events.events, last_order),
             },
             revision,
         )?;

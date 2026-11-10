@@ -1345,8 +1345,11 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 class_filter: vec![EventClass::GcHandoff.as_str().into()],
                 max_evidence_version: 0,
                 acked_order: reached,
-                // outbox byte budget: the partition's running byte count through the last event passed (any class)
+                // outbox byte budget: the partition's running byte count through the last event passed. The class-filtered
+                // read carries only gc.handoff events, so when the cursor stops on an event of another class the count is
+                // unknown (`None`, allowed by the record) until the next gc.handoff passes
                 bytes_acked: page
+                    .events
                     .iter()
                     .find(|(k, _)| k.commit_order == reached)
                     .and_then(|(_, e)| e.bytes_through),

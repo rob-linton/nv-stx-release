@@ -3441,6 +3441,7 @@ pub trait GuardedTxn: Send {
                     acked_order: 0,
                     consumer_fence: 1,
                     updated_ns,
+                    bytes_acked: None,
                 },
                 None,
             )?;

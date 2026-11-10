@@ -2248,6 +2248,7 @@ fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
                 policy_generation: 1,
                 trace_id: Vec::new(),
                 data: Vec::new(),
+                bytes_through: None,
             },
         )
     };
@@ -2357,6 +2358,7 @@ fn outbox_classes_page_keeps_its_classes_and_reports_the_whole_read() {
                 policy_generation: 1,
                 trace_id: Vec::new(),
                 data: Vec::new(),
+                bytes_through: None,
             },
         )
     };
