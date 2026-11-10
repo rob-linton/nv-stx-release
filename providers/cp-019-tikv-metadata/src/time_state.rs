@@ -217,6 +217,154 @@ impl TikvAuthority {
     }
 }
 
+/// What the bed's TimePolicy seed did (`bed-seed-time-policy`, TrustedTime T2; design note §4 "the launcher seeds the
+/// policy").
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicySeed {
+    /// The policy was written at this generation (1 when none was stored).
+    Written {
+        /// The stored generation.
+        generation: u64,
+    },
+    /// The stored policy already says this; nothing written.
+    Unchanged {
+        /// The stored generation.
+        generation: u64,
+    },
+}
+
+/// The seed's decision over the stored value bytes (pure). An absent policy is written at generation 1 and revision 1.
+/// A stored one equal to `new` in everything but the generation is unchanged. Any other is replaced at generation + 1
+/// and revision + 1. Every written body passes the policy rules; a production policy (no test clock, at least two
+/// agreeing) is the caller's choice.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored value that does not decode, a `new` that breaks a body rule, or an exhausted
+/// generation or revision.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn decide_policy_seed(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    mut new: TimePolicy,
+) -> Result<(PolicySeed, Option<Vec<u8>>), MdError> {
+    let current = stored
+        .map(|v| decode_time_record::<TimePolicy>(key, v))
+        .transpose()?;
+    let (generation, revision) = match &current {
+        None => (1, 1),
+        Some((p, rev)) => {
+            new.generation = p.generation;
+            if *p == new {
+                return Ok((
+                    PolicySeed::Unchanged {
+                        generation: p.generation,
+                    },
+                    None,
+                ));
+            }
+            let exhausted =
+                || MdCodecError::ValueMalformed("time policy generation or revision exhausted");
+            (
+                p.generation.checked_add(1).ok_or_else(exhausted)?,
+                rev.checked_add(1).ok_or_else(exhausted)?,
+            )
+        }
+    };
+    new.generation = generation;
+    new.check()?;
+    let bytes = encode_time_record(key, &new, revision)?;
+    Ok((PolicySeed::Written { generation }, Some(bytes)))
+}
+
+/// The bed's TimePolicy seed: one optimistic transaction over `client` (the bed seed tools' raw client), deciding
+/// with [`decide_policy_seed`]. Bed only: production writes the policy through its operator route (later, SEAM-17).
+///
+/// # Errors
+/// As [`decide_policy_seed`], or the store's failure class (a lost race is `MD_CONFLICT`; a re-run decides again).
+#[cfg(feature = "bed-config-source")]
+pub async fn seed_time_policy(
+    client: &tikv_client::TransactionClient,
+    policy: TimePolicy,
+) -> Result<PolicySeed, MdError> {
+    let key = time_policy_key()?;
+    let mut txn = client
+        .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let decided = match txn.get(key.clone()).await {
+        Ok(stored) => decide_policy_seed(&key, stored.as_deref(), policy),
+        Err(e) => Err(map_client_error(&e, None)),
+    };
+    let (out, bytes) = match decided {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let Some(v) = bytes else {
+        let _ = txn.rollback().await;
+        return Ok(out);
+    };
+    if let Err(e) = txn.put(key, v).await {
+        let _ = txn.rollback().await;
+        return Err(map_client_error(&e, None));
+    }
+    txn.commit().await.map_err(|e| map_client_error(&e, None))?;
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "bed-config-source"))]
+mod seed_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use nv_stx_metadata::records::time_state::{TimePolicySource, TimeSourceKind};
+
+    fn policy(ids: &[&str]) -> TimePolicy {
+        TimePolicy::with_defaults(
+            ids.iter()
+                .map(|id| TimePolicySource {
+                    id: (*id).to_owned(),
+                    kind: TimeSourceKind::Nts as i32,
+                    endpoint_ref: format!("{id}.example:4460"),
+                    trust_anchor_ref: "file:/etc/ssl/certs/ca-certificates.crt".to_owned(),
+                })
+                .collect(),
+        )
+    }
+
+    /// First write at generation 1 and revision 1; the same policy again is unchanged; a different one replaces it at
+    /// generation 2 and revision 2; a policy breaking a body rule and a stored value that does not decode are refused,
+    /// never written.
+    #[test]
+    fn the_policy_seed_writes_once_then_advances_only_on_change() {
+        let key = time_policy_key().unwrap();
+        let (out, v1) = decide_policy_seed(&key, None, policy(&["a", "b"])).unwrap();
+        assert_eq!(out, PolicySeed::Written { generation: 1 });
+        let v1 = v1.unwrap();
+        assert_eq!(
+            decode_time_record::<TimePolicy>(&key, &v1).unwrap(),
+            (policy(&["a", "b"]), 1)
+        );
+        assert_eq!(
+            decide_policy_seed(&key, Some(&v1), policy(&["a", "b"])).unwrap(),
+            (PolicySeed::Unchanged { generation: 1 }, None)
+        );
+        let (out, v2) = decide_policy_seed(&key, Some(&v1), policy(&["a", "c"])).unwrap();
+        assert_eq!(out, PolicySeed::Written { generation: 2 });
+        let (p2, rev) = decode_time_record::<TimePolicy>(&key, &v2.unwrap()).unwrap();
+        assert_eq!((p2.generation, rev, p2.sources[1].id.as_str()), (2, 2, "c"));
+        // DENY: a body rule (min_agreeing above the sources) and an undecodable stored value
+        let bad = TimePolicy {
+            min_agreeing_sources: 3,
+            ..policy(&["a", "b"])
+        };
+        assert!(decide_policy_seed(&key, None, bad).is_err());
+        assert!(decide_policy_seed(&key, Some(b"junk"), policy(&["a", "b"])).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

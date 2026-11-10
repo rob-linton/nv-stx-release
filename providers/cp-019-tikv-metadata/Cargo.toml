@@ -116,6 +116,14 @@ name = "bed-seed-binding"
 path = "examples/bed-seed-binding/main.rs"
 required-features = ["bed-config-source"]
 
+# TrustedTime T2 (SEAM-06 §3.15.2; design note §4): the bed's TimePolicy seed (two or more NTS sources) that storage's
+# time sampler qualifies against, test tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-time-policy"
+path = "examples/bed-seed-time-policy/main.rs"
+required-features = ["bed-config-source"]
+test = true
+
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
 # packaged (SEAM-01 INV-WS-50)
 [[example]]
