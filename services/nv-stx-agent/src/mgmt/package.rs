@@ -144,6 +144,7 @@ const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"
 /// journalled in, and resumed from, the node's host `journal`. `None`, with a warning, when it cannot be opened: the
 /// agent still serves management, and the upload routes answer dependency_unavailable. `staging_budget` is node.toml's
 /// `[resources] staging_budget_bytes`; the store enforces [`effective_staging_budget`] of it.
+#[allow(clippy::too_many_arguments)] // the agent's one call site names each of the store's inputs
 pub(crate) fn open_for_node(
     bed_state: Option<&Path>,
     platform: PlatformFacts,
@@ -152,6 +153,7 @@ pub(crate) fn open_for_node(
     devmode: Option<Arc<crate::devmode::DevMode>>,
     share: &Path,
     staging_budget: NonZeroU64,
+    retention: super::idempotency::Retention,
 ) -> Option<Arc<PackageHost>> {
     let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
@@ -174,7 +176,8 @@ pub(crate) fn open_for_node(
         Ok(p) => Some(Arc::new(
             p.with_devmode(devmode)
                 .with_builtin_trust(builtin)
-                .with_card_sources(&dir),
+                .with_card_sources(&dir)
+                .with_retention(retention),
         )),
         Err(e) => {
             tracing::warn!(
@@ -216,9 +219,14 @@ pub(crate) struct PackageHost {
     /// The latest `0x8011` record the journal holds (S6-R23), folded at start and replaced only after a durable
     /// append ([`PackageHost::set_journal_trust`]).
     journal_trust: Mutex<JournalTrust>,
-    /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
-    /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
-    trust_updates: Mutex<Vec<TrustReplay>>,
+    /// Held across a whole trust PUT or reprovision, so two never both pass the If-Match check. The PUT's replays are
+    /// the journal's `0x0042` records ([`super::idempotency`]), which a restart keeps.
+    trust_updates: Mutex<()>,
+    /// The boot clock and node the `0x0042` records are stamped with and expire by ([`PackageHost::with_retention`];
+    /// unwired: never stamped, never expired).
+    retention: super::idempotency::Retention,
+    /// The journal's `0x0042` frames, each decoded once ([`super::idempotency::Decoded`]).
+    idem_decoded: super::idempotency::Decoded,
     /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
     /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
     /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
@@ -235,6 +243,10 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
+    /// The hosted provider supervisors' statuses, in `providers::HOSTED` order (S2.2 task 5d-a): which provider
+    /// process has a session up from which admitted release. Set once the supervisors start; unset (a test's store, or
+    /// before they start), no provider process is known to run.
+    providers: std::sync::OnceLock<Vec<(&'static str, super::providers::ProviderStatus)>>,
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
@@ -261,15 +273,29 @@ pub(crate) struct ChannelConfig {
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
 }
 
-/// The trust PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
-const TRUST_REPLAYS: usize = 64;
+/// The trust PUT's operation name (route registry `system.trust.update`), the idempotency binding's operation.
+const TRUST_UPDATE_OPERATION: &str = "system.trust.update";
 
-/// One accepted trust PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
-struct TrustReplay {
-    key: (String, String),
-    digest: [u8; 32],
-    body: Vec<u8>,
-    tag: String,
+/// The trust PUT's replay renderer for a view over 1 KiB (SEAM-20 §3.16 "digest + resource link"): the view of the
+/// journal's `0x8011` record whose generation the recorded entity tag names, rendered as the PUT rendered it.
+fn trust_replay_body(
+    frames: &[nv_stx_journal::frame::Frame],
+    link: &str,
+    etag: Option<&str>,
+) -> Option<Vec<u8>> {
+    use super::trust_record::{RECORD_TYPE, decode_trust_record};
+    if link != nv_stx_mgmt_api::trust::TRUST_PATH {
+        return None;
+    }
+    let generation: u64 = etag?.strip_prefix('"')?.strip_suffix('"')?.parse().ok()?;
+    let policy = frames
+        .iter()
+        .rev()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .filter_map(|f| decode_trust_record(&f.payload, f.payload_version).ok())
+        .map(|(_, p)| p)
+        .find(|p| p.generation == generation)?;
+    trust_view((TrustSource::Journal, Some(policy))).and_then(|(v, _)| serde_json::to_vec(&v).ok())
 }
 
 impl std::fmt::Debug for PackageHost {
@@ -771,12 +797,15 @@ impl PackageHost {
             staging_budget,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
-            trust_updates: Mutex::new(Vec::new()),
+            trust_updates: Mutex::new(()),
+            retention: super::idempotency::Retention::unwired(),
+            idem_decoded: super::idempotency::Decoded::default(),
             upgrade_sources: Arc::new(crate::upgrade::start::NoSources),
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
+            providers: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
@@ -1007,10 +1036,11 @@ impl PackageHost {
         }
     }
 
-    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key, If-Match against the current
-    /// effective policy's ETag (stale when there is none), the body parses, is admissible and keeps the current
-    /// `policy_class`, its generation is strictly greater; then ONE batch of the `0x8011` record and its
-    /// `mgt.trust.updated` audit record, and only once it is durable the new policy takes effect.
+    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key (the journal's `0x0042`
+    /// records, [`super::idempotency`]), If-Match against the current effective policy's ETag (stale when there is
+    /// none), the body parses, is admissible and keeps the current `policy_class`, its generation is strictly
+    /// greater; then ONE batch of the `0x8011` record, its `0x0042` idempotency record and its `mgt.trust.updated`
+    /// audit record, and only once it is durable the new policy takes effect.
     pub(crate) fn update_trust(
         &self,
         principal: PrincipalId,
@@ -1019,21 +1049,50 @@ impl PackageHost {
         body: &[u8],
         request: &RequestId,
     ) -> Answer {
+        use super::idempotency::{self as idem, Prior};
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
-        let digest = sha256(body);
-        let idem = (principal.to_text(), key.to_owned());
+        let now = self.wall_origin_ms.saturating_add(self.now_ms());
         // held to the end: the If-Match check and the append are one step for every PUT
-        let mut replays = match self.trust_updates.lock() {
+        let _serial = match self.trust_updates.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // SEAM-17 INV-MGT-10: the same key and body replay the first answer; another body is a conflict
-        if let Some(r) = replays.iter().find(|r| r.key == idem) {
-            if r.digest != digest {
-                return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED);
+        let binding = {
+            // Per SEAM-20 §3.16, an idempotency store that cannot be read runs nothing
+            let Ok(journal) = self.journal.lock() else {
+                return refuse(err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE);
+            };
+            let Some(node) = journal.node_id() else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let binding = match idem::Binding::new(
+                node,
+                principal,
+                key,
+                TRUST_UPDATE_OPERATION,
+                nv_stx_mgmt_api::trust::TRUST_PATH,
+                Some(if_match),
+                idem::body_digest(body),
+            ) {
+                Ok(b) => b,
+                Err(c) => return refuse(c),
+            };
+            // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a
+            // conflict and nothing runs
+            match idem::prior(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &self.retention.at(Some(node)),
+            ) {
+                Ok(Prior::Fresh) => binding,
+                Ok(Prior::Replay(r)) => {
+                    return idem::replay(&r, journal.frames(), &trust_replay_body);
+                }
+                Ok(Prior::Conflict) => return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED),
+                Err(c) => return refuse(c),
             }
-            return Answer::ReplayedTagged(200, r.body.clone(), r.tag.clone());
-        }
+        };
         let (_, current) = self.effective_trust();
         // Per SEAM-19 §3.15, with no current policy every If-Match is stale (the first comes from operator provisioning)
         // S6i C5: the 412 names why and the recovery verb, so an operator is not left guessing
@@ -1073,9 +1132,15 @@ impl PackageHost {
                 return refuse(err::ERR_LIMIT_EXCEEDED);
             }
         };
-        let Some(at) =
-            super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
-        else {
+        let Some(at) = super::claim_audit::unix_ns(now) else {
+            return refuse(err::ERR_INTERNAL);
+        };
+        // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
+        let generation = next.generation;
+        let tag = format!("\"{generation}\"");
+        let view = trust_view((TrustSource::Journal, Some(next.clone())))
+            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
+        let Some(view) = view else {
             return refuse(err::ERR_INTERNAL);
         };
         {
@@ -1102,12 +1167,40 @@ impl PackageHost {
                     return refuse(err::ERR_INTERNAL);
                 }
             };
+            let Some(audit_ref) = idem::audit_ref(&audit) else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let outcome = idem::Outcome {
+                status: 200,
+                body: &view,
+                link: nv_stx_mgmt_api::trust::TRUST_PATH,
+                etag: Some(&tag),
+                resource_id: None,
+            };
+            // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+            let at = self.retention.at(Some(node));
+            let record = match idem::record(&binding, &outcome, audit_ref, now, at.boot) {
+                Ok(r) => r,
+                Err(c) => return refuse(c),
+            };
+            // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
+            if let Err(e) = idem::admit(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &at,
+                record.2.len(),
+            ) {
+                return refuse(e.code());
+            }
+            // SEAM-17 INV-MGT-07: the change, its idempotency record and its audit record are one fdatasync'd batch
             let batch = vec![
                 (
                     super::trust_record::RECORD_TYPE,
                     super::trust_record::PAYLOAD_VERSION,
                     payload,
                 ),
+                record,
                 audit,
             ];
             // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
@@ -1124,25 +1217,8 @@ impl PackageHost {
                 return refuse(code);
             }
         }
-        let generation = next.generation;
-        self.set_journal_trust(body.to_vec(), next.clone());
-        let tag = format!("\"{generation}\"");
-        let view = trust_view((TrustSource::Journal, Some(next)))
-            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
-        let Some(b) = view else {
-            // in force and journalled; only the view failed to render
-            return refuse(err::ERR_INTERNAL);
-        };
-        if replays.len() >= TRUST_REPLAYS {
-            replays.remove(0);
-        }
-        replays.push(TrustReplay {
-            key: idem,
-            digest,
-            body: b.clone(),
-            tag: tag.clone(),
-        });
-        Answer::Tagged(200, b, tag)
+        self.set_journal_trust(body.to_vec(), next);
+        Answer::Tagged(200, view, tag)
     }
 
     /// The journal's latest `0x8011` record's seq and why it gives no policy (S6i C5), or `None`.
@@ -1283,6 +1359,13 @@ impl PackageHost {
 
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
         self.builtin_trust = Some(path);
+        self
+    }
+
+    /// The boot clock and node the trust PUT's `0x0042` records are stamped with and expire by (SEAM-20 §3.16; XO
+    /// ruling, 10 November 2026).
+    pub(crate) fn with_retention(mut self, retention: super::idempotency::Retention) -> Self {
+        self.retention = retention;
         self
     }
 
@@ -1796,6 +1879,63 @@ impl PackageHost {
         let _ = self.channel_config.set(c);
     }
 
+    /// The hosted provider supervisors' statuses by instance (S2.2 task 5d-a), set once after they start.
+    pub(crate) fn set_providers(
+        &self,
+        statuses: Vec<(&'static str, super::providers::ProviderStatus)>,
+    ) {
+        let _ = self.providers.set(statuses);
+    }
+
+    /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
+    /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
+    pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
+        self.providers
+            .get()?
+            .iter()
+            .find(|(i, _)| *i == instance)
+            .and_then(|(_, s)| s.running_release())
+    }
+
+    /// Whether any hosted provider has a session up from release `digest` (S2.2 task 5c-1, "mapped"; it holds even
+    /// after the installation that started it is gone).
+    pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
+        self.providers.get().is_some_and(|ps| {
+            ps.iter()
+                .any(|(_, s)| s.running_release().as_ref() == Some(digest))
+        })
+    }
+
+    /// Whether `instance` is removed (S2.2 task 5d-a, condition 2: the supervisor start set leaves it out): its current
+    /// installation ([`super::installations::current_installation`]) is removed, or, when none of its installations
+    /// was ever active, every one of them is. Removing a failed or a replaced installation leaves the instance's
+    /// current one running. A record that does not decode counts as removed (fail closed: nothing starts what may be
+    /// removed); an instance with no record is not removed.
+    pub(crate) fn instance_removed(&self, instance: &str) -> bool {
+        use nv_stx_config::installation_record::InstallationState;
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let mine: Vec<_> = records
+            .iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.instance.as_str() == instance)
+            .collect();
+        let removed = |id| {
+            mine.iter()
+                .rev()
+                .find(|r| r.installation_id == id)
+                .is_some_and(|r| r.state == InstallationState::Removed)
+        };
+        match super::installations::current_installation(mine.iter().copied(), instance) {
+            Some((current, _)) => removed(current),
+            None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
+        }
+    }
+
     /// See [`Self::set_channel_config`].
     pub(crate) fn channel_config(&self) -> Option<&ChannelConfig> {
         self.channel_config.get()
@@ -2295,11 +2435,8 @@ impl PackageHost {
                 tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
                 failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
             })?;
-            batch.push((
-                staged_rec::RECORD_TYPE,
-                staged_rec::PAYLOAD_VERSION,
-                payload,
-            ));
+            // the version is the record's own: a staged record is version 1 (only `removed` is ever version 2)
+            batch.push((staged_rec::RECORD_TYPE, rec.payload_version(), payload));
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
@@ -2473,6 +2610,18 @@ impl PackageHost {
             .get(id)
             .filter(|u| u.owner == owner)
             .map(|u| u.reservation.artifact_kind)
+    }
+
+    /// The kind of the served staged artifact `digest` when `owner` staged it (S2.2 task 5c fix: the console
+    /// channel's staged removal takes the group its upload chose by kind); `None` for another owner's, an unknown or a
+    /// malformed digest, which the route answers with the concealed 404.
+    pub(crate) fn staged_kind(&self, owner: PrincipalId, digest: &str) -> Option<ArtifactKind> {
+        let d = ArtifactDigest::from_str(digest).ok()?;
+        self.lock()
+            .staged
+            .get(&d.0)
+            .filter(|r| r.owner == owner)
+            .map(|r| r.kind)
     }
 
     /// `POST .../uploads`.
@@ -3358,8 +3507,10 @@ fn reservation_modes(
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
-/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
-/// every digest any record names (whose trees the store keeps).
+/// names it) is never served; a record that names no digest is skipped with a warning. A digest whose last record is
+/// `removed` (S2.2 task 5c, [`staged_remove`]) is neither served nor kept, so its tree is removed at start; a later
+/// `staged` record of it (a re-upload) serves it again. Returns the served records and every digest whose tree the
+/// store keeps.
 fn fold_staged<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
 ) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
@@ -3370,7 +3521,11 @@ fn fold_staged<'a>(
     {
         match staged_rec::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
-                if !matches!(last.get(&rec.artifact), Some(None)) {
+                if matches!(last.get(&rec.artifact), Some(None)) {
+                    // never served again once a record of it did not decode
+                } else if rec.staged_state == StagedState::Removed {
+                    last.remove(&rec.artifact);
+                } else {
                     last.insert(rec.artifact, Some(rec));
                 }
             }
@@ -3438,6 +3593,7 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         upload_id: u.upload_id,
         owner: u.owner,
         release_id: m.release_id.clone(),
+        removal: None,
     })
 }
 
@@ -3718,6 +3874,7 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
 }
 
 pub(crate) mod staged_manifest;
+pub(crate) mod staged_remove;
 
 #[cfg(test)]
 mod tests;

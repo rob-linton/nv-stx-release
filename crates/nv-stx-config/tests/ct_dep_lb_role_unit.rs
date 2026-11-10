@@ -172,12 +172,25 @@ fn ct_dep_lb_role_unit_is_the_sketch_and_carries_no_budget() {
             "{key} must not be set in the base unit"
         );
     }
-    // ordering only between roles (INV-DEP-23)
+    // ordering only between roles (INV-DEP-23): no BindsTo=, and the one Requires= names the lb release's own worker
+    // slot records oneshot (S2.7, the SEAM-19 owner's ruling of 10 November 2026), which it is also ordered after
+    assert!(!unit.iter().any(|(_, k, _)| k == "BindsTo"), "no BindsTo=");
+    let requires: Vec<&str> = unit
+        .iter()
+        .filter(|(_, k, _)| k == "Requires")
+        .flat_map(|(_, _, v)| v.split_whitespace())
+        .collect();
+    assert_eq!(
+        requires,
+        ["nv-stx-lbworker-slots.service"],
+        "no Requires= on another role"
+    );
     assert!(
-        !unit
-            .iter()
-            .any(|(_, k, _)| k == "Requires" || k == "BindsTo"),
-        "no Requires=/BindsTo="
+        unit.iter().any(|(s, k, v)| s == "Unit"
+            && k == "After"
+            && v.split_whitespace()
+                .any(|u| u == "nv-stx-lbworker-slots.service")),
+        "ordered after its records oneshot"
     );
     let start_limits: Vec<(&str, &str)> = unit
         .iter()
@@ -242,6 +255,8 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
             "nvstx-lb",
             "nvstx-agent",
         ),
+        // S2.7 (SEAM-16 §12.2 R-21): the lb's per-slot worker broker sockets
+        ("/run/nv-stx/lbworkers", "0711", "nvstx-lb", "nvstx-lb"),
     ];
     assert_eq!(
         dirs,

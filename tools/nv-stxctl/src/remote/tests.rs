@@ -335,7 +335,6 @@ fn the_token_file_is_0600_and_becomes_the_bearer() {
         token_file(&d, "empty", "", 0o600),
         token_file(&d, "inject", "nvx1a_a\rX-Injected: 1", 0o600),
         link,
-        d.join("absent"),
     ] {
         let mut r = remote(1, ca.clone());
         r.token_file = Some(bad.clone());
@@ -359,6 +358,58 @@ fn the_token_file_is_0600_and_becomes_the_bearer() {
     ])
     .unwrap();
     assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// SEAM-20 §3.26 (S0.2): exit 3 is "Not authenticated". DENY: a `--token-file` that does not exist is no session, so
+/// the verb exits 3, naming the file and `nv-stxctl login`, before any connection (nothing listens on port 1).
+/// ALLOW (the usage exit stays): a file that exists but breaks the token rules (a wider mode, a symlink, another
+/// owner) exits 2, never 3; a good file passes `load_bearer` unchanged.
+#[test]
+fn a_missing_token_file_exits_unauthenticated_and_a_refused_one_stays_usage() {
+    use std::os::unix::fs::MetadataExt;
+    let d = tmp("tokexit");
+    std::fs::create_dir_all(&d).unwrap();
+    let (_cfg, ca) = card(&d);
+
+    // DENY: absent
+    let absent = d.join("absent.token");
+    let mut r = remote(1, ca.clone());
+    r.token_file = Some(absent.clone());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(code, 3, "{err_s}");
+    assert!(err_s.contains(&absent.display().to_string()), "{err_s}");
+    assert!(
+        err_s.contains("no session") && err_s.contains("nv-stxctl login"),
+        "{err_s}"
+    );
+    assert!(out.is_empty());
+
+    // ALLOW: an existing file refused by the token rules keeps exit 2
+    let good = token_file(&d, "good", "nvx1a_secretvalue\n", 0o600);
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    for bad in [token_file(&d, "wide", "nvx1a_secretvalue\n", 0o644), link] {
+        let mut r = remote(1, ca.clone());
+        r.token_file = Some(bad.clone());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&r, &mut out, &mut err), EXIT_USAGE, "{bad:?}");
+        assert!(!String::from_utf8_lossy(&err).contains("secretvalue"));
+    }
+    let me = std::fs::metadata(&good).unwrap().uid();
+    let other = move |m: &std::fs::Metadata| m.uid() == me.wrapping_add(1);
+    let mut r = remote(1, ca.clone());
+    r.token_file = Some(good.clone());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run_with(&r, &other, &mut out, &mut err), EXIT_USAGE);
+    assert_eq!(load_bearer(&good, &other).unwrap_err().0, EXIT_USAGE);
+    assert_eq!(load_bearer(&absent, &process_owns).unwrap_err().0, 3);
+    assert_eq!(
+        load_bearer(&good, &process_owns).unwrap(),
+        "nvx1a_secretvalue"
+    );
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -3774,13 +3825,18 @@ fn the_api_matrix_verb() {
     let mut got: Vec<Vec<String>> = lines
         .map(|l| l.split_whitespace().map(str::to_owned).collect())
         .collect();
-    // the published document covers `/v1`; the local-socket row (`/local/v1/node/claim`) is not in it, nor is a
-    // `LocalOnly` `/v1` row (WP-D1-01 S2.1's console unregister), which xtask's coverage rule 3 keeps out of it
+    // the published document covers `/v1`; the local-socket rows (`/local/v1/...`, and the Recovery rows of
+    // agent.recovery.local under `/v1/recovery`) are not in it, nor is a `LocalOnly` `/v1` row (WP-D1-01 S2.1's
+    // console unregister), which xtask's coverage rule 3 keeps out of it
     let mut want: Vec<Vec<String>> = ROUTES
         .iter()
         .filter(|r| {
             r.path_template.starts_with("/v1/")
-                && r.class != nv_stx_mgmt_api::route::RouteClass::LocalOnly
+                && !matches!(
+                    r.class,
+                    nv_stx_mgmt_api::route::RouteClass::Recovery { .. }
+                        | nv_stx_mgmt_api::route::RouteClass::LocalOnly
+                )
         })
         .map(|r| {
             let ActionSelector::Fixed(a) = r.action;

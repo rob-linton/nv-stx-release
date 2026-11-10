@@ -2104,6 +2104,8 @@ name = "nv-stx-billing"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-telemetry",
+ "nv-stx-types",
  "prost 0.14.4",
  "toml",
 ]
@@ -2545,8 +2547,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-cp-022-kms-adapters",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-kernel",
@@ -2554,6 +2558,7 @@ dependencies = [
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
  "nv-stx-locks",
+ "nv-stx-mgmt-api",
  "nv-stx-net",
  "nv-stx-runtime",
  "nv-stx-telemetry",
@@ -2584,6 +2589,8 @@ name = "nv-stx-kms-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-auth",
+ "nv-stx-dcbor",
  "nv-stx-identity",
  "nv-stx-kms-proto",
  "nv-stx-locks",
@@ -2591,6 +2598,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-types",
  "openraft",
+ "prost 0.14.4",
  "redb",
  "rustix",
  "rustls",
@@ -2669,6 +2677,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -2692,10 +2701,12 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "regex",
  "serde",
  "serde_json",
@@ -2896,11 +2907,13 @@ dependencies = [
  "aws-smithy-runtime-api",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-config",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
  "nv-stx-cuobject-rdma",
  "nv-stx-extension",
+ "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
@@ -2954,6 +2967,7 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "nv-stx-version-lifecycle-reference",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3043,6 +3057,15 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-version-lifecycle-reference"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-types",
 ]
 
 [[package]]

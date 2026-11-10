@@ -22,11 +22,23 @@
 //!   locked arena slot, each number at most once per process; never from an argument, the environment or a path. A share-looking argument (a run of 64
 //!   or more hex digits) or any other flag is a usage error, refused before any descriptor is read. Descriptors 0, 1
 //!   and 2 are refused; one descriptor is named once.
-//! - **State**: the store file and `DIR/unseal/manifest.v1` (SEAM-22 §3.14), opened read-only. The AuSK the bundle is
+//! - **State**: `serve`'s layout, the store below `DIR/state` and `DIR/unseal/manifest.v1` (SEAM-22 §3.14), opened
+//!   read-only. The AuSK the bundle is
 //!   signed with, and verifies under, is the store's own (no `--ausk-public`: the trust chain starts at the shares).
 //! - **Output**: built in full in memory, then written to a temporary file (`O_EXCL`, 0600) in `FILE`'s directory,
 //!   fsynced and hard-linked to `FILE` (never replacing a file), the temporary removed and the directory fsynced. A
 //!   refusal writes nothing: no `FILE` and no temporary.
+//!
+//! `nv-stx-kms backup restore --in BUNDLE --ausk-public PUBKEY --state DIR --ausk-public-out FILE --share-fd N
+//! [--share-fd N ...]` (S4.14 slice 3; SEAM-22 §3.21 R3) rebuilds the bundle's authority into the empty state directory
+//! `DIR` with `nv-stx-kms-core::backup::restore::restore_bundle`: the bundle verifies under the pinned `PUBKEY`, the
+//! shares (the same descriptor rules as `export`) rebuild ARR, and `DIR/state` and `DIR/unseal/manifest.v1` are written
+//! at the next authority epoch under a new member ID, with a new AuSK whose public key is published at `FILE` (never
+//! replacing a file). A `DIR` that already holds a store or a manifest is refused. Layout 1 restores no namespace: each
+//! version the bundle names is one `lost_version` line on stderr. One stdout line: `backup restore authority=<hex>
+//! epoch=<n> member=<hex> signer=<hex> revocation_floor=<n> namespaces=<n> lost_versions=<n>
+//! rejected_shares=<x,...|none> verdict=RESTORED` (exit 0), or `backup restore verdict=REFUSED reason=<kind>` (exit 1,
+//! `RestoreRefusalKind`); 64 usage, 78 unreadable input or an existing `--ausk-public-out`, 70 a local failure.
 //!
 //! One stdout line: `backup export authority=<hex> backup_id=<hex> recovery_generation=<n> sections=<n>
 //! signer=<hex> rejected_shares=<x,...|none> signatures=ecdsa-p384-sha384 verdict=EXPORTED` (exit 0), or
@@ -45,6 +57,9 @@ use aws_lc_rs::rand::SystemRandom;
 use nv_stx_kms_core::backup::export::{
     ExportRefusal, ExportRefusalKind, ExportRequest, ExportedBundle, export_bundle, read_share_fds,
     share_arena,
+};
+use nv_stx_kms_core::backup::restore::{
+    RestoreRefusal, RestoreRefusalKind, RestoreRequest, Restored, STATE_SUBDIR, restore_bundle,
 };
 use nv_stx_kms_core::backup::{BUNDLE_MAX, verify_bundle};
 use nv_stx_kms_core::hierarchy::Id16;
@@ -76,7 +91,9 @@ const ARTIFACT: &str = "nv-stx-kms";
 const SECRET_HEX_RUN: usize = 64;
 
 const USAGE: &str = "usage: nv-stx-kms backup verify --in BUNDLE --ausk-public PUBKEY\n       \
-                     nv-stx-kms backup export --state DIR --out FILE --share-fd N [--share-fd N ...]";
+                     nv-stx-kms backup export --state DIR --out FILE --share-fd N [--share-fd N ...]\n       \
+                     nv-stx-kms backup restore --in BUNDLE --ausk-public PUBKEY --state DIR --ausk-public-out FILE \
+                     --share-fd N [--share-fd N ...]";
 
 /// Runs `backup ...` and returns its exit status; `None` when the first argument is not `backup`, which leaves the
 /// invocation to the skeleton.
@@ -94,7 +111,11 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<u8> {
             Ok(a) => export(&a),
             Err(e) => usage(&e),
         },
-        _ => usage("backup takes the verb verify or export"),
+        Some((verb, flags)) if verb.to_str() == Some("restore") => match parse_restore(flags) {
+            Ok(a) => restore(&a),
+            Err(e) => usage(&e),
+        },
+        _ => usage("backup takes the verb verify, export or restore"),
     })
 }
 
@@ -122,8 +143,11 @@ fn share_looking(arg: &OsStr) -> bool {
     false
 }
 
-/// `--state DIR --out FILE` once each and `--share-fd N` 1..=16 times; nothing else.
-pub(crate) fn parse_export(flags: &[OsString]) -> Result<ExportArgs, String> {
+/// The path flags `names` once each and `--share-fd N` 1..=16 times; nothing else. Returns the paths in `names` order.
+fn parse_paths_and_fds(
+    flags: &[OsString],
+    names: &[&'static str],
+) -> Result<(Vec<PathBuf>, Vec<i32>), String> {
     // SEAM-22 INV-KMS-13: a share never arrives as an argument; one that looks like it is refused before anything
     // else, so it is never parsed, echoed or used.
     if flags.iter().any(|f| share_looking(f)) {
@@ -131,48 +155,42 @@ pub(crate) fn parse_export(flags: &[OsString]) -> Result<ExportArgs, String> {
             "an argument looks like a share or a key: shares are read only from --share-fd descriptors".to_owned(),
         );
     }
-    let (mut state, mut out) = (None, None);
+    let mut paths: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut share_fds: Vec<i32> = Vec::new();
     let mut it = flags.iter();
     while let Some(flag) = it.next() {
         let name = flag.to_str().unwrap_or_default();
-        if !matches!(name, "--state" | "--out" | "--share-fd") {
+        let at = names.iter().position(|n| *n == name);
+        if at.is_none() && name != "--share-fd" {
             return Err(format!("unknown argument {}", flag.to_string_lossy()));
         }
         let value = it.next().ok_or_else(|| format!("{name} needs a value"))?;
-        match name {
-            "--share-fd" => {
-                let v = value.to_str().unwrap_or_default();
-                let canonical = !v.is_empty()
-                    && v.bytes().all(|b| b.is_ascii_digit())
-                    && (v == "0" || !v.starts_with('0'));
-                let fd: i32 = canonical.then(|| v.parse().ok()).flatten().ok_or_else(|| {
-                    format!(
-                        "--share-fd {}: not a descriptor number",
-                        value.to_string_lossy()
-                    )
-                })?;
-                if fd <= 2 {
-                    return Err(format!(
-                        "--share-fd {fd}: stdin, stdout and stderr never carry a share"
-                    ));
-                }
-                if share_fds.contains(&fd) {
-                    return Err(format!("--share-fd {fd} given twice"));
-                }
-                share_fds.push(fd);
+        if let Some(i) = at {
+            let slot = paths.get_mut(i).ok_or("flag index")?;
+            if slot.replace(PathBuf::from(value)).is_some() {
+                return Err(format!("{name} given twice"));
             }
-            _ => {
-                let slot = if name == "--state" {
-                    &mut state
-                } else {
-                    &mut out
-                };
-                if slot.replace(PathBuf::from(value)).is_some() {
-                    return Err(format!("{name} given twice"));
-                }
-            }
+            continue;
         }
+        let v = value.to_str().unwrap_or_default();
+        let canonical = !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && (v == "0" || !v.starts_with('0'));
+        let fd: i32 = canonical.then(|| v.parse().ok()).flatten().ok_or_else(|| {
+            format!(
+                "--share-fd {}: not a descriptor number",
+                value.to_string_lossy()
+            )
+        })?;
+        if fd <= 2 {
+            return Err(format!(
+                "--share-fd {fd}: stdin, stdout and stderr never carry a share"
+            ));
+        }
+        if share_fds.contains(&fd) {
+            return Err(format!("--share-fd {fd} given twice"));
+        }
+        share_fds.push(fd);
     }
     if share_fds.is_empty() {
         return Err("--share-fd is required (one per officer share)".to_owned());
@@ -180,14 +198,54 @@ pub(crate) fn parse_export(flags: &[OsString]) -> Result<ExportArgs, String> {
     if share_fds.len() > usize::from(MAX_SHARES) {
         return Err(format!("at most {MAX_SHARES} --share-fd"));
     }
-    let state = state.ok_or("--state is required")?;
-    let out = out.ok_or("--out is required")?;
+    let paths = paths
+        .into_iter()
+        .zip(names)
+        .map(|(p, n)| p.ok_or_else(|| format!("{n} is required")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((paths, share_fds))
+}
+
+/// `--state DIR --out FILE` once each and `--share-fd N` 1..=16 times; nothing else.
+pub(crate) fn parse_export(flags: &[OsString]) -> Result<ExportArgs, String> {
+    let (paths, share_fds) = parse_paths_and_fds(flags, &["--state", "--out"])?;
+    let [state, out] = <[PathBuf; 2]>::try_from(paths).map_err(|_| "flags")?;
     if out.file_name().is_none() {
         return Err("--out must name a file".to_owned());
     }
     Ok(ExportArgs {
         state,
         out,
+        share_fds,
+    })
+}
+
+/// `restore`'s parsed arguments: paths and descriptor numbers only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreArgs {
+    pub(crate) bundle: PathBuf,
+    pub(crate) ausk_public: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) ausk_public_out: PathBuf,
+    pub(crate) share_fds: Vec<i32>,
+}
+
+/// `--in BUNDLE --ausk-public PUBKEY --state DIR --ausk-public-out FILE` once each and `--share-fd N` 1..=16 times.
+pub(crate) fn parse_restore(flags: &[OsString]) -> Result<RestoreArgs, String> {
+    let (paths, share_fds) = parse_paths_and_fds(
+        flags,
+        &["--in", "--ausk-public", "--state", "--ausk-public-out"],
+    )?;
+    let [bundle, ausk_public, state, ausk_public_out] =
+        <[PathBuf; 4]>::try_from(paths).map_err(|_| "flags")?;
+    if ausk_public_out.file_name().is_none() {
+        return Err("--ausk-public-out must name a file".to_owned());
+    }
+    Ok(RestoreArgs {
+        bundle,
+        ausk_public,
+        state,
+        ausk_public_out,
         share_fds,
     })
 }
@@ -264,8 +322,10 @@ fn export(a: &ExportArgs) -> u8 {
         artifact_name: ARTIFACT.to_owned(),
         security_version: crate::serve::SECURITY_VERSION,
     };
+    // `serve`'s layout: the store below `<state>/state`, the manifest at `<state>/unseal/manifest.v1`
+    let store_dir = a.state.join(STATE_SUBDIR);
     let req = ExportRequest {
-        state_dir: &a.state,
+        state_dir: &store_dir,
         manifest: &manifest,
         software: &software,
         created_at,
@@ -282,6 +342,149 @@ fn export(a: &ExportArgs) -> u8 {
     }
     report(&exported_line(&bundle));
     EXIT_EXPORTED
+}
+
+fn restore(a: &RestoreArgs) -> u8 {
+    let fail = |code: u8, what: &str| {
+        diagnostic(&format!("nv-stx-kms backup restore: {what}"));
+        code
+    };
+    // Nothing is read before the AuSK output is known to be publishable: an existing file is never replaced.
+    if fs::symlink_metadata(&a.ausk_public_out).is_ok() {
+        return fail(
+            EXIT_UNREADABLE,
+            &format!(
+                "--ausk-public-out {} exists; restore never replaces a file",
+                a.ausk_public_out.display()
+            ),
+        );
+    }
+    let out_dir = out_dir(&a.ausk_public_out);
+    if !fs::metadata(&out_dir).is_ok_and(|m| m.is_dir()) {
+        return fail(
+            EXIT_UNREADABLE,
+            &format!(
+                "--ausk-public-out: {} is not a directory",
+                out_dir.display()
+            ),
+        );
+    }
+    let public = match read_capped(&a.ausk_public, PUBLIC_KEY_MAX) {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(
+                EXIT_UNREADABLE,
+                &format!("--ausk-public {}: {e}", a.ausk_public.display()),
+            );
+        }
+    };
+    let bundle = match read_capped(&a.bundle, BUNDLE_MAX) {
+        Ok(b) => b,
+        Err(e) => {
+            return fail(
+                EXIT_UNREADABLE,
+                &format!("--in {}: {e}", a.bundle.display()),
+            );
+        }
+    };
+    let arena = match share_arena() {
+        Ok(arena) => arena,
+        Err(e) => return fail(EXIT_INTERNAL, &e.to_string()),
+    };
+    // SEAM-22 INV-KMS-13: the shares come only from the argv-named inherited descriptors (export's exec protocol;
+    // the two files above are already closed)
+    let shares: Vec<SecretSlot> = match read_share_fds(&arena, &a.share_fds) {
+        Ok(shares) => shares,
+        Err(e) => return restore_refused(&RestoreRefusal::from(e)),
+    };
+    let now = match crate::session::restore_now() {
+        Ok(t) => t,
+        Err(e) => return fail(EXIT_INTERNAL, &e),
+    };
+    let software = ReleaseFloor {
+        artifact_name: ARTIFACT.to_owned(),
+        security_version: crate::serve::SECURITY_VERSION,
+    };
+    let req = RestoreRequest {
+        bundle: &bundle,
+        ausk_public: &public,
+        state_dir: &a.state,
+        software: &software,
+        now,
+    };
+    let r = match restore_bundle(&req, &shares, &SystemRandom::new()) {
+        Ok(r) => r,
+        Err(e) => return restore_refused(&e),
+    };
+    drop(shares);
+    // R3: uncovered versions are reported, never silently dropped (layout 1 carries no version material)
+    for l in &r.lost_versions {
+        diagnostic(&format!(
+            "nv-stx-kms backup restore: lost_version tenant={} namespace={} key={} version={} state={}",
+            hex16(&l.tenant_id),
+            hex16(&l.namespace_id),
+            hex16(&l.key_id),
+            l.version,
+            l.state
+        ));
+    }
+    let line = restored_line(&r);
+    if let Err(e) = publish_no_clobber(&a.ausk_public_out, &out_dir, &r.ausk_public) {
+        // the member is restored; the operator still gets the key's identity on stdout
+        report(&line);
+        return fail(
+            EXIT_UNREADABLE,
+            &format!("--ausk-public-out {}: {e}", a.ausk_public_out.display()),
+        );
+    }
+    report(&line);
+    EXIT_EXPORTED
+}
+
+fn restored_line(r: &Restored) -> String {
+    let rejected = if r.rejected_shares.is_empty() {
+        "none".to_owned()
+    } else {
+        r.rejected_shares
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "backup restore authority={} epoch={} member={} signer={} revocation_floor={} namespaces={} \
+         lost_versions={} rejected_shares={rejected} verdict=RESTORED",
+        hex16(&r.authority_id),
+        r.epoch,
+        hex16(&r.member_id),
+        hex16(&r.ausk_key_id),
+        r.revocation_floor,
+        r.namespaces,
+        r.lost_versions.len(),
+    )
+}
+
+/// Prints a restore refusal (exit 1), or the diagnostic of an unreadable input (78) or a local failure (70).
+fn restore_refused(e: &RestoreRefusal) -> u8 {
+    match e.kind() {
+        RestoreRefusalKind::Unreadable => {
+            diagnostic(&format!("nv-stx-kms backup restore: {e}"));
+            EXIT_UNREADABLE
+        }
+        RestoreRefusalKind::Internal => {
+            diagnostic(&format!("nv-stx-kms backup restore: {e}"));
+            EXIT_INTERNAL
+        }
+        kind => {
+            report(&format!(
+                "backup restore verdict=REFUSED reason={}",
+                kind.as_str()
+            ));
+            // The refusal detail carries no share, ARR, SEK or AuSK byte (RestoreRefusal).
+            diagnostic(&format!("nv-stx-kms backup restore: {e}"));
+            EXIT_REFUSED
+        }
+    }
 }
 
 fn exported_line(b: &ExportedBundle) -> String {

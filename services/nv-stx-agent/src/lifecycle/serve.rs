@@ -481,6 +481,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
+    // this node; the boot ID is read once, here, at start
+    let retention = mgmt::idempotency::Retention::new(
+        std::sync::Arc::new(mgmt::idempotency::SystemBoot::read()),
+        *node.node_id.as_bytes(),
+    );
     // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
     let packages = mgmt::package::open_for_node(
         bed_state,
@@ -490,6 +496,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         devmode.clone(),
         &share,
         staging_budget,
+        retention.clone(),
     );
     if let Some(p) = &packages {
         // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
@@ -532,7 +539,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             .map(|h| {
                 std::sync::Arc::new(
                     h.with_devmode(devmode.clone())
-                        .with_packages(packages.clone()),
+                        .with_packages(packages.clone())
+                        .with_retention(retention.clone()),
                 )
             }),
         )
@@ -563,8 +571,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
+    // S2.2 task 5d-a (condition 2): an instance whose current installation is removed is not supervised, even
+    // when [providers] hosts it: its kept release link would otherwise be dialled
+    let start = mgmt::providers::start_set(
+        |instance| providers.hosts(instance),
+        |instance| {
+            packages
+                .as_ref()
+                .is_some_and(|p| p.instance_removed(instance))
+        },
+    );
     let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+        mgmt::providers::start_hosted(start, provider_cfg);
+    // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
+    if let Some(p) = &packages {
+        p.set_providers(vec![
+            (mgmt::providers::CP023.instance, cp023_status.clone()),
+            (mgmt::providers::CP020.instance, cp020_status.clone()),
+        ]);
+    }
     let claim_host = claim_host
         .with_provider(cp023_status)
         .with_cp020_provider(cp020_status);
@@ -717,6 +742,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     });
+    // agent.recovery.local (SEAM-12 0x0003; SEAM-17 §3.19; WP-D1-18 slice 1b): the recovery login and status, its own
+    // accept thread, its connections on this runtime. A missing nvstx-recovery group or a refused bind leaves the node
+    // serving without it (no recovery login then)
+    let recovery_path = crate::recovery::socket::start(
+        &runtime_dir,
+        std::sync::Arc::clone(&at_stop),
+        tokio::runtime::Handle::current(),
+    );
     let _node = node;
     let _ownership = ownership;
     loop {
@@ -726,6 +759,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
                 if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &recovery_path {
                     let _ = std::fs::remove_file(p);
                 }
                 if let Some(p) = &svcadmit_path {

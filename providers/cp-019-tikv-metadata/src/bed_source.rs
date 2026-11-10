@@ -589,7 +589,17 @@ pub async fn seed_credential_in<T: SeedTxn>(
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
         None
     } else {
-        Some(namespace_stripe_rows(&rec.scope, s)?)
+        // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
+        // accepted); CP-019's check refuses a stripe-0 creation without it. An existing namespace gets none (no backfill)
+        let mut rows = namespace_stripe_rows(&rec.scope, s)?;
+        rows.push(crate::backup_coverage::creation_row(&rec.scope)?);
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::row_reads(&rows)? {
+            let v = txn.get(&key).await?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_rows(&rows, &stored)?;
+        Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
     let mirror = principal_mirror_row(txn, rec).await?;
@@ -972,10 +982,13 @@ async fn emit_binding_changed<T: BindingChangeTxn>(
         policy_generation,
         trace_id: Vec::new(),
         data: data.to_vec(),
+        // the bed seed is a bench write outside the byte budget: uncounted, as an event of before the budget
+        bytes_through: None,
     };
     let head = OutboxPartitionHead {
         next_order,
         last_event_id: event.id.as_bytes().to_vec(),
+        bytes_emitted: None,
     };
     let ev = crate::record_value::encode_owned(scope, &ek, &body)?;
     // SEAM-03 INV-MD-31: the event at the head's next order, the head advanced past it at its revision plus one

@@ -10,6 +10,7 @@ fn code(e: S3Error) -> nv_stx_errors::ErrorCode {
 
 fn row(key: &str) -> VersionRow {
     VersionRow {
+        version: None,
         key: key.as_bytes().to_vec(),
         size: 5,
         etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),

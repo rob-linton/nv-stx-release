@@ -45,11 +45,12 @@ use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
 use crate::state::records::{
     AuthorityRecord, DestroyStage, KeyClass, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
     MAX_SEAL_NONCES, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
-    RevocationClass, RevocationReason, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
+    RevocationClass, RevocationReason, RevocationRecord, TrustDomain, VersionSealLog,
+    WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
-    EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store, StoreError,
-    VersionCreate, ViewContext, destroy_commitment,
+    AdmittedNonce, EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store,
+    StoreError, VersionCreate, ViewContext, destroy_commitment,
 };
 
 // ---- fixtures -----------------------------------------------------------------------------------------------
@@ -426,8 +427,25 @@ impl Bed {
         }
     }
 
+    /// Handles `op` for `ctx` through the public entry point, sealed as `verify_admin_request` would seal it, with an
+    /// expiry no entry of these tests reaches (the expiry itself is tested in `wire`).
     fn run(&mut self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
-        handle_destroy(self.store.as_mut().unwrap(), ctx, &op)
+        let nonce = self.admitted(ctx, u64::MAX);
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_destroy(self.store.as_mut().unwrap(), verified)
+    }
+
+    /// The admitted nonce of `ctx` (as `verify_admin_request` makes one; one per entry, so one per context) judged at
+    /// `ctx`'s entry time, live until `until`.
+    fn admitted(&self, ctx: &AdminContext, until: u64) -> AdmittedNonce {
+        let n = ctx.entry.audit.0;
+        let mut nonce = [0x6e; 16];
+        nonce[8..].copy_from_slice(&n.to_be_bytes());
+        AdmittedNonce {
+            nonce,
+            expires_ms: until,
+            high_water_ms: u64::try_from(ctx.entry.now.upper().as_millis()).unwrap(),
+        }
     }
 
     /// The seal-nonce log of v`n` in namespace A.
@@ -1343,7 +1361,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
         cooling_days: 7,
     };
     assert!(matches!(
-        handle_destroy(bed.store.as_mut().unwrap(), &own, &op),
+        bed.run(&own, op),
         Ok(DestroyOutcome::ApprovalPending { .. })
     ));
 }
@@ -1393,3 +1411,348 @@ fn concealed_and_role_codes_are_the_registered_auz_codes() {
     assert_eq!(AdminRefusal::Denied.code(), Some("AUZ_DENIED"));
     assert_eq!(OP_KEY_DESTRUCTION, 0x0225);
 }
+
+// ---- the admitted nonce (in-process layer, slice 3b) -------------------------------------------------------------
+
+/// The persisted replay state as a set, with its high-water time.
+fn replay_state(bed: &Bed) -> (u64, BTreeSet<([u8; 16], u64)>) {
+    let (hw, live) = bed.store().admin_replay_state().unwrap();
+    (hw, live.into_iter().collect())
+}
+
+/// In-process layer (kms-core; SEAM-14 owner decision, 9 Nov 2026, amended): a refused op writes its admitted nonce and
+/// nothing else, and the write is the same for another namespace's key and an unknown key (one nonce more, the same
+/// high-water time); an admitted op carries its nonce in its own transaction.
+#[test]
+fn inproc_a_refused_op_writes_only_its_nonce_the_same_for_a_foreign_and_an_unknown_key() {
+    let mut bed = Bed::new("nonce-refused");
+    let unknown = KeyId::from_bytes(id16(0x99)).unwrap();
+    let (hw0, set0) = replay_state(&bed);
+    assert_eq!((hw0, set0.len()), (0, 0));
+
+    let mut written = Vec::new();
+    for kid in [kid_b(), unknown] {
+        let c = bed.ctx(requester(), 1, T0);
+        let nonce = bed.admitted(&c, u64::MAX);
+        let (_, before) = replay_state(&bed);
+        let op = DestroyOp::Request {
+            key: target(kid, 1),
+            reason: reason(),
+            cooling_days: 7,
+        };
+        let err = bed.denied(&c, op, 1, "AUZ_NOT_FOUND");
+        let (hw, after) = replay_state(&bed);
+        let added: Vec<_> = after.difference(&before).copied().collect();
+        assert_eq!(added, vec![(nonce.nonce, u64::MAX)], "exactly its nonce");
+        assert!(before.is_subset(&after));
+        written.push((err, hw, added.len()));
+    }
+    assert_eq!(written[0], written[1], "the same answer and the same write");
+    assert_eq!(written[0].1, u64::try_from(T0 + WIDTH).unwrap());
+
+    // an expired verification is refused before the store is read, and its nonce is written the same way
+    let c = bed.ctx(requester(), 1, T0);
+    let nonce = bed.admitted(&c, u64::try_from(T0).unwrap());
+    let before: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    let verified =
+        VerifiedAdminRequest::seal(c, request_op(1, 7), u64::try_from(T0).unwrap(), nonce);
+    let err = handle_destroy(bed.store.as_mut().unwrap(), verified).unwrap_err();
+    assert_eq!(err.code(), Some("AUZ_TOKEN_EXPIRED"));
+    assert_eq!(before, (1..=3).map(|k| bed.rec(k)).collect::<Vec<_>>());
+    // (its expiry is not after the high-water time, so the write is the mark alone: it can never be replayed)
+    assert_eq!(replay_state(&bed).1.len(), 2);
+
+    // PRESERVE: an admitted op writes its record and its nonce in one transaction
+    let c = bed.ctx(requester(), 1, T0);
+    let nonce = bed.admitted(&c, u64::MAX);
+    assert!(matches!(
+        bed.run(&c, request_op(1, 7)),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+    assert!(bed.rec(1).destroy.is_some());
+    assert!(replay_state(&bed).1.contains(&(nonce.nonce, u64::MAX)));
+}
+
+/// In-process layer: when the nonce cannot be written the answer is `AUZ_DEPENDENCY_UNAVAILABLE`, the op is not
+/// applied (an admitted op and a refused one alike), and a replay cache cannot be seeded from that store (fail closed).
+#[test]
+fn inproc_a_nonce_that_cannot_be_written_refuses_dependency_unavailable_and_applies_nothing() {
+    let mut bed = Bed::new("nonce-fail");
+    // PRESERVE first: the same op is admitted on a healthy store
+    let mut healthy = Bed::new("nonce-fail-ok");
+    assert!(matches!(
+        healthy.run(&healthy.ctx(requester(), 1, T0), request_op(1, 7)),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+
+    bed.store()
+        .corrupt_admin_replay_mark(&bed.entry(T0))
+        .unwrap();
+    let before: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    for op in [request_op(1, 7), request_op(9, 7)] {
+        let err = bed.run(&bed.ctx(requester(), 1, T0), op).unwrap_err();
+        assert_eq!(err, AdminRefusal::NonceUnavailable);
+        assert_eq!(err.code(), Some("AUZ_DEPENDENCY_UNAVAILABLE"));
+    }
+    assert_eq!(before, (1..=3).map(|k| bed.rec(k)).collect::<Vec<_>>());
+    assert!(bed.rec(1).destroy.is_none());
+    assert_eq!(
+        crate::admin::open_admin_replay(bed.store()).unwrap_err(),
+        AdminRefusal::NonceUnavailable
+    );
+}
+
+// ---- op 0x0222 RevokeKey -------------------------------------------------------------------------------------
+
+/// A custody rule that makes no rotation successor.
+fn no_successor(_: &KeyVersionRecord) -> Option<VersionCreate> {
+    None
+}
+
+/// The successor's material in the rotation tests: a software blob distinct from the bed's [`BLOB`].
+const ROTATED_BLOB: [u8; 40] = [0x5a; 40];
+
+/// A custody rule that makes a fresh software successor (the oracle: its blob is [`ROTATED_BLOB`], never the
+/// current version's).
+fn fresh_software(cur: &KeyVersionRecord) -> Option<VersionCreate> {
+    Some(VersionCreate {
+        material: KeyMaterialRef::Software {
+            blob: ROTATED_BLOB.to_vec(),
+        },
+        wrap_alg: cur.wrap_alg,
+        wrapped_under: None,
+        export_permitted: cur.export_permitted,
+    })
+}
+
+impl Bed {
+    /// Handles a `RevokeKey` of v`n` of `kid` for `ctx`, sealed as `verify_admin_request` would seal it.
+    fn revoke(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RevokeOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            reason: RevocationReason::KeyCompromised,
+        };
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
+    /// Handles a `RotateKey` of `kid` for `ctx` with the custody rule `rotation`.
+    fn rotate(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        rotation: RotationMaterial<'_>,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let verified =
+            VerifiedAdminRequest::seal(ctx.clone(), RotateOp { key_id: kid }, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, rotation)
+    }
+
+    /// v`n` of `kid` in `scope`, or `None` when the store holds no such version.
+    fn rec_opt(&self, scope: NamespaceScope, kid: KeyId, n: u64) -> Option<KeyVersionRecord> {
+        self.store()
+            .view(ViewContext {
+                entry: self.entry(T0),
+                audit_tier: AuditReserveTier::Normal,
+            })
+            .unwrap()
+            .version_record(&scope, &kid, v(n))
+            .unwrap()
+    }
+
+    fn revocation(&self, seq: u64) -> Option<RevocationRecord> {
+        self.store()
+            .view(ViewContext {
+                entry: self.entry(T0),
+                audit_tier: AuditReserveTier::Normal,
+            })
+            .unwrap()
+            .revocation(seq)
+            .unwrap()
+    }
+}
+
+/// ALLOW (SEAM-22 §3.7 "Revoke", INV-KMS-06): a key admin of namespace A revokes its active v3. The version is
+/// `Revoked`, its state generation moved, and the `RevocationRecord` at `RevocationSeq + 1` (the bed's revocation of v2
+/// is seq 1) names exactly that version, its namespace and the reason; no approval was asked for.
+#[test]
+fn inproc_revoke_a_key_admin_revokes_the_active_version_with_its_revocation_record() {
+    let mut bed = Bed::new("revoke-allow");
+    let before = bed.rec(3);
+    assert_eq!(before.state, KeyVersionState::Active);
+    assert_eq!(bed.revocation(2), None);
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.revoke(&ctx, kid_a(), 3).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    let after = bed.rec(3);
+    assert_eq!(after.state, KeyVersionState::Revoked);
+    assert_eq!(after.state_generation, before.state_generation + 1);
+    let rev = bed.revocation(2).unwrap();
+    assert_eq!(rev.key, Some(kref(scope_a(), kid_a(), 3)));
+    assert_eq!(rev.scope, Some(scope_a()));
+    assert_eq!(rev.reason, RevocationReason::KeyCompromised);
+    // namespace B's active version is untouched
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+}
+
+/// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE revoke that follows on the same bed:
+/// - a caller without `namespace.key-admin` is `AUZ_DENIED`;
+/// - namespace B's active version, named from namespace A, is `AUZ_NOT_FOUND`, the same refusal as an unknown key;
+/// - a `Retired` and an already `Revoked` version are `KMS_STATE_CONFLICT` (no second `RevocationSeq`).
+///
+/// No refusal changes a version or commits a revocation record.
+#[test]
+fn inproc_revoke_deny_role_foreign_unknown_and_wrong_state_then_preserve() {
+    let mut bed = Bed::new("revoke-deny");
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.revoke(&read_only, kid_a(), 3),
+        Err(AdminRefusal::Denied)
+    );
+
+    let ctx = bed.ctx(requester(), 2, T0);
+    let foreign = bed.revoke(&ctx, kid_b(), 2).unwrap_err();
+    let ctx = bed.ctx(requester(), 2, T0);
+    let unknown = bed
+        .revoke(&ctx, KeyId::from_bytes(id16(0x5e)).unwrap(), 2)
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+
+    for n in [1, 2] {
+        let ctx = bed.ctx(requester(), n, T0);
+        let err = bed.revoke(&ctx, kid_a(), n).unwrap_err();
+        assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
+    }
+    assert_eq!(bed.rec(1).state, KeyVersionState::Retired);
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+    assert_eq!(bed.revocation(2), None, "no refusal committed a revocation");
+
+    // PRESERVE: the legitimate revoke on the same bed
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.revoke(&ctx, kid_a(), 3).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
+}
+
+// ---- op 0x0220 RotateKey -------------------------------------------------------------------------------------
+
+/// ALLOW (SEAM-22 §3.7 "Generate / Rotate"; INV-KMS-20): a key admin of namespace A rotates `kid_a` (active v3). v4
+/// is `Active` with the custody rule's fresh material, v3 is `DecryptOnly` (still readable, its material unchanged),
+/// and namespace B's lineage is untouched.
+#[test]
+fn inproc_rotate_a_key_admin_rotates_and_the_old_version_is_decrypt_only() {
+    let mut bed = Bed::new("rotate-allow");
+    let v3_before = bed.rec(3);
+    assert_eq!(v3_before.state, KeyVersionState::Active);
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.rotate(&ctx, kid_a(), &fresh_software).unwrap(),
+        AdminOutcome::Rotated {
+            active: kref(scope_a(), kid_a(), 4),
+            previous: v(3),
+        }
+    );
+    let v4 = bed.rec(4);
+    assert_eq!(v4.state, KeyVersionState::Active);
+    assert_eq!(
+        v4.material,
+        KeyMaterialRef::Software {
+            blob: ROTATED_BLOB.to_vec()
+        }
+    );
+    let v3 = bed.rec(3);
+    assert_eq!(v3.state, KeyVersionState::DecryptOnly);
+    assert_eq!(v3.material, v3_before.material);
+    assert_eq!(v3.state_generation, v3_before.state_generation + 1);
+    assert_eq!(bed.rec_opt(scope_b(), kid_b(), 3), None);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+}
+
+/// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE rotate that follows on the same bed:
+/// - a caller without `namespace.key-admin` is `AUZ_DENIED`;
+/// - namespace B's lineage, named from namespace A, is `AUZ_NOT_FOUND`, the same refusal as an unknown lineage;
+/// - a custody rule that makes no successor is `ERR_UNSUPPORTED`.
+///
+/// No refusal adds a version or changes v3. Then a lineage with no `Active` version (v3 revoked) is
+/// `KMS_STATE_CONFLICT`, and on a second bed the legitimate rotate succeeds.
+#[test]
+fn inproc_rotate_deny_role_foreign_unknown_no_successor_and_no_active_then_preserve() {
+    let mut bed = Bed::new("rotate-deny");
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.rotate(&read_only, kid_a(), &fresh_software),
+        Err(AdminRefusal::Denied)
+    );
+    let ctx = bed.ctx(requester(), 3, T0);
+    let foreign = bed.rotate(&ctx, kid_b(), &fresh_software).unwrap_err();
+    let ctx = bed.ctx(requester(), 3, T0);
+    let unknown = bed
+        .rotate(
+            &ctx,
+            KeyId::from_bytes(id16(0x5e)).unwrap(),
+            &fresh_software,
+        )
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    let ctx = bed.ctx(requester(), 3, T0);
+    let err = bed.rotate(&ctx, kid_a(), &no_successor).unwrap_err();
+    assert_eq!(err.code(), Some("ERR_UNSUPPORTED"), "{err:?}");
+    assert_eq!(
+        bed.rec_opt(scope_a(), kid_a(), 4),
+        None,
+        "no refusal added a version"
+    );
+    assert_eq!(bed.rec_opt(scope_b(), kid_b(), 3), None);
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+
+    // PRESERVE: the legitimate rotate on the same bed
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert!(matches!(
+        bed.rotate(&ctx, kid_a(), &fresh_software),
+        Ok(AdminOutcome::Rotated { .. })
+    ));
+
+    // no Active version: v3 revoked on a fresh bed, then the rotate is a state conflict and adds nothing
+    let mut bed = Bed::new("rotate-no-active");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.revoke(&ctx, kid_a(), 3).unwrap();
+    let ctx = bed.ctx(requester(), 3, T0);
+    let err = bed.rotate(&ctx, kid_a(), &fresh_software).unwrap_err();
+    assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
+    assert_eq!(bed.rec_opt(scope_a(), kid_a(), 4), None);
+}
+
+/// `verify_admin_request` (slice 3a), on this module's store fixtures.
+mod wire;

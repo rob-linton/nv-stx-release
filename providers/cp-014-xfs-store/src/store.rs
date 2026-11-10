@@ -143,6 +143,10 @@ pub struct XfsStore {
     /// Round-robin over those lanes, one turn counter per key (its slot-0 form): a store-wide counter would let keys
     /// that alternate pin each key to one slot.
     next_slot: Mutex<HashMap<LaneKey, u8>>,
+    /// Segment recycling ([`crate::recycle`]): a dead segment goes to its allocation's free list and a new segment
+    /// takes a free file of its allocation and security domain. Off for [`XfsStore::new`]; [`crate::lifecycle`] turns
+    /// it on.
+    recycle_segments: bool,
     /// Zero-ahead's view of this pool's write load: every lane reads it, every lane write and its sync enters it
     /// ([`crate::zero_ahead::wants_zeros`]: a batch over `SMALL_BATCH_BYTES` zeros ahead only while writes run one at
     /// a time, so a bandwidth-bound device never writes each byte twice).
@@ -258,6 +262,7 @@ impl XfsStore {
             lanes: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             small_record_lanes: 1,
+            recycle_segments: false,
             next_slot: Mutex::new(HashMap::new()),
             load: Arc::new(WriteLoad::default()),
             #[cfg(feature = "object-meta")]
@@ -275,6 +280,19 @@ impl XfsStore {
     pub fn with_small_record_lanes(mut self, n: u8) -> Self {
         self.small_record_lanes = n.clamp(1, MAX_SMALL_RECORD_LANES);
         self
+    }
+
+    /// Segment recycling on or off ([`crate::recycle`]; off by default for [`XfsStore::new`]).
+    #[must_use]
+    pub fn with_segment_recycling(mut self, on: bool) -> Self {
+        self.recycle_segments = on;
+        self
+    }
+
+    /// The most free files one allocation and security domain keeps: two per small-record lane (a surplus dead
+    /// segment is unlinked).
+    fn free_list_bound(&self) -> usize {
+        usize::from(self.small_record_lanes).saturating_mul(2)
     }
 
     pub fn config(&self) -> &XfsStoreConfig {
@@ -326,6 +344,7 @@ impl XfsStore {
             return Err(NvStxError::builder(pf::PF_NO_CAPACITY).build());
         }
         let header = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment: self.cfg.record_alignment,
             check_block_size: self.cfg.check_block_size,
@@ -344,7 +363,15 @@ impl XfsStore {
             writer_epoch,
             tlvs: vec![profile.clone()],
         };
-        let mut lane = Lane::create(self.root.as_fd(), header)?;
+        let recycled = if self.recycle_segments {
+            Lane::create_recycled(self.root.as_fd(), header.clone())?
+        } else {
+            None
+        };
+        let mut lane = match recycled {
+            Some(l) => l,
+            None => Lane::create(self.root.as_fd(), header)?,
+        };
         lane.set_write_load(Arc::clone(&self.load));
         Ok(lane)
     }
@@ -1146,7 +1173,8 @@ impl XfsStore {
             // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
             let mut held = false;
             match scan.end {
-                ReplayEnd::Clean => {}
+                // a recycled segment's end of log is its clean end (nv-stx R1: nothing past it was acknowledged)
+                ReplayEnd::Clean | ReplayEnd::RecycledEnd { .. } => {}
                 // SEAM-04 INV-PF-13: an incomplete write is absent, never listed and never a failed start
                 ReplayEnd::Torn { offset, code } => out.torn.push(ScanStop {
                     segment_id: id,
@@ -1409,6 +1437,21 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, scan.header.security_domain_id);
+        // segment recycling: kept on the free list instead of unlinked when the list has room. nv-stx R2: it gets here
+        // only past every check an unlink needs (the kernel's pins decided `dead`: no StagingLease, unreconciled
+        // marker or unpublished one-sync carrier holds a record of it), so freeing it loses exactly what an unlink
+        // would; its records are never read again (a new life binds a fresh segment ID, and replay floors name IDs)
+        if self.recycle_segments
+            && crate::recycle::free_segment(
+                self.root.as_fd(),
+                &segment.segment_id,
+                &owner,
+                segment.segment_generation,
+                self.free_list_bound(),
+            )?
+        {
+            return Ok(());
+        }
         reclaim_segment(
             self.root.as_fd(),
             &segment.segment_id,
