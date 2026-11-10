@@ -18,7 +18,8 @@ last=1001023
 lb_first=1065536
 lb_last=1069631
 
-# emit PREFIX FIRST LAST LABEL: the records of every slot in [FIRST, LAST]
+# emit PREFIX FIRST LAST LABEL: the record files of every slot in [FIRST, LAST]. printf and the redirections are
+# shell builtins, so this forks nothing.
 emit() {
     n=$2
     while [ "$n" -le "$3" ]; do
@@ -26,8 +27,6 @@ emit() {
         printf '{"userName":"%s","uid":%s,"gid":%s,"realName":"%s %s","homeDirectory":"/","shell":"/usr/sbin/nologin"}\n' \
             "$name" "$n" "$n" "$4" "$n" > "$dir/$name.user"
         printf '{"groupName":"%s","gid":%s}\n' "$name" "$n" > "$dir/$name.group"
-        ln -sfn "$name.user" "$dir/$n.user"
-        ln -sfn "$name.group" "$dir/$n.group"
         n=$((n + 1))
     done
 }
@@ -35,3 +34,21 @@ emit() {
 install -d -m 0755 "$dir"
 emit nvstx-w- "$first" "$last" "nv-stx worker slot"
 emit nvstx-lw- "$lb_first" "$lb_last" "nv-stx lb worker slot"
+# The numeric symlinks <uid>.user -> <name>.user and <uid>.group -> <name>.group, every slot of both ranges in ONE
+# process: the shell has no symlink builtin, and one `ln` per link (two per slot) cost about 20 s per boot for the 5,120
+# slots. perl-base is Essential on Debian and Ubuntu. Each link is made under a temporary name and renamed over the
+# old one, so a reader never sees it missing (as `ln -sf` replaces it); any failure exits non-zero and fails the unit.
+perl -e '
+    my $dir = shift;
+    while (@ARGV) {
+        my ($prefix, $first, $last) = splice(@ARGV, 0, 3);
+        for my $n ($first .. $last) {
+            for my $kind ("user", "group") {
+                my ($link, $tmp) = ("$dir/$n.$kind", "$dir/.$n.$kind.tmp");
+                unlink $tmp;
+                symlink("$prefix$n.$kind", $tmp) or die "symlink $tmp: $!\n";
+                rename($tmp, $link) or die "rename $link: $!\n";
+            }
+        }
+    }
+' "$dir" nvstx-w- "$first" "$last" nvstx-lw- "$lb_first" "$lb_last"

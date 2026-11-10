@@ -227,6 +227,14 @@ fn the_generator_range_equals_storage_range() {
     assert_eq!(value("lb_last"), LB_SLOT_UID_LAST);
     // the default output is /run/userdb; the argument exists for tests only
     assert!(script.contains("dir=${1:-/run/userdb}"));
+    // boot time (S2.7): the links are made in one process, never one `ln` per link (25 s for the 5,120 slots)
+    assert!(
+        !script.lines().any(|l| {
+            let l = l.trim_start();
+            !l.starts_with('#') && (l.starts_with("ln ") || l.contains(" ln "))
+        }),
+        "no per-link ln"
+    );
 }
 
 #[test]
