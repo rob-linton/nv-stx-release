@@ -10,7 +10,13 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "bed-file-identity")]
+// P3a of the product data path: built in every build. A product build has the product identity (`[identity.store]`) but
+// no SEAM-06 trusted time yet (P8), so it starts no acceptor: `serve` refuses the store (78, OD-LK-25) and keeps D9-1a's
+// accept-and-close otherwise
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no acceptor until P8")
+)]
 mod acceptor;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
@@ -41,6 +47,10 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
+// wired with the extension host's worker pool, unit-tested here
+#[allow(dead_code, reason = "wired with the worker pool")]
+mod workers;
 
 use std::process::ExitCode;
 
