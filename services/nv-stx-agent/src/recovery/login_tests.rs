@@ -463,8 +463,10 @@ fn recovery_login_throttles_the_sixth_failure_before_verifying() {
 
 /// The throttle cannot be flushed (XO-raised HIGH on #1509). DENY: after five failures put key A in backoff for
 /// uid 3000, more junk session attempts than the limiter table holds (unparsable key_ids, unknown nonces) add no
-/// entry, so A's backoff survives and a valid login is still 429. Before the fix each junk attempt keyed a new
-/// entry, the full table evicted A's, and this login answered 201. ALLOW: A from uid 3001 still logs in.
+/// entry, so A's backoff survives: the throttle still holds A at the instant just after its fifth failure, judged on
+/// the limiter's state rather than wall time (the 1-2 s backoff expired during the junk loop on a loaded aarch64
+/// builder once, and the old valid-login 429 then answered 201). Before the fix each junk attempt keyed a new entry and
+/// the full table evicted A's. ALLOW: A from uid 3001 still logs in.
 #[test]
 fn junk_session_attempts_never_evict_a_keys_backoff() {
     let d = tmp("flush");
@@ -484,6 +486,13 @@ fn junk_session_attempts_never_evict_a_keys_backoff() {
         );
         assert_eq!(s, 401, "{i}: {b}");
     }
+    // the instant A's backoff is judged at: just after its fifth failure, so how long the junk loop below takes (16,448
+    // attempts; over the 1-2 s backoff on a loaded aarch64 builder) cannot let the backoff expire under the assertion
+    let in_backoff = std::time::Instant::now();
+    assert!(
+        h.recovery.login.throttled_at(&a.key_id(), 3000, in_backoff),
+        "five failures put A in backoff"
+    );
     let rq = RequestId::from_bytes([0x44; 16]).unwrap();
     let junk_nonce = b64url_encode(&[7u8; rp::NONCE_LEN]);
     let junk_sig = b64url_encode(&[0u8; rp::SIGNATURE_LEN]);
@@ -500,11 +509,12 @@ fn junk_session_attempts_never_evict_a_keys_backoff() {
             "junk attempt {i} was not a plain login failure"
         );
     }
-    let c = challenge(&h, 3000, &a.key_id());
-    let ch = c["challenge"].as_str().unwrap().to_owned();
-    let (s, head, b) = rec(&h, 3000, &session_req(&a.key_id(), &ch, &a.sign(&aud, &ch)));
-    assert_eq!(s, 429, "the junk flushed A's backoff: {b}");
-    assert!(head.contains("retry-after: "), "{head}");
+    // A's entry survived the junk: still throttled at the same instant (an evicted entry would answer "not throttled").
+    // The route's 429 itself is pinned by recovery_login_throttles_the_sixth_failure_before_verifying.
+    assert!(
+        h.recovery.login.throttled_at(&a.key_id(), 3000, in_backoff),
+        "the junk flushed A's backoff"
+    );
     assert_eq!(login(&h, 3001, &a).0, 201);
 }
 

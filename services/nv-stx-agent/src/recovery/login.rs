@@ -133,6 +133,18 @@ impl LoginState {
             .map(|cs| cs.iter().filter(|c| c.uid == uid && !c.consumed).count())
             .unwrap_or(0)
     }
+    /// Whether a session attempt naming `key_id` from `uid` would be throttled at monotonic instant `at`, keyed exactly
+    /// as [`session`] keys it (tests: the throttle's state at a chosen instant, independent of how long the test ran).
+    #[cfg(test)]
+    pub(crate) fn throttled_at(&self, key_id: &str, uid: u32, at: Instant) -> bool {
+        let (key, source) = (throttle_key(key_id), uid_source(uid));
+        let Ok(attempt) = Attempt::recovery(&key, &source, LoginChannel::LocalSocket) else {
+            return false;
+        };
+        self.limiter
+            .as_ref()
+            .is_some_and(|l| l.check(&attempt, at).is_err())
+    }
 }
 
 /// A recovery route's answer.
@@ -165,6 +177,12 @@ pub(crate) fn now_ms(host: &ClaimHost) -> u64 {
 /// [`crate::mgmt::session::source_key`]'s address forms (SEAM-21 `SourceKey` `UnixUid` is owed).
 pub(crate) fn uid_source(uid: u32) -> Vec<u8> {
     [&[0x75u8][..], &uid.to_be_bytes()].concat()
+}
+
+/// The throttle's key of a session attempt naming `key_id`: the parsed key's digest, or, for a `key_id` that does not
+/// parse (it matches no key), the digest of its text.
+fn throttle_key(key_id: &str) -> [u8; 32] {
+    rp::parse_key_id(key_id).unwrap_or_else(|| sha256(key_id.as_bytes()))
 }
 
 fn malformed() -> Reply {
@@ -273,7 +291,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
     };
     // a key_id that does not parse matches no key; its text still keys the throttle
     let parsed = rp::parse_key_id(&req.key_id);
-    let key_digest = parsed.unwrap_or_else(|| sha256(req.key_id.as_bytes()));
+    let key_digest = throttle_key(&req.key_id);
     let source = uid_source(uid);
     let Ok(attempt) = Attempt::recovery(&key_digest, &source, LoginChannel::LocalSocket) else {
         return Reply::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
