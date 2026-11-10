@@ -160,6 +160,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketVersioning
             | S3OperationId::PutObjectTagging
             | S3OperationId::PutObjectLegalHold
+            | S3OperationId::PutObjectRetention
     )
 }
 
@@ -418,6 +419,42 @@ pub(super) fn issue_object_io(
     let ops = capability::issue_row(kind, ctx.operation())
         .map(|row| row.ops)
         .ok_or_else(|| code(err::ERR_INTERNAL))?;
+    issue_object_ops(
+        ctx,
+        decided,
+        authority,
+        peer,
+        capability_id,
+        (write, read),
+        range,
+        kind,
+        ops,
+        io,
+    )
+}
+
+/// [`issue_object_io`] with the ops named (S4.6 Object Lock slice 2: a PutObjectRetention whose GOVERNANCE bypass the
+/// SEAM-14 decision allowed asks for `RETENTION | RETENTION_BYPASS`, the one widening K2 takes); the kernel issuer
+/// refuses any other ops than its row's.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object_ops(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+    ops: nv_stx_auth::capability::CapOps,
+    io: Option<&[u8]>,
+) -> Result<capability::IssuedCapability, S3Error> {
     // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
     capability::issue(
         &IssueRequest {

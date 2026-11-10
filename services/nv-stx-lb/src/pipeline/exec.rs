@@ -1727,6 +1727,30 @@ impl ExecClient {
         }
     }
 
+    /// (S4.6 Object Lock slice 2) One unary GetObjectRetention `Metadata` dispatch. Its only answer is `Completed` with
+    /// `RetentionDone` (validated: a mode exactly with a non-zero date). Never replayed.
+    pub(crate) async fn retention_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<px::RetentionDone, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Retention(done) => Ok(done),
+            _ => Err(internal("a retention read Completed outside its shape")),
+        }
+    }
+
     /// (S4.6 writer locks) One unary WriterLock Acquire, Heartbeat or Release. Its only answer is `Completed` with
     /// `WriterLockDone`. Never replayed: a lost session is an unknown outcome.
     pub(crate) async fn writer_lock(
