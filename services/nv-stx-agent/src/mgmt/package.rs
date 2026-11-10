@@ -1925,6 +1925,15 @@ impl PackageHost {
         }
     }
 
+    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling): a pending
+    /// revoke drain of the instance stops its provider now (`ProviderSet::preempt_drain`). True when nothing is pending
+    /// or the Stop executed; false refuses the installation. Unset (a test's store): true. Blocking.
+    pub(crate) fn preempt_drain(&self, instance: &str) -> bool {
+        self.providers
+            .get()
+            .is_none_or(|set| set.preempt_drain(instance, &self.journal))
+    }
+
     /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
     /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
     /// fail closed on `None`.

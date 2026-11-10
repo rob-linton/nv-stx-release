@@ -284,7 +284,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
             };
             update_installation(p, &ask, &body)
         }
-        _ => create(p, owner, origin, &key, &body),
+        _ => create(p, owner, origin, &key, &body).await,
     }
 }
 
@@ -336,7 +336,7 @@ enum Accepted {
 
 /// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
 /// records `origin`.
-pub(crate) fn create(
+pub(crate) async fn create(
     p: &Arc<PackageHost>,
     owner: PrincipalId,
     origin: Origin,
@@ -356,6 +356,18 @@ pub(crate) fn create(
     let Ok(instance) = HostedInstance::from_str(&req.target_instance) else {
         return refuse(Refusal::field("target_instance"));
     };
+    // S2.2 M3 (the XO's fail-closed ruling): a revoke drain pending on the instance stops its provider before this
+    // installation journals anything, while the revoked record still decides; otherwise the newer record would make
+    // the helper refuse that Stop as superseded and leave the revoked binary running. A Stop that does not execute
+    // refuses the installation, nothing journalled. Off the async runtime: the wait is bounded (PREEMPT_WAIT)
+    let host = Arc::clone(p);
+    let preempted = tokio::task::spawn_blocking(move || host.preempt_drain(instance.as_str()))
+        .await
+        .unwrap_or(false);
+    if !preempted {
+        // SEAM-16 INV-EXT-13: the revoked provider is fenced before anything else takes the instance
+        return refuse(Refusal::problem(ext::EXT_INSTALLATION_ACTIVE));
+    }
     let ask = Ask {
         owner,
         origin,

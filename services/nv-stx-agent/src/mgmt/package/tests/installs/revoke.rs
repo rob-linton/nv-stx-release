@@ -1176,3 +1176,313 @@ fn instance_revoked_reads_the_current_installations_own_latest_record() {
         CP023.instance
     ));
 }
+
+// S2.2 M3, the XO's fail-closed ruling: a new installation preempts a pending revoke drain on its instance.
+
+/// A raw CP-023 at the bed's `run/providers/cp-023/nvpv.sock` that ignores `SHUTDOWN` and never closes a session: each
+/// session sends a `HELLO` hand-encoded from `schemas/rpc/ext-provider/v1/channel.proto` with the bed's admitted release
+/// (`crate::release::tests::D`) and CP-023's family, then reads until the host closes it.
+struct DeafProvider {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeafProvider {
+    fn start(d: &Path) -> Self {
+        use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
+        use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
+        let path = d.join("run/providers/cp-023/nvpv.sock");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let release = crate::release::tests::D;
+        let mut body = vec![0x0A, 32];
+        for i in 0..32 {
+            body.push(u8::from_str_radix(&release[2 * i..2 * i + 2], 16).unwrap());
+        }
+        let id = CP023.family.0.as_bytes();
+        let mut family = vec![0x0A, u8::try_from(id.len()).unwrap()];
+        family.extend_from_slice(id);
+        family.extend_from_slice(&[0x10, u8::try_from(CP023.family.1).unwrap(), 0x18, 0]);
+        body.extend_from_slice(&[0x12, u8::try_from(family.len()).unwrap()]);
+        body.extend_from_slice(&family);
+        body.extend_from_slice(&[0x20, 1, 0x28, 1]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(Ordering::SeqCst) {
+                    break;
+                }
+                if write_frame(&mut c, FrameType::Hello, 0, 0, &body).is_err() {
+                    continue;
+                }
+                c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                // SHUTDOWN included: read and ignored
+                while read_frame(&mut c, HELLO_MAX).is_ok() {}
+            }
+        });
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.path);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+/// What the preempt tests' stopper saw at each Stop: the seq it was bound to and the store's `0x8032` record count then.
+type StopLog = Arc<Mutex<Vec<(u64, usize)>>>;
+
+/// The bed of the preempt tests: releases `a` (cp-023's first) and `next` (its re-install) staged, the bed's release
+/// layout, a host whose store has a provider set over the bed (drain grace `grace`) whose stopper is the agent's own
+/// (`installations::stopper`, the helper's `UnitControl Stop`) wrapped to log into the returned [`StopLog`], and the deaf
+/// provider. Returns the dir, the two digests, the host, the store, the set, the log and the provider.
+#[allow(clippy::type_complexity)] // the bed's handles
+fn preempt_bed(
+    tag: &str,
+    grace: Duration,
+) -> (
+    TmpDir,
+    ArtifactDigest,
+    ArtifactDigest,
+    Arc<ClaimHost>,
+    Arc<PackageHost>,
+    Arc<ProviderSet>,
+    StopLog,
+    DeafProvider,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp(tag);
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_drain_grace(grace),
+    );
+    p.set_providers(Arc::clone(&set));
+    let log: StopLog = Arc::default();
+    let (real, weak, l) = (
+        crate::mgmt::installations::stopper(&p),
+        Arc::downgrade(&p),
+        Arc::clone(&log),
+    );
+    set.set_stopper(Arc::new(move |instance, seq| {
+        let records = weak.upgrade().map_or(0, |p| {
+            p.journal
+                .lock()
+                .unwrap()
+                .frames()
+                .iter()
+                .filter(|f| f.record_type == irec::RECORD_TYPE)
+                .count()
+        });
+        l.lock().unwrap().push((seq, records));
+        real(instance, seq)
+    }));
+    let provider = DeafProvider::start(&d.0);
+    (d, a, next, h, p, set, log, provider)
+}
+
+/// cp-023 installed from `a` (generation 1) with the helper `helper`, its supervisor's session up with the deaf
+/// provider, then revoked through the route in `drain` mode and reconciled (the ticker's reconcile): the drain sends
+/// `SHUTDOWN` and waits out its grace, since the provider never closes. Returns the admin token, the seq of `a`'s
+/// `active` record and the revoked seq.
+fn drain_pending(
+    h: &Arc<ClaimHost>,
+    p: &Arc<PackageHost>,
+    set: &ProviderSet,
+    helper: &FakeHelper,
+    a: &ArtifactDigest,
+) -> (String, u64, u64) {
+    use crate::mgmt::providers::ProviderState;
+    let (_, admin) = tokens(h);
+    let id = install(h, &admin, KEY, a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        set.state("cp-023"),
+        ProviderState::Running,
+        "harness: the deaf provider's hand-encoded HELLO is admitted"
+    );
+    let active = latest_seq_of(h, &id);
+    let (s, _, r) = revoke(h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(h, &id);
+    set.reconcile(&p.journal);
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    (admin, active, revoked)
+}
+
+/// The `UnitControl` ops the helper took, with their `journal_seq`, in order (the install verbs as `None`).
+fn unit_ops(helper: &FakeHelper) -> Vec<Option<(nv_stx_config::helper::UnitOp, u64)>> {
+    helper
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| match &r.action {
+            HelperAction::UnitControl { op, .. } => Some((*op, r.journal_seq)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The XO's fail-closed ruling, DENY half. cp-023's revoke in `drain` mode is pending with a provider that ignores
+/// `SHUTDOWN` (an 8 s grace). A re-install of cp-023 inside the grace stops the revoked provider first: the helper's
+/// `UnitControl Stop` bound to the revoked seq is executed while the revoked record is still the newest `0x8032`
+/// record (the stopper's journal count equals the count before the create), before the new installation's helper verbs
+/// and before the Start of its `active` record; the create does not wait out the grace. One Stop only, also after the
+/// grace has passed.
+#[test]
+fn a_reinstall_within_the_drain_grace_stops_the_revoked_provider_first() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_secs(8);
+    let (d, a, next, h, p, set, log, provider) = preempt_bed("install-revoke-preempt", grace);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    std::thread::sleep(Duration::from_millis(300));
+    // no Stop yet: the grace runs
+    assert!(log.lock().unwrap().is_empty());
+    let records_before = installs(&h).len();
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0001",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        t0.elapsed() < grace / 2,
+        "the create waited {:?}",
+        t0.elapsed()
+    );
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    // the Stop ran bound to the revoked seq while no newer 0x8032 record existed
+    assert_eq!(log.lock().unwrap()[..], [(revoked, records_before)]);
+    let new_id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let active = latest_seq_of(&h, &new_id);
+    assert!(active > revoked);
+    assert_eq!(helper.verbs_after(7).len(), 7);
+    assert_eq!(
+        unit_ops(&helper),
+        [
+            None,
+            None,
+            Some((Start, a_active)),
+            Some((Stop, revoked)),
+            None,
+            None,
+            Some((Start, active)),
+        ]
+    );
+    std::thread::sleep(grace);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(helper.verbs().len(), 7);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// ALLOW half: once the drain's grace has passed and its Stop was taken, a re-install of cp-023 proceeds exactly as
+/// before: no second Stop, the usual three helper verbs.
+#[test]
+fn a_reinstall_after_the_drain_grace_is_unchanged() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_millis(600);
+    let (d, a, next, h, p, set, log, provider) = preempt_bed("install-revoke-after", grace);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    // the drain's Stop, after its grace
+    assert_eq!(helper.verbs_after(4).len(), 4);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0002",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let new_id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let active = latest_seq_of(&h, &new_id);
+    assert_eq!(helper.verbs_after(7).len(), 7);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().len(), 1, "no extra Stop");
+    assert_eq!(
+        unit_ops(&helper),
+        [
+            None,
+            None,
+            Some((Start, a_active)),
+            Some((Stop, revoked)),
+            None,
+            None,
+            Some((Start, active)),
+        ]
+    );
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// The helper refuses every `UnitControl Stop`.
+fn refuses_stop(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl {
+            op: nv_stx_config::helper::UnitOp::Stop,
+            ..
+        } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// DENY (fail closed): a preempted drain whose Stop the helper refuses refuses the re-install `409`
+/// `EXT_INSTALLATION_ACTIVE`, and nothing is journalled.
+#[test]
+fn a_preempt_whose_stop_fails_refuses_the_install_and_writes_nothing() {
+    let (d, a, next, h, p, set, log, provider) =
+        preempt_bed("install-revoke-preempt-refused", Duration::from_secs(8));
+    let helper = FakeHelper::start(&d.0, refuses_stop);
+    let (admin, _, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    let before = journal_frames(&h).len();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0003",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "EXT_INSTALLATION_ACTIVE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(log.lock().unwrap()[..], [(revoked, installs(&h).len())]);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}

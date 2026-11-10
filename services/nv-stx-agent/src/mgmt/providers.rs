@@ -331,6 +331,15 @@ impl Control {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = s;
     }
 
+    /// A clone of the live session's stream, if one is up.
+    fn live_clone(&self) -> Option<UnixStream> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|s| s.try_clone().ok())
+    }
+
     fn take_session(&self) -> Option<HostSession> {
         self.session
             .lock()
@@ -538,11 +547,80 @@ struct Stopping {
     /// [`ProviderSet::note_revoke`]): read only while that record is the instance's deciding record, and dropped once
     /// its Stop is taken or the deciding seq moves, so at most one per instance. None: cancel.
     revoke: Option<(u64, Teardown)>,
+    /// The drain running for the instance, if any (S2.2 M3; [`ProviderSet::preempt_drain`] ends its grace early).
+    drain: Option<Arc<DrainCtl>>,
 }
 
 /// How long a `drain` revoke waits for the provider to close its session after `SHUTDOWN` before the Stop is queued
 /// (S2.2 M3).
 pub(crate) const REVOKE_DRAIN_GRACE: Duration = Duration::from_secs(10);
+
+/// How long [`ProviderSet::preempt_drain`] waits for the preempted drain's Stop to be taken and executed.
+pub(crate) const PREEMPT_WAIT: Duration = Duration::from_secs(5);
+
+/// One drain's shared state (S2.2 M3): whether it was preempted, a clone of the session's stream (shutting its read
+/// half ends the grace at once), and the Stop's outcome once the stopper returned.
+struct DrainCtl {
+    preempted: AtomicBool,
+    wake: Mutex<Option<UnixStream>>,
+    outcome: Mutex<Option<bool>>,
+    finished: Condvar,
+}
+
+impl DrainCtl {
+    fn new(preempted: bool) -> Self {
+        Self {
+            preempted: AtomicBool::new(preempted),
+            wake: Mutex::new(None),
+            outcome: Mutex::new(None),
+            finished: Condvar::new(),
+        }
+    }
+
+    fn preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
+    }
+
+    /// Whether the Stop has returned.
+    fn ended(&self) -> bool {
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Ends the grace now: the flag first, then the session's read half (whichever the drain thread sees first).
+    fn preempt(&self) {
+        self.preempted.store(true, Ordering::SeqCst);
+        if let Some(w) = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = w.shutdown(Shutdown::Read);
+        }
+    }
+
+    fn set_wake(&self, w: Option<UnixStream>) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = w;
+    }
+
+    fn finish(&self, executed: bool) {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(executed);
+        self.finished.notify_all();
+    }
+
+    /// The Stop's outcome, waiting at most `d`; `None` on time-out.
+    fn wait(&self, d: Duration) -> Option<bool> {
+        let g = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .finished
+            .wait_timeout_while(g, d, |o| o.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        *g
+    }
+}
 
 /// One `drain` revoke's stop, run on its own thread ([`ProviderSet::stop_revoked`]; S2.2 M3).
 struct Drain {
@@ -555,15 +633,28 @@ struct Drain {
     stop_fn: Stopper,
     in_flight: Arc<AtomicBool>,
     done: Arc<Mutex<Option<u64>>>,
+    ctl: Arc<DrainCtl>,
 }
 
 impl Drain {
-    /// `SHUTDOWN` on the live session, if any, and up to the grace for it to close; then the Stop bound to the revoked
-    /// seq. The supervisor is joined last, so a supervisor still dialling never delays the Stop.
+    /// `SHUTDOWN` on the live session, if any, and up to the grace for it to close (ended at once by a preempt); then
+    /// the Stop bound to the revoked seq. The supervisor is joined last, so a supervisor still dialling never delays
+    /// the Stop.
     fn run(self) {
         let instance = self.instance.as_str();
+        // the wake stream is set before the flag is read, so a preempt either sees it or is seen (both SeqCst)
+        self.ctl
+            .set_wake(self.sup.as_ref().and_then(|s| s.control.live_clone()));
         let session = self.sup.as_ref().and_then(|s| s.control.quiesce());
         match session {
+            Some(s) if self.ctl.preempted() => {
+                drop(s);
+                tracing::warn!(
+                    provider = instance,
+                    f.journal_seq = self.seq,
+                    "providers: revoke drain preempted by a new installation of the instance; stopping it at once"
+                );
+            }
             Some(s) => {
                 let started = Instant::now();
                 // SEAM-16 INV-EXT-12: the drain waits on the provider for at most the grace; the Stop never depends on it
@@ -596,6 +687,8 @@ impl Drain {
             sup.control.signal();
         }
         let executed = (self.stop_fn)(self.instance, self.seq);
+        self.ctl.set_wake(None);
+        self.ctl.finish(executed);
         if executed {
             *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.seq);
         }
@@ -754,6 +847,56 @@ impl ProviderSet {
         }
     }
 
+    /// Called by a new installation of `instance` before it journals anything (S2.2 M3, the XO's fail-closed ruling): a
+    /// pending revoke drain of the instance (running, or handed over and not started yet) skips the rest of its grace
+    /// and queues its Stop, bound to the revoked seq, at once, while that record still decides for the instance (a
+    /// newer record would make the helper refuse the Stop as superseded and leave the revoked binary running). Waits at
+    /// most [`PREEMPT_WAIT`] for the Stop to be executed. True: nothing is pending (a no-op), or the Stop executed.
+    /// False: the Stop was refused or did not finish in time; the caller refuses the installation. Blocking: call it off
+    /// the async runtime.
+    pub(crate) fn preempt_drain(&self, instance: &str, journal: &Mutex<dyn Journal>) -> bool {
+        let pending = {
+            let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            HOSTED
+                .iter()
+                .zip(stops.iter())
+                .find(|(s, _)| s.instance == instance)
+                .is_some_and(|(_, st)| {
+                    st.revoke.is_some_and(|(_, m)| m == Teardown::Drain)
+                        || st.drain.as_ref().is_some_and(|c| !c.ended())
+                })
+        };
+        if !pending {
+            return true;
+        }
+        // a drain handed over but not started yet starts now, already preempted, while its record decides
+        let (_, stop) = self.read_desired(journal);
+        self.stop_revoked(&stop, Some(instance));
+        let ctl = {
+            let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            HOSTED
+                .iter()
+                .zip(stops.iter())
+                .find(|(s, _)| s.instance == instance)
+                .and_then(|(_, st)| st.drain.clone())
+                .filter(|c| !c.ended())
+        };
+        // the mode was dropped unused (its record no longer decides, or no stopper is set): nothing to preempt
+        let Some(ctl) = ctl else {
+            return true;
+        };
+        ctl.preempt();
+        let outcome = ctl.wait(PREEMPT_WAIT);
+        if outcome != Some(true) {
+            tracing::error!(
+                provider = instance,
+                outcome = ?outcome,
+                "providers: a preempted revoke drain's Stop did not execute; the new installation is refused"
+            );
+        }
+        outcome == Some(true)
+    }
+
     /// Sets how an owed Stop is queued (once; S2.2 task 5d-b). Set it before [`Self::start_restarts`], whose ticker
     /// also looks for owed Stops; without it nothing is ever stopped.
     pub(crate) fn set_stopper(&self, stopper: Stopper) {
@@ -808,7 +951,7 @@ impl ProviderSet {
     /// ([`Self::stop_unwanted`]: after `apply` has ended the instance's supervision).
     pub(crate) fn reconcile(&self, journal: &Mutex<dyn Journal>) {
         let (run, stop) = self.read_desired(journal);
-        self.stop_revoked(&stop);
+        self.stop_revoked(&stop, None);
         self.apply(&run);
         self.restart_missing(&run);
         self.stop_unwanted(&stop);
@@ -821,7 +964,8 @@ impl ProviderSet {
     /// the drain grace for the session to close, then queues the Stop bound to the revoked seq; no session, or a send
     /// error, queues it at once. Never blocks on the provider. An entry whose seq is not the instance's stop seq (the
     /// deciding seq moved, or a replaced installation was revoked) is dropped unused; so is one whose Stop was taken.
-    fn stop_revoked(&self, stop: &Result<StopSet, String>) {
+    /// A drain started for `preempted` (an instance [`Self::preempt_drain`] names) skips its grace.
+    fn stop_revoked(&self, stop: &Result<StopSet, String>, preempted: Option<&str>) {
         let Ok(stop) = stop else {
             return;
         };
@@ -874,6 +1018,8 @@ impl ProviderSet {
                         st.last = Some(Instant::now());
                         let sup = slot.take();
                         status.set(ProviderState::NotInstalled);
+                        let ctl = Arc::new(DrainCtl::new(preempted == Some(spec.instance)));
+                        st.drain = Some(Arc::clone(&ctl));
                         drains.push(Drain {
                             sup,
                             instance,
@@ -882,6 +1028,7 @@ impl ProviderSet {
                             stop_fn: Arc::clone(stopper),
                             in_flight: Arc::clone(&st.in_flight),
                             done: Arc::clone(&st.done),
+                            ctl,
                         });
                     }
                 }
