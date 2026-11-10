@@ -518,6 +518,10 @@ async fn route<S: AsyncRead + Unpin>(
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
     }
+    // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body
+    if super::installations::is_route(&head.method, &head.target) {
+        return super::installations::route(s, head, &session, host).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),

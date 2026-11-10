@@ -724,6 +724,7 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins upload", client.session(PU).unwrap()),
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
+        ("plugins install", client.install_head(key, 2).unwrap()),
         (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
@@ -1084,6 +1085,195 @@ fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
     }
     assert!(parse(&["trust", "update", "--if-match", "7"]).is_err());
     assert!(parse(&["trust", "update", "--file", "/p.json"]).is_err());
+}
+
+const INSTALL_DIGEST: &str =
+    "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
+/// `plugins install` (S1.7 PR-2). ALLOW: the verb parses with `--expected-generation` absent (0, the SEAM-17 owner
+/// ruling) and given, with and without a key. DENY: a malformed digest, an instance outside `HOSTABLE_PROVIDERS`, no
+/// `--instance`, a non-canonical generation, an invalid key, `--if-match` or `--file` on it, and `--instance` on
+/// another verb are usage errors.
+#[test]
+fn plugins_install_parses_and_refuses_bad_arguments() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let install = |generation: u64, key: Option<&str>| Command::Install {
+        artifact: INSTALL_DIGEST.to_owned(),
+        instance: "cp-023".to_owned(),
+        expected_generation: generation,
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&["plugins", "install", INSTALL_DIGEST, "--instance", "cp-023"]),
+        Ok(install(0, None))
+    );
+    assert_eq!(
+        parse(&[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "4",
+            "--idempotency-key",
+            "ik_install_key_000001",
+        ]),
+        Ok(install(4, Some("ik_install_key_000001")))
+    );
+    for bad in [
+        &["plugins", "install", "sha256:XYZ", "--instance", "cp-023"][..],
+        &["plugins", "install", INSTALL_DIGEST, "--instance", "cp-099"],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "../cp-023",
+        ],
+        &["plugins", "install", INSTALL_DIGEST],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "01",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "-1",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--if-match",
+            "7",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--file",
+            "/p.json",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "extra",
+            "--instance",
+            "cp-023",
+        ],
+        &["trust", "show", "--instance", "cp-023"],
+        &["operations", "list", "--expected-generation", "0"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// `plugins install` builds the right request (S1.7 PR-2): `POST /v1/system/plugin-installations` with the session
+/// token, the key it was given (or a generated `ik_…` one), the JSON Content-Type and exactly the v1 body, which the
+/// server's own `InstallationCreate` reads and passes. The 202 exits 0 with the body on stdout; a refusal exits by its
+/// kind and ends with the key line naming the replay.
+#[test]
+fn plugins_install_sends_the_v1_body_under_its_key() {
+    use nv_stx_mgmt_api::installation::InstallationCreate;
+    let accepted = r#"{"installation_id":"in_x"}"#;
+    for (key, answer, tag) in [
+        (
+            Some("ik_install_key_000001"),
+            (202, accepted.to_owned()),
+            "inst-key",
+        ),
+        (None, (202, accepted.to_owned()), "inst-gen"),
+        (
+            Some("ik_install_key_000002"),
+            (
+                409,
+                r#"{"type":"about:blank","title":"t","status":409,"detail_code":"DEP_GENERATION_CONFLICT"}"#
+                    .to_owned(),
+            ),
+            "inst-409",
+        ),
+    ] {
+        let d = tmp(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        let (cfg, ca) = card(&d);
+        let (port, rx) = serve_trust(cfg, vec![Some(answer.clone())]);
+        let mut r = remote(port, ca);
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::Install {
+            artifact: INSTALL_DIGEST.to_owned(),
+            instance: "cp-020".to_owned(),
+            expected_generation: 3,
+            key: key.map(str::to_owned),
+        };
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/plugin-installations HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.plugin_installations.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "release": {"artifact_digest": INSTALL_DIGEST},
+                "target_instance": "cp-020",
+                "expected_generation": "3",
+                "desired_state": "active",
+            })
+        );
+        let parsed: InstallationCreate = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.check(), Ok(()));
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_slice()), (0, accepted.as_bytes()), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert_eq!(
+                key_lines(&err),
+                [install_replay_line(&sent, INSTALL_DIGEST, "cp-020", 3).as_str()]
+            );
+        }
+    }
 }
 
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
