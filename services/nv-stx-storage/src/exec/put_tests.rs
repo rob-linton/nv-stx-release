@@ -6848,7 +6848,14 @@ mod bed_rerun {
                         &BucketRecordKey {
                             bucket: tid(BUCKET),
                         },
-                        &bed_view::bucket_record(BucketState::Active),
+                        // unversioned: the S6.25 tests drain one-sync PUTs, and a versioned record with no lifecycle
+                        // provider bound (every build without `provider-version-lifecycle`) refuses their publication
+                        &nv_stx_metadata::records::policy_state::BucketRecord {
+                            versioning:
+                                nv_stx_metadata::records::policy_state::Versioning::Unversioned
+                                    as i32,
+                            ..bed_view::bucket_record(BucketState::Active)
+                        },
                     )
                     .unwrap();
                     let marker = MarkerPut::standalone(PublicationMarker {
