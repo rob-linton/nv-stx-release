@@ -37,11 +37,31 @@ pub struct Settings {
     pub probe_key: Option<String>,
 }
 
+// WP-D1-08 task 4: the known-bad revision exists for the repair loop only, never in a release
+#[cfg(all(feature = "known-bad", not(debug_assertions)))]
+compile_error!(
+    "pdk-probe's known-bad feature is the WP-D1-16 repair-loop exercise; never build it for release"
+);
+
+/// Whether the `put.admit` gate admits a `probe-id` value: any non-empty one.
+#[cfg(not(feature = "known-bad"))]
+fn admits(id: &str) -> bool {
+    !id.is_empty()
+}
+
+/// The tagged known-bad revision (WP-D1-08 task 4, feature `known-bad`): a deliberately inverted comparison that
+/// admits only an EMPTY `probe-id`, for the WP-D1-16 repair loop to find with the tools and fix. The author unit
+/// tests below fail under it (`cargo test --features known-bad`).
+#[cfg(feature = "known-bad")]
+fn admits(id: &str) -> bool {
+    id.is_empty()
+}
+
 /// Admits a PUT only when it carries non-empty `probe-id` user metadata.
 #[hook("put.admit")]
 fn require_probe_id(ctx: &MetadataContext) -> Decision {
     match ctx.user_metadata(PROBE_KEY) {
-        Some(id) if !id.is_empty() => Decision::Continue,
+        Some(id) if admits(id) => Decision::Continue,
         _ => Decision::deny("probe-id metadata is required"),
     }
 }
