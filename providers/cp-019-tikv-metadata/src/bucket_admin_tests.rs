@@ -177,7 +177,24 @@ impl MemTxn<'_> {
         v: Option<&R>,
         expect: Expect,
     ) -> Result<(), MdError> {
+        // CP-019's rule: a scope writes only the families its purpose's gate admits (P9 9b-1: the bootstrap scope, its
+        // latch only)
+        let op = if v.is_some() {
+            nv_stx_metadata::scope_gate::FamilyOp::Put
+        } else {
+            nv_stx_metadata::scope_gate::FamilyOp::Delete
+        };
+        if !nv_stx_metadata::scope_gate::family_admitted(
+            self.scope.purpose(),
+            R::DOMAIN,
+            R::FAMILY,
+            op,
+        ) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
         let key = k.encode(&self.scope)?;
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero
+        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
@@ -189,8 +206,8 @@ impl MemTxn<'_> {
                     schema_id: R::SCHEMA_ID,
                     schema_version: R::SCHEMA_VERSION,
                     flags: 0,
-                    owner_tenant: *self.scope.tenant_id().unwrap().as_bytes(),
-                    owner_namespace: *self.scope.namespace_id().unwrap().as_bytes(),
+                    owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
+                    owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
                     record_revision: 0,
                     required_caps: Vec::new(),
                     ext: Vec::new(),
@@ -246,8 +263,9 @@ impl GuardedTxn for MemTxn<'_> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
-        if marker.is_none() && !self.writes.is_empty() {
+        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13), unless the scope is self-marked (P9 9b-1)
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.writes.is_empty()
+        {
             return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
         }
         if let Some(m) = &marker {
@@ -1468,3 +1486,8 @@ fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_sti
 #[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
+
+// The first-tenant latch's unit half reuses it too (P9 9b-1)
+#[cfg(test)]
+#[path = "first_tenant_tests.rs"]
+mod first_tenant;
