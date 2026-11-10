@@ -47,6 +47,9 @@ pub(crate) struct Values {
     net: Net,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
+    #[serde(default)]
+    placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -403,6 +406,8 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// Quiet placement (SEAM-19 §3.10); `None` = off.
+    pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
     pub(crate) storage_rpc_rel: &'static str,
     /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
@@ -757,7 +762,9 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(LbConfig {
+        placement,
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
             interface,
@@ -790,6 +797,23 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// A refused `placement` table as the field refusal it is (exit 78).
+fn placement_refused(e: nv_stx_config::placement::PlacementError) -> LbConfigError {
+    use nv_stx_config::placement::PlacementError as P;
+    match e {
+        P::TunableWithoutCpus => field(
+            "placement",
+            "quiet_threshold_count and quiet_settle_ms need quiet_cpus",
+        ),
+        P::BadCpuList => field(
+            "placement.quiet_cpus",
+            "must be an ascending, non-overlapping CPU list (a-b,c) below 1024, at most 64 bytes",
+        ),
+        P::BadThreshold => field("placement.quiet_threshold_count", "must be 1-1024"),
+        P::BadSettle => field("placement.quiet_settle_ms", "must be 10-60000"),
+    }
 }
 
 /// 64 lowercase hex digits as 32 bytes (the envelope's `release`, already checked by nv-stx-config).

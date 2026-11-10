@@ -42,7 +42,7 @@ bed-file-identity = [
 ]
 
 [dependencies]
-nv-stx-runtime = { workspace = true }
+nv-stx-runtime = { workspace = true, features = ["placement"] }
 # S1.23 P8: the product QualifiedNow's input, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened); its unsafe lives in
 # that crate, so this one stays forbid(unsafe_code) and takes no libc
 nv-stx-kernel-clock = { workspace = true }

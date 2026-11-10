@@ -904,4 +904,82 @@ mod bench {
             other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
         }
     }
+
+    /// A broker search (`POST /v1/search`, a `KeyPrefix` page) of a bucket of the fixture's namespace.
+    fn search() -> Vec<u8> {
+        use nv_stx_metadata::broker::{BrokerOp, BrokerRequest, SearchKeyPrefix, encode_request};
+        encode_request(&BrokerRequest {
+            principal: nv_stx_types::id::PrincipalId::from_bytes([0x08; 16]).unwrap(),
+            scope: scope(),
+            trace: None,
+            op: BrokerOp::Search(SearchKeyPrefix {
+                bucket: nv_stx_types::name::BucketName::new("bkt").unwrap(),
+                key_prefix: Vec::new(),
+                page_size: NonZeroU16::new(10).unwrap(),
+                cursor: None,
+                content_type: None,
+            }),
+        })
+        .unwrap()
+    }
+
+    /// S6.25 (q77), search vs pending. DENY: a broker search while an answered PUT's publication is pending is not
+    /// served until it finishes, and one whose barrier runs out is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`.
+    /// ALLOW: once the publication finished the search is served, with exactly the answer the adapter gives with no
+    /// background publications at all (the host's own answer before the arm was set).
+    #[test]
+    fn s625_a_search_waits_for_the_publications_answered_before_it() {
+        use crate::broker::{BrokerServe, refusal};
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let body = search();
+        let served = h.serve_broker(ServiceRole::Agent, &body);
+        let unavailable = refusal(md::MD_AUTHORITY_UNAVAILABLE);
+        assert_ne!(served, unavailable, "harness: the adapter's own answer");
+        let ack = Arc::new(BenchAck::default());
+        h.set_bench(Arc::clone(&ack));
+        let t = ack
+            .admit(BucketId::from_bytes([0x42; 16]).unwrap(), b"k")
+            .unwrap();
+        // DENY: the barrier runs out behind the pending publication
+        assert_eq!(h.serve_broker(ServiceRole::Agent, &body), unavailable);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let call = s.spawn(|| {
+                let r = h.serve_broker(ServiceRole::Agent, &body);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                r
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "the search went ahead of the publication"
+            );
+            ack.finish(&t);
+            // ALLOW: served by the adapter once the publication finished
+            assert_eq!(call.join().unwrap(), served);
+        });
+    }
+
+    /// S6.25 (q77): DENY: before the start's crash replay finished a broker search is refused with the retryable
+    /// `MD_AUTHORITY_UNAVAILABLE`, though no publication is pending (after a restart there never is one). ALLOW: once
+    /// the replay finished, the same search gets the adapter's answer.
+    #[test]
+    fn s625_no_search_is_served_before_the_start_replay_finished() {
+        use crate::broker::{BrokerServe, refusal};
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let body = search();
+        let served = h.serve_broker(ServiceRole::Agent, &body);
+        let replayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        h.set_replay_gate(Arc::clone(&replayed));
+        assert_eq!(
+            h.serve_broker(ServiceRole::Agent, &body),
+            refusal(md::MD_AUTHORITY_UNAVAILABLE)
+        );
+        replayed.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(h.serve_broker(ServiceRole::Agent, &body), served);
+    }
 }

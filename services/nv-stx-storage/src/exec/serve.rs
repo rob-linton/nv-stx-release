@@ -801,7 +801,7 @@ impl<S: ExecSource> ExecHost<S> {
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
         upto: Option<u64>,
-        quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        quarantine: &super::bench_replay::Quarantine,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
@@ -851,7 +851,32 @@ impl<S: ExecSource> ExecHost<S> {
                     .map(|r| r.segment_id)
                     .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
             );
+            // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
+            // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
+            let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
+                .quarantined
+                .iter()
+                .map(|r| super::bench_replay::QuarantineAudit {
+                    at: (r.segment_id, r.offset),
+                    len: r.len,
+                    reason: quarantine
+                        .get(&(r.segment_id, r.offset))
+                        .copied()
+                        .unwrap_or(nv_stx_errors::pf::PF_CHECKSUM_MISMATCH),
+                    named: None,
+                })
+                .collect();
             if metas.is_empty() {
+                for q in &scan_quarantined {
+                    tracing::error!(
+                        namespace = %scope.namespace,
+                        segment = %segment_hex(&q.at.0),
+                        offset = q.at.1,
+                        reason = %q.reason,
+                        "BENCH REPLAY: no audit event for this quarantine: no meta of the namespace lends a scope \
+                         (interim: this ERROR is its only report)"
+                    );
+                }
                 settle_floor(store, &read, &scanned, "start");
                 if damaged > 0 || quarantined > 0 || tail_unverified > 0 {
                     tracing::warn!(
@@ -911,6 +936,7 @@ impl<S: ExecSource> ExecHost<S> {
                 },
                 &mut wait,
                 quarantine,
+                &scan_quarantined,
             )?;
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
@@ -1340,11 +1366,13 @@ pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
-    quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
 ) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, super::bench_replay::ReplayFailure> {
     use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
+    let at: std::collections::BTreeSet<super::bench_replay::RecordAt> =
+        quarantine.keys().copied().collect();
     let scan = store
-        .scan_object_meta_bounded_quarantining(read, quarantine)
+        .scan_object_meta_bounded_quarantining(read, &at)
         .map_err(|e| {
             if let Some(s) = e.stop {
                 tracing::error!(

@@ -4283,6 +4283,98 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WP-D1-08 (S2.8): the first real plugin through the worker supervisor. Storage's own `[dev_worker]` gate
+    /// (`supervised_gate`, the bed route) starts the checked-in `plugins/pdk-probe` worker, built from the nested
+    /// `plugins/` workspace with its committed lock (`--offline --locked`), and a PutObject gets the probe's answer.
+    /// - ALLOW: a PUT with `probe-id` continues, and so does the next one, on the same worker after a veto.
+    /// - DENY: one without `probe-id`, or with an empty one, is the probe's veto (`EXT_HOOK_DENIED`).
+    /// - DENY: a pin that is not the probe's bytes runs nothing and refuses the PUT (`EXT_PROVIDER_UNAVAILABLE`).
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s2_8_a_put_reaches_the_pdk_probe_through_the_supervised_worker() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let probe = root.join("plugins/pdk-probe");
+        assert!(
+            probe.join("Cargo.toml").is_file(),
+            "harness: {} is missing (NO DATA)",
+            probe.display()
+        );
+        let target_dir = root.join("target/s2-8-pdk-probe");
+        // the probe's directory is the working directory, so rustup honours the plugins workspace's toolchain file
+        let built = std::process::Command::new("cargo")
+            .args(["build", "--offline", "--locked", "--manifest-path"])
+            .arg(probe.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&probe)
+            .output()
+            .unwrap_or_else(|e| panic!("harness: cargo did not start (NO DATA): {e}"));
+        assert!(
+            built.status.success(),
+            "harness: the probe did not build (NO DATA): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let exe = target_dir.join("debug/nv-stx-pdk-probe");
+        let bytes = std::fs::read(&exe).unwrap();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
+        );
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s2-8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let cfg = |release_digest| crate::config::DevWorkerConfig {
+            exe: exe.clone(),
+            scratch: scratch.clone(),
+            release_digest,
+            slot: None,
+        };
+        let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
+            user_metadata: md
+                .iter()
+                .map(|(name, value)| px::UserMetadataEntry {
+                    name: name.to_vec(),
+                    value: value.to_vec(),
+                })
+                .collect(),
+            ..target(false)
+        };
+        let code = |r: Result<(), (RpcStatus, nv_stx_errors::ErrorCode)>| r.map_err(|(_, c)| c);
+        let ctx = put_ctx();
+        let gate = crate::exec::put_admit::supervised_gate(&cfg(digest)).unwrap();
+        // ALLOW
+        assert_eq!(
+            code(run(&*gate, &ctx, &with(&[(b"probe-id", b"p-1")]))),
+            Ok(())
+        );
+        // DENY: the probe's veto, without the key and with an empty one
+        assert_eq!(
+            code(run(&*gate, &ctx, &with(&[(b"dataset-id", b"ds-7")]))),
+            Err(nv_stx_errors::ext::EXT_HOOK_DENIED)
+        );
+        assert_eq!(
+            code(run(&*gate, &ctx, &with(&[(b"probe-id", b"")]))),
+            Err(nv_stx_errors::ext::EXT_HOOK_DENIED)
+        );
+        // ALLOW after a veto: the worker still serves
+        assert_eq!(
+            code(run(&*gate, &ctx, &with(&[(b"probe-id", b"p-2")]))),
+            Ok(())
+        );
+        // DENY: another pin than the probe's bytes runs nothing
+        let mut other = digest;
+        other[0] ^= 1;
+        let pinned = crate::exec::put_admit::supervised_gate(&cfg(other)).unwrap();
+        assert_eq!(
+            code(run(&*pinned, &ctx, &with(&[(b"probe-id", b"p-1")]))),
+            Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE)
+        );
+        drop((gate, pinned));
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
     /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
     /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.

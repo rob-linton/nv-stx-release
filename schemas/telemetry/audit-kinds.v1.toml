@@ -175,6 +175,19 @@ details_schema = "audit-event.v1.proto#IoObjectPublished"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
 
+# The start crash replay of option (A) quarantined an acknowledged record it cannot publish (a refusal of the record's
+# own bytes on consecutive start attempts, or a record reached by resync): its bytes are kept, never published, and its
+# segment stays off the replay floor, so every start writes this event again. No object key: the bucket is
+# target.resource_id when the record's OBJECT_META decodes, else the target is the namespace.
+[[kind]]
+code           = 0x00020002
+name           = "io.replay.record_quarantined"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoReplayRecordQuarantined"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-04 §3.19 step 3 (reported, never silently dropped)"
+
 [[kind]]
 code           = 0x000F0001
 name           = "rpc.request.rejected"

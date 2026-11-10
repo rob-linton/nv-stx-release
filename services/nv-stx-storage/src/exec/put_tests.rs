@@ -3637,7 +3637,7 @@ mod bed_rerun {
                 read: &StoreScope,
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
-                quarantine: &std::collections::BTreeSet<crate::exec::bench_replay::RecordAt>,
+                quarantine: &crate::exec::bench_replay::Quarantine,
             ) -> Result<StartAttempt, crate::exec::bench_replay::ReplayFailure> {
                 let scan = crate::exec::serve::scan_replay(st, read, &live.scope, quarantine)?;
                 let listed = scan
@@ -3663,6 +3663,7 @@ mod bed_rerun {
                     },
                     &mut |_| false,
                     quarantine,
+                    &[],
                 )?;
                 Ok(StartAttempt {
                     replayed,
@@ -4567,6 +4568,15 @@ mod bed_rerun {
                         .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
                         .into_iter()
                         .filter(|e| e.r#type == class)
+                        // an E11 row is a publication's audit; a start replay's quarantine audit (same class) is not
+                        .filter(|e| {
+                            nv_stx_telemetry::audit::decode(&e.data)
+                                .map(|d| {
+                                    d.event().kind_code
+                                        != nv_stx_telemetry::audit::kinds::IO_REPLAY_RECORD_QUARANTINED
+                                })
+                                .unwrap_or(true)
+                        })
                         .collect()
                 }
 
@@ -4577,7 +4587,19 @@ mod bed_rerun {
                         self.mem
                             .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
                             .len(),
-                        self.mem.markers.lock().unwrap().len(),
+                        // a publication's markers: the start replay's quarantine audit commits a standalone one of its own
+                        self.mem
+                            .markers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|m| {
+                                matches!(
+                                    m.key(),
+                                    nv_stx_metadata::authority::PublicationMarkerKey::Object { .. }
+                                )
+                            })
+                            .count(),
                         self.e11_rows().len(),
                     )
                 }
@@ -4688,6 +4710,20 @@ mod bed_rerun {
                         &job.ctx,
                         &job.put,
                         job.commit_id,
+                    ))
+                }
+
+                /// The product's own quarantine-audit commit (`commit_quarantine_audit`) over the in-memory store: the
+                /// event lands as an `audit.required` outbox row, which [`Outbox::e11_rows`] leaves out (not a
+                /// publication's).
+                fn audit_quarantine(
+                    &self,
+                    scope_ctx: &RequestContext,
+                    draft: nv_stx_metadata::authority::OutboxEventDraft,
+                ) -> Result<(), NvStxError> {
+                    let sealer = crate::exec::audit_sealer::AuditSealer::new([1; 16], None, None);
+                    block_on(crate::exec::bench_replay::commit_quarantine_audit(
+                        &self.mem, &sealer, scope_ctx, draft,
                     ))
                 }
             }

@@ -2869,6 +2869,7 @@ dependencies = [
 name = "nv-stx-runtime"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tokio",
  "tracing",
 ]
