@@ -638,13 +638,37 @@ impl Bed {
         scope: NamespaceScope,
         tweak: impl FnOnce(&mut KmsAdminAssertion),
     ) -> Vec<u8> {
-        let op_body = GetKeyBody {
+        let body = GetKeyBody {
             key_id: key_id.as_bytes().to_vec(),
             after_version,
-        }
-        .encode_body()
-        .unwrap()
-        .to_vec();
+            sub_op: wire::KEY_QUERY_GET,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 `ListKeys` request in `scope` after `cursor` (`None`: from the first lineage).
+    fn list_keys_request(
+        &self,
+        cursor: Option<KeyId>,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let body = GetKeyBody {
+            key_id: cursor.map_or_else(Vec::new, |k| k.as_bytes().to_vec()),
+            after_version: 0,
+            sub_op: wire::KEY_QUERY_LIST,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 request carrying `body`.
+    fn key_query_request(
+        &self,
+        body: &GetKeyBody,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = body.encode_body().unwrap().to_vec();
         let mut a = self.assertion(&op_body, scope);
         a.op = 0x0228;
         tweak(&mut a);

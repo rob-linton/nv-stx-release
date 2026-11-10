@@ -1892,5 +1892,149 @@ fn inproc_get_key_pages_by_after_version() {
     }
 }
 
+// ---- op 0x0228 ListKeys --------------------------------------------------------------------------------------
+
+impl Bed {
+    /// Handles a `ListKeys` after `after` for `ctx`, sealed as `verify_admin_request` would seal it.
+    fn list_keys(
+        &mut self,
+        ctx: &AdminContext,
+        after: Option<KeyId>,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let verified =
+            VerifiedAdminRequest::seal(ctx.clone(), ListKeysOp { after }, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
+    /// A version-less KEK lineage `id` in `scope`.
+    fn add_lineage(&self, scope: NamespaceScope, id: u8) -> KeyId {
+        let key_id = KeyId::from_bytes(id16(id)).unwrap();
+        self.store()
+            .create_lineage(
+                &self.entry(T0 - DAY),
+                &LineageCreate {
+                    key_id,
+                    domain: kdomain(scope),
+                    class: KeyClass::Kek,
+                    parent: None,
+                    provider: provider(),
+                    rotation: None,
+                },
+            )
+            .unwrap();
+        key_id
+    }
+
+    /// The listed key IDs, or the refusal.
+    fn listed(&mut self, ctx: &AdminContext, after: Option<KeyId>) -> (Vec<KeyId>, bool) {
+        let AdminOutcome::Keys(list) = self.list_keys(ctx, after).unwrap() else {
+            panic!("not a key list");
+        };
+        (list.keys.iter().map(|k| k.key_id).collect(), list.more)
+    }
+}
+
+/// ALLOW (SEAM-22 §3.19 op 0x0228 `ListKeys`, read-only): a key admin of namespace A lists A's lineages in `KeyId`
+/// byte order with their version counters (`kid_a`: `Active` v3, next v4; a new lineage: none, next v1), and its nonce
+/// is persisted. DENY (SEAM-14 INV-AUZ-15): namespace B's lineages are never listed to A, and B's admin sees only B's;
+/// a cursor naming B's lineage lists only A's lineages after those bytes. No version record changes.
+#[test]
+fn inproc_list_keys_lists_only_the_callers_namespace_in_key_order() {
+    let mut bed = Bed::new("list-keys-allow");
+    let low = bed.add_lineage(scope_a(), 0x10);
+    let high = bed.add_lineage(scope_a(), 0x80);
+    let b_extra = bed.add_lineage(scope_b(), 0x6d);
+    let before = bed.all_versions();
+
+    let ctx = bed.ctx(requester(), 3, T0);
+    let nonce = bed.admitted(&ctx, u64::MAX);
+    let AdminOutcome::Keys(list) = bed.list_keys(&ctx, None).unwrap() else {
+        panic!("not a key list");
+    };
+    assert_eq!(
+        list,
+        KeyList {
+            keys: vec![
+                KeySummaryView {
+                    key_id: low,
+                    current_active: None,
+                    next_version: v(1),
+                },
+                KeySummaryView {
+                    key_id: kid_a(),
+                    current_active: Some(v(3)),
+                    next_version: v(4),
+                },
+                KeySummaryView {
+                    key_id: high,
+                    current_active: None,
+                    next_version: v(1),
+                },
+            ],
+            more: false,
+        }
+    );
+    let (_, live) = replay_state(&bed);
+    assert!(
+        live.contains(&(nonce.nonce, u64::MAX)),
+        "its nonce is on disk"
+    );
+    use nv_stx_kms_proto::admin::{Body as _, ListKeysAnswer};
+    let answer = list.answer();
+    let bytes = answer.encode_body().unwrap();
+    assert_eq!(ListKeysAnswer::decode_body(&bytes).unwrap(), answer);
+
+    // DENY: a cursor naming namespace B's lineage lists A's lineages after its bytes, never B's
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(bed.listed(&ctx, Some(kid_b())), (vec![high], false));
+    // namespace B's admin sees only B's lineages
+    let mut in_b = bed.ctx(requester(), 3, T0);
+    in_b.scope = scope_b();
+    assert_eq!(bed.listed(&in_b, None), (vec![kid_b(), b_extra], false));
+    assert_eq!(bed.all_versions(), before, "a list changes no version");
+}
+
+/// DENY (SEAM-22 INV-KMS-22): a caller without `namespace.key-admin` (here `read-only`) is `AUZ_DENIED`; PRESERVE: the
+/// key admin's list on the same bed. A namespace with no lineages lists none.
+#[test]
+fn inproc_list_keys_deny_role_then_preserve_and_an_empty_namespace() {
+    let mut bed = Bed::new("list-keys-deny");
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(bed.list_keys(&read_only, None), Err(AdminRefusal::Denied));
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(bed.listed(&ctx, None), (vec![kid_a()], false));
+    let mut empty = bed.ctx(requester(), 3, T0);
+    empty.scope = NamespaceScope {
+        tenant: TenantId::from_bytes(id16(0x7e)).unwrap(),
+        namespace: NamespaceId::from_bytes(id16(0x57)).unwrap(),
+    };
+    assert_eq!(bed.listed(&empty, None), (vec![], false));
+}
+
+/// Paging (the store read under a small page): two lineages and `more`, then the rest from the last one listed.
+#[test]
+fn inproc_list_keys_pages_by_cursor() {
+    let bed = Bed::new("list-keys-page");
+    let low = bed.add_lineage(scope_a(), 0x10);
+    let high = bed.add_lineage(scope_a(), 0x80);
+    let read = |after: Option<KeyId>| {
+        let ctx = bed.ctx(requester(), 3, T0);
+        let nonce = bed.admitted(&ctx, u64::MAX);
+        let r = bed
+            .store()
+            .list_keys_admitted::<AdminRefusal>(&ctx.entry, &scope_a(), after.as_ref(), 2, &nonce)
+            .unwrap();
+        (
+            r.lineages.iter().map(|l| l.key_id).collect::<Vec<_>>(),
+            r.more,
+        )
+    };
+    assert_eq!(read(None), (vec![low, kid_a()], true));
+    assert_eq!(read(Some(kid_a())), (vec![high], false));
+    assert_eq!(read(Some(high)), (vec![], false));
+}
+
 /// `verify_admin_request` (slice 3a), on this module's store fixtures.
 mod wire;

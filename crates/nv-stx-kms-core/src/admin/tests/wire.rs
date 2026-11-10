@@ -757,6 +757,7 @@ fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_o
     let get_body = wire::GetKeyBody {
         key_id: kid_a().as_bytes().to_vec(),
         after_version: 1,
+        sub_op: wire::KEY_QUERY_GET,
     }
     .encode_body()
     .unwrap()

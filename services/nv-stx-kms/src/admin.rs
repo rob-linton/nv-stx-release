@@ -11,11 +11,11 @@
 //!    `svc` CAs, trust domain, cluster and node and the fresh feed view, the SEAM-14 payload checks with this member's
 //!    authority and `KmsMemberId`, the replay cache), then `handle_admin` under the store's write lock: op 0x0225
 //!    (destruction) or op 0x0222 (`RevokeKey`: the version is `Revoked` and its `RevocationRecord` commits in that
-//!    entry, so every later `kms.local` grant is refused), op 0x0220 (`RotateKey`) or op 0x0228 (`GetKey`: read-only,
-//!    the lineage's version numbers and states). Every request that passed verification has its nonce persisted before
-//!    the answer (kms-core, state family 0x41).
+//!    entry, so every later `kms.local` grant is refused), op 0x0220 (`RotateKey`) or op 0x0228 (read-only: `GetKey`,
+//!    the lineage's version numbers and states, or `ListKeys`, the namespace's lineages). Every request that passed
+//!    verification has its nonce persisted before the answer (kms-core, state family 0x41).
 //! 4. One `KmsAdminResult`: on success status 0, the entry's audit index, an empty body (op 0x0228: its
-//!    `GetKeyAnswer`); on a refusal status 1 and the
+//!    `GetKeyAnswer` or `ListKeysAnswer`); on a refusal status 1 and the
 //!    SEAM-20 code name only (empty body, no approval, audit index 0), so two refusals with the same code are the same
 //!    bytes: an unknown key and another namespace's key answer alike (`AUZ_NOT_FOUND`).
 //!
@@ -339,19 +339,18 @@ fn outcome_label(o: &AdminOutcome) -> &'static str {
         AdminOutcome::Revoked { .. } => "revoked",
         AdminOutcome::Rotated { .. } => "rotated",
         AdminOutcome::Key(_) => "key-read",
+        AdminOutcome::Keys(_) => "keys-listed",
     }
 }
 
-/// The success body: op 0x0228's `GetKeyAnswer`, empty for every other op.
+/// The success body: op 0x0228's `GetKeyAnswer` or `ListKeysAnswer`, empty for every other op.
 fn outcome_body(o: &AdminOutcome) -> Result<Vec<u8>, &'static str> {
-    match o {
-        AdminOutcome::Key(view) => view
-            .answer()
-            .encode_body()
-            .map(|b| b.to_vec())
-            .map_err(|_| "ERR_INTERNAL"),
-        _ => Ok(Vec::new()),
-    }
+    let encoded = match o {
+        AdminOutcome::Key(view) => view.answer().encode_body(),
+        AdminOutcome::Keys(list) => list.answer().encode_body(),
+        _ => return Ok(Vec::new()),
+    };
+    encoded.map(|b| b.to_vec()).map_err(|_| "ERR_INTERNAL")
 }
 
 /// The answer to one `KmsAdmin` (module docs step 4).
