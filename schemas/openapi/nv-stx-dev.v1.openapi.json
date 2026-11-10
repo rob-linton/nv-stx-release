@@ -51,13 +51,6 @@
         "description": "A deployment's ID; its form is frozen with the slice that serves it",
         "schema": {"type": "string"}
       },
-      "run_id": {
-        "name": "run_id",
-        "in": "path",
-        "required": true,
-        "description": "A run's ID; its form is frozen with the slice that serves it",
-        "schema": {"type": "string"}
-      },
       "request_id": {"name": "request_id", "in": "path", "required": true, "description": "A SEAM-18 RequestId text form", "schema": {"type": "string"}},
       "job_id": {
         "name": "job_id",
@@ -287,10 +280,89 @@
         "properties": {
           "code": {"description": "SEAM-20 ErrorKind", "type": "string"},
           "detail_code": {"description": "Registered code (for example CON_CHANNEL_DISCONNECTED), absent when concealed", "type": "string"},
+          "field_errors": {
+            "description": "With MGT_FIELD_INVALID only: the refused field (SEAM-20 §3.21 FieldError); the value is never echoed",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["code", "field_id", "pointer", "schema_digest", "constraint", "correction"],
+              "properties": {
+                "code": {"type": "string"},
+                "constraint": {"type": "string"},
+                "correction": {"type": "string"},
+                "field_id": {"type": "string"},
+                "pointer": {"description": "JSON Pointer into the request body", "type": "string"},
+                "schema_digest": {"type": "string"}
+              }
+            }
+          },
           "request_id": {"type": "string"},
           "status": {"type": "integer"},
           "title": {"type": "string"},
           "type": {"type": "string"}
+        }
+      },
+      "RunRequest": {
+        "description": "POST D/runs. Unknown members are refused; a value out of its bounds is ERR_MALFORMED_MESSAGE",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["heartbeat", "scenario", "seed"],
+        "properties": {
+          "cards": {
+            "description": "1-16 distinct cards of the session; omitted or null: all of them; another card is CON_TARGET_MISMATCH",
+            "type": ["array", "null"],
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {"description": "SEAM-02 NodeId text form", "type": "string"}
+          },
+          "heartbeat": {
+            "description": "Who keeps the run alive (WP-D1-09 task 8): the nv-stx-scenarios driver on the host, or the owning session's liveness",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source"],
+            "properties": {
+              "source": {"type": "string", "enum": ["driver", "session"]},
+              "timeout_s": {"description": "Seconds; default 15", "type": "integer", "minimum": 1, "maximum": 1800}
+            }
+          },
+          "run_cap_s": {"description": "The run cap in seconds; default 600 (no run over 30 minutes on fsp01)", "type": "integer", "minimum": 1, "maximum": 1800},
+          "scenario": {
+            "description": "<code>/<scenario>: 1-128 bytes of [a-z0-9._-] with exactly one /, neither part empty nor starting with - or .",
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[a-z0-9_][a-z0-9._-]*/[a-z0-9_][a-z0-9._-]*$"
+          },
+          "seed": {"$ref": "#/components/schemas/RunSeed"}
+        }
+      },
+      "RunSeed": {
+        "description": "A run seed: a u64 as a decimal string, no sign and no leading zero (SEAM-17 §3.4's rule for revisions and generations), at most 18446744073709551615. Any other form, a JSON number included, is 422 MGT_FIELD_INVALID on seed",
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$"
+      },
+      "RunView": {
+        "description": "A workload or test run. Nothing runs on this slice: no served route moves a run past requested except cancel (and D/stop, which cancels the session's requested and running runs), and none sets an outcome, so the view has no outcome member; that member is frozen with the runner slice",
+        "type": "object",
+        "required": ["cards", "finished_at", "heartbeat", "run_cap_s", "scenario", "seed", "seq", "session_id", "state", "submitted_at"],
+        "properties": {
+          "cards": {"type": "array", "items": {"description": "SEAM-02 NodeId text form", "type": "string"}},
+          "finished_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null until it ends or when the stored time does not convert", "type": ["string", "null"]},
+          "heartbeat": {
+            "type": "object",
+            "required": ["source", "timeout_s"],
+            "properties": {
+              "source": {"type": "string", "enum": ["driver", "session"]},
+              "timeout_s": {"type": "integer", "minimum": 1, "maximum": 1800}
+            }
+          },
+          "run_cap_s": {"type": "integer", "minimum": 1, "maximum": 1800},
+          "scenario": {"type": "string"},
+          "seed": {"$ref": "#/components/schemas/RunSeed"},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "state": {"type": "string", "enum": ["requested", "running", "finished", "cancelled"]},
+          "submitted_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]}
         }
       },
       "SessionCreateRequest": {
@@ -309,7 +381,7 @@
           },
           "external_test_endpoints": {"description": "At most 16; default none", "type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[!-~]{1,256}$"}},
           "permitted_operations": {
-            "description": "1-64 operation names (builds, artifacts, bundles and core_bootstraps gate their D/ writes)",
+            "description": "1-64 operation names (builds, artifacts, runs, bundles and core_bootstraps gate their D/ writes)",
             "type": "array",
             "minItems": 1,
             "maxItems": 64,
@@ -814,65 +886,82 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.runs.create",
-        "summary": "Submit a workload or test run (SEAM-17 §3.18.5 D/runs submit)",
+        "summary": "Submit a workload or test run (SEAM-17 §3.18.5 D/runs submit): records a requested run of one scenario with its seed, cards, heartbeat and run cap, durable before the 201 and with no outcome; nothing runs here. Needs the session's runs operation (else CON_ACTION_NOT_DELEGATED); at most 256 runs per session (ERR_LIMIT_EXCEEDED); a seed not in RunSeed's form is 422 MGT_FIELD_INVALID with field_errors naming seed (pointer /seed)",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunRequest"}}}},
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunView"}}}, "description": "The run, state requested"},
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       },
       "get": {
         "operationId": "dev.sessions.runs.list",
         "summary": "The session's runs (SEAM-17 §3.18.5 D/runs list)",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/RunView"}}}
+                }
+              }
+            },
+            "description": "The session's runs"
+          },
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
-    "/dev/v1/sessions/{session_id}/runs/{run_id}": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/run_id"}],
+    "/dev/v1/sessions/{session_id}/runs/{seq}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
       "get": {
         "operationId": "dev.sessions.runs.get",
         "summary": "One run (SEAM-17 §3.18.5 D/runs detail)",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunView"}}}, "description": "The run"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
-    "/dev/v1/sessions/{session_id}/runs/{run_id}/cancel": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/run_id"}],
+    "/dev/v1/sessions/{session_id}/runs/{seq}/cancel": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
       "post": {
         "operationId": "dev.sessions.runs.cancel",
-        "summary": "Cancel a run (SEAM-17 §3.18.5 D/runs cancel)",
+        "summary": "Cancel a requested or running run (SEAM-17 §3.18.5 D/runs cancel); a repeat answers the same record; a finished run is ERR_OPERATION_NOT_CANCELLABLE",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunView"}}}, "description": "The run, state cancelled"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/requests/{request_id}/explanation": {
