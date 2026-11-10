@@ -2226,8 +2226,10 @@ fn a_pending_drain_never_rebinds_to_a_newer_record() {
     set.note_revoke("cp-023", 20, Teardown::Drain);
     set.reconcile(&journal);
     assert_eq!(set.pending_revoke("cp-023"), None);
-    std::thread::sleep(Duration::from_millis(200));
+    // past the grace a drain would have waited: no Stop, and the supervisor of seq 12 keeps its session
+    std::thread::sleep(grace + Duration::from_millis(400));
     assert_eq!(stops_in(&log), [9]);
+    assert_eq!(s23.get(), ProviderState::Running);
     set.stop_all();
     stub.finish();
 }
