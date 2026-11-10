@@ -1783,3 +1783,93 @@ fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
     set.stop_all();
     assert!(p23.finish() >= 1);
 }
+
+/// S2.2 task 5d-b, the XO ruling (disabled stops), with a fake helper whose Stop ends the provider and leaves its
+/// socket path stale (as a socket unit stop without `RemoveOnStop=` does) and whose Start serves it again. CP-023 runs
+/// from its active record (seq 4). ALLOW: disabled (seq 5, a route's append, then its requested reconcile), its
+/// supervision ends and one Stop is issued, bound to the disable record; no Start while it stays disabled.
+/// Re-enabled (seq 6): it is back in the run set, the stale socket counts as missing, one Start is issued bound to the
+/// enable record, and the provider runs again. No second Stop.
+#[test]
+fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_again() {
+    use nv_stx_config::installation_record::{
+        DesiredState, InstallationRecord, InstallationState::Active,
+    };
+    let b = bed("disable-enable");
+    let uid = own_uid(&b);
+    let provider: Arc<Mutex<Option<Provider>>> =
+        Arc::new(Mutex::new(Some(Provider::start(&b, exe_digest(), uid))));
+    let interval = Duration::from_millis(300);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(10)),
+    );
+    let a = install_record(0xa1, 1, "cp-023", Active);
+    let frames = Arc::new(Mutex::new(Frames(vec![record_frame(4, &a)], false)));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    let (stops, starts): (Asked, Asked) = (Arc::default(), Arc::default());
+    // the fake helper's Stop: the socket unit and service stop; the path stays, refusing connects
+    let (s, p, path) = (
+        Arc::clone(&stops),
+        Arc::clone(&provider),
+        b.0.join("run/providers/cp-023/nvpv.sock"),
+    );
+    set.set_stopper(Arc::new(move |instance: HostedInstance, seq: u64| {
+        s.lock().unwrap().push((instance, seq));
+        if let Some(pr) = p.lock().unwrap().take() {
+            pr.finish();
+        }
+        drop(UnixListener::bind(&path).unwrap());
+        true
+    }));
+    // the fake helper's Start: the socket unit listens again
+    let (s, p, dir) = (Arc::clone(&starts), Arc::clone(&provider), b.0.clone());
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            s.lock().unwrap().push((instance, seq));
+            *p.lock().unwrap() = Some(Provider::start_at(&dir, exe_digest(), uid));
+            true
+        }),
+    );
+    set.reconcile(&journal);
+    let [s23, _] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    // disabled
+    let a_disabled = InstallationRecord {
+        desired: DesiredState::Disabled,
+        ..a.clone()
+    };
+    frames.lock().unwrap().0.push(record_frame(5, &a_disabled));
+    set.request_reconcile();
+    assert!(wait_for(
+        &s23,
+        ProviderState::NotInstalled,
+        Duration::from_secs(5)
+    ));
+    assert!(asked_at_least(&stops, 1, Duration::from_secs(5)) >= 1);
+    std::thread::sleep(interval.saturating_mul(2));
+    assert_eq!(stops.lock().unwrap()[..], [(cp023, 5)]);
+    assert!(starts.lock().unwrap().is_empty());
+    assert!(!socket_live(&b.0.join("run/providers/cp-023/nvpv.sock")));
+    // re-enabled: the same installation's active, enabled record
+    frames.lock().unwrap().0.push(record_frame(6, &a));
+    set.request_reconcile();
+    assert!(asked_at_least(&starts, 1, Duration::from_secs(5)) >= 1);
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    std::thread::sleep(interval.saturating_mul(2));
+    assert_eq!(starts.lock().unwrap()[..], [(cp023, 6)]);
+    assert_eq!(stops.lock().unwrap()[..], [(cp023, 5)]);
+    set.stop_all();
+    if let Some(pr) = provider.lock().unwrap().take() {
+        assert!(pr.finish() >= 1);
+    }
+}

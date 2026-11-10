@@ -3,7 +3,8 @@
 //! S2.2 task 5d-b-1): an instance whose deciding `0x8032` installation record (its current installation's latest:
 //! `nv_stx_config::provider_run::Fold::deciding`; a replaced installation's newer disable or removal never decides) is
 //! active and enabled, or, with no record ever, one node.toml's interim `[providers]` names; an unreadable journal
-//! starts nothing new (A1). An instance whose current installation's latest record is failed, removed or revoked (or
+//! starts nothing new (A1). An instance whose current installation's latest record is desired disabled, failed, removed
+//! or revoked (`nv_stx_config::provider_run::stops`; activating excepted) (or
 //! whose installations, none ever active, are all removed) leaves supervision and, while its socket unit still listens,
 //! gets the helper's `UnitControl Stop` bound to that record (S2.2 task 5d-b; [`ProviderSet::stop_unwanted`]); an
 //! unreadable journal stops nothing, and an instance with no record is never stopped by this path. For each run-set
@@ -707,7 +708,8 @@ impl ProviderSet {
     }
 
     /// Queues the `UnitControl Stop` of every instance in `stop` (its current installation's latest `0x8032` record is
-    /// failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's seq, unless one is in
+    /// desired disabled, failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's
+    /// seq, unless one is in
     /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
     /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
     /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
@@ -747,7 +749,8 @@ impl ProviderSet {
             };
             st.in_flight.store(true, Ordering::SeqCst);
             st.last = Some(Instant::now());
-            // SEAM-16 INV-EXT-13: the provider of a revoked, removed or failed installation is fenced (cancel: at once)
+            // SEAM-16 INV-EXT-13: the provider of a disabled, revoked, removed or failed installation is fenced (cancel: at
+            // once)
             tracing::warn!(
                 provider = spec.instance,
                 f.journal_seq = seq,
@@ -1011,7 +1014,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
 /// Why [`open`] did not bring a session up.
 struct OpenError {
     why: String,
-    /// The dial found no socket at the path (`ChannelError::Missing`): the unit is not listening.
+    /// The dial found no socket at the path (`ChannelError::Missing`), or failed while the socket unit does not listen
+    /// ([`socket_live`]: a stale path that refuses the connect): the unit is not listening.
     socket_missing: bool,
 }
 
@@ -1031,8 +1035,11 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), O
     let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
+    // S2.2 task 5d-b: a dial that fails while the socket unit does not listen counts as missing, a stale socket file
+    // (refusing the connect) included: a stopped unit keeps its path (no `RemoveOnStop=`), and a re-enabled
+    // installation's Start must still be re-issued (the restart path)
     let stream = HostSession::dial(&cfg.socket).map_err(|e| OpenError {
-        socket_missing: matches!(e, ChannelError::Missing(_)),
+        socket_missing: matches!(e, ChannelError::Missing(_)) || !socket_live(&cfg.unit_socket),
         why: format!("{e:?}"),
     })?;
     let watch = stream

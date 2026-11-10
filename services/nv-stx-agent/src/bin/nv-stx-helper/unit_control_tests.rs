@@ -581,6 +581,71 @@ fn s22_5db1_allow_stop_on_a_latest_record_that_is_not_active() {
     }
 }
 
+/// S2.2 5d-b, the XO ruling (disabled stops), on the helper's own reading (A2). ALLOW: a Stop bound to the current
+/// installation's desired-disabled record (`0x8032` payload version 2, seq 5) stops the socket then the service.
+/// DENY: a Start bound to it is refused (active but not enabled). ALLOW: after the enable record (seq 6), a Start
+/// bound to it executes, and a Stop bound to the disable record is refused as superseded.
+#[test]
+fn s22_5db_a_stop_on_a_desired_disabled_record_executes_and_an_enable_starts() {
+    let disabled = |b: &Bed| InstallationRecord {
+        desired: irec::DesiredState::Disabled,
+        ..record_of(0x17, 1, "cp-023", b.digest.0, InstallationState::Active)
+    };
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [journal(&b, EPOCH), install_rec(5, &disabled(&b))].concat(),
+        )],
+    );
+    put(
+        &b,
+        &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, 5),
+    );
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [Call::StopSocket(cp023()), Call::StopService(cp023())]
+    );
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [journal(&b, EPOCH), install_rec(5, &disabled(&b))].concat(),
+        )],
+    );
+    put(
+        &b,
+        &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 5),
+    );
+    denied(&b, "active but not enabled");
+    let enabled = |b: &Bed| {
+        [
+            journal(b, EPOCH),
+            install_rec(5, &disabled(b)),
+            install(b, 6, InstallationState::Active),
+        ]
+        .concat()
+    };
+    let b = bed();
+    write_journal(&b, &[(1, enabled(&b))]);
+    put(
+        &b,
+        &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 6),
+    );
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    let b = bed();
+    write_journal(&b, &[(1, enabled(&b))]);
+    put(
+        &b,
+        &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, 5),
+    );
+    denied(&b, "superseded by the record at seq 6");
+}
+
 /// After a Start, a removal record and a Stop at its seq leave both drop-ins byte for byte.
 #[test]
 fn ct_dep_40_stop_keeps_existing_drop_ins() {

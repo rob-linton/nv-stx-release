@@ -6,8 +6,8 @@
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
 //! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
 //! instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the deciding
-//! active record and rate-limited. An instance whose current installation's latest record is failed, removed or revoked
-//! and whose socket unit still listens gets the helper's `UnitControl Stop` the same way, bound to that record
+//! active record and rate-limited. An instance whose current installation's latest record is desired disabled, failed,
+//! removed or revoked and whose socket unit still listens gets the helper's `UnitControl Stop` the same way, bound to that record
 //! ([`stopper`]; S2.2 task 5d-b, `super::providers::ProviderSet::stop_unwanted`). The deciding record is the current
 //! installation's latest ([`current_installation`]; `nv_stx_config::provider_run::Fold::deciding`), never a replaced
 //! installation's newer record. The run set is also recomputed after a desired-state change and a removal, at the
@@ -1656,7 +1656,8 @@ pub(crate) fn stopper(p: &Arc<PackageHost>) -> super::providers::Stopper {
 }
 
 /// Queues `instance`'s `UnitControl Stop` bound to the `0x8032` record at `seq`, only while that record is still in
-/// the journal's stop set (its current installation's latest record, failed, removed or revoked: `Fold::stop_set`;
+/// the journal's stop set (its current installation's latest record, desired disabled, failed, removed or revoked:
+/// `Fold::stop_set`;
 /// never a replaced installation's record), with its
 /// artifact as `expected_release` and the persisted epoch and node ID read now, under the store's hold. The helper
 /// stops the socket, then the service. Anything else queues nothing (an unreadable journal included: A1 mirror).

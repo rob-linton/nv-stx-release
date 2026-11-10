@@ -11,9 +11,11 @@
 //!   installations was ever active, the instance's latest record ([`Fold::deciding`]). A desired-state or removal
 //!   record of a replaced installation never decides.
 //! - **An instance runs** iff its deciding record is `active` with its desired state enabled ([`runs`]).
-//! - **An instance is stopped** (S2.2 task 5d-b, [`Fold::stop_set`]) iff its current installation's latest record is
-//!   `failed`, `removed` or `revoked`, or it has no current installation and every one of its installations is
-//!   `removed`. The run set and the stop set read the same deciding record, so they never disagree.
+//! - **An instance is stopped** (S2.2 task 5d-b, [`Fold::stop_set`]; XO ruling of 10 November 2026: disabled stops)
+//!   iff its current installation's latest record does not run and is not `activating` ([`stops`]: `active` but
+//!   desired `disabled`, `failed`, `removed` or `revoked`), or it has no current installation and every one of its
+//!   installations is `removed`. The Stop takes the socket unit down too. The run set and the stop set read the same
+//!   deciding record, so they never disagree.
 //! - **The journal wins.** Any `0x8032` record for an instance decides for it, `removed`, `failed` and `revoked`
 //!   included (not running). Only an instance with no record ever falls back to node.toml's interim
 //!   `[providers] hosted` ([`Fold::run_set`]), so a bed or development card without installations runs as before.
@@ -55,12 +57,14 @@ pub fn runs(rec: &InstallationRecord) -> bool {
     *state == InstallationState::Active && *desired == DesiredState::Enabled
 }
 
-/// The states of a current installation's latest record that stop its instance's provider (S2.2 task 5d-b).
-pub const STOPPING_STATES: [InstallationState; 3] = [
-    InstallationState::Failed,
-    InstallationState::Removed,
-    InstallationState::Revoked,
-];
+/// Whether a current installation's latest record `rec` stops its instance's provider, socket unit included (S2.2
+/// task 5d-b; XO ruling of 10 November 2026: disabled stops): it does not run ([`runs`]) and is not `activating` (the
+/// installation worker owns an activating record until its outcome is journalled). So `active` with the desired state
+/// `disabled`, `failed`, `removed` and `revoked` stop; `active` and enabled runs.
+#[must_use]
+pub fn stops(rec: &InstallationRecord) -> bool {
+    !runs(rec) && rec.state != InstallationState::Activating
+}
 
 /// The installation that holds `instance` now, with its generation: the one with the instance's highest-generation
 /// `active` record (the later one on a tie). Only an activation moves it. A desired-state record copies an older
@@ -258,25 +262,24 @@ impl Fold {
 
     /// The instances the agent's reconcile stops (S2.2 task 5d-b, the shared stop slice of 5d-b-2 and 5d-b-3), each
     /// with the seq of its deciding record ([`Self::deciding`]), the Stop's `journal_seq`:
-    /// - an instance whose current installation's latest record is `failed`, `removed` or `revoked`
-    ///   ([`STOPPING_STATES`]);
+    /// - an instance whose current installation's latest record does not run and is not `activating` ([`stops`]:
+    ///   `active` but desired `disabled`, `failed`, `removed` or `revoked`; XO ruling of 10 November 2026, disabled
+    ///   stops, socket unit included);
     /// - an instance with no current installation (none was ever active) whose installations are all `removed`.
     ///
     /// A record of a replaced installation (its disable, its removal) never stops the current one. Never in it: an
     /// instance with no record (node.toml's fallback decides for it, and this path never stops what node.toml hosts);
-    /// one whose deciding record is `activating` (the installation worker owns it until its outcome is journalled);
-    /// one whose current installation is `active` but desired `disabled` (not in the run set, and not stopped by this
-    /// slice). Every member's deciding record does not run, so no instance is in both sets, and the helper allows the
-    /// Stop on its own reading (A2: Stop needs only that the deciding record does not run).
+    /// one whose deciding record is `activating` (the installation worker owns it until its outcome is journalled).
+    /// Every member's deciding record does not run, so no instance is in both sets, and the helper allows the Stop on
+    /// its own reading (A2: Stop needs only that the deciding record does not run). A later enable of the same
+    /// installation is a new deciding record that runs: the instance leaves the stop set and re-enters the run set.
     #[must_use]
     pub fn stop_set(&self) -> BTreeMap<&'static str, u64> {
         let mut set = BTreeMap::new();
         for &instance in HOSTABLE_PROVIDERS {
             // SEAM-16 INV-EXT-13: an instance the journal says must not run is fenced; only its deciding record decides
             let stop = match self.decision(instance) {
-                Decision::Current { seq, rec } => {
-                    STOPPING_STATES.contains(&rec.state).then_some(seq)
-                }
+                Decision::Current { seq, rec } => stops(rec).then_some(seq),
                 Decision::NoneActive {
                     seq, all_removed, ..
                 } => all_removed.then_some(seq),
@@ -644,9 +647,38 @@ mod tests {
         assert!(f.stop_set().is_empty());
     }
 
-    /// The deciding record (module doc). A desired-disabled current installation is in neither set (this slice stops
-    /// only failed, removed and revoked). The run set and the stop set never share an instance, over every pair of
-    /// states for two installations of one instance.
+    /// S2.2 task 5d-b, the XO ruling (disabled stops). ALLOW: the current installation disabled (seq 6) is in the stop
+    /// set bound to the disable record and out of the run set; re-enabled (seq 8) it is back in the run set at the
+    /// enable record and out of the stop set. `stops` per record: every state that does not run stops, `activating`
+    /// excepted, desired disabled included. DENY: a disabled `activating` record never stops.
+    #[test]
+    fn s22_5db_a_disabled_current_installation_stops_and_an_enable_runs_it_again() {
+        use InstallationState::{Activating, Active};
+        let none = hosted(&[]);
+        let a = inst(0xa1, "cp-023", 1, Active);
+        let mut recs = vec![(4, a.clone()), (6, disabled(a.clone()))];
+        let f = folded(&versioned(&recs)).unwrap();
+        assert!(f.run_set(&none).is_empty());
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 6)]));
+        recs.push((8, a));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert_eq!(
+            f.run_set(&none),
+            BTreeMap::from([("cp-023", RunSource::Journal { seq: 8 })])
+        );
+        assert!(f.stop_set().is_empty());
+        for s in InstallationState::ALL {
+            let r = rec("cp-023", s);
+            assert_eq!(stops(&r), s != Active && s != Activating, "{s:?}");
+        }
+        assert!(stops(&disabled(rec("cp-023", Active))));
+        assert!(!stops(&disabled(rec("cp-023", Activating))));
+    }
+
+    /// The deciding record (module doc). A desired-disabled current installation is in the stop set, not the run set
+    /// (XO ruling: disabled stops). The run set and the stop set never share an instance, over every pair of states for
+    /// two installations of one instance; and with a current installation whose latest record is not `activating`,
+    /// the instance is in exactly one of them.
     #[test]
     fn s22_5db_the_run_set_and_the_stop_set_never_disagree() {
         let f = folded(&versioned(&[
@@ -659,7 +691,7 @@ mod tests {
         .unwrap();
         assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(6));
         assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
-        assert!(f.stop_set().is_empty());
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 6)]));
         let shapes = |id: u8, generation: u64| {
             let mut v: Vec<InstallationRecord> = InstallationState::ALL
                 .iter()
@@ -691,6 +723,16 @@ mod tests {
                     }
                     if let Some(seq) = stop.get("cp-023") {
                         assert_eq!(Some(*seq), deciding, "{order:?}");
+                    }
+                    // a current installation decides: it runs or it stops, unless its record is activating
+                    let current = current_installation([order[0], order[1]], "cp-023");
+                    if let (Some(_), Some((_, rec))) = (current, f.deciding("cp-023"))
+                        && rec.state != InstallationState::Activating
+                    {
+                        assert!(
+                            run.contains_key("cp-023") != stop.contains_key("cp-023"),
+                            "{order:?}"
+                        );
                     }
                 }
             }

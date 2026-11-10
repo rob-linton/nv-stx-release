@@ -1033,9 +1033,9 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
         &desired("disabled"),
     );
     assert_eq!(s, 202, "{r}");
-    // desired disabled: out of the run set, not stopped by this slice
+    // desired disabled: out of the run set, and stopped bound to the disable record (XO ruling: disabled stops)
     assert!(!started(&p));
-    assert_eq!(stop_seq(&p), None);
+    assert_eq!(stop_seq(&p), Some(last_seq(&h)));
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0003"), &second);
     assert_eq!(s, 200, "{r}");
     assert!(!started(&p));
