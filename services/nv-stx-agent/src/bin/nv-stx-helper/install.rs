@@ -199,13 +199,15 @@ fn beneath() -> ResolveFlags {
 /// `fstat` of `rel` beneath `dir` through an `O_PATH|O_NOFOLLOW` descriptor: it opens nothing `rel` names, so a FIFO
 /// or device is seen by its type before any real open.
 fn stat_beneath(dir: &OwnedFd, rel: &str) -> Result<Stat, Errno> {
-    let fd = openat2(
-        dir,
-        rel,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        beneath(),
-    )?;
+    let fd = fsview::retry_eagain(|| {
+        openat2(
+            dir,
+            rel,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            beneath(),
+        )
+    })?;
     fstat(&fd)
 }
 

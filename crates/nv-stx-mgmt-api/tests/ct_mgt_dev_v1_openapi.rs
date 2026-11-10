@@ -65,11 +65,12 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
         ("POST", d("/deployments"), None),
         ("GET", d("/deployments"), None),
         ("GET", d("/deployments/{deployment_id}"), None),
-        // L2589 workloads/tests: `D/runs` submit/list/detail/cancel
+        // L2589 workloads/tests: `D/runs` submit/list/detail/cancel; as built (WP-D1-09) a run is keyed by its `{seq}`
+        // in the session, as a build is
         ("POST", d("/runs"), None),
         ("GET", d("/runs"), None),
-        ("GET", d("/runs/{run_id}"), None),
-        ("POST", d("/runs/{run_id}/cancel"), None),
+        ("GET", d("/runs/{seq}"), None),
+        ("POST", d("/runs/{seq}/cancel"), None),
         // L2590 causal inspection: the two explanations and trace/log/event queries
         ("GET", d("/requests/{request_id}/explanation"), None),
         ("GET", d("/jobs/{job_id}/explanation"), None),
@@ -210,8 +211,9 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
             }
         }
     }
-    // 25: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026)
-    assert_eq!(planned, 25);
+    // 21: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
+    // and the four D/runs operations served since WP-D1-09
+    assert_eq!(planned, 21);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,

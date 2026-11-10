@@ -1031,6 +1031,7 @@ fn trust_set_puts_the_file_with_the_generation_as_if_match() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_sessions;
 mod devices_set;
 
 /// Serves one connection on `l`: reads the head and its `Content-Length` body, answers `status` with `body` (no body

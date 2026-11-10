@@ -6,10 +6,10 @@
 
 // D36 D7: the SEAM-07 §3.6.4 SigningKeyProvider; the S3 front end (WP-D0-16 P5-3d-2, `pipeline`) wires it into CP-021
 #[cfg_attr(
-    not(all(feature = "provider-cp-021", feature = "bed-file-identity")),
+    not(feature = "provider-cp-021"),
     allow(
         dead_code,
-        reason = "only the S3 front end (CP-021 and bed builds) constructs it; unit-tested here"
+        reason = "only the S3 front end (CP-021 builds) constructs it; unit-tested here"
     )
 )]
 mod signing;
@@ -18,27 +18,31 @@ mod signing;
 mod config;
 
 // WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a; their decoder bed builds only,
-// INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build
-#[cfg_attr(
-    not(feature = "bed-file-identity"),
-    allow(dead_code, reason = "a product start runs no session until P8")
-)]
+// INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build, the one a product
+// start loads (S1.23)
 mod admission;
-// WP-D0-11 PR-3: the bed's nvstx.log.v1 log and the spool's bounded file
+// S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
+mod log;
+// WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
 // WP-D0-11 PR-4b: one span per answered S3 request to the same spool
 #[cfg(feature = "bed-file-identity")]
 mod bed_spans;
+// S1.23: the spans the S3 front end times into: the bed's, or a product build's no-op stand-in
+mod spans;
+// S1.23 P8: the product's synchronised kernel clock (SEAM-06 OD-LK-25 widened, q89 A); a bed start never reads it
+#[cfg(any(
+    not(feature = "bed-file-identity"),
+    all(test, feature = "provider-cp-021")
+))]
+mod kernel_time;
 
-// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3). P3a: it runs on
-// `admission::Identity`, bed or product; a product build links none of its dependencies until P8 (OD-LK-25)
-#[cfg(feature = "bed-file-identity")]
+// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6). S1.23: every build, on
+// `admission::Identity`, bed or product
 mod session;
 
-// WP-D0-16 P5-3d-1: the C2 META client on the storage session (SEAM-08 §3.20, §3.28; SEAM-03 §3.16); bed builds only,
-// like the session it runs on
-#[cfg(feature = "bed-file-identity")]
+// WP-D0-16 P5-3d-1: the C2 META client on the storage session (SEAM-08 §3.20, §3.28; SEAM-03 §3.16)
 #[cfg_attr(
     not(feature = "provider-cp-021"),
     allow(
@@ -48,64 +52,61 @@ mod session;
 )]
 mod meta;
 
-// WP-D0-16 P5-3d-0: the `lb.s3` listener and its not-ready 503 (SEAM-12 §3.4, §3.6, §3.7; SEAM-07 §3.22, §3.23); bed
-// builds only, like the session
-#[cfg(feature = "bed-file-identity")]
+// WP-D0-16 P5-3d-0: the `lb.s3` listener and its not-ready 503 (SEAM-12 §3.4, §3.6, §3.7; SEAM-07 §3.22, §3.23);
+// every build (S1.23)
 mod serve;
 
-// WP-D0-16 P5-3d-2: the S3 front end up to "authenticated and authorized" (SEAM-07 §3.2-§3.6; SEAM-14 §3.11.1): CP-021
-// and bed builds only (the session, META and the listener are bed-only; without CP-021 the listener keeps the 503)
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+// WP-D0-16 P5-3d-2: the S3 front end (SEAM-07 §3.2-§3.6; SEAM-14 §3.11.1): CP-021 builds (S1.23: bed or product;
+// without CP-021 the listener keeps the 503)
+#[cfg(feature = "provider-cp-021")]
 mod pipeline;
 
-/// SEAM-19 L553 exit codes. A clean stop (bed builds only: a production build never reaches one, XO D-R3).
-#[cfg(feature = "bed-file-identity")]
+/// SEAM-19 L553 exit codes. A clean stop.
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
 const EXIT_USAGE: u8 = 64;
 /// Internal error (plan §0: any start failure that is not a configuration, usage or session failure).
-#[cfg(feature = "bed-file-identity")]
 const EXIT_SOFTWARE: u8 = session::EXIT_SOFTWARE;
 /// Configuration invalid: never restarted (`RestartPreventExitStatus=64 69 78`).
 const EXIT_CONFIG: u8 = 78;
 /// The first wait between attempts to re-establish a storage session lost after READY; each later wait doubles, up to
 /// [`SESSION_RETRY_MAX`].
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest wait between re-establish attempts (q81: a storage that comes back is served again within this).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const SESSION_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(8);
 /// One re-establish attempt is cut here, so a storage that accepts and never answers cannot stall the retries.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const SESSION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a storage session lost after READY may stay down before the lb reports itself degraded (`STATUS=`, one
 /// ERROR). q81 (XO, 9 November 2026) replaced #830 review MED-1's exit 75 at this point: a restart left clients with
 /// refused connections for the outage, where a running lb answers each request a clean 503 with Retry-After and is
 /// served again, with no restart, as soon as the session forms.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// The storage sessions that carry META only, beside an exec pool of more than one session. Storage answers META on a
 /// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
 /// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
 /// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the 32-session pool and these under storage's 40 sessions, with room left
 /// for a re-established one.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const META_SESSIONS: u32 = 4;
 // SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); the full pool and
 // these leave one free for a re-established session whose lost one has not yet released its slot
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 const _: () = assert!(config::MAX_EXEC_SESSIONS + META_SESSIONS < 40);
 
 /// How many META-only sessions the lb holds beside `exec` exec sessions: none beside a single session, which then
 /// carries META too.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 fn meta_sessions(exec: u32) -> u32 {
     if exec > 1 { META_SESSIONS } else { 0 }
 }
 
 /// Where re-established session `i` goes: its place in the exec pool (the first `n_exec` sessions), and its place in
 /// the META client (the sessions after them when `meta_only`, else the same place as in the pool).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<usize>) {
     if meta_only {
         ((i < n_exec).then_some(i), i.checked_sub(n_exec))
@@ -119,7 +120,7 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
 /// session keeps drawing traffic (the pool picks the least-loaded place, and a dead one's relays fail at once, so it
 /// would stay the least loaded). A task still running is left alone; an ended one is still re-established when the
 /// loop reaches it, and marking a place twice is harmless.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(usize)) {
     for (j, t) in tasks.iter().enumerate() {
         if t.is_finished() {
@@ -131,41 +132,58 @@ fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
 fn main() -> std::process::ExitCode {
+    // S1.23 (XO ruling, 10 November 2026): the log first, in every build (`log`): one `nvstx.log.v1` line per event
+    // under `RUST_LOG`, else `info`, to stderr (journald); a bed build's lines move to its stage spool once attached
+    #[cfg(not(feature = "bed-file-identity"))]
+    log::install(log::Stderr);
     #[cfg(feature = "bed-file-identity")]
-    install_bed_log();
+    log::install(&bed_log::LOG);
     std::process::ExitCode::from(run(std::env::args_os().skip(1)))
-}
-
-/// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
-/// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
-/// stderr until the admitted stage spool is attached ([`bed_log::LogSink`]). A product build installs no subscriber and
-/// links none (tests/bed_log.rs), so its events are still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
-#[cfg(feature = "bed-file-identity")]
-fn install_bed_log() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(bed_log::LogLayer::new(&bed_log::LOG))
-        .try_init();
 }
 
 /// What the start may vary: the product uses [`Start::default`]; tests shorten the session's start budget.
 #[derive(Clone, Copy, Default)]
 struct Start {
-    #[cfg(feature = "bed-file-identity")]
     session: session::StartParams,
     /// The `lb.s3` bounds (SEAM-07 §3.3's values by default).
-    #[cfg(feature = "bed-file-identity")]
     serve: serve::Limits,
+    /// (S1.23, product builds) The kernel clock and the storage account the start reads; tests inject them.
+    #[cfg(not(feature = "bed-file-identity"))]
+    product: ProductSources,
     /// (P5-3d-2, tests only) The trust domain the bed clock is admitted for, in place of the admission-signers file's:
     /// the signers decoder refuses every non-dev domain first (SEAM-13 INV-ID-56), so the bed clock's own refusal is
     /// reached through the start path only this way.
     #[cfg(all(test, feature = "provider-cp-021", feature = "bed-file-identity"))]
     trust_domain: Option<&'static str>,
+}
+
+/// The SEAM-19 service account storage runs as (SEAM-09 OD-TR-05: distinct service uids).
+#[cfg(not(feature = "bed-file-identity"))]
+const STORAGE_ACCOUNT: &str = "nvstx-storage";
+
+/// A product start's outside inputs (S1.23): the kernel clock (`adjtimex`) and the storage account. The product reads
+/// the real ones ([`ProductSources::default`]); tests inject readings and a uid.
+#[cfg(not(feature = "bed-file-identity"))]
+#[derive(Clone, Copy)]
+struct ProductSources {
+    /// The kernel clock: the start's sync check and the S3 front end's `SyncedClock`.
+    read: kernel_time::KernelRead,
+    /// The identity checks' clock on the same kernel clock (`kernel_time::kernel_identity_now`): the lb's own
+    /// decision and endpoint certificate at load, storage's credentials at HELLO_ACK.
+    identity_clock: admission::Clock,
+    /// The [`STORAGE_ACCOUNT`] uid, from `/etc/passwd` without NSS (`proc_ids::read_account_uid`).
+    storage_uid: fn() -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+impl Default for ProductSources {
+    fn default() -> ProductSources {
+        ProductSources {
+            read: nv_stx_kernel_clock::read,
+            identity_clock: kernel_time::kernel_identity_now,
+            storage_uid: || nv_stx_net::proc_ids::read_account_uid(STORAGE_ACCOUNT),
+        }
+    }
 }
 
 /// The lb's start, from its arguments (SEAM-19 §3.2: `nv-stx-lb --config <path>`, nothing else).
@@ -176,9 +194,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
 /// [`run`] with `start`.
 ///
 /// The configuration is validated (exit 64 or 78), then the storage session starts ([`start_client`]), then the
-/// `lb.s3` listener and sd_notify `READY=1` (P5-3d-0). A refusal is a `tracing::error!` event naming the rule (SEAM-18
-/// owns the subscriber; until it is installed the event is not written anywhere, and the exit status alone carries
-/// the outcome). The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
+/// `lb.s3` listener and sd_notify `READY=1` (P5-3d-0). A refusal is a `tracing::error!` event naming the rule, written
+/// as an `nvstx.log.v1` line by the subscriber `main` installs (`log`, every build, S1.23), and the exit status carries
+/// the outcome. The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
 fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -> u8 {
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
@@ -201,6 +219,10 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_payload = %cfg.storage_payload_socket().display(),
         "configuration valid"
     );
+    // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
+    if let Some(p) = &cfg.placement {
+        nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
+    }
     start_client(&cfg, start)
 }
 
@@ -210,50 +232,191 @@ fn config_refused(e: &config::LbConfigError) -> u8 {
     EXIT_CONFIG
 }
 
-/// A production build refuses to start the storage client (XO D-R3; plan §5 M8): it has no service identity to dial
-/// with until the SEAM-19 `nvstx-storage` account rule and a production identity source exist. Exit 78, the
-/// configuration refusal it is: never 75 (systemd would restart it in a loop) and never 0 before `READY=1`.
-#[cfg(not(feature = "bed-file-identity"))]
-fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
-    // SEAM-19 INV-DEP-30: a missing capability never loops: 78 is in RestartPreventExitStatus, fail closed
-    // SEAM-06 OD-LK-25: a production build has no qualified-time producer either; the bed clock is never its fallback
-    tracing::error!(
-        rule = "DEP_CONFIG_INVALID",
-        od = "OD-LK-25",
-        "a production build has no service identity to dial storage with (XO D-R3) and no qualified-time producer \
-         (OD-LK-25: the bed clock is bed-only); the storage client is not started"
-    );
-    EXIT_CONFIG
+/// The start's load-time inputs, every one checked before any HELLO or bind.
+struct Loaded {
+    /// The lb's verified identity: the bed's `identity.files`, or a product build's `identity.store`.
+    id: admission::Identity,
+    /// The storage session's inputs.
+    inputs: session::Inputs,
+    /// The `lb.s3` inputs: the bed resolver's certificate, or a product build's endpoint certificate.
+    listener: serve::Inputs,
+    /// The S3 front end's inputs.
+    #[cfg(feature = "provider-cp-021")]
+    front: FrontInputs,
 }
 
-/// The bed build (plan §0 and P5-3d-0 "Order and exits"): every load-time input first (the admission files, the
-/// session's inputs, the `lb.s3` inputs and `NOTIFY_SOCKET`; a refusal is 78, before any HELLO or bind), then on the
-/// service runtime: the storage session (75 for no session, 70 for a local failure), the `lb.s3` bind (78 or 70), and
-/// only then `READY=1`. After READY: a stop signal is `STOPPING=1`, GOAWAY on the session, the listener closed, exit 0;
-/// with CP-021 a lost session is re-established in its place with no exit (q81), and in the zero-plugin build a lost
-/// session is exit 75.
-#[cfg(feature = "bed-file-identity")]
-fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
-    let id = match loaded(cfg, start.session.uids) {
-        Ok(id) => id,
-        Err(e) => return config_refused(&e),
-    };
-    #[cfg(feature = "provider-cp-021")]
-    let front = match front_end_inputs(cfg, &id, start) {
-        Ok(f) => f,
-        Err(e) => return config_refused(&e),
-    };
-    let inputs = match session::Inputs::load(cfg) {
-        Ok(i) => i,
-        Err(e) => return config_refused(&e),
-    };
-    let listener = match serve::Inputs::load(cfg, id.admission_ref.service.node) {
-        Ok(l) => l,
-        Err(serve::LoadError::Config(e)) => return config_refused(&e),
+/// [`serve::Inputs`] or the start's exit: 78 for a configuration refusal, 70 for an internal one.
+fn listener_inputs(r: Result<serve::Inputs, serve::LoadError>) -> Result<serve::Inputs, u8> {
+    match r {
+        Ok(l) => Ok(l),
+        Err(serve::LoadError::Config(e)) => Err(config_refused(&e)),
         Err(serve::LoadError::Internal(what)) => {
             tracing::error!(what, "the lb.s3 TLS configuration cannot be built");
-            return EXIT_SOFTWARE;
+            Err(EXIT_SOFTWARE)
         }
+    }
+}
+
+/// The bed build's load (plan §0): the admission files (SEAM-13 §3.15a), the bed clock, the session's trust bundle and
+/// the bed resolver's `lb.s3` files; a refusal is 78.
+#[cfg(feature = "bed-file-identity")]
+fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
+    let id = loaded(cfg, start.session.uids).map_err(|e| config_refused(&e))?;
+    #[cfg(feature = "provider-cp-021")]
+    let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
+    let inputs = session::Inputs::load(cfg).map_err(|e| config_refused(&e))?;
+    let listener = listener_inputs(serve::Inputs::load(cfg, id.admission_ref.service.node))?;
+    Ok(Loaded {
+        id,
+        inputs,
+        listener,
+        #[cfg(feature = "provider-cp-021")]
+        front,
+    })
+}
+
+/// A product build's load (S1.23), in order, each before any HELLO or bind:
+/// 1. `[identity.store]` and its five `endpoint_*` keys are required: without either, 78 (the bed's `identity.files`
+///    is never a product fallback);
+/// 2. the [`STORAGE_ACCOUNT`] uid from `/etc/passwd`, distinct from the lb's own: missing, malformed, ambiguous or the
+///    lb's own, 78;
+/// 3. the kernel clock synchronised within its bound (SEAM-06 OD-LK-25 widened, q89 A): else 75, restarted, never
+///    READY;
+/// 4. the lb's identity (`admission::load_product`) and its endpoint certificate (`admission::load_endpoint`) on the
+///    kernel clock: a refusal is 78;
+/// 5. the S3 front end on that clock (`SyncedClock`), with the endpoint directory of the signed metadata catalog
+///    (`[metadata] catalog`, `pipeline::catalog_door`, S1.23 P11; empty without one or when it is refused, never a
+///    78), and the `lb.s3` inputs from the endpoint certificate under the `Production` profile.
+#[cfg(not(feature = "bed-file-identity"))]
+fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
+    let p = start.product;
+    // SEAM-19 INV-DEP-30: a missing identity never loops: 78 is in RestartPreventExitStatus, fail closed
+    let Some(store) = &cfg.identity_store else {
+        return Err(config_refused(&config::field(
+            "identity.store",
+            "a product start needs [identity.store] (identity.files is bed-only)",
+        )));
+    };
+    // SEAM-12 INV-NET-25: lb.s3 serves its configured endpoint certificate only, never a bed or default one
+    if store.endpoint.is_none() {
+        return Err(config_refused(&config::field(
+            "identity.store",
+            "a product start needs the five identity.store.endpoint_* keys (the lb.s3 certificate)",
+        )));
+    }
+    let storage_uid =
+        storage_account(p.storage_uid, start.session.uids).map_err(|e| config_refused(&e))?;
+    // SEAM-06 OD-LK-25: no synchronised kernel clock, no identity check: 75 (restarted), before any bind, never READY
+    if kernel_time::interval(p.read).is_none() {
+        tracing::error!(
+            od = "OD-LK-25",
+            clock = kernel_time::SYNC_CLOCK_SOURCE,
+            max_error_us = kernel_time::SYNC_MAX_ERROR_US,
+            "the kernel clock is not synchronised within its bound: lb.s3 is not bound and READY is withheld \
+             (exit 75, restarted)"
+        );
+        return Err(session::EXIT_TEMPFAIL);
+    }
+    let (id, anchors, bundle) =
+        admission::load_product(store, p.identity_clock, kernel_time::SYNC_CLOCK_SOURCE)
+            .map_err(|e| config_refused(&e))?;
+    let resolver = match admission::load_endpoint(store, p.identity_clock) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return Err(config_refused(&config::field(
+                "identity.store",
+                "names no endpoint certificate",
+            )));
+        }
+        Err(e) => return Err(config_refused(&e)),
+    };
+    tracing::info!(
+        admission_id = %id.admission_ref.admission,
+        admission_generation = id.admission_ref.generation.get(),
+        node_id = %id.admission_ref.service.node,
+        not_after_ms = id.not_after_ms,
+        bundle_generation = id.bundle_generation,
+        clock = id.clock_label,
+        storage_uid,
+        "product identity and lb.s3 endpoint certificate verified at load (refusal-only prechecks)"
+    );
+    // S1.23 P11: the endpoint directory from the signed catalog, under the bundle just verified, for the one alias the
+    // endpoint certificate serves; before the session and the lb.s3 bind, and never a refusal of the start
+    #[cfg(feature = "provider-cp-021")]
+    let front = front_end_inputs(cfg, &id, start, (&bundle, resolver.alias()))
+        .map_err(|e| config_refused(&e))?;
+    #[cfg(not(feature = "provider-cp-021"))]
+    let _ = bundle;
+    let inputs = session::Inputs::product(cfg, anchors, storage_uid);
+    let listener = listener_inputs(serve::Inputs::endpoint(
+        cfg,
+        id.admission_ref.service.node,
+        resolver,
+    ))?;
+    Ok(Loaded {
+        id,
+        inputs,
+        listener,
+        #[cfg(feature = "provider-cp-021")]
+        front,
+    })
+}
+
+/// The [`STORAGE_ACCOUNT`] uid (`lookup`), refused when the lookup fails closed or names this process's own uid
+/// (`uids`): storage and the lb run as distinct accounts (SEAM-09 OD-TR-05, SEAM-19 accounts). Exit 78: an account
+/// table that does not name storage is not fixed by a restart.
+#[cfg(not(feature = "bed-file-identity"))]
+fn storage_account(
+    lookup: fn() -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    uids: config::UidView,
+) -> Result<u32, config::LbConfigError> {
+    use nv_stx_net::proc_ids::AccountRefusal;
+    const K: &str = "/etc/passwd nvstx-storage";
+    let uid = lookup().map_err(|e| {
+        tracing::error!(
+            rule = "DEP_CONFIG_INVALID",
+            account = STORAGE_ACCOUNT,
+            error = %e,
+            "the storage account cannot be established; storage is not dialled"
+        );
+        config::field(
+            K,
+            match e {
+                AccountRefusal::Unreadable => "/etc/passwd is unreadable",
+                AccountRefusal::Malformed => "/etc/passwd holds a malformed line",
+                AccountRefusal::Absent => "the account is not in /etc/passwd",
+                AccountRefusal::Ambiguous => "the account or its uid is listed more than once",
+                AccountRefusal::Reserved => "the account's uid is 0 or 4294967295",
+                _ => "refused",
+            },
+        )
+    })?;
+    // SEAM-09 OD-TR-05: SO_PEERCRED plus distinct service uids; the lb's own uid never stands for storage
+    if uid == uids("storage account")?.euid {
+        return Err(config::field(
+            K,
+            "is the lb's own uid; storage and the lb run as distinct service accounts",
+        ));
+    }
+    Ok(uid)
+}
+
+/// Every build (plan §0 and P5-3d-0 "Order and exits"): every load-time input first ([`load`]: the identity, the
+/// session's inputs, the `lb.s3` inputs; then `NOTIFY_SOCKET`; a refusal is 78, a product build's unsynchronised clock
+/// 75, all before any HELLO or bind), then on the service runtime: the storage session (75 for no session, 70 for a
+/// local failure), the `lb.s3` bind (78 or 70), and only then `READY=1`. After READY: a stop signal is `STOPPING=1`,
+/// GOAWAY on the session, the listener closed, exit 0; with CP-021 a lost session is re-established in its place with
+/// no exit (q81), and in the zero-plugin build a lost session is exit 75.
+fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
+    let Loaded {
+        id,
+        inputs,
+        listener,
+        #[cfg(feature = "provider-cp-021")]
+        front,
+    } = match load(cfg, start) {
+        Ok(l) => l,
+        Err(code) => return code,
     };
     let notifier = match nv_stx_runtime::notify::Notifier::from_env() {
         Ok(n) => n,
@@ -613,7 +776,6 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
 }
 
 /// `STOPPING=1` (SEAM-19 §3.12): an orderly stop has begun.
-#[cfg(feature = "bed-file-identity")]
 fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
     if let Err(e) = n.stopping() {
         tracing::warn!(error = %e, "STOPPING=1 cannot be sent");
@@ -621,7 +783,7 @@ fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
 }
 
 /// `STATUS=` (SEAM-19 §3.12): the supervisor's view of a running lb (q81: degraded while a storage session is down).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(feature = "provider-cp-021")]
 fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
     if let Err(e) = n.status(status) {
         tracing::warn!(error = %e, "STATUS= cannot be sent");
@@ -629,7 +791,6 @@ fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
 }
 
 /// Resolves on the first stop signal (a reload is not a stop, and this service has none).
-#[cfg(feature = "bed-file-identity")]
 async fn stopped(signals: &mut nv_stx_runtime::service::ShutdownSignals) {
     loop {
         match signals.next().await {
@@ -664,13 +825,15 @@ fn loaded(
 }
 
 /// The S3 front end's load-time inputs (P5-3d-2): checked before any HELLO or bind, so a refusal is exit 78.
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(feature = "provider-cp-021")]
 struct FrontInputs {
     adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
     endpoints: pipeline::EndpointDirectory,
     /// WP-D0-11 PR-2b: the admitted stage spool directory (dev trust domain only), if configured.
+    #[cfg(feature = "bed-file-identity")]
     stage_spool: Option<std::path::PathBuf>,
-    clock: pipeline::BedClock,
+    /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
+    clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
     cluster: nv_stx_types::id::ClusterId,
     /// RDMA R2: the cuObject direct-client provider, when the config names its device (dev-only); `None` keeps the
@@ -680,7 +843,7 @@ struct FrontInputs {
     direct_read: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
 }
 
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(feature = "provider-cp-021")]
 impl FrontInputs {
     /// The pipeline over the session's META and EXEC clients.
     fn into_pipeline(
@@ -690,6 +853,7 @@ impl FrontInputs {
     ) -> pipeline::Pipeline {
         // WP-D0-11 PR-2b: instrumentation never stops serving: a spool that cannot be opened is a warning
         let meters = std::sync::Arc::new(pipeline::stage::LbMeters::default());
+        #[cfg(feature = "bed-file-identity")]
         let spool = self.stage_spool.as_deref().and_then(|dir| {
             match pipeline::stage::StageSpool::start(
                 dir,
@@ -719,7 +883,7 @@ impl FrontInputs {
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
-            clock: Some(pipeline::HeadClock::Bed(self.clock)),
+            clock: Some(self.clock),
             meta,
             policy_cache: pipeline::authz::PolicyCache::default(),
             bucket_hints: pipeline::authz::BucketHints::default(),
@@ -734,6 +898,7 @@ impl FrontInputs {
             direct_read: self.direct_read,
             stage: pipeline::stage::LbStage {
                 meters,
+                #[cfg(feature = "bed-file-identity")]
                 _spool: spool,
             },
             warns: &pipeline::warn_gate::PRE_AUTH,
@@ -743,14 +908,21 @@ impl FrontInputs {
     }
 }
 
-/// The bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint directory (SEAM-03 OD-MD-29) and
-/// CP-021's adapter, for the lb admitted as `id`.
+/// The bed's head-time inputs: the bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint
+/// directory file (SEAM-03 OD-MD-29) and the stage spool, each on a dev trust domain only.
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
-fn front_end_inputs(
+fn bed_front(
     cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
-) -> Result<FrontInputs, config::LbConfigError> {
+) -> Result<
+    (
+        pipeline::HeadClock,
+        pipeline::EndpointDirectory,
+        Option<std::path::PathBuf>,
+    ),
+    config::LbConfigError,
+> {
     let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
@@ -773,10 +945,52 @@ fn front_end_inputs(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
     );
+    Ok((pipeline::HeadClock::Bed(clock), endpoints, stage_spool))
+}
+
+/// A product build's head-time inputs (S1.23): the synchronised kernel clock (`SyncedClock`, SEAM-06 OD-LK-25
+/// widened, q89 A) and the endpoint directory of `cfg`'s signed metadata catalog (S1.23 P11, `pipeline::catalog_door`)
+/// under `bundle`, for the alias `covered` the endpoint certificate serves. No catalog, or a refused one, is an empty
+/// directory (every `lb.s3` request answers 421), logged once by the door; never a 78.
+#[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
+fn product_front(
+    cfg: &config::LbConfig,
+    id: &admission::Identity,
+    start: &Start,
+    (bundle, covered): ProductDoor<'_>,
+) -> (pipeline::HeadClock, pipeline::EndpointDirectory) {
+    let endpoints = pipeline::catalog_door::directory(cfg.catalog.as_ref(), bundle, covered);
+    (
+        pipeline::HeadClock::Synced(pipeline::SyncedClock::with_source(
+            id.admission_ref.service.node,
+            start.product.read,
+        )),
+        endpoints,
+    )
+}
+
+/// The catalog door's inputs at a product start: the trust bundle `load_product` verified and the endpoint
+/// certificate's alias.
+#[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
+type ProductDoor<'a> = (&'a nv_stx_identity::trust::VerifiedTrustBundle, &'a str);
+
+/// The head-time inputs (the bed's, or a product build's) and CP-021's adapter, for the lb admitted as `id`.
+#[cfg(feature = "provider-cp-021")]
+fn front_end_inputs(
+    cfg: &config::LbConfig,
+    id: &admission::Identity,
+    start: &Start,
+    #[cfg(not(feature = "bed-file-identity"))] door: ProductDoor<'_>,
+) -> Result<FrontInputs, config::LbConfigError> {
+    #[cfg(feature = "bed-file-identity")]
+    let (clock, endpoints, stage_spool) = bed_front(cfg, id, start)?;
+    #[cfg(not(feature = "bed-file-identity"))]
+    let (clock, endpoints) = product_front(cfg, id, start, door);
     let config_generation =
         core::num::NonZeroU64::new(cfg.generation).ok_or(config::field("generation", "is 0"))?;
-    // WP-D0-17 task 1: the linked CP-018 decides only for namespaces that select this exact release
-    #[cfg(feature = "provider-cp-018")]
+    // WP-D0-17 task 1: the linked CP-018 decides only for namespaces that select this exact release; a product build
+    // admits none (no `authz` key), so a namespace that selects one is 503 (SEAM-14 INV-AUZ-62)
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     if let Some(release) = cfg.cp018_provider
         && !pipeline::authz::admit_cp018(release)
     {
@@ -803,6 +1017,7 @@ fn front_end_inputs(
     Ok(FrontInputs {
         adapter,
         endpoints,
+        #[cfg(feature = "bed-file-identity")]
         stage_spool,
         clock,
         config_generation,
@@ -813,7 +1028,7 @@ fn front_end_inputs(
 }
 
 /// The adapter (with its cuObject flags) and the provider's writer and reader halves (RDMA R2, R3).
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(feature = "provider-cp-021")]
 type CuObjectWiring = (
     nv_stx_cp_021_s3::adapter::Cp021Adapter,
     Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
@@ -821,13 +1036,14 @@ type CuObjectWiring = (
 );
 
 /// The adapter's cuObject flag and the provider it relays through (RDMA R2, dev-only): both only when the config's
-/// `cuobject` table names a device, which opens before anything is served (a device that does not open is exit 78).
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+/// `cuobject` table names a device, which opens before anything is served (a device that does not open is exit 78). A
+/// product build has no such table (bed only), so its cuObject GET and PUT stay 501.
+#[cfg(feature = "provider-cp-021")]
 fn cuobject_provider(
     cfg: &config::LbConfig,
     adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
 ) -> Result<CuObjectWiring, config::LbConfigError> {
-    #[cfg(feature = "provider-cuobject-rdma")]
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     if let Some(c) = &cfg.cuobject {
         let p = nv_stx_cuobject_rdma::CuObjectRdma::open(c.clone()).map_err(|e| {
             tracing::error!(error = %e, device = %c.device, "cuobject-rdma: the provider did not open");
@@ -844,13 +1060,13 @@ fn cuobject_provider(
             Some(p),
         ));
     }
-    #[cfg(not(feature = "provider-cuobject-rdma"))]
+    #[cfg(not(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma")))]
     let _ = cfg;
     Ok((adapter, None, None))
 }
 
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.
-#[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
+#[cfg(all(test, feature = "provider-cp-021"))]
 mod meta_sessions {
     use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places, sweep_finished};
 

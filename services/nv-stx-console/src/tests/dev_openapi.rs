@@ -152,7 +152,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         let new_session = serde_json::json!({
             "cards": [card],
             "workspace": "ws-openapi",
-            "permitted_operations": ["builds", "artifacts", "bundles", "core_bootstraps"],
+            "permitted_operations": ["builds", "artifacts", "runs", "bundles", "core_bootstraps"],
         });
         let (st, body) = ask(request("POST", "/dev/v1/sessions", &admin, Some(&new_session)))
             .await
@@ -171,6 +171,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     serde_json::json!({"card": card, "action": "inspect", "unit": "nv-stx-agent.service"})
                 }
                 "builds" => serde_json::json!({"package": "nv-stx-plugin-hello", "profile": "dev"}),
+                "runs" => serde_json::json!({
+                    "scenario": "ct-con/smoke", "seed": "7", "heartbeat": {"source": "driver"},
+                }),
                 "artifacts" => serde_json::json!({
                     "artifact_digest": digest, "package": "nv-stx-plugin-hello",
                     "target": "aarch64-unknown-linux-gnu", "abi": "nvx-abi-1",
@@ -237,8 +240,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert!(op["responses"][st.to_string()].is_object(), "{what}: {st} undocumented: {out}");
             }
         }
-        // 25 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026)
-        assert_eq!((served, held), (22, 25));
+        // 21 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), and
+        // the four D/runs operations are served since WP-D1-09
+        assert_eq!((served, held), (26, 21));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
