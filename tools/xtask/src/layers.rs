@@ -5884,6 +5884,9 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
     ("bmc-redfish", &["nv-stx-types"]),
+    // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
+    // name (XO ruling (A) on #1570, 10 November 2026)
+    ("redfish", &["nv-stx-platform"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -11921,6 +11924,15 @@ mod tests {
                 "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
             )],
         );
+        // the SEAM-26 §3.11 api.kind wire value, in its one listed package (a serde rename; the identifier is clean)
+        let platform = src_pkg(
+            "nv-stx-platform",
+            "p-platform",
+            &[(
+                "src/descriptor.rs",
+                "pub enum ApiKind {\n    Rest,\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11941,7 +11953,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format, types,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types, platform,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11954,6 +11966,7 @@ mod tests {
             "nv-stx-kms-proto",
             "nv-stx-verifier",
             "nv-stx-topology",
+            "nv-stx-platform",
         ] {
             assert!(scan.scope.contains(p), "{p}");
         }
@@ -12099,7 +12112,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 6);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -12142,6 +12155,16 @@ mod tests {
                 )],
             )
         };
+        let platform = || {
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform",
+                &[(
+                    "src/descriptor.rs",
+                    "pub enum ApiKind {\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -12155,6 +12178,7 @@ mod tests {
             identity("s-identity", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -12163,6 +12187,7 @@ mod tests {
             identity("s-identity2", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(in_test),
         ]);
         assert!(
@@ -12174,6 +12199,7 @@ mod tests {
             identity("s-agent", "nv-stx-agent"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -12196,6 +12222,7 @@ mod tests {
                     "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
                 )],
             ),
+            platform(),
             verifier(product),
         ]);
         assert!(
@@ -12203,6 +12230,55 @@ mod tests {
             "{f:?}"
         );
         assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
+        // DENY (XO ruling (A) on #1570): "redfish" is allowed in nv-stx-platform only. With nv-stx-platform's own site
+        // present (the entry satisfied), the same literal in another core package is still refused, and so is the
+        // `Redfish` identifier, in nv-stx-platform itself too (the allowance covers the literal, never an identifier)
+        let f = run(vec![
+            identity("s-identity4", "nv-stx-identity"),
+            kms(),
+            types(),
+            platform(),
+            src_pkg(
+                "nv-stx-agent",
+                "s-agent-redfish",
+                &[("src/lib.rs", "pub const KIND: &str = \"redfish\";\n")],
+            ),
+            src_pkg(
+                "nv-stx-net",
+                "s-net-redfish",
+                &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        assert!(
+            !f.has("allowed literal \"redfish\" matches no product site"),
+            "{f:?}"
+        );
+        let f = run(vec![
+            identity("s-identity5", "nv-stx-identity"),
+            kms(),
+            types(),
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform-ident",
+                &[("src/descriptor.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-platform: src/descriptor.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        // and with the literal only outside nv-stx-platform, the entry is stale
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"redfish\" matches no product site of [\"nv-stx-platform\"]"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -12550,7 +12626,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 5, "the committed allowlist");
+        assert_eq!(listed.len(), 6, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(
