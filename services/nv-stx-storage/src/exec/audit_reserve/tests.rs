@@ -98,7 +98,7 @@ fn e3b3_a_read_failure_leaves_the_reading_unknown() {
         head(&mem, &s, 3, 2);
         cursor(&mem, &s, 3, if broken { 5 } else { 1 });
         assert!(block_on(read_parts(&mem, &s)).is_err() == broken);
-        let sealer = AuditSealer::new([1; 16], None, None);
+        let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
         sealer.reserve().set_budget(10);
         // first seen: Unknown before any load
         sealer.committed(&c, bucket(), 3);
@@ -119,7 +119,7 @@ fn e3b3_hooks_add_events_and_the_sealers_progress_acks_them() {
     let (mem, c) = (Mem::default(), ctx());
     let s = scope(&c);
     let ns = ns_key(&c);
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     sealer.committed(&c, bucket(), 4);
     let _ = block_on(sealer.run_once(&mem));
     assert_eq!(sealer.reserve().unsealed(ns), Some(0));
@@ -141,7 +141,7 @@ fn e3b3_hooks_add_events_and_the_sealers_progress_acks_them() {
 #[test]
 fn e3b3_an_ambiguous_commit_is_unknown_until_its_reload_lands() {
     let (mem, c) = (Mem::default(), ctx());
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     sealer.reserve().set_budget(10);
     sealer.committed(&c, bucket(), 0);
     let _ = block_on(sealer.run_once(&mem));
@@ -213,7 +213,7 @@ fn e3b3_the_tier_comes_from_tier_of_at_its_boundaries() {
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
-    let sealer = std::sync::Arc::new(AuditSealer::new([1; 16], None, None));
+    let sealer = std::sync::Arc::new(AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY));
     sealer.reserve().set_budget(10);
     sealer.reserve().preload(8);
     let ack = std::sync::Arc::new(crate::exec::bench_ack::BenchAck::default());
@@ -246,7 +246,7 @@ fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
 fn e3b3_a_complete_counts_its_upper_bound_before_any_seal() {
     let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
     for (minted, expected) in [(false, 1u64), (true, 2)] {
-        let sealer = AuditSealer::new([1; 16], None, None);
+        let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
         sealer.reserve().preload(0);
         sealer.reserve().note(&ctx(), bucket());
         let ns = ns_key(&ctx());
