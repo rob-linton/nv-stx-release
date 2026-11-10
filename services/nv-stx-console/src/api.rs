@@ -43,7 +43,8 @@ use nv_stx_auth::session::{
     VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
-    CONCEALED_CODES, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry, http_status_for,
+    CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    http_status_for,
 };
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
@@ -865,6 +866,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
+    let dev_run = dev::run_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -1120,6 +1122,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::BuildPath::Collection(ds))) => dev::builds(ds, console),
             ("GET", Some(dev::BuildPath::Item(ds, n))) => dev::build(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/runs routes (SEAM-17 §3.18.5; WP-D1-09)
+        (method, _) if dev_run.is_some() => match (method, dev_run) {
+            ("POST", Some(dev::RunPath::Collection(ds))) => {
+                dev::submit_run(ds, &body, &session, console).await
+            }
+            ("POST", Some(dev::RunPath::Cancel(ds, n))) => {
+                dev::cancel_run(ds, n, &session, console).await
+            }
+            ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
+            ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {
@@ -1437,6 +1451,34 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     let request_id = RequestId::generate(&mut entropy()).ok()?;
     problem_of(code, status, &request_id, None)
+}
+
+/// The 422 `MGT_FIELD_INVALID` problem of one field: its `field_errors` names `field` at `pointer` with `constraint`,
+/// and never echoes the value.
+pub(crate) fn field_invalid(field: &str, pointer: String, constraint: &str) -> Answer {
+    let code = mgt::MGT_FIELD_INVALID;
+    let Some((status, body)) = problem(code, None) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let fe = FieldError {
+        code: "MGT_FIELD_INVALID".to_owned(),
+        field_id: field.to_owned(),
+        pointer,
+        schema_digest: String::new(),
+        constraint: constraint.to_owned(),
+        correction: String::new(),
+    };
+    let (Some(obj), Ok(fe)) = (doc.as_object_mut(), serde_json::to_value(vec![fe])) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    obj.insert("field_errors".to_owned(), fe);
+    serde_json::to_vec(&doc).map_or_else(
+        |_| Answer::Problem(err::ERR_INTERNAL, None),
+        |b| Answer::ProblemBody(status, b),
+    )
 }
 
 /// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or

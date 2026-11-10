@@ -183,6 +183,42 @@ struct Cache {
     unpublished_peer: bool,
 }
 
+/// q90 Q4b instrumentation (XO: name the PUT c32 cost from counters before any fix): cumulative, logged every
+/// [`STATS_PERIOD`] by the tick thread when anything moved. Times are microseconds of the process's monotonic clock.
+#[derive(Debug, Default)]
+struct Stats {
+    /// Reads that passed from the cache, and reads that took the barrier's metadata calls.
+    fast: AtomicU64,
+    slow: AtomicU64,
+    /// Listing checks that took the rows' mutex (`ensure_listed` after `ready`; the logged `lists` adds `lists_fast`),
+    /// the row writes they made, and their wait for that mutex.
+    lists: AtomicU64,
+    /// q90 Q4b: listing checks of a confirmed bucket that passed without the rows' mutex.
+    lists_fast: AtomicU64,
+    list_writes: AtomicU64,
+    list_wait_us: AtomicU64,
+    list_wait_max_us: AtomicU64,
+    /// Handshakes, their total time, and how many ran out to the lapse (a peer that never showed `seen >= L′`).
+    handshakes: AtomicU64,
+    handshake_us: AtomicU64,
+    handshake_lapsed: AtomicU64,
+    /// The refreshes' and the ticks' time holding the rows' mutex (a listing check waits behind it).
+    refresh_hold_us: AtomicU64,
+    refresh_hold_max_us: AtomicU64,
+    tick_hold_us: AtomicU64,
+}
+
+/// How often the tick thread logs [`Stats`] (only when a counter moved).
+pub(crate) const STATS_PERIOD: Duration = Duration::from_secs(5);
+
+fn add_us(sum: &AtomicU64, max: Option<&AtomicU64>, d: Duration) {
+    let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    sum.fetch_add(us, Ordering::Relaxed);
+    if let Some(m) = max {
+        m.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
 /// What a listing check found (q90 Q4).
 enum Listing {
     Confirmed,
@@ -205,6 +241,14 @@ pub(crate) struct NodeWindows {
     cache: Mutex<HashMap<NamespaceScope, Cache>>,
     refresh_failures: AtomicU64,
     leased: AtomicBool,
+    stats: Stats,
+    /// The `fast + slow + lists` at the last stats line (unchanged: no line).
+    stats_logged: AtomicU64,
+    /// q90 Q4b: the confirmed buckets a listing check may pass without the rows' mutex (`listed_fast`). Changed only
+    /// under the rows' mutex. A bucket enters once it is confirmed in a committed row; a write that may drop buckets
+    /// removes every one that looks drained before it reads the pending places it decides on; a failed or unknown
+    /// write, or a re-read, empties the namespace's set.
+    listed_fast: Mutex<HashMap<NamespaceScope, HashSet<BucketId>>>,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -244,6 +288,9 @@ impl NodeWindows {
             cache: Mutex::new(HashMap::new()),
             refresh_failures: AtomicU64::new(0),
             leased: AtomicBool::new(false),
+            stats: Stats::default(),
+            stats_logged: AtomicU64::new(0),
+            listed_fast: Mutex::new(HashMap::new()),
         }
     }
 
@@ -253,6 +300,12 @@ impl NodeWindows {
 
     fn cache(&self) -> MutexGuard<'_, HashMap<NamespaceScope, Cache>> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn listed_fast(&self) -> MutexGuard<'_, HashMap<NamespaceScope, HashSet<BucketId>>> {
+        self.listed_fast
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One-sync writes that took two-sync because their bucket could not be listed.
@@ -279,6 +332,18 @@ impl NodeWindows {
         bucket: BucketId,
         pending: &dyn PendingPlaces,
     ) -> bool {
+        // q90 Q4b: a confirmed bucket passes without the rows' mutex, which a refresh holds across its TiKV write
+        // (bed counters, 10 Nov: 2.3 ms mean wait per PUT at c32). The caller took its place first (`BenchPut::start`),
+        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`)
+        if self.ready.load(Ordering::Acquire)
+            && self
+                .listed_fast()
+                .get(ns)
+                .is_some_and(|f| f.contains(&bucket))
+        {
+            self.stats.lists_fast.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let listed = self.ready.load(Ordering::Acquire)
             && match self.list(ns, bucket, pending) {
                 Listing::Confirmed => true,
@@ -302,10 +367,19 @@ impl NodeWindows {
     }
 
     fn list(&self, ns: &NamespaceScope, bucket: BucketId, pending: &dyn PendingPlaces) -> Listing {
+        let asked = Instant::now();
         let mut rows = self.lock();
+        let st = &self.stats;
+        st.lists.fetch_add(1, Ordering::Relaxed);
+        add_us(
+            &st.list_wait_us,
+            Some(&st.list_wait_max_us),
+            asked.elapsed(),
+        );
         let row = rows.entry(*ns).or_default();
         let found = |row: &Row| {
             if row.confirmed.contains(&bucket) {
+                self.listed_fast().entry(*ns).or_default().insert(bucket);
                 Listing::Confirmed
             } else {
                 Listing::Unconfirmed
@@ -323,6 +397,7 @@ impl NodeWindows {
         }
         let mut buckets = row.listed.clone();
         buckets.insert(bucket);
+        st.list_writes.fetch_add(1, Ordering::Relaxed);
         match self.write(ns, row, buckets, pending, false, None) {
             Ok(()) => Listing::Unconfirmed,
             Err(_) => Listing::Failed,
@@ -334,6 +409,9 @@ impl NodeWindows {
     /// MARGIN` has passed on this node's clock since `L′` returned (XO plan-check F1, F2). `true` once the bucket is
     /// still listed in this process's committed row; it is then confirmed and skips the handshake until dropped.
     fn handshake(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
+        let began = Instant::now();
+        let st = &self.stats;
+        st.handshakes.fetch_add(1, Ordering::Relaxed);
         let Ok(l) = self.port.tso() else {
             return false;
         };
@@ -353,14 +431,17 @@ impl NodeWindows {
             }
             let waited = self.clock.now().saturating_sub(start);
             if waited >= lapse {
+                st.handshake_lapsed.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             self.clock.sleep(POLL.min(lapse.saturating_sub(waited)));
         }
+        add_us(&st.handshake_us, None, began.elapsed());
         let mut rows = self.lock();
         match rows.get_mut(ns) {
             Some(row) if row.loaded && row.listed.contains(&bucket) => {
                 row.confirmed.insert(bucket);
+                self.listed_fast().entry(*ns).or_default().insert(bucket);
                 true
             }
             _ => false,
@@ -400,11 +481,19 @@ impl NodeWindows {
         }
         let published = {
             let mut rows = self.lock();
+            let held = Instant::now();
             let row = rows.entry(*ns).or_default();
-            self.load(ns, row).is_ok() && {
+            let ok = self.load(ns, row).is_ok() && {
                 let all = row.listed.clone();
                 self.write(ns, row, all, pending, true, Some(c)).is_ok()
-            }
+            };
+            let st = &self.stats;
+            add_us(
+                &st.refresh_hold_us,
+                Some(&st.refresh_hold_max_us),
+                held.elapsed(),
+            );
+            ok
         };
         if !published {
             self.refresh_failed();
@@ -443,11 +532,47 @@ impl NodeWindows {
     /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket.
     pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
         let now = self.clock.now();
-        self.cache().get(ns).is_some_and(|c| {
+        let pass = self.cache().get(ns).is_some_and(|c| {
             c.lease_until.is_some_and(|u| now < u)
                 && !c.unpublished_peer
                 && !c.others.contains(bucket.as_bytes())
-        })
+        });
+        let st = &self.stats;
+        if pass { &st.fast } else { &st.slow }.fetch_add(1, Ordering::Relaxed);
+        pass
+    }
+
+    /// q90 Q4b: one INFO line of the cumulative [`Stats`] when a counter moved since the last line.
+    pub(crate) fn log_stats(&self) {
+        let st = &self.stats;
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let (fast, slow, lists, refresh) = (
+            get(&st.fast),
+            get(&st.slow),
+            get(&st.lists).wrapping_add(get(&st.lists_fast)),
+            get(&st.refresh_hold_us),
+        );
+        // the refresh's own hold moves every 50 ms: an idle node logs nothing (review L1)
+        let mark = fast.wrapping_add(slow).wrapping_add(lists);
+        if self.stats_logged.swap(mark, Ordering::Relaxed) == mark {
+            return;
+        }
+        tracing::info!(
+            fast,
+            slow,
+            lists,
+            lists_fast = get(&st.lists_fast),
+            list_writes = get(&st.list_writes),
+            list_wait_us = get(&st.list_wait_us),
+            list_wait_max_us = get(&st.list_wait_max_us),
+            handshakes = get(&st.handshakes),
+            handshake_us = get(&st.handshake_us),
+            handshake_lapsed = get(&st.handshake_lapsed),
+            refresh_hold_us = refresh,
+            refresh_hold_max_us = get(&st.refresh_hold_max_us),
+            tick_hold_us = get(&st.tick_hold_us),
+            "q90 window stats"
+        );
     }
 
     /// Rewrites every row of this process that lists buckets and is due (module doc); a row that fails stays as it is
@@ -458,6 +583,7 @@ impl NodeWindows {
         }
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
         let mut rows = self.lock();
+        let held = Instant::now();
         let mut retry = false;
         for (ns, row) in rows.iter_mut() {
             // a row whose last read or write failed is re-read first (review HIGH-2, MED-1)
@@ -482,6 +608,8 @@ impl NodeWindows {
                 retry = true;
             }
         }
+        add_us(&self.stats.tick_hold_us, None, held.elapsed());
+        drop(rows);
         if retry {
             self.dirty.store(true, Ordering::Release);
         }
@@ -545,6 +673,8 @@ impl NodeWindows {
         // q90 Q4: a bucket the stored row lacks was dropped (or lost): listing it again needs a new handshake
         let kept = &row.listed;
         row.confirmed.retain(|b| kept.contains(b));
+        // q90 Q4b: nothing passes without the mutex until it is confirmed again
+        self.listed_fast().remove(ns);
         row.loaded = true;
         Ok(())
     }
@@ -561,13 +691,32 @@ impl NodeWindows {
         drop: bool,
         seen: Option<u64>,
     ) -> Result<(), NvStxError> {
-        let s = self.port.tso()?;
+        let s = match self.port.tso() {
+            Ok(s) => s,
+            Err(e) => {
+                self.listed_fast().remove(ns);
+                return Err(e);
+            }
+        };
         saw_tso(s);
         // read after S: a place taken later reads its T after S, so it never needs this row's floor; an owed bucket
         // still holding places is written back (review HIGH-2)
         let mut asked = buckets.clone();
         asked.extend(row.owed.iter().copied());
-        let (busy, floor) = pending.pending_in(&asked);
+        // q90 Q4b (`listed_fast`, pilot review HIGH): a drop reads the pending places it decides on while it holds the
+        // fast set, and takes every bucket it will drop out of it before letting go. A listing check that found its
+        // bucket there first had taken its place before this read, so the bucket is kept; a later one finds it gone
+        // and waits for this write on the rows' mutex
+        let (busy, floor) = if drop {
+            let mut fast = self.listed_fast();
+            let (busy, floor) = pending.pending_in(&asked);
+            if let Some(f) = fast.get_mut(ns) {
+                f.retain(|b| busy.contains(b));
+            }
+            (busy, floor)
+        } else {
+            pending.pending_in(&asked)
+        };
         let buckets = if drop {
             busy
         } else {
@@ -588,6 +737,9 @@ impl NodeWindows {
                 row.seen = window.seen;
                 // q90 Q4: a dropped bucket's handshake no longer holds
                 row.confirmed.retain(|b| buckets.contains(b));
+                if let Some(f) = self.listed_fast().get_mut(ns) {
+                    f.retain(|b| buckets.contains(b));
+                }
                 row.listed = buckets;
                 row.owed.clear();
                 row.written = Some(Instant::now());
@@ -600,6 +752,7 @@ impl NodeWindows {
                 );
                 // re-read the stored row before the next write (another revision, or a write that did land)
                 row.loaded = false;
+                self.listed_fast().remove(ns);
                 Err(e)
             }
         }
@@ -693,11 +846,16 @@ pub(crate) fn spawn_ticks(
         .name("node-window".into())
         .spawn(move || {
             windows.settle(&settle, &*pending);
+            let mut logged = Instant::now();
             loop {
                 std::thread::sleep(REFRESH);
                 windows.tick(&*pending, Instant::now());
                 for ns in &settle {
                     windows.refresh(ns, &*pending);
+                }
+                if logged.elapsed() >= STATS_PERIOD {
+                    windows.log_stats();
+                    logged = Instant::now();
                 }
             }
         })

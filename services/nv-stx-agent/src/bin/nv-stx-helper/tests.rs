@@ -1590,6 +1590,55 @@ fn ct_dep_80_beneath_refuses_an_absolute_path() {
     assert!(crate::fsview::open_dir(&root.fd(), "etc").is_ok());
 }
 
+/// An injected `openat2` stand-in: the results it returns, in order, and how many times it was called.
+fn scripted(
+    results: Vec<Result<u32, Errno>>,
+) -> (impl FnMut() -> Result<u32, Errno>, std::rc::Rc<Cell<u32>>) {
+    let calls = std::rc::Rc::new(Cell::new(0_u32));
+    let seen = std::rc::Rc::clone(&calls);
+    let mut results = results.into_iter();
+    let op = move || {
+        seen.set(seen.get() + 1);
+        results
+            .next()
+            .expect("the operation was called more often than scripted")
+    };
+    (op, calls)
+}
+
+#[test]
+fn ct_dep_80_beneath_eagain_then_ok_is_ok() {
+    // ALLOW: a walk the kernel could not prove on the first tries succeeds once it can, below the bound
+    let bound = crate::fsview::EAGAIN_ATTEMPTS;
+    for k in 1..bound {
+        let mut script = vec![Err(Errno::AGAIN); usize::try_from(k).unwrap()];
+        script.push(Ok(7));
+        let (op, calls) = scripted(script);
+        assert_eq!(crate::fsview::retry_eagain(op), Ok(7), "k = {k}");
+        assert_eq!(calls.get(), k + 1, "k = {k}");
+    }
+}
+
+#[test]
+fn ct_dep_80_beneath_eagain_every_time_returns_eagain_after_the_bound() {
+    let bound = crate::fsview::EAGAIN_ATTEMPTS;
+    let (op, calls) = scripted(vec![Err(Errno::AGAIN); usize::try_from(bound).unwrap()]);
+    assert_eq!(crate::fsview::retry_eagain(op), Err(Errno::AGAIN));
+    assert_eq!(calls.get(), bound);
+}
+
+#[test]
+fn ct_dep_80_beneath_exdev_is_returned_at_once() {
+    // DENY: an escape stays a deny, with no retry
+    let (op, calls) = scripted(vec![Err(Errno::XDEV), Ok(7)]);
+    assert_eq!(crate::fsview::retry_eagain(op), Err(Errno::XDEV));
+    assert_eq!(calls.get(), 1);
+    // nor does an escape after an EAGAIN get another try
+    let (op, calls) = scripted(vec![Err(Errno::AGAIN), Err(Errno::XDEV), Ok(7)]);
+    assert_eq!(crate::fsview::retry_eagain(op), Err(Errno::XDEV));
+    assert_eq!(calls.get(), 2);
+}
+
 #[test]
 fn ct_dep_80_a_trailing_symlink_is_told_apart_from_a_non_directory() {
     let root = TempRoot::new("trail");

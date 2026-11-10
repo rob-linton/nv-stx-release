@@ -522,6 +522,11 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "io_replay_record_quarantined":
+        need(id16(m.get("segment_id", b"")), "details.segment_id")
+        need(m.get("reason_code", 0) != 0, "details.reason_code")
+        c, gen = m.get("commit_id", b""), m.get("internal_generation", b"")
+        need((c == b"") == (gen == b"") and (c == b"" or (id16(c) and id16(gen))), "details.commit_id")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -559,9 +564,20 @@ def validate_member(name, m):
             need(1 <= len(a.encode()) <= 64 and all(0x21 <= c <= 0x7e for c in a.encode()), "details." + f)
     elif name == "con_binding_removed":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
-        need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
-        need(m.get("cause", 0) in range(1, 9), "details.cause")
+        # SEAM-23 §3.7.3: the claim-failure form (initiator 0) or the local-unregister form (initiator 1), never mixed
+        if m.get("initiator", 0) == 0:
+            need(id16(m.get("claim_id", b"")), "details.claim_id")
+            need(m.get("cause", 0) in range(1, 9), "details.cause")
+            need(m.get("from_state", 0) == 0, "details.from_state")
+            need(m.get("credential_generation", 0) == 0, "details.credential_generation")
+            need(not m.get("unchanged", False), "details.unchanged")
+        else:
+            need(m.get("initiator", 0) == 1, "details.initiator")
+            need(m.get("claim_id", b"") == b"", "details.claim_id")
+            need(m.get("cause", 0) == 0, "details.cause")
+            need(m.get("from_state", 0) in (1, 3, 4), "details.from_state")
+            need(m.get("unchanged", False) == (m.get("from_state", 0) == 4), "details.unchanged")
     elif name == "con_dev_session_invalidated":
         need(id16(m.get("node_id", b"")), "details.node_id")
         need(m.get("pinned_epoch", 0) >= 1, "details.pinned_epoch")
@@ -683,6 +699,8 @@ GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
 # 0.15
 K_PUBLISHED = 0x00020001
+K_QUARANTINED = 0x00020002  # io.replay.record_quarantined (option (A) start replay, SEAM-05)
+SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
 COMMIT = bytes.fromhex("636d000000000000000000000000000a")
 GENERATION = bytes.fromhex("6765000000000000000000000000000b")
@@ -839,6 +857,27 @@ def goldens():
               details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
                                                "public_version_id": "null", "version_seq": 1}})
     g["kind-io-object-published"] = ev
+    # io.replay.record_quarantined: the storage replay is the actor (a system actor, never the PUT's principal); the
+    # target is the bucket when the record's OBJECT_META decodes, else the namespace (a scan-level quarantine)
+    ev = base(61, K_QUARANTINED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 12288, "len": 73728,
+                                                        "reason_code": 0x04000001, "commit_id": COMMIT,
+                                                        "internal_generation": GENERATION}})
+    g["kind-io-replay-record-quarantined"] = ev
+    ev = base(62, K_QUARANTINED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(ns_stream)},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
+                                                        "reason_code": 0x04000001}})
+    g["kind-io-replay-record-quarantined-scan"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1025,6 +1064,23 @@ def goldens():
     ev["details"] = {"con_binding_removed": {
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
     g["kind-con-binding-removed"] = ev
+    # SEAM-23 §3.7.3: node-root unregisters the active binding (DELETE on agent.mgmt.local, action 14), in the batch
+    # of the removed 0x8021: no claim, initiator local, the generations kept ...
+    ev = base(62, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 1, "credential_generation": 3,
+        "initiator": 1}}
+    g["kind-con-binding-unregistered"] = ev
+    # ... and a second DELETE of the removed binding changes nothing (SEAM-13 §3.3 item 8's AuditOnly event)
+    ev = base(63, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 4, "credential_generation": 3,
+        "unchanged": True, "initiator": 1}}
+    g["kind-con-binding-unregister-unchanged"] = ev
     # S1.6 S6-R25: a node.admin session replaces trust policy generation 5 with 6 (PUT /v1/system/trust, in the 0x8011
     # batch): the node's trust policy as the target, no resource ID; details with the SHA-256 of the exact policy
     # bytes as lowercase hex, never key bytes
@@ -1319,6 +1375,13 @@ def refusals(g):
            lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    # SEAM-23 §3.7.3: the two con.binding.removed forms never mix
+    mutate("refuse-unregister-naming-a-claim", "kind-con-binding-unregistered", "Invalid(details.claim_id)",
+           lambda e: e["details"]["con_binding_removed"].update(claim_id=CON_CLAIM))
+    mutate("refuse-unregister-removal-marked-unchanged", "kind-con-binding-unregistered", "Invalid(details.unchanged)",
+           lambda e: e["details"]["con_binding_removed"].update(unchanged=True))
+    mutate("refuse-claim-failure-with-a-from-state", "kind-con-binding-removed", "Invalid(details.from_state)",
+           lambda e: e["details"]["con_binding_removed"].update(from_state=1))
     act, fail = "kind-ext-installation-activating", "kind-ext-installation-failed"
     mutate("refuse-installation-instance-empty", act, "Invalid(details.instance)",
            lambda e: e["details"]["ext_installation_activating"].update(instance=""))
@@ -1483,6 +1546,13 @@ def refusals(g):
            lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
     mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
            lambda e: e.pop("details"))
+    q = "kind-io-replay-record-quarantined"
+    mutate("refuse-quarantined-segment-short", q, "Invalid(details.segment_id)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(segment_id=bytes([1] * 15)))
+    mutate("refuse-quarantined-reason-zero", q, "Invalid(details.reason_code)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
+    mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

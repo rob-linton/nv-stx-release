@@ -78,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-pdk-probe"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-plugin-sdk",
+ "nv-stx-plugin-sdk-macros",
+]
+
+[[package]]
 name = "nv-stx-plugin-sdk"
 version = "0.1.0"
 dependencies = [
