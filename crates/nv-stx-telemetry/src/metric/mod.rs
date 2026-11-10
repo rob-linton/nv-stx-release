@@ -6,8 +6,13 @@
 //! where a name must be spelled as text (a `tracing` field), [`const_str_eq`] binds the text to the const at compile
 //! time. `codegen --check` also refuses any `nvstx_<subsystem>_…` token in the Rust sources that is not registered.
 
+pub mod buckets;
 mod budget;
 mod generated;
+pub mod histogram;
+
+pub use buckets::HistogramSet;
+pub use histogram::{Histogram, IncompatibleSets};
 
 pub use budget::{
     Admitted, BudgetError, MAX_LABEL_VALUE_BYTES, NAMESPACE_SERIES_LIMIT, OVERFLOW,

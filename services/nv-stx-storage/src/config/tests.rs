@@ -1026,10 +1026,12 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
-/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
-/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
-/// loads; the default config (acquire off, one-sync on) loads as before.
+/// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
+/// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
+/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
+/// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn s625_writer_lock_acquire_with_one_sync_on_starts() {
@@ -1378,5 +1380,77 @@ fn a_catalog_with_a_bed_source_is_refused() {
             ROLE
         ))
         .is_ok()
+    );
+}
+
+/// WP-D1-07 task 2 t2b: `[dev_worker]` (bed `dev-worker` builds). ALLOW: absolute paths and a 64-digit lower-case hex
+/// digest; absent, no worker. DENY (exit 78): a relative exe or scratch, an upper-case or short digest, an unknown key,
+/// and the table beside `[dev_gate]` (a process has one put.admit gate).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
+    let d = "5a".repeat(32);
+    let ok = json!({"exe": "/opt/w/worker", "scratch": "/var/tmp/w", "release_digest": d});
+    let mut v = values("dw");
+    v["dev_worker"] = ok.clone();
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(
+        (c.exe, c.scratch, c.release_digest),
+        (
+            PathBuf::from("/opt/w/worker"),
+            PathBuf::from("/var/tmp/w"),
+            [0x5A; 32]
+        )
+    );
+    assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
+    for uid in [1_000_000u32, 1_001_023] {
+        let mut v = values("dw-slot");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        let c = parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present");
+        assert_eq!(
+            c.slot.map(nv_stx_config::worker_slots::SlotUid::get),
+            Some(uid)
+        );
+    }
+    for uid in [0u32, 999_999, 1_001_024] {
+        let mut v = values("dw-slot-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "slot_uid {uid} was accepted"
+        );
+    }
+    assert!(
+        parse_t(&file(values("dw-absent"), ROLE))
+            .expect("valid")
+            .dev_worker
+            .is_none()
+    );
+    for bad in [
+        json!({"exe": "w", "scratch": "/s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5A".repeat(32)}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5a"}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pid": 1}),
+    ] {
+        let mut v = values("dw-bad");
+        v["dev_worker"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
+    let mut v = values("dw-both");
+    v["dev_worker"] = ok;
+    v["dev_gate"] = json!({"socket": "/run/dev.sock", "release_digest": d, "provider_uid": 1000});
+    assert!(
+        matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+        "both gates were accepted"
     );
 }

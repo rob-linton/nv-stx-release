@@ -1998,6 +1998,11 @@ dependencies = [
 [[package]]
 name = "nv-stx-admission"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-admission",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-agent"
@@ -2772,6 +2777,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
+ "rustix",
  "serde_json",
 ]
 
@@ -2963,6 +2969,7 @@ dependencies = [
  "aws-lc-rs",
  "prost 0.14.4",
  "serde_json",
+ "toml",
  "tracing",
 ]
 

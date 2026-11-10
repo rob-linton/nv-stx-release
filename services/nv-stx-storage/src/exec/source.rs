@@ -48,11 +48,12 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
         Vec::new()
     }
 
-    /// q90 Q2: the namespaces whose NodeWindow rows this node keeps and settles at its start, `None` when it keeps no
-    /// window. A bed source with more than one holder keeps one (`bench_ack::cluster_window`); a product source never
-    /// does (the window is a bed's only: its multi-holder one-sync falls back to two-sync, `bench_ack::catalog_fallback`).
+    /// q90 Q2: the source's storage-node count (`holders[]`) and the namespaces whose NodeWindow rows this node settles
+    /// at its start (`bench_ack::starts_window` decides from the count), `None` when it keeps no window: a product
+    /// source never does (the window is a bed's only: its multi-holder one-sync falls back to two-sync,
+    /// `bench_ack::catalog_fallback`).
     #[cfg(feature = "bed-config-source")]
-    fn window_namespaces(&self) -> Option<Vec<NamespaceScope>> {
+    fn window_source(&self) -> Option<(usize, Vec<NamespaceScope>)> {
         None
     }
 }
@@ -97,9 +98,8 @@ mod bed {
             self.source().holder_nodes()
         }
 
-        fn window_namespaces(&self) -> Option<Vec<NamespaceScope>> {
-            crate::exec::bench_ack::cluster_window(true, self.source().holder_count())
-                .then(|| self.source().namespaces())
+        fn window_source(&self) -> Option<(usize, Vec<NamespaceScope>)> {
+            Some((self.source().holder_count(), self.source().namespaces()))
         }
     }
 }
