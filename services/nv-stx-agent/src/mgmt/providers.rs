@@ -143,20 +143,36 @@ impl ProviderState {
     }
 }
 
-/// The shared, lock-free view of the supervisor's state that the routes read.
+/// The shared view of the supervisor's state that the routes read: the state (lock-free), and while a session is up
+/// the admitted release digest its handshake was checked against (S2.2 task 5d-a: the one source the agent has for a
+/// provider process running from a release).
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderStatus(Arc<AtomicU8>);
+pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<[u8; 32]>>>);
 
 impl ProviderStatus {
     /// Nothing hosted.
     pub(crate) fn not_installed() -> Self {
-        Self(Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())))
+        Self(
+            Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())),
+            Arc::new(Mutex::new(None)),
+        )
     }
 
     /// A fixed state, for route tests.
     #[cfg(test)]
     pub(crate) fn fixed(state: ProviderState) -> Self {
-        Self(Arc::new(AtomicU8::new(state.code())))
+        Self(
+            Arc::new(AtomicU8::new(state.code())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// A running session from release `digest`, for route tests.
+    #[cfg(test)]
+    pub(crate) fn running_from(digest: [u8; 32]) -> Self {
+        let s = Self::fixed(ProviderState::Running);
+        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        s
     }
 
     /// The current state.
@@ -164,8 +180,28 @@ impl ProviderStatus {
         ProviderState::from_code(self.0.load(Ordering::SeqCst))
     }
 
+    /// The admitted release digest of the session up now; `None` without one.
+    pub(crate) fn running_release(&self) -> Option<[u8; 32]> {
+        if self.get() != ProviderState::Running {
+            return None;
+        }
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn set(&self, state: ProviderState) {
         self.0.store(state.code(), Ordering::SeqCst);
+    }
+
+    /// A session came up from release `digest` (the digest first, so a reader that sees `Running` sees it).
+    fn set_running(&self, digest: [u8; 32]) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        self.set(ProviderState::Running);
+    }
+
+    /// The session is gone.
+    fn set_down(&self) {
+        self.set(ProviderState::Unavailable);
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -335,6 +371,18 @@ impl Supervisor {
     }
 }
 
+/// The start set of the supervisors (S2.2 task 5d-a, condition 2): an instance node.toml's `[providers]` hosts
+/// (`hosted`), unless its latest installation record is `removed` (`removed`). A removed installation's release
+/// directory and active link stay in place until a later slice reclaims them, and the supervisor would derive the
+/// admitted release from that link and dial the instance's socket (which socket activation would start): so nothing
+/// starts it. Read once, at start.
+pub(crate) fn start_set<'a>(
+    hosted: impl Fn(&str) -> bool + 'a,
+    removed: impl Fn(&str) -> bool + 'a,
+) -> impl Fn(&str) -> bool + 'a {
+    move |instance| hosted(instance) && !removed(instance)
+}
+
 /// Starts one [`Supervisor`] per entry of [`HOSTED`] that `hosts` names, each with the configuration `cfg` gives
 /// for its spec. Returns every instance's status, in [`HOSTED`] order (CP-023, CP-020), and the running supervisors.
 pub(crate) fn start_hosted(
@@ -369,11 +417,11 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                     let _ = session.shutdown(Duration::from_secs(1));
                     break;
                 }
-                status.set(ProviderState::Running);
+                status.set_running(digest);
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 let why = liveness(watch);
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 control.set_live(None);
                 if control.stopped() {
                     // agent shutdown: the provider is told, then the session closes
@@ -383,7 +431,7 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                 tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
             Err(why) => {
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 tracing::warn!(provider = instance, reason = %why, "provider unavailable");
             }
         }

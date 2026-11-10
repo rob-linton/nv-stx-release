@@ -231,6 +231,8 @@ pub enum ScopePurpose {
     MeteringReconcile = 9, // CP-023 usage reconciliation (SEAM-25 OD-BIL-11, OD-BIL-23): read-only; 0x61, 0x63 and count_bucket_versions (OD-MD-26) only
     BucketAdmin       = 10, // (0.32) CP-019's CreateBucket and DeleteBucket transactions (MetadataScope::for_bucket_admin)
     PrincipalAdmin    = 11, // (S1.14 task 3, #993) CP-019's CreatePrincipal: principal, its mirror and first S3 credential (MetadataScope::for_principal_admin)
+    OutboxScan        = 12, // (S6.25 (F), #1745) a storage instance's read-only scan of one namespace's outbox under its OutboxScanGrant (MetadataScope::for_outbox_scan)
+    FeedDelivery      = 13, // (S6.25 (F), #1745) the delivery step of one page under that grant (MetadataScope::for_feed_delivery)
 }
 ```
 
@@ -245,6 +247,32 @@ Scope rules:
 | A service key is associated with its enrolled device and authorized namespace/role, and CP-019 requires proof of possession and current authorization on every metadata/control request. | [ARCH] (MVP §3 L268) |
 | Customer catalog records stay logically separate from infrastructure routing metadata even though both live in the shared deployment. | [ARCH] (FUTURE-FEATURES §FF-006 L90; MVP §6 L426) |
 | A namespace-domain scope with `AuthorityKind::Admin` exists only for `ScopePurpose::MeteringReconcile`: it names exactly one namespace taken from the CP-023 capability, may read (never write) only UsageCounterShard `0x61` and UsageReconciliation `0x63` of that namespace, and may call `count_bucket_versions` (§3.7) for a bucket of that namespace, which returns per-bucket counts of ObjectVersionOrder `0x19` entries by kind and never an entry, key or version ID (OD-MD-26). Any other family, any `0x11` or `0x19` read by key or range, any write and any second namespace fails with `MD_SCOPE_VIOLATION`. | [PROPOSED] (SEAM-25 OD-BIL-11, OD-BIL-23, §3.13; OD-MD-26) |
+
+[PROPOSED] **The outbox-grant purposes as built** (INV-MD-02; S6.25 (F) D3 and SEAM-14's rulings of 9 November 2026,
+code on main through #1745 ab7a80547; the `0x80` arm #1359 362aca993; nv-stx's SEAM-03 owner ruling of 10 November
+2026). `OutboxScan` and `FeedDelivery` scopes are built only from SEAM-14 §3.16.1's sealed `OutboxScanGrant`, carry
+no principal, and are gated per family and operation by the `ScopeGate` (`crates/nv-stx-metadata/src/scope_gate.rs`),
+built at `begin` from the transaction's scope and checked at the one typed-operation choke point before the store is
+asked. Every key must carry the grant's own `(tenant, namespace)` header and name the family it is checked as (the
+logical family under an ObjectGroup `0xE7` key, so an object's `0x11` version qualifies); a key of another namespace
+or family is `MD_SCOPE_VIOLATION`.
+- `OutboxScan` (read-only): OutboxEvent `0x70` get and range read; OutboxConsumer `0x72` get. No write of any family
+  and no PublicationMarker.
+- `FeedDelivery` (one page, built after that page's revalidation):
+  - `0x70` get and range read;
+  - `0x72` get and put of the feed's own consumer cursor rows only (another consumer's row is refused, read or
+    write), a put being a compare-and-set forward only from the value this transaction read;
+  - Job `0x82` get and put; JobIdempotencyIndex `0x86` get and put;
+  - JobQueueIndex `0x83` get, range read, put and delete (a job's queue row moves with its state);
+  - BucketRecord `0x03` and ObjectVersion `0x11` get only;
+  - PluginBinding `0x80` get and range read only (#1359), so a delivery under the grant follows the same binding plan
+    as one under a live context (SEAM-16 INV-EXT-18). The gate checks namespace and family, not bucket: it admits
+    every `0x80` row of the grant's namespace, not only the event bucket's. Delivery reads only the event bucket's
+    binding head and rows;
+  - PublicationMarker `0x16` only as the commit's own standalone marker, in a transaction that also wrote an admitted
+    row: no typed get, put or delete of `0x16`, no object-grouped marker, no marker-only commit.
+- Under either purpose, every other family, any write or delete of `0x70`, `0x71`, `0x03`, `0x11` or `0x80`,
+  lock-ahead, guards, fenced reads, `resolve` and read snapshots are `MD_SCOPE_VIOLATION`.
 
 ### 3.4 Key encoding (byte level)
 

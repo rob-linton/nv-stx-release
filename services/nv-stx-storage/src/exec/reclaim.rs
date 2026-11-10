@@ -28,10 +28,14 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, TxnOptions,
+    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
+    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_class_page,
 };
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_object_io::pipeline::reclaim::{
-    LiveLeases, OrphanClock, Orphans, apply_sweep, consume_handoffs, plan_sweep,
+    LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER, TRIM_BATCH,
+    apply_sweep, consume_handoffs, plan_sweep, trim_outbox,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
@@ -49,6 +53,84 @@ const PAGES_PER_PASS: usize = 16;
 const NAMESPACES_CAP: usize = 1_024;
 /// Each reclamation step's metadata deadline.
 const STEP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Outbox retention (SEAM-03 §3.12): the consumers whose cursors hold the outbox trim. The audit sealer must seal every
+/// `audit.required` event, and CP-017 must act on every `gc.handoff` (a dropped one leaks its records).
+pub(crate) const MANDATORY_CONSUMERS: [&str; 2] = [super::audit_sealer::CONSUMER, RECLAIM_CONSUMER];
+
+/// One WARN per namespace per this long when a mandatory consumer holds the trim.
+const HELD_WARN_EVERY: Duration = Duration::from_secs(3_600);
+
+/// Optional outbox consumers (the committed feed, the content-type index) reset past a trimmed prefix.
+static FEED_GAP_RESETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many times an optional consumer reset past a trimmed prefix since start.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn feed_gap_resets() -> u64 {
+    FEED_GAP_RESETS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// An optional consumer's read of `partition` after its cursor `acked` (SEAM-03 `outbox_after`). On `MD_FEED_GAP`
+/// (the retention trim passed the cursor) it reads from the first retained event instead, with one WARN and the
+/// [`feed_gap_resets`] counter; the caller's cursor then advances past the gap with the page. The events it missed are
+/// gone for this consumer (FPC §4.1).
+///
+/// # Errors
+/// As `outbox_after`, other than `MD_FEED_GAP`.
+pub(crate) async fn outbox_after_or_reset<T: GuardedTxn + Send>(
+    t: &mut T,
+    consumer: &str,
+    partition: u16,
+    acked: u64,
+    limit: u32,
+) -> Result<Vec<(OutboxEventKey, OutboxEvent)>, NvStxError> {
+    match t.outbox_after(partition, acked, limit).await {
+        Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
+            let rows = t.outbox_from(partition, 1, limit).await?;
+            FEED_GAP_RESETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                consumer,
+                partition,
+                acked,
+                first_retained = rows.first().map(|(k, _)| k.commit_order),
+                "exec: an optional outbox consumer is behind the retained history; it resets to the first retained event"
+            );
+            Ok(rows)
+        }
+        r => r,
+    }
+}
+
+/// [`outbox_after_or_reset`] with SEAM-03's class filter (`outbox_class_after`): an optional consumer of one event class
+/// that the retention trim has passed reads from the first retained event instead (one WARN, [`feed_gap_resets`]),
+/// and its page still says how far the read went, so its cursor moves past the other classes.
+///
+/// # Errors
+/// As `outbox_class_after`, other than `MD_FEED_GAP`.
+pub(crate) async fn outbox_class_after_or_reset<T: GuardedTxn + Send>(
+    t: &mut T,
+    consumer: &str,
+    partition: u16,
+    acked: u64,
+    limit: u32,
+    class: EventClass,
+) -> Result<OutboxClassPage, NvStxError> {
+    match t.outbox_class_after(partition, acked, limit, class).await {
+        Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
+            let rows = t.outbox_from(partition, 1, limit).await?;
+            FEED_GAP_RESETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                consumer,
+                partition,
+                acked,
+                first_retained = rows.first().map(|(k, _)| k.commit_order),
+                "exec: an optional outbox consumer is behind the retained history; it resets to the first retained event"
+            );
+            Ok(outbox_class_page(rows, acked, limit, class))
+        }
+        r => r,
+    }
+}
 
 /// A namespace's (tenant, namespace) bytes.
 type NamespaceKey = ([u8; 16], [u8; 16]);
@@ -112,6 +194,8 @@ async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
 pub(crate) struct ReclaimRun {
     pub(crate) retired_rows: usize,
     pub(crate) unlinked_segments: usize,
+    /// Outbox events the retention trim deleted.
+    pub(crate) trimmed: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -123,6 +207,11 @@ pub(crate) struct Reclaimer {
     /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
     /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
     held: Mutex<std::collections::HashSet<[u8; 16]>>,
+    /// Outbox retention (SEAM-03 §3.12): events trimmed, and trims a lagging mandatory consumer held, since start.
+    trimmed: core::sync::atomic::AtomicU64,
+    trim_held: core::sync::atomic::AtomicU64,
+    /// When each namespace last warned of a held trim.
+    held_warned: Mutex<HashMap<NamespaceKey, Instant>>,
     /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
     /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
     clock: crate::stamp::TickStamp,
@@ -144,6 +233,9 @@ impl Reclaimer {
             }),
             live: LiveLeases::default(),
             held: Mutex::new(std::collections::HashSet::new()),
+            trimmed: core::sync::atomic::AtomicU64::new(0),
+            trim_held: core::sync::atomic::AtomicU64::new(0),
+            held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
         }
     }
@@ -255,6 +347,11 @@ impl Reclaimer {
                 }
             }
         }
+        // outbox retention (SEAM-03 §3.12), after the handoffs were consumed
+        let now_ns = super::route_put::COMMIT_CLOCK.latest();
+        for space in &spaces {
+            run.trimmed += self.trim(md, &space.ctx, now_ns).await;
+        }
         for Space {
             ctx,
             capability: cap,
@@ -305,6 +402,7 @@ impl Reclaimer {
         }
         if run != ReclaimRun::default() {
             tracing::info!(
+                trimmed = run.trimmed,
                 retired_rows = run.retired_rows,
                 unlinked_segments = run.unlinked_segments,
                 "exec: reclaim pass"
@@ -312,4 +410,88 @@ impl Reclaimer {
         }
         run
     }
+
+    /// Outbox retention (SEAM-03 §3.12) over every partition of `ctx`'s namespace (object-io `trim_outbox`, at most
+    /// `PAGES_PER_PASS` transactions per partition). `now_ns` is the process's commit clock (TSO-stamped with option
+    /// (A)): it never runs ahead of the commit times it stamped and lags while idle, so the trim errs late; it is never
+    /// the node's wall clock. Before the clock has issued a time nothing is trimmed. Returns the events deleted.
+    pub(crate) async fn trim<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+        now_ns: i64,
+    ) -> usize {
+        let Some(bucket) = ctx.bucket().map(|b| b.bucket) else {
+            return 0;
+        };
+        if now_ns <= OUTBOX_RETENTION_NS {
+            return 0;
+        }
+        let mut trimmed = 0;
+        let mut held = None;
+        for p in 0..OUTBOX_PARTITIONS {
+            for _ in 0..PAGES_PER_PASS {
+                let scope = MetadataScope::for_maintenance(
+                    ctx,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                match trim_outbox(md, &scope, p, &MANDATORY_CONSUMERS, bucket, now_ns, mint).await {
+                    Ok(t) => {
+                        trimmed += t.trimmed;
+                        if let Some(c) = t.held_by {
+                            self.trim_held
+                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            held.get_or_insert((p, c));
+                        }
+                        if t.trimmed < TRIM_BATCH as usize {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(partition = p, code = %e.code(), "exec: a partition's outbox was not trimmed");
+                        break;
+                    }
+                }
+            }
+        }
+        self.trimmed.fetch_add(
+            u64::try_from(trimmed).unwrap_or(u64::MAX),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        if let Some((partition, consumer)) = held {
+            let scope = ctx.scope();
+            let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+            let mut warned = self
+                .held_warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = warned
+                .get(&ns)
+                .is_none_or(|at| at.elapsed() >= HELD_WARN_EVERY);
+            if due {
+                warned.insert(ns, Instant::now());
+                tracing::warn!(
+                    partition,
+                    consumer = consumer.as_str(),
+                    held_total = self.trim_held(),
+                    "exec: a mandatory outbox consumer is more than 24 h behind; it holds the retention trim"
+                );
+            }
+        }
+        trimmed
+    }
+
+    /// Outbox events trimmed since start.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn trimmed(&self) -> u64 {
+        self.trimmed.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Trims a lagging mandatory consumer held (one per partition pass) since start.
+    pub(crate) fn trim_held(&self) -> u64 {
+        self.trim_held.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
+
+#[cfg(test)]
+mod trim_tests;
