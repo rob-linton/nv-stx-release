@@ -298,6 +298,8 @@ pub(crate) const PLAN_CONTENT_TYPE: &str = "image/jpeg";
 /// With [`Double::serving_plan_with_metadata`]: the version's stored user metadata, in stored (ascending) order.
 pub(crate) const PLAN_USER_METADATA: [(&str, &str); 2] =
     [("camera", "x100v"), ("color", "blue sky")];
+/// With [`Double::serving_plan_with_metadata`] (S4.6): the version's stored tag set, ascending by key.
+pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b")];
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
@@ -316,10 +318,18 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
                     value: v.as_bytes().to_vec(),
                 })
                 .collect();
+            plan.tags = PLAN_TAGS
+                .iter()
+                .map(|(k, v)| nv_stx_metadata::lb_adapter::TagEntry {
+                    key: k.as_bytes().to_vec(),
+                    value: v.as_bytes().to_vec(),
+                })
+                .collect();
         }
         Some(false) => {
             plan.content_type.clear();
             plan.user_metadata.clear();
+            plan.tags.clear();
         }
         None => {}
     }

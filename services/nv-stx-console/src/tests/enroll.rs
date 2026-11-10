@@ -705,3 +705,31 @@ fn only_the_pdk_role_byte_is_presented_as_pdk() {
         assert_eq!(role_name(b), "production", "{b}");
     }
 }
+
+/// XO-raised HIGH (#1580 review L2): only a PDK console delegates `dev`; the one check approve, the device PATCH and
+/// a consumed grant share. A production console cannot be opened on main yet (`decode_identity` admits only a PDK
+/// one), so the production half is proven here, on the role byte the handlers pass.
+#[test]
+fn only_a_pdk_console_delegates_dev() {
+    use crate::api::enroll::role_delegates;
+    use crate::store::ROLE_PDK;
+    let set = |x: &[&str]| x.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    // DENY on a production (or unknown) role byte: an approve with dev, a PATCH adding dev, dev alone
+    for role in [0u8, 2, 0xFF] {
+        for with_dev in [
+            set(&["observe", "dev"]),
+            set(&["observe", "packages", "dev"]),
+            set(&["dev"]),
+        ] {
+            assert!(!role_delegates(role, &with_dev), "{role}: {with_dev:?}");
+        }
+        // ALLOW: a production console still delegates sets without dev
+        for without in [set(&["observe"]), set(&["observe", "packages", "transfer"])] {
+            assert!(role_delegates(role, &without), "{role}: {without:?}");
+        }
+    }
+    // ALLOW: the same sets with dev on the PDK (development) console
+    for any in [set(&["observe", "dev"]), set(&["dev"]), set(&["observe"])] {
+        assert!(role_delegates(ROLE_PDK, &any), "{any:?}");
+    }
+}

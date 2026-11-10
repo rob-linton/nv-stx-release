@@ -119,6 +119,19 @@ void map(const Observation &o, nvstx_engine_caps_t *out8) noexcept {
         {&o.decompress_lz4_block, NVSTX_DIR_DECOMPRESS, kAlgLz4, &o.decompress_lz4_block_max_buf,
          &o.decompress_lz4_block_max_list}},
        {&o.decompress_lz4_stream, &o.decompress_lz4_stream_max_buf, &o.decompress_lz4_stream_max_list});
+  // S0.9 PR B: the decompress engine is implemented; only what it runs is reported (doca_caps.hpp).
+  const bool lz4 = answer(o.decompress_lz4_block) == Answer::Yes;
+  const bool deflate = answer(o.decompress_deflate) == Answer::Yes;
+  if (o.decompress_engine && cz.support == NVSTX_SUPPORT_NOT_IMPLEMENTED && (lz4 || deflate)) {
+    cz.support = NVSTX_SUPPORT_PRESENT;
+    cz.directions = NVSTX_DIR_DECOMPRESS;
+    cz.algorithms = (lz4 ? kAlgLz4 : 0) | (deflate ? kAlgDeflate : 0);
+    uint64_t max_buf = 0;
+    if (lz4) take_min(&max_buf, &o.decompress_lz4_block_max_buf);
+    if (deflate) take_min(&max_buf, &o.decompress_deflate_max_buf);
+    cz.max_task_bytes = max_buf;
+    cz.max_sge = 1;
+  }
 
   // AES-GCM: AES256_GCM only where the 256-bit key type is accepted for that direction.
   nvstx_engine_caps_t &gcm = out8[NVSTX_ENGINE_DOCA_AES_GCM - 1];

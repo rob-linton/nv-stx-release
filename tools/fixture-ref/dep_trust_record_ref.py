@@ -92,8 +92,8 @@ def policy_json(generation: int) -> bytes:
         "policy_class": "pre-release",
         "publishers": [
             {
-                "allowed_classes": ["core", "debug-tool"],
-                "allowed_kinds": ["core", "debug-tool"],
+                "allowed_classes": ["core", "processing-worker"],
+                "allowed_kinds": ["core", "plugin"],
                 "keys": [key],
                 "publisher_id": "fixture-publisher",
             }
