@@ -12,9 +12,11 @@ state 3), 7 floor (uint >= 1, present iff state 5). Every other key is refused.
 payload_version 2 (S2.2 task 5b; the CDDL's rule "a new field is payload_version 2") is version 1's map plus key 8
 desired (uint, exactly 2 = disabled, required in version 2). Key 5 state stays the effective state, 1..5 in both
 versions (the PATCH records the desired state only; the effective one follows the provider unit). Desired enabled is
-key 8 absent and always version 1, so every record has one encoding: key 8 in a version-1 body is UnknownKey, and a
-version-2 body without key 8, or with any other value, is refused (Rule). A version-1-only reader refuses every
-version-2 body as UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
+key 8 absent and always version 1, so every record has one encoding. The SEAM-19 owner pins the two exact-shape rules:
+key 8 in a version-1 body (any value) is UnknownKey, and a version-2 body without key 8, or with key 8 = 1 (enabled),
+is Malformed (a second encoding of a version-1 record; the Rust codec's NotCanonical), checked before every field rule.
+Key 8 with any other value but 2 is Rule. A version-1-only reader refuses every version-2 body as
+UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
@@ -24,7 +26,7 @@ Lines:
   refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion (SEAM-19 §5)
   accept-v2 <label> <state-code> <bytes>    decoded as payload_version 2
-  refuse-v2 <label> <class> <bytes>         refused as payload_version 2
+  refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: Malformed, UnknownKey, Rule)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -68,7 +70,7 @@ ART = hashlib.sha256(b"cp-020-release").digest()
 MAX_GEN = (1 << 53) - 1
 
 ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED = 1, 2, 3, 4, 5
-DISABLED = 2  # key 8, payload_version 2 only
+ENABLED, DISABLED = 1, 2  # key 8, payload_version 2 only, and there only 2 (enabled is version 1, key 8 absent)
 
 
 def rec(state, upd=None):
@@ -93,6 +95,7 @@ REFUSE_VALUES = [
     ("unknown-key-0", "UnknownKey", {**rec(ACTIVE), 0: 0}),
     ("unknown-key-8", "UnknownKey", {**rec(ACTIVE), 8: 0}),
     ("desired-disabled-in-v1", "UnknownKey", rec(ACTIVE, {8: DISABLED})),
+    ("desired-enabled-in-v1", "UnknownKey", rec(ACTIVE, {8: ENABLED})),
     ("dep-code-on-activating", "Rule", rec(ACTIVATING, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-active", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-removed", "Rule", rec(REMOVED, {6: "DEP_HELPER_REFUSED"})),
@@ -132,8 +135,11 @@ ACCEPT_V2 = [
 ]
 
 REFUSE_V2 = [
-    ("no-desired-in-v2", "Rule", rec(ACTIVE)),
-    ("desired-1-in-v2", "Rule", rec(ACTIVE, {8: 1})),
+    # the owner's exact-shape rule: desired enabled is only ever version 1, so these are a second encoding (Malformed),
+    # refused before the field rules (the second line also breaks the dep_code rule, which must not win)
+    ("no-desired-in-v2", "Malformed", rec(ACTIVE)),
+    ("desired-1-in-v2", "Malformed", rec(ACTIVE, {8: ENABLED})),
+    ("no-desired-dep-code-on-active-v2", "Malformed", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
     ("desired-0-in-v2", "Rule", rec(ACTIVE, {8: 0})),
     ("desired-3-in-v2", "Rule", rec(ACTIVE, {8: 3})),
     ("desired-as-text", "Rule", rec(ACTIVE, {8: "disabled"})),

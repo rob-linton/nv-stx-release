@@ -130,8 +130,8 @@ fn ct_dep_76_installation_record_deny_refuse_vectors_by_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    // 36: S2.2 task 5b's desired-disabled-in-v1 (key 8 is version 2's only)
-    assert_eq!(n, 36, "refuse vectors read");
+    // 37: S2.2 task 5b's desired-disabled-in-v1 and desired-enabled-in-v1 (key 8 is version 2's only)
+    assert_eq!(n, 37, "refuse vectors read");
 }
 
 /// S2.2 task 5b, PRESERVE: payload version 2 is a record whose desired state is `disabled` (key 8 = 2) in any
@@ -206,7 +206,45 @@ fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 9, "refuse-v2 vectors read");
+    assert_eq!(n, 10, "refuse-v2 vectors read");
+}
+
+/// S2.2 task 5b, the SEAM-19 owner's two exact-shape rules, so a record has exactly one encoding. DENY: a version-1
+/// frame carrying key 8 (enabled or disabled) is `UnknownKey`; a version-2 frame without key 8, or with key 8 = 1
+/// (enabled), is `Malformed` (`NotCanonical`), before any field rule. PRESERVE: the same record as version 1 without
+/// key 8 decodes, as desired enabled.
+#[test]
+fn ct_dep_76_installation_record_deny_desired_has_one_encoding() {
+    for label in ["desired-disabled-in-v1", "desired-enabled-in-v1"] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{label}"
+        );
+    }
+    for label in [
+        "no-desired-in-v2",
+        "desired-1-in-v2",
+        "no-desired-dep-code-on-active-v2",
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_DESIRED),
+            Err(RecordError::Malformed(
+                nv_stx_dcbor::DcborError::NotCanonical
+            )),
+            "{label}"
+        );
+    }
+    // PRESERVE: the v2-without-key-8 bytes are exactly the version-1 active record, which decodes as enabled
+    assert_eq!(vector("no-desired-in-v2").bytes, vector("active").bytes);
+    let rec = decode(&vector("no-desired-in-v2").bytes, PAYLOAD_VERSION).unwrap();
+    assert_eq!(rec.desired, DesiredState::Enabled);
+    assert_eq!(rec.payload_version(), PAYLOAD_VERSION);
+    // key 8 with a value that encodes no record stays a Rule refusal
+    assert!(matches!(
+        decode(&vector("desired-3-in-v2").bytes, PAYLOAD_VERSION_DESIRED),
+        Err(RecordError::Rule(_))
+    ));
 }
 
 #[test]

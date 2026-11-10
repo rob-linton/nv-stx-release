@@ -26,9 +26,11 @@
 //! rule "a new field or state is payload_version 2". Key 5 `state` stays the effective state (states 1..5 only, in
 //! both versions). Version 2 is version 1's map plus key 8 `desired`, the operator's desired state, and is written
 //! only for desired `disabled` (code 2): desired `enabled` is key 8 absent, always version 1. So every record has one
-//! encoding, and a journal that never disabled an installation holds no version-2 frame. A version-1 frame with key 8
-//! is an unknown key (as on a version-1-only reader); a version-2 frame without key 8, or with any value but 2, is
-//! refused. A version-1-only reader refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading
+//! encoding, and a journal that never disabled an installation holds no version-2 frame. The SEAM-19 owner pins the
+//! two exact-shape rules: a version-1 frame with key 8 is [`RecordError::UnknownKey`] (as on a version-1-only reader),
+//! and a version-2 frame without key 8, or with key 8 = 1 (enabled), is [`RecordError::Malformed`] (`NotCanonical`:
+//! a second encoding of a version-1 record), checked before any field rule. Key 8 with any other value but 2 is a
+//! [`RecordError::Rule`] refusal. A version-1-only reader refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading
 //! a byte ([`decode_up_to`] with [`PAYLOAD_VERSION`]); the journal store then opens `ReadOnly`, never unclaimed.
 //!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
@@ -161,7 +163,8 @@ pub struct InstallationRecord {
 /// (SEAM-19 §3.20).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordError {
-    /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), or an encoding would pass `MAX_CAP`.
+    /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), an encoding would pass `MAX_CAP`, or a
+    /// version-2 frame is the second encoding of a version-1 record (key 8 absent or 1; `NotCanonical`).
     Malformed(DcborError),
     /// A top-level key other than uint 1..7 (version 1) or 1..8 (version 2).
     UnknownKey,
@@ -225,7 +228,8 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
 /// # Errors
 /// [`RecordError::UnknownPayloadVersion`] before any byte is read; [`RecordError::Malformed`] when the bytes are not
 /// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside the version's table (1..7, or 1..8 in
-/// version 2); otherwise [`RecordError::Rule`] for the first rule broken.
+/// version 2); [`RecordError::Malformed`] (`NotCanonical`) for a version-2 frame without key 8 or with key 8 = 1;
+/// otherwise [`RecordError::Rule`] for the first rule broken.
 pub fn decode_up_to(
     bytes: &[u8],
     payload_version: u16,
@@ -257,6 +261,14 @@ pub fn decode_up_to(
             .find(|(k, _)| *k == DValue::Uint(key))
             .map(|(_, v)| v)
     };
+    // SEAM-19 INV-DEP-62: one encoding per record (SEAM-19 owner ruling, S2.2 task 5b): desired enabled is written
+    // only as version 1, so a version-2 frame without key 8, or with key 8 = 1 (enabled), is a second encoding of a
+    // version-1 record, refused as not canonical before any field rule (as nvstx-dcbor-v1's D4 refuses a second form)
+    if payload_version == PAYLOAD_VERSION_DESIRED
+        && matches!(field(K_DESIRED), None | Some(DValue::Uint(1)))
+    {
+        return Err(RecordError::Malformed(DcborError::NotCanonical));
+    }
     let need = |key: u64, what: &'static str| field(key).ok_or(RecordError::Rule(what));
 
     let record = InstallationRecord {
@@ -296,14 +308,11 @@ pub fn decode_up_to(
             Some(v) => Some(uint(v, "floor is not a uint")?),
         },
         // SEAM-19 INV-DEP-62: one encoding per record: version 2 exactly when desired is disabled (key 8 = 2); a
-        // version-1 frame never reaches here with key 8 (refused above as an unknown key)
+        // version-1 frame never reaches here with key 8 (refused above as an unknown key), nor a version-2 frame
+        // without it (refused above as not canonical)
         desired: match field(K_DESIRED) {
             None if payload_version == PAYLOAD_VERSION => DesiredState::Enabled,
-            None => {
-                return Err(RecordError::Rule(
-                    "payload_version 2 needs key 8 (desired disabled)",
-                ));
-            }
+            None => return Err(RecordError::Malformed(DcborError::NotCanonical)),
             Some(DValue::Uint(n)) if *n == u64::from(DesiredState::Disabled.code()) => {
                 DesiredState::Disabled
             }
