@@ -376,6 +376,59 @@ fn a_production_build_refuses_the_file_identity() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+fn store_values() -> Value {
+    json!({
+        "root_spki_sha256": "ab".repeat(32),
+        "trust_bundle": "/etc/nv-stx/identity/bundle.cose",
+        "service_cert_chain": "/etc/nv-stx/identity/storage.pem",
+        "key_store": "/var/lib/nv-stx/storage/keys",
+        "admission_result": "/var/lib/nv-stx/storage/admission.cose"
+    })
+}
+
+/// P3a, `[identity.store]` in a product build. ALLOW: the five keys parse (the pin as bytes, the paths as written).
+/// DENY: a pin that is not 64 hex digits, a relative path, an unknown key.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_takes_the_identity_store() {
+    let mut v = values("store");
+    v["identity"] = json!({ "store": store_values() });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    let s = c.identity_store.expect("store");
+    assert_eq!(s.root_spki_sha256, [0xAB; 32]);
+    assert_eq!(s.key_store, PathBuf::from("/var/lib/nv-stx/storage/keys"));
+    assert!(valid_config("none").identity_store.is_none());
+
+    for (key, bad) in [
+        ("root_spki_sha256", json!("ab".repeat(31))),
+        ("root_spki_sha256", json!(format!("{}zz", "ab".repeat(31)))),
+        ("trust_bundle", json!("etc/bundle.cose")),
+        ("key_store", json!("/var/lib/../keys")),
+    ] {
+        let mut st = store_values();
+        st[key] = bad;
+        let mut v = values("store-bad");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key}");
+    }
+    let mut st = store_values();
+    st["key_name"] = json!("service");
+    let mut v = values("store-unknown");
+    v["identity"] = json!({ "store": st });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
+/// config without it ([`valid_config`]).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_build_refuses_the_store_beside_the_files() {
+    assert!(valid_config("files-only").identity_store.is_none());
+    let mut v = values("both");
+    v["identity"]["store"] = store_values();
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
 #[cfg(feature = "bed-file-identity")]
 #[test]
 fn the_bed_build_takes_paths_and_checks_the_key_files() {
