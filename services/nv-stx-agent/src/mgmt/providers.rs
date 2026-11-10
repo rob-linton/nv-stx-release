@@ -499,8 +499,8 @@ struct Stopping {
 }
 
 /// The kernel's table of unix sockets in the agent's network namespace. It is the host's: the agent's unit sets no
-/// `PrivateNetwork=` or `ProcSubset=`, and the fsp01 card run of 11 November 2026 showed the agent and pid 1 in the
-/// same network namespace (`net:[4026531840]` for both), so systemd's provider listeners are in it.
+/// `PrivateNetwork=` or `ProcSubset=`, and the fsp01 card run of 11 November 2026 showed the agent's network namespace
+/// is the host's (`net:[4026531840]` for both), so systemd's provider listeners are in it.
 const PROC_NET_UNIX: &str = "/proc/net/unix";
 
 /// Whether the kernel's unix table ([`PROC_NET_UNIX`]) holds a listening stream socket bound to `path`

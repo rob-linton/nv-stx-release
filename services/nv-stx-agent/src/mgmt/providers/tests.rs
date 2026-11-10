@@ -1651,6 +1651,42 @@ fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
     assert!(p23.finish() >= 1);
 }
 
+/// The one missing trigger (5d-b-1 fix 2 and 5d-b, folded), each error as `HostSession::dial` builds it. ALLOW
+/// (missing): `Missing`; `ECONNREFUSED` on a stale file (no listener bound). DENY (not missing): `ECONNREFUSED` while
+/// a listener is bound at the path (the kernel table says the unit listens); `EACCES`; a timeout; a HELLO failure.
+#[test]
+fn s22_5db_one_missing_trigger_needs_a_refusal_with_no_listener() {
+    let b = bed("one-trigger");
+    let path = b.0.join("run/providers/cp-023/nvpv.sock");
+    let io = |errno: rustix::io::Errno| {
+        ChannelError::Unavailable(format!(
+            "{}: connect failed: {}",
+            path.display(),
+            std::io::Error::from_raw_os_error(errno.raw_os_error())
+        ))
+    };
+    let refused_now = io(rustix::io::Errno::CONNREFUSED);
+    assert!(dial_missing(
+        &ChannelError::Missing(format!("{}: no provider socket", path.display())),
+        &path
+    ));
+    // stale: the oracle is a plain connect, refused
+    drop(stale_socket(&b.0));
+    assert!(refused(&refused_now));
+    assert!(dial_missing(&refused_now, &path));
+    // a listener bound at the path: the refusal alone is not missing
+    let _live = unit_socket(&b, "cp-023");
+    assert_eq!(listener_bound(&path), Some(true));
+    assert!(!dial_missing(&refused_now, &path));
+    for e in [
+        io(rustix::io::Errno::ACCESS),
+        io(rustix::io::Errno::TIMEDOUT),
+        ChannelError::Unavailable("handshake refused".to_owned()),
+    ] {
+        assert!(!dial_missing(&e, &path), "{e:?}");
+    }
+}
+
 /// S2.2 task 5d-b, the live-socket signal over a fabricated `/proc/net/unix`. ALLOW: a listening stream socket
 /// (`__SO_ACCEPTCON`, `SOCK_STREAM`, unconnected) at exactly the path. DENY: the path absent from the table (a stale
 /// file), a connected or a datagram socket at it, a listener at another path or a prefix of it, an unparsable row.
