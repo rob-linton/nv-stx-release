@@ -20,7 +20,8 @@ pub(crate) struct LockFpMatched {
 impl LockFpMatched {
     /// A writer-lock `Dispatch`'s presented token, for `admit_writer_lock` only: step 5 of `verify_writer_lock`
     /// already compared the capability's fingerprint with `lock_token_fp` over these same bytes.
-    #[cfg(feature = "bed-config-source")]
+    // the writer-lock exec (`exec::writer_lock`) is a data-path build's (main moved it from bed-config-source)
+    #[cfg(feature = "data-path")]
     pub(super) fn after_writer_lock_verify(token: &[u8]) -> Self {
         Self {
             token: Zeroizing::new(token.to_vec()),
@@ -28,7 +29,7 @@ impl LockFpMatched {
     }
 
     /// The matched bytes, for the open only.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(super) fn bytes(&self) -> &[u8] {
         &self.token
     }
