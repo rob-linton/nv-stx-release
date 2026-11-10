@@ -5150,7 +5150,7 @@ mod bed_rerun {
                         audit_event_id: self.audit_event_id,
                         outbox_event_id: self.outbox_event_id,
                         handoff_event_id: self.handoff_event_id,
-                        // SEAM-21 slice 2: an unlimited bucket, no W1 decision and no in-process hold
+                        // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,
                     }
@@ -5188,7 +5188,7 @@ mod bed_rerun {
                         audit_event_id: tid(g),
                         outbox_event_id: tid(g),
                         handoff_event_id: tid(g.wrapping_add(1)),
-                        // SEAM-21 slice 2: an unlimited bucket, no W1 decision and no in-process hold
+                        // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,
                     }
