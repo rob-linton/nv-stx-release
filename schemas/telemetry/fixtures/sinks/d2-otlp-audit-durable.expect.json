@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].audit_ack","basis":"S4: a non-R2 kind that declares audit_ack durable is ill-formed (field audit_ack), and S3 checks well-formedness before S2, so this OTLP audit sink is refused as ill-formed before it is judged unqualified; it builds nothing either way"}

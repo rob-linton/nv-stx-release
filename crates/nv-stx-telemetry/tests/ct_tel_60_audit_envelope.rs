@@ -466,6 +466,17 @@ impl Flat {
                     f.b(&format!("{p}source_id"), &x.source_id);
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::ConAdminRoleChanged(x)) => {
+                    let p = f.m("details.con_admin_role_changed");
+                    f.b(&format!("{p}actor"), &x.actor);
+                    f.b(&format!("{p}target"), &x.target);
+                    if let Some(r) = x.from_role {
+                        f.u(&format!("{p}from_role"), u64::from(r));
+                    }
+                    if let Some(r) = x.to_role {
+                        f.u(&format!("{p}to_role"), u64::from(r));
+                    }
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -499,6 +510,19 @@ impl Flat {
                         u64::from(x.unreadable_skipped),
                     );
                 }
+                Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
+                    let name = if matches!(d.details, Some(Details::MgtAccountCreated(_))) {
+                        "details.mgt_account_created"
+                    } else {
+                        "details.mgt_account_disabled"
+                    };
+                    let p = f.m(name);
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.u(&format!("{p}role_set"), u64::from(x.role_set));
+                }
                 Some(Details::TelAuditRefusalCeilingReached(x)) => {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);
@@ -515,6 +539,27 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::ExtInstallationActivating(x)) => {
+                    let p = f.m("details.ext_installation_activating");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationActivated(x)) => {
+                    let p = f.m("details.ext_installation_activated");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationFailed(x)) => {
+                    let p = f.m("details.ext_installation_failed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
                 }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");

@@ -427,9 +427,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
-    /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
+    /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]); its token says the
+    /// early answer's publication is `publish_settled` (C1), so the answer may carry a T1 carried ref.
     #[cfg(feature = "bed-config-source")]
-    object_meta: bool,
+    object_meta: Option<super::bench_ack::Settles>,
     /// Option (A) 1-sync: the ingest holds the one record ([`Self::defer_for_bench`]).
     #[cfg(feature = "bed-config-source")]
     deferring: bool,
@@ -594,7 +595,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             outcome: Outcome::Pending,
             #[cfg(feature = "bed-config-source")]
             #[cfg(feature = "bed-config-source")]
-            object_meta: false,
+            object_meta: None,
             #[cfg(feature = "bed-config-source")]
             deferring: false,
             #[cfg(feature = "bed-config-source")]
@@ -1189,7 +1190,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
     fn tso_ordered(&self) -> bool {
         #[cfg(feature = "bed-config-source")]
-        return self.object_meta;
+        return self.object_meta.is_some();
         #[cfg(not(feature = "bed-config-source"))]
         false
     }
@@ -1590,6 +1591,10 @@ pub(crate) enum Early {
     /// with this PUT's; nothing was prepared or published, and the PUT takes the two-sync path once (no head-age guard),
     /// whose publication writes a TSO-ordered head.
     Normal,
+    /// S6.25 slice 1 item 1: the permit view (at this PUT's `T`) holds a writer-lock record on the key that the
+    /// publication's `Guard::NoWriterLock` refuses (its code), or one that does not read: nothing was prepared or
+    /// published, and the PUT takes the two-sync path, whose publication guard answers it before any answer.
+    Locked(nv_stx_errors::ErrorCode),
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -1597,6 +1602,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// The object key's wire bytes (the bench ceiling orders background publications per key).
     pub(crate) fn key_bytes(&self) -> &[u8] {
         self.req.key.as_bytes()
+    }
+
+    /// The request's deadline (its context's), which bounds a key writer's wait (`bench_ack::fence_key_writer`).
+    pub(crate) fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.ctx.deadline()
     }
 
     /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
@@ -1618,7 +1628,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // under one fdatasync, and was checked to fit when it was held, `defer_for_bench`); any other keeps the
         // synchronous publication (the bench 2-sync form, a separate OBJECT_META record, is removed: never replayed)
         #[cfg(feature = "bed-config-source")]
-        let meta_ok = self.deferred.is_some() || !self.object_meta;
+        let meta_ok = self.deferred.is_some() || self.object_meta.is_none();
         #[cfg(not(feature = "bed-config-source"))]
         let meta_ok = true;
         self.outcome == Outcome::Pending
@@ -1630,10 +1640,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && meta_ok
     }
 
-    /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer.
+    /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer (`Some`:
+    /// the start's [`super::bench_ack::BenchAck::settles`] token, also what lets that answer carry a T1 carried ref).
     #[cfg(feature = "bed-config-source")]
-    pub(crate) fn set_object_meta(&mut self, on: bool) {
-        self.object_meta = on;
+    pub(crate) fn set_object_meta(&mut self, settles: Option<super::bench_ack::Settles>) {
+        self.object_meta = settles;
     }
 
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
@@ -1800,9 +1811,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// The permit of an [`Self::early_eligible`] stream, answered before its publication. Steps 1-4 run exactly as
     /// [`Self::permit`] runs them, the SEAM-14 `PUBLISH` re-run included, over the permit's own view read here (the
     /// D36 fold is not used: it would move the re-run into the publication, after the answer). Then the `Completed`
-    /// is built from what the stream already holds (generation, ETag, commit, `null` version, the caller's audit
-    /// evidence: the T1 `AuditRef` exists only once the publication commits), and the publication is returned as a
-    /// [`super::bench_ack::Job`] holding the same request [`Self::publish_prepared`] would publish, less the gate.
+    /// is built from what the stream already holds (generation, ETag, commit, `null` version, and as audit evidence the
+    /// T1 carried `AuditRef` when the PUT has a carrier record under a settling start (S6.20 E3b-2,
+    /// [`carried_evidence`]), else the caller's: the T1 outbox position exists only once the publication commits), and
+    /// the publication is returned as a [`super::bench_ack::Job`] holding the same request [`Self::publish_prepared`]
+    /// would publish, less the gate.
     #[cfg(feature = "bed-config-source")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_early<S, G>(
@@ -1818,6 +1831,40 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         S: PolicyStateStore + Sync,
         G: GuardStandIns + Sync,
     {
+        self.permit_early_with(
+            session,
+            reads,
+            peer_admission,
+            p,
+            audit,
+            at,
+            super::route_put::ordered_at_ns,
+        )
+        .await
+    }
+
+    /// [`Self::permit_early`] with the PUT's commit time issued by `issue`, called at most once, right after the
+    /// permit view was read, with the view's TSO; never without one (a view with no TSO is refused retryable after its
+    /// checks, never stamped from a clock). E3b-2 HIGH-2 fix: the order is place, then view (TSO), then issue under
+    /// the BenchAck lock. The caller took the PUT's early place BEFORE this call (`BenchPut::start`, the place a drain
+    /// or gate checks), and `issue` is that place's `Slot::issue`; every exit after this returns without an answer
+    /// releases the place when the caller drops its slot.
+    #[cfg(feature = "bed-config-source")]
+    #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
+    pub(crate) async fn permit_early_with<S, G>(
+        &mut self,
+        session: &ExecSession,
+        reads: &ExecReads<S, G>,
+        peer_admission: AdmissionRef,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        at: Instant,
+        issue: impl FnOnce(u64) -> i64,
+    ) -> Early
+    where
+        S: PolicyStateStore + Sync,
+        G: GuardStandIns + Sync,
+    {
         if !self.early_eligible() {
             return Early::Answer(PutAnswer::Refused(internal(PutCheck::Order)));
         }
@@ -1828,13 +1875,35 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .await;
         t.end("cp019.permit_view", view.is_ok());
         let (view, order_ts) = match view {
+            // SEAM-06 INV-LK-04: S6.25 slice 1 item 1, the key's writer lock read at this PUT's T (the snapshot its
+            // guards and order stamp are decided at): a record the publication guard refuses, or one that does not
+            // read, makes the PUT ineligible, so it is answered only after its own publication's in-transaction check
+            Ok((
+                _,
+                _,
+                _,
+                nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::KeyLock::Refuses(code),
+            )) => {
+                return Early::Locked(code);
+            }
             // S6.22 slice A2: a head stamped before raw TSO ordering is replaced by one two-sync write, never compared
-            Ok((_, _, nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder::PreTso)) => {
+            Ok((
+                _,
+                _,
+                nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder::PreTso,
+                _,
+            )) => {
                 return Early::Normal;
             }
-            Ok((v, ts, _)) => (Some(v), ts),
+            Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
+        // TEST ONLY: the E3b-2 HIGH-2 DENY tests hold the PUT here, between its view read and its issue
+        #[cfg(test)]
+        super::bench_ack::after_permit_view();
+        // E3b-2 HIGH-2 fix: the commit time, from this view's TSO, under the BenchAck lock (the place was taken before
+        // the view was read); no TSO, no time
+        let committed_at_ns = order_ts.map(issue);
         // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
         let pilot = view
             .as_ref()
@@ -1845,10 +1914,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok(None) => return Early::Answer(PutAnswer::Ignored),
             Err(r) => return Early::Answer(PutAnswer::Refused(r)),
         };
-        // S6.22 slice A: the order stamp is the permit view's own TSO, read after this PUT registered its pending place
-        // (`BenchPut::start`), so the PUT is ordered after every PUT answered before it began, and its guards were
-        // decided at that same timestamp. A view without one (no TSO) is refused retryable, never stamped from a clock.
-        let Some(order_ts) = order_ts else {
+        // S6.22 slice A: the order stamp is the permit view's own TSO, so its guards were decided at that same timestamp;
+        // E3b-2 HIGH-2: the view was read after the PUT's place was taken, and its commit time was issued from that TSO
+        // (`issue`), after every commit time issued before (the process's monotonic clock). A view without one (no
+        // TSO) is refused retryable, never stamped from a clock; the caller's slot then releases the place.
+        let Some(committed_at_ns) = committed_at_ns else {
             let r = refusal(
                 PutCheck::Engine,
                 RpcStatus::AuthorityUnavailable,
@@ -1857,7 +1927,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             );
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
-        let committed_at_ns = super::route_put::ordered_at_ns(order_ts);
         self.early_answer(prepared, audit, committed_at_ns).await
     }
 
@@ -1868,21 +1937,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         audit: px::AuditEvidence,
         committed_at_ns: i64,
     ) -> Early {
-        // D9: evidence that could never make a valid Completed is refused before anything is answered or published
-        let probe = px::Completed {
-            outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::Committed(
-                    self.committed_outcome(self.req.generation, &prepared.etag),
-                )),
-            }),
-            audit: Some(audit.clone()),
-        };
-        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
-            let r = internal(PutCheck::Audit);
-            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
-        }
         // SEAM-18 INV-TEL-02: ruling A5's pre-ack site; the T1 outbox reserve tier is read here once SEAM-03's budget exists
-        // the IDs publish_folded draws, drawn here, before the answer (the T1 event's ID rides the OBJECT_META, E3)
+        // the IDs publish_folded draws, drawn here, before the probe and the answer (the T1 event's ID rides the
+        // OBJECT_META, E3, and names the event in the answer's carried ref, E3b-2)
         let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
             ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
@@ -1891,23 +1948,62 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Engine);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
+        // S6.20 E3b-2 (B4): a carrier record (the held one-sync record, which will hold this event's MetaAudit) under a
+        // settling start (C1) is answered with the T1 carried ref; with no carrier (OBJECT_META off: the bench ceiling)
+        // the caller's required:false stays, never a claim. A ref that does not encode refuses the PUT, never a fallback
+        let carried = match (self.object_meta, self.deferred.is_some()) {
+            (Some(settles), true) => {
+                let partition = nv_stx_object_io::pipeline::committed_event::partition_of(
+                    self.req.bucket,
+                    &self.req.key,
+                );
+                match carried_evidence(
+                    settles,
+                    &self.ctx,
+                    partition,
+                    audit_event_id,
+                    self.commit_id,
+                ) {
+                    Some(e) => Some(e),
+                    None => {
+                        let r = internal(PutCheck::Audit);
+                        return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let evidence = carried.unwrap_or(audit);
+        // D9: evidence that could never make a valid Completed is refused before anything is answered or published
+        let probe = px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::Committed(
+                    self.committed_outcome(self.req.generation, &prepared.etag),
+                )),
+            }),
+            audit: Some(evidence.clone()),
+        };
+        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+            let r = internal(PutCheck::Audit);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        }
         // option (A): the OBJECT_META record (object metadata + commit mark), durable before the answer, after
         // every check above that can still refuse; a failure refuses the PUT, which then has no mark
         // (1-sync: the held data record itself carries it, under the data's one fdatasync)
-        #[cfg(feature = "bed-config-source")]
-        {
-            let marked = if self.deferred.is_some() {
-                match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
-                    Some(meta) => self.flush_deferred(Some(meta)).await,
-                    None => Err(internal(PutCheck::Engine)),
-                }
-            } else {
-                Ok(())
-            };
-            if let Err(r) = marked {
-                return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        let marked = if self.deferred.is_some() {
+            match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
+                Some(meta) => self.flush_deferred(Some(meta)).await,
+                None => Err(internal(PutCheck::Engine)),
             }
+        } else {
+            Ok(())
+        };
+        if let Err(r) = marked {
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         }
+        // SEAM-18 INV-TEL-02: a carried ref is answered only after that flush returned Ok: the carrier, with this
+        // event's MetaAudit (object_meta_value, the same audit_event_id), is durable before the answer names it
+        let audit = evidence;
         let Some(ready) = self.ready.take() else {
             let r = internal(PutCheck::Order);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
@@ -1981,6 +2077,50 @@ fn t1_evidence(
             commit_order: at.commit_order,
         })),
     };
+    let persisted = nv_stx_telemetry::audit::encode_audit_ref(&r).ok()?;
+    Some(px::AuditEvidence {
+        required: true,
+        persisted,
+    })
+}
+
+/// S6.20 E3b-2: the SEAM-08 audit evidence of a one-sync PUT answered before its publication (option (A)): `required`,
+/// with the SEAM-18 T1 *carried* `AuditRef`: event `event` of stream T1 (the PUT's namespace, `partition`, the 2-byte
+/// big-endian `committed_event::partition_of(bucket, key)`, where its E11 row will sit) was durably admitted by the
+/// fdatasync of commit `commit`'s carrier record. Its outbox position is not assigned yet: a reader resolves it
+/// through `PublicationMarker(commit)` (Committed: the event's row in `partition`; absent: Pending, the start's replay
+/// publishes it under the same ID; Abandoned: Lost, an integrity alarm). `None` when it cannot be encoded (never a
+/// fabricated one: the caller refuses the PUT). The [`super::bench_ack::Settles`] token is the proof that the
+/// publication this answer precedes never withdraws its commit (SEAM-05 owner condition C1).
+#[cfg(feature = "bed-config-source")]
+fn carried_evidence(
+    _settles: super::bench_ack::Settles,
+    ctx: &RequestContext,
+    partition: u16,
+    event: AuditEventId,
+    commit: CommitId,
+) -> Option<px::AuditEvidence> {
+    use nv_stx_telemetry::audit::proto;
+    let ns = ctx.scope();
+    let r = proto::AuditRef {
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(proto::TelemetryScope {
+                kind: proto::ScopeKind::Namespace as i32,
+                tenant_id: ns.tenant.as_bytes().to_vec(),
+                namespace_id: ns.namespace.as_bytes().to_vec(),
+                ..Default::default()
+            }),
+            stream_kind: proto::StreamKind::T1 as i32,
+            partition: partition.to_be_bytes().to_vec(),
+        }),
+        event_id: event.as_bytes().to_vec(),
+        position: Some(proto::audit_ref::Position::Carried(
+            proto::CarriedPosition {
+                commit_id: commit.as_bytes().to_vec(),
+            },
+        )),
+    };
+    // SEAM-18 INV-TEL-02: the codec validates the carried form (T1 only, 2-byte partition, a 16-byte non-zero commit)
     let persisted = nv_stx_telemetry::audit::encode_audit_ref(&r).ok()?;
     Some(px::AuditEvidence {
         required: true,
