@@ -13,8 +13,10 @@
 //!   compare-and-set `0x72` of the scope's OWN consumer ID only, forward only from the value this transaction read; get
 //!   and put Job `0x82` and JobIdempotencyIndex `0x86`; get, range-read, put and delete JobQueueIndex `0x83` (a job's
 //!   queue row moves with its state); get (read only) BucketRecord `0x03` and ObjectVersion `0x11`, which the event
-//!   delivery reads for the bucket's name and the version's user metadata. Any outbox write or delete (`0x70`,
-//!   `0x71`), any write or delete of `0x03` or `0x11`, and every other family is refused.
+//!   delivery reads for the bucket's name and the version's user metadata; get and range-read (read only)
+//!   PluginBinding `0x80`, the event's bucket's binding head and rows, which decide whether the bucket's bindings
+//!   observe the event (WP-D1-07 task 3 part 2). Any outbox write or delete (`0x70`, `0x71`), any write or delete of
+//!   `0x03`, `0x11` or `0x80`, and every other family is refused.
 //!   PublicationMarker `0x16` is write-only and only as the commit's own standalone marker, in a transaction that also
 //!   wrote an admitted row ([`ScopeGate::marker`]): no typed get, put or delete of `0x16`, no marker-only commit.
 //!
@@ -25,9 +27,9 @@ use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
-    Versioned,
+    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING,
+    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey,
+    ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -86,6 +88,10 @@ pub fn family_admitted(
                 | (FAMILY_JOB_QUEUE_INDEX, Get | Scan | Put | Delete)
                 | (FAMILY_JOB_IDEMPOTENCY_INDEX, Get | Put)
                 | (FAMILY_BUCKET_RECORD | FAMILY_OBJECT_VERSION, Get)
+                // SEAM-03 INV-MD-02: WP-D1-07 task 3 part 2 (rulings of 10 November 2026), the event's bucket's
+                // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
+                // under a live context (SEAM-16 INV-EXT-18)
+                | (FAMILY_PLUGIN_BINDING, Get | Scan)
         ),
         _ => true,
     }
