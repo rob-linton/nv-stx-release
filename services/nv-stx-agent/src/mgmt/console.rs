@@ -353,6 +353,8 @@ pub(crate) struct ConsoleHost {
     /// The boot clock and node the register's `0x0042` records are stamped with and expire by
     /// ([`ConsoleHost::with_retention`]; unwired: never stamped, never expired).
     retention: super::idempotency::Retention,
+    /// The journal's `0x0042` frames, each decoded once ([`super::idempotency::Decoded`]).
+    idem_decoded: super::idempotency::Decoded,
 }
 
 /// The running channel task of one active binding.
@@ -439,6 +441,7 @@ impl ConsoleHost {
             devmode: None,
             packages: None,
             retention: super::idempotency::Retention::unwired(),
+            idem_decoded: super::idempotency::Decoded::default(),
         })
     }
 
@@ -736,7 +739,12 @@ impl ConsoleHost {
                 return Err(refuse(r.answer.clone()));
             }
             // SEAM-17 INV-MGT-10: the recorded 202 replays across restarts; a different body is a conflict
-            match idem::prior(journal.frames(), &binding, &self.retention.at(Some(node))) {
+            match idem::prior(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &self.retention.at(Some(node)),
+            ) {
                 Ok(Prior::Fresh) => (binding, node),
                 Ok(Prior::Replay(r)) => {
                     return Err(idem::replay(&r, journal.frames(), &idem::no_render));
@@ -1053,7 +1061,14 @@ impl ConsoleHost {
         };
         let record = idem::record(&r.binding, &outcome, r.audit_ref, now, at.boot)?;
         // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
-        idem::admit(journal.frames(), &r.binding, &at, record.2.len()).map_err(|e| e.code())?;
+        idem::admit(
+            &self.idem_decoded,
+            journal.frames(),
+            &r.binding,
+            &at,
+            record.2.len(),
+        )
+        .map_err(|e| e.code())?;
         // SEAM-19 INV-DEP-09: the sealed claim is acknowledged only after its fdatasync; SEAM-17 INV-MGT-07: its 202's
         // idempotency record is in the same batch
         journal
@@ -1098,6 +1113,7 @@ impl ConsoleHost {
         }
         // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations before anything is written
         if !idem::room(
+            &self.idem_decoded,
             journal.frames(),
             &self.retention.at(journal.node_id()),
             MAX_RECORD_BYTES,

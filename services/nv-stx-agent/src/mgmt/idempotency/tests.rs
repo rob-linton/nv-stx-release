@@ -15,6 +15,20 @@ const BOOT_B: [u8; 16] = [0xB2; 16];
 /// An hour into a boot, in nanoseconds.
 const HOUR_NS: u64 = 3_600_000_000_000;
 
+// The hand-built frame sets below all number their seqs from 1, so each scan gets a fresh decode cache.
+fn prior(fs: &[Frame], b: &Binding, at: &At) -> Result<Prior, ErrorCode> {
+    super::prior(&Decoded::default(), fs, b, at)
+}
+fn admit(fs: &[Frame], b: &Binding, at: &At, len: usize) -> Result<(), NotAdmitted> {
+    super::admit(&Decoded::default(), fs, b, at, len)
+}
+fn room(fs: &[Frame], at: &At, extra: usize) -> bool {
+    super::room(&Decoded::default(), fs, at, extra)
+}
+fn live_usage(fs: &[Frame], at: &At) -> (usize, usize) {
+    super::live_usage(&Decoded::default(), fs, at)
+}
+
 fn actor(n: u8) -> PrincipalId {
     PrincipalId::from_bytes([n; 16]).unwrap()
 }
@@ -499,6 +513,60 @@ fn the_boot_id_and_uptime_parse() {
     assert!(
         sys.boottime_ns().is_some_and(|n| n > 0),
         "the host's boot clock"
+    );
+}
+
+/// The decode cache answers what a fresh decode answers: one memo across a growing journal gives the same lookups and
+/// counts as a fresh one at every step, and a frame whose payload differs under a cached seq (length or version) is
+/// decoded again, never served from the cache.
+#[test]
+fn the_decode_cache_answers_as_a_fresh_decode() {
+    let memo = Decoded::default();
+    let at = here(stamp(BOOT_A, HOUR_NS));
+    let b = binding(actor(1), "\"5\"", b"{}");
+    let mut fs = Vec::new();
+    for i in 0..20u8 {
+        let key = format!("ik_cache_{i:08}_xxxxxx");
+        let bi = Binding::new(
+            NODE,
+            actor(1),
+            &key,
+            "system.trust.update",
+            "/t",
+            None,
+            [0; 32],
+        )
+        .unwrap();
+        fs.push(frame(u64::from(i) + 1, rec_at(&bi, at.boot)));
+        assert_eq!(
+            super::live_usage(&memo, &fs, &at),
+            live_usage(&fs, &at),
+            "step {i}"
+        );
+    }
+    assert!(matches!(
+        super::prior(&memo, &fs, &b, &at).unwrap(),
+        Prior::Fresh
+    ));
+    // seq 21 cached as another actor's record; then the same seq carries this binding's record (another length)
+    let other = rec_at(&binding(actor(2), "\"5\"", b"{}"), at.boot);
+    fs.push(frame(21, other));
+    assert!(matches!(
+        super::prior(&memo, &fs, &b, &at).unwrap(),
+        Prior::Fresh
+    ));
+    let mine = record(&b, &outcome(b"{\"x\":1}"), audit(), NOW, at.boot).unwrap();
+    assert_ne!(mine.2.len(), fs[20].payload.len());
+    fs[20] = frame(21, mine.clone());
+    assert!(matches!(
+        super::prior(&memo, &fs, &b, &at).unwrap(),
+        Prior::Replay(_)
+    ));
+    // the same bytes under another payload_version are decoded again (and refused)
+    fs[20] = frame(21, (mine.0, 2, mine.2));
+    assert_eq!(
+        super::prior(&memo, &fs, &b, &at).unwrap_err(),
+        err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE
     );
 }
 

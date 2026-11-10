@@ -222,6 +222,8 @@ pub(crate) struct PackageHost {
     /// The boot clock and node the `0x0042` records are stamped with and expire by ([`PackageHost::with_retention`];
     /// unwired: never stamped, never expired).
     retention: super::idempotency::Retention,
+    /// The journal's `0x0042` frames, each decoded once ([`super::idempotency::Decoded`]).
+    idem_decoded: super::idempotency::Decoded,
     /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
     /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
     /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
@@ -763,6 +765,7 @@ impl PackageHost {
             journal_trust: Mutex::new(journal_trust),
             trust_updates: Mutex::new(()),
             retention: super::idempotency::Retention::unwired(),
+            idem_decoded: super::idempotency::Decoded::default(),
             upgrade_sources: Arc::new(crate::upgrade::start::NoSources),
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
@@ -1036,7 +1039,12 @@ impl PackageHost {
             };
             // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a
             // conflict and nothing runs
-            match idem::prior(journal.frames(), &binding, &self.retention.at(Some(node))) {
+            match idem::prior(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &self.retention.at(Some(node)),
+            ) {
                 Ok(Prior::Fresh) => binding,
                 Ok(Prior::Replay(r)) => {
                     return idem::replay(&r, journal.frames(), &trust_replay_body);
@@ -1136,7 +1144,13 @@ impl PackageHost {
                 Err(c) => return refuse(c),
             };
             // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
-            if let Err(e) = idem::admit(journal.frames(), &binding, &at, record.2.len()) {
+            if let Err(e) = idem::admit(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &at,
+                record.2.len(),
+            ) {
                 return refuse(e.code());
             }
             // SEAM-17 INV-MGT-07: the change, its idempotency record and its audit record are one fdatasync'd batch

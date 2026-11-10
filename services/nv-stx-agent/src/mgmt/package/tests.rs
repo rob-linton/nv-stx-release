@@ -1195,7 +1195,11 @@ fn ct_mgt_10_trust_put_retry_after_r_is_a_fresh_request() {
         ]
     );
     let at = retention_on(&boot).at(Some(*node().as_bytes()));
-    assert_eq!(live_usage(&frames, &at).0, 1, "only the new record counts");
+    assert_eq!(
+        live_usage(&Default::default(), &frames, &at).0,
+        1,
+        "only the new record counts"
+    );
 }
 
 /// Brief tests 1 and 3, across agent restarts. ALLOW: a host rebuilt over the same journal in the same boot inside
@@ -1372,7 +1376,7 @@ fn ct_mgt_10_five_thousand_trust_puts_never_fill_the_capacity() {
             generation += 1;
         }
         let at = retention_on(&boot).at(Some(*node().as_bytes()));
-        let (live, _) = live_usage(&journal_frames(&h), &at);
+        let (live, _) = live_usage(&p.idem_decoded, &journal_frames(&h), &at);
         assert_eq!(
             live as u64, PER_ROUND,
             "round {round}: only this round's records are unexpired"

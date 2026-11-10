@@ -7,7 +7,8 @@
 //!   the body is not I-JSON). The tuple's bytes are `nv_stx_errors::idempotency`'s.
 //! - **Store.** The `0x0042` records of the host journal (`nv_stx_mgmt_api::idempotency`) are the store; there is no
 //!   second, in-memory table. Every lookup ([`prior`]) folds the journal's committed frames under the journal lock, so
-//!   an agent that restarts over the same journal answers a retry from the record a previous process wrote.
+//!   an agent that restarts over the same journal answers a retry from the record a previous process wrote. A host's
+//!   [`Decoded`] only caches each frame's decoding by seq, so a scan is a lookup per record, not a decode.
 //! - **Record.** [`record`] builds the `0x0042` frame for the batch of the mutation it answers (SEAM-19 §3.20 batch
 //!   rule: state records, the idempotency record, the audit record, one `fdatasync`), and [`admit`] re-checks, under
 //!   the same lock as that append, that no record of the binding landed meanwhile and that the capacity holds. Only a
@@ -344,25 +345,66 @@ pub(crate) enum Prior {
     Conflict,
 }
 
-/// The latest `0x0042` record of `b`'s actor and key among `frames`, judged by [`expired`] at `at`: an expired one is
-/// no record (the request is fresh).
+/// One `0x0042` frame, decoded: the record, or why it does not decode with the actor and key read alone.
+type DecodedFrame =
+    Result<IdempotencyRecord, (rec::IdempotencyCodecError, Option<(PrincipalId, String)>)>;
+
+/// The `0x0042` frames of one host's journal, each decoded once (by seq), so a lookup or a capacity count is a map
+/// lookup per record rather than a decode. A committed frame never changes its payload under its seq (compaction
+/// keeps 0x0042 verbatim, SEAM-19 CT-DEP-86); an entry whose payload length or version differs is decoded again. A
+/// cache only: the journal's frames stay the store, and every scan still walks them.
+#[derive(Default)]
+pub(crate) struct Decoded(
+    std::sync::Mutex<std::collections::HashMap<u64, (usize, u16, Arc<DecodedFrame>)>>,
+);
+
+impl Decoded {
+    fn get(&self, f: &Frame) -> Arc<DecodedFrame> {
+        // a poisoned lock only means a panicking request; an entry is inserted whole or not at all
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((len, version, d)) = m.get(&f.seq) {
+            if *len == f.payload.len() && *version == f.payload_version {
+                return Arc::clone(d);
+            }
+        }
+        let d = Arc::new(
+            rec::decode_idempotency_record(&f.payload, f.payload_version)
+                .map_err(|e| (e, rec::actor_key_of(&f.payload))),
+        );
+        m.insert(f.seq, (f.payload.len(), f.payload_version, Arc::clone(&d)));
+        d
+    }
+}
+
+/// The latest `0x0042` record of `b`'s actor and key among `frames` (decoded through `memo`), judged by [`expired`] at
+/// `at`: an expired one is no record (the request is fresh).
 ///
 /// # Errors
 /// `ERR_IDEMPOTENCY_STORE_UNAVAILABLE` when a `0x0042` frame that is, or may be, this actor's and key's does not
 /// decode: the store cannot be read, so the mutation is not run (SEAM-20 §3.16). A record that does not decode but
 /// names another actor or key is not this request's and is passed over.
-pub(crate) fn prior(frames: &[Frame], b: &Binding, at: &At) -> Result<Prior, ErrorCode> {
-    let mut latest: Option<IdempotencyRecord> = None;
+pub(crate) fn prior(
+    memo: &Decoded,
+    frames: &[Frame],
+    b: &Binding,
+    at: &At,
+) -> Result<Prior, ErrorCode> {
+    let mut latest: Option<Arc<DecodedFrame>> = None;
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
-        match rec::decode_idempotency_record(&f.payload, f.payload_version) {
+        let d = memo.get(f);
+        match &*d {
             Ok(r) => {
                 if r.actor == b.actor && r.key == b.key {
-                    latest = Some(r);
+                    latest = Some(Arc::clone(&d));
                 }
             }
-            Err(e) => {
-                let ours = rec::actor_key_of(&f.payload)
-                    .is_none_or(|(actor, key)| actor == b.actor && key == b.key);
+            Err((e, who)) => {
+                let ours = who
+                    .as_ref()
+                    .is_none_or(|(actor, key)| *actor == b.actor && *key == b.key);
                 if ours {
                     tracing::error!(f.seq = f.seq, error = %e, "idempotency: a 0x0042 record does not decode");
                     return Err(err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE);
@@ -370,6 +412,7 @@ pub(crate) fn prior(frames: &[Frame], b: &Binding, at: &At) -> Result<Prior, Err
             }
         }
     }
+    let latest = latest.as_deref().and_then(|d| d.as_ref().ok()).cloned();
     let Some(r) = latest else {
         return Ok(Prior::Fresh);
     };
@@ -386,14 +429,17 @@ pub(crate) fn prior(frames: &[Frame], b: &Binding, at: &At) -> Result<Prior, Err
     })
 }
 
-/// The unexpired `0x0042` records of `frames` at `at`, as `(count, payload bytes)`: what the capacity counts. An
-/// undecodable `0x0042` frame counts (it cannot be proven expired).
-pub(crate) fn live_usage(frames: &[Frame], at: &At) -> (usize, usize) {
+/// The unexpired `0x0042` records of `frames` (decoded through `memo`) at `at`, as `(count, payload bytes)`: what the
+/// capacity counts. An undecodable `0x0042` frame counts (it cannot be proven expired).
+pub(crate) fn live_usage(memo: &Decoded, frames: &[Frame], at: &At) -> (usize, usize) {
     let (mut n, mut bytes) = (0usize, 0usize);
     let mut kept: Option<(Kept, usize)> = None;
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
-        let state = rec::decode_idempotency_record(&f.payload, f.payload_version)
-            .map_or(Expiry::Live, |r| expired(&r, at.boot, at.node));
+        let state = memo
+            .get(f)
+            .as_ref()
+            .as_ref()
+            .map_or(Expiry::Live, |r| expired(r, at.boot, at.node));
         if let Expiry::Kept(why) = state {
             kept = Some((why, kept.map_or(1, |(_, k)| k.saturating_add(1))));
         }
@@ -411,8 +457,8 @@ pub(crate) fn live_usage(frames: &[Frame], at: &At) -> (usize, usize) {
 
 /// Whether one more record of `extra` payload bytes fits the capacity (SEAM-20 OD-ERR-06) beside the unexpired records
 /// of `frames` at `at`.
-pub(crate) fn room(frames: &[Frame], at: &At, extra: usize) -> bool {
-    let (n, bytes) = live_usage(frames, at);
+pub(crate) fn room(memo: &Decoded, frames: &[Frame], at: &At, extra: usize) -> bool {
+    let (n, bytes) = live_usage(memo, frames, at);
     n < CAPACITY_RECORDS && bytes.saturating_add(extra) <= CAPACITY_BYTES
 }
 
@@ -444,15 +490,21 @@ impl NotAdmitted {
 ///
 /// # Errors
 /// [`NotAdmitted`].
-pub(crate) fn admit(frames: &[Frame], b: &Binding, at: &At, len: usize) -> Result<(), NotAdmitted> {
+pub(crate) fn admit(
+    memo: &Decoded,
+    frames: &[Frame],
+    b: &Binding,
+    at: &At,
+    len: usize,
+) -> Result<(), NotAdmitted> {
     // Per SEAM-20 §3.16, of concurrent first requests with one key exactly one atomic write wins
-    match prior(frames, b, at) {
+    match prior(memo, frames, b, at) {
         Ok(Prior::Fresh) => {}
         Ok(_) => return Err(NotAdmitted::Recorded),
         Err(_) => return Err(NotAdmitted::Unreadable),
     }
     // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations (resource_exhausted)
-    if !room(frames, at, len) {
+    if !room(memo, frames, at, len) {
         tracing::warn!(
             capacity_records = CAPACITY_RECORDS,
             capacity_bytes = CAPACITY_BYTES,
