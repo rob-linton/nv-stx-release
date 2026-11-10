@@ -516,6 +516,13 @@ async fn start_and_serve(
                 StartError::Internal(format!("META host: {s}"))
             }
         })?;
+    // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
+    // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
+    #[cfg(feature = "bed-config-source")]
+    let bench = crate::exec::bench_ack::reader_only(
+        bench,
+        bed.as_ref().map_or(0, |b| b.source.source().holder_count()),
+    );
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
