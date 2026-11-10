@@ -34,7 +34,7 @@
 //!
 //! C1 audit (nv-stx3's rulings, 9 November 2026): a create the pre-auth budget admitted, an approve, a deny, a first
 //! redeem and a registered-device PATCH each write their `con.enrollment.requested` / `_approved` / `_denied` /
-//! `_redeemed` or `con.device.updated` record (SEAM-17 audit codes 40-44) in the same batch as the state they record,
+//! `_redeemed` or `con.device.updated` record (SEAM-17 audit codes 56-60) in the same batch as the state they record,
 //! so an unknown outcome reconciles by request ID. The refusals that write state (nv-stx3's rulings, 9 November 2026):
 //! approve's counted fingerprint mismatch writes `con.enrollment.mismatch` (0x000B0020); the transition to Expired
 //! writes `con.enrollment.expired` (0x000B0021) by whichever route observes it (approve, deny, redeem), and a later
@@ -588,7 +588,7 @@ const DELIVERY_FIRST: u32 = 1;
 /// ... and a repeat redeem with a valid proof that re-delivers the stored credential (INV-CON-06).
 const DELIVERY_REDELIVERY: u32 = 2;
 
-/// The `con.enrollment.redeemed` draft (audit code 43) of `a`'s redeem registering `d`, `delivery` 1 or 2: actor
+/// The `con.enrollment.redeemed` draft (audit code 59) of `a`'s redeem registering `d`, `delivery` 1 or 2: actor
 /// anonymous, as at create; the binding ID is the one `d` holds, unknown until the card's HELLO names it.
 fn redeemed_draft(
     a: &DeviceAuthorization,
@@ -624,7 +624,7 @@ const OBSERVED_BY_DENY: u32 = 2;
 const OBSERVED_BY_REDEEM: u32 = 3;
 
 /// The `con.enrollment.expired` draft of `a`'s transition to Expired, as observed by route `observed_by` (its audit
-/// code: 41 approve, 42 deny, 43 redeem) for `who`; outcome denied `CON_AUTHORIZATION_EXPIRED`. Only the caller that
+/// code: 57 approve, 58 deny, 59 redeem) for `who`; outcome denied `CON_AUTHORIZATION_EXPIRED`. Only the caller that
 /// writes the transition (a stored state other than Expired becoming Expired) builds it.
 fn expired_draft(
     a: &DeviceAuthorization,
@@ -774,7 +774,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         slow_downs: 0,
         redeemed_unix_ms: None,
     };
-    // con.enrollment.requested (audit code 40): actor anonymous (the card is not authenticated to the console here),
+    // con.enrollment.requested (audit code 56): actor anonymous (the card is not authenticated to the console here),
     // target the card; IDs and the key fingerprint only, never the user code or the device_code
     let requested = super::audit::Draft {
         kind: CON_ENROLLMENT_REQUESTED,

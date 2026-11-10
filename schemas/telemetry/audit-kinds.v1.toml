@@ -709,7 +709,7 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # outcome reconciles by request ID. Details are IDs, codes and counts only: never a user_code, a device_code, a
 # secret, a payload or a path.
 #
-# A card's device-authorization create (`POST /v1/system/device-authorizations`, SEAM-17 audit code 40
+# A card's device-authorization create (`POST /v1/system/device-authorizations`, SEAM-17 audit code 56
 # `system.device_authorizations.create`), only for a request the pre-authentication budget admitted (SEAM-23
 # INV-CON-35: a budget refusal stays a metric). Actor anonymous (the card is not authenticated to the console there);
 # target the card (its node scope, `registered_device`). Details the authorization, the node and the key fingerprint.
@@ -722,7 +722,7 @@ details_schema = "audit-event.v1.proto#ConEnrollmentRequested"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §1.3 L63 (device authorizations); SEAM-23 §3.4.2, §3.4.6 (pre-auth budgets)"
 
-# An administrator approved a pending authorization (`…/{dz}/approve`, audit code 41
+# An administrator approved a pending authorization (`…/{dz}/approve`, audit code 57
 # `system.device_authorizations.approve`); details the action groups delegated, as their SEAM-23 §3.5.3 codes, and how
 # many delegated names were not §3.5.3 group names (`unrecognized_count`, so the drop from the codes is visible; such a
 # name grants nothing: nv-stx3's ruling, 9 November 2026).
@@ -735,7 +735,7 @@ details_schema = "audit-event.v1.proto#ConEnrollmentApproved"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.3"
 
-# An administrator denied a pending authorization (`…/{dz}/deny`, audit code 42 `system.device_authorizations.deny`).
+# An administrator denied a pending authorization (`…/{dz}/deny`, audit code 58 `system.device_authorizations.deny`).
 [[kind]]
 code           = 0x000B0019
 name           = "con.enrollment.denied"
@@ -745,7 +745,7 @@ details_schema = "audit-event.v1.proto#ConEnrollmentDenied"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.3, §3.4.7"
 
-# The card redeemed an approved authorization and the console registered it (`…/{dz}/redeem`, audit code 43
+# The card redeemed an approved authorization and the console registered it (`…/{dz}/redeem`, audit code 59
 # `system.device_authorizations.redeem`; actor anonymous). Details the authorization, the node, the binding ID the
 # console knows (none until the card's HELLO names it) and the delivery: 1 the first redeem (the consumption), 2 a
 # repeat redeem with a valid proof that re-delivers the stored credential (INV-CON-06; nv-stx3's ruling, 9 November
@@ -760,7 +760,7 @@ owner_seam     = "SEAM-23"
 arch_source    = "DIST §3 L87 (single-use atomic consumption); SEAM-23 §3.4.4"
 
 # An administrator changed a registered card's labels, groups or delegated actions
-# (`PATCH /v1/system/registered-devices/{device_id}`, audit code 44 `system.registered_devices.update`); details the
+# (`PATCH /v1/system/registered-devices/{device_id}`, audit code 60 `system.registered_devices.update`); details the
 # node and the changed fields as codes (1 labels, 2 groups, 3 delegated_actions), never their values.
 [[kind]]
 code           = 0x000B001B
@@ -771,7 +771,7 @@ details_schema = "audit-event.v1.proto#ConDeviceUpdated"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §11 (S/registered-devices PATCH)"
 
-# An administrator created a deployment job (`POST /v1/system/deployment-jobs`, audit code 45
+# An administrator created a deployment job (`POST /v1/system/deployment-jobs`, audit code 61
 # `system.deployment_jobs.create`), recorded `created` or `failed`; details the job, its kind (1 stage) and its device
 # count.
 [[kind]]
@@ -783,7 +783,7 @@ details_schema = "audit-event.v1.proto#ConJobCreated"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §1.3 L66 (deployment jobs); SEAM-23 §3.18"
 
-# A PDK development session created (`POST /dev/v1/sessions`, audit code 46 `dev.sessions.create`); target the dev
+# A PDK development session created (`POST /dev/v1/sessions`, audit code 62 `dev.sessions.create`); target the dev
 # session; details the session and its pinned cards.
 [[kind]]
 code           = 0x000B001D
@@ -794,9 +794,9 @@ details_schema = "audit-event.v1.proto#ConDevSessionCreated"
 owner_seam     = "SEAM-23"
 arch_source    = "PDE §4 L76-L82 (session pin); SEAM-23 §3.20.1"
 
-# One kind for a development session's other writes, one audit code per route: 47 `dev.sessions.stop`, 48
-# `dev.sessions.os_actions.create`, 49 `dev.sessions.builds.create`, 50 `dev.sessions.builds.cancel`, 51
-# `dev.sessions.artifacts.create`, 52 `dev.sessions.bundles.create`, 53 `dev.sessions.core_bootstraps.create`. Details
+# One kind for a development session's other writes, one audit code per route: 63 `dev.sessions.stop`, 64
+# `dev.sessions.os_actions.create`, 65 `dev.sessions.builds.create`, 66 `dev.sessions.builds.cancel`, 67
+# `dev.sessions.artifacts.create`, 68 `dev.sessions.bundles.create`, 69 `dev.sessions.core_bootstraps.create`. Details
 # the session, the operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap),
 # the record's seq when it has one and the artifact digest when it names one.
 [[kind]]
@@ -810,7 +810,7 @@ arch_source    = "PDE §4 L78-L91 (/dev/v1 operations); SEAM-23 §3.19, §3.20"
 
 # The console store recovered after a reboot: a journal write had failed in an earlier boot (the poison marker), the
 # open replayed what the disk holds and wrote this record as the first C1 record, in its own batch, before removing
-# the marker (system-originated: actor system, audit code 54 `console.store.recover`, route none). Details the
+# the marker (system-originated: actor system, audit code 70 `console.store.recover`, route none). Details the
 # poisoned boot, the current boot and the last C1 index replayed (0 when none).
 [[kind]]
 code           = 0x000B001F
@@ -825,7 +825,7 @@ arch_source    = "MVP §16 L1195 (no mutation acknowledged unaudited); SEAM-18 �
 # console store's batch with the state it records.
 #
 # An approve whose `expected_fingerprint` does not match the card's: the counted mismatch (SEAM-23 §3.4.6; the third
-# expires the authorization), audit code 41 `system.device_authorizations.approve`, outcome denied
+# expires the authorization), audit code 57 `system.device_authorizations.approve`, outcome denied
 # `CON_FINGERPRINT_MISMATCH`. Details the authorization, the node, the administrator's expected fingerprint (empty
 # when the text is not a v1 fingerprint) and the card's presented one: fingerprints only, never key bytes.
 [[kind]]
@@ -838,7 +838,7 @@ owner_seam     = "SEAM-23"
 arch_source    = "DIST §3 L86 (the administrator checks the matching device identity); SEAM-23 §3.4.3, §3.4.6"
 
 # An authorization's transition to Expired, written only on that transition by the route that observes it (audit
-# code 41 approve, 42 deny or 43 redeem): its TTL passed, the third fingerprint mismatch, or the third slow_down. A
+# code 57 approve, 58 deny or 59 redeem): its TTL passed, the third fingerprint mismatch, or the third slow_down. A
 # later look at an authorization already Expired writes no state and no record. Details the authorization, the node
 # and the observer (1 approve, 2 deny, 3 redeem).
 [[kind]]

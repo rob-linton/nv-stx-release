@@ -871,7 +871,7 @@ impl ConsoleStore {
     }
 
     /// After a replay under an earlier boot's poison marker (`marker`, the running boot `current`): writes the
-    /// `con.store.recovered` C1 record (SEAM-23 0x000B001F, action 54) in its own batch, and only once it is durable
+    /// `con.store.recovered` C1 record (SEAM-23 0x000B001F, action 70) in its own batch, and only once it is durable
     /// removes the marker. A batch that fails poisons the store again ([`write_batch`] rewrites the marker with this
     /// boot's ID) and leaves it broken, so a same-boot reopen is refused; a record that cannot be built leaves the marker
     /// and the store as they are (the next open in another boot tries again).

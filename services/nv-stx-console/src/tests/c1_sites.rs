@@ -487,7 +487,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
             };
             w(
                 "con.enrollment.requested",
-                40,
+                56,
                 false,
                 Details::ConEnrollmentRequested(p::ConEnrollmentRequested {
                     authorization_id: dz(&a.id),
@@ -501,7 +501,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         }
         Site::Approve => w(
             "con.enrollment.approved",
-            41,
+            57,
             true,
             Details::ConEnrollmentApproved(p::ConEnrollmentApproved {
                 authorization_id: dz(&ctx.dz),
@@ -513,7 +513,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         ),
         Site::Deny => w(
             "con.enrollment.denied",
-            42,
+            58,
             true,
             Details::ConEnrollmentDenied(p::ConEnrollmentDenied {
                 authorization_id: dz(&ctx.dz),
@@ -522,7 +522,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         ),
         Site::Redeem => w(
             "con.enrollment.redeemed",
-            43,
+            59,
             false,
             Details::ConEnrollmentRedeemed(p::ConEnrollmentRedeemed {
                 authorization_id: dz(&ctx.dz),
@@ -535,7 +535,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
             denied: Some("CON_FINGERPRINT_MISMATCH"),
             ..w(
                 "con.enrollment.mismatch",
-                41,
+                57,
                 true,
                 Details::ConEnrollmentMismatch(p::ConEnrollmentMismatch {
                     authorization_id: dz(&ctx.dz),
@@ -549,7 +549,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
             denied: Some("CON_AUTHORIZATION_EXPIRED"),
             ..w(
                 "con.enrollment.expired",
-                41,
+                57,
                 true,
                 Details::ConEnrollmentExpired(p::ConEnrollmentExpired {
                     authorization_id: dz(&ctx.dz),
@@ -560,7 +560,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         },
         Site::Redeliver => w(
             "con.enrollment.redeemed",
-            43,
+            59,
             false,
             Details::ConEnrollmentRedeemed(p::ConEnrollmentRedeemed {
                 authorization_id: dz(&ctx.dz),
@@ -571,7 +571,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         ),
         Site::Patch => w(
             "con.device.updated",
-            44,
+            60,
             true,
             Details::ConDeviceUpdated(p::ConDeviceUpdated {
                 node_id: node_b,
@@ -588,7 +588,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
                 denied: Some("CON_ARTIFACT_UNVERIFIED"),
                 ..w(
                     "con.job.created",
-                    45,
+                    61,
                     true,
                     Details::ConJobCreated(p::ConJobCreated {
                         job_id: DeploymentJobId::parse_text(&j.id)
@@ -607,7 +607,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
             };
             w(
                 "con.dev_session.created",
-                46,
+                62,
                 true,
                 Details::ConDevSessionCreated(p::ConDevSessionCreated {
                     session_id: DevSessionId::parse_text(&x.id).unwrap().as_bytes().to_vec(),
@@ -617,43 +617,43 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
         }
         Site::Stop => w(
             "con.dev_session.operation",
-            47,
+            63,
             true,
             dev_op(&ctx.ds, 1, None, None),
         ),
         Site::OsAction => w(
             "con.dev_session.operation",
-            48,
+            64,
             true,
             dev_op(&ctx.ds, 2, Some(1), None),
         ),
         Site::Build => w(
             "con.dev_session.operation",
-            49,
+            65,
             true,
             dev_op(&ctx.ds, 3, Some(1), None),
         ),
         Site::Cancel => w(
             "con.dev_session.operation",
-            50,
+            66,
             true,
             dev_op(&ctx.ds, 4, Some(1), None),
         ),
         Site::Artifact => w(
             "con.dev_session.operation",
-            51,
+            67,
             true,
             dev_op(&ctx.ds, 5, None, Some(&d)),
         ),
         Site::Bundle => w(
             "con.dev_session.operation",
-            52,
+            68,
             true,
             dev_op(&ctx.ds, 6, Some(1), None),
         ),
         Site::CoreBootstrap => w(
             "con.dev_session.operation",
-            53,
+            69,
             true,
             dev_op(&ctx.ds, 7, Some(1), Some(&d)),
         ),
@@ -1078,16 +1078,16 @@ enum Observer {
 }
 
 /// The transition to Expired writes exactly one `con.enrollment.expired` record, by whichever route observes it
-/// (table-driven: approve 1 / audit code 41 / the administrator, deny 2 / 42 / the administrator, redeem 3 / 43 /
+/// (table-driven: approve 1 / audit code 57 / the administrator, deny 2 / 58 / the administrator, redeem 3 / 59 /
 /// anonymous), with the Expired state in its batch. DENY: a second look at the authorization, already Expired, answers
 /// the same 410 and writes nothing at all: no state, no record, not one journal byte.
 #[test]
 fn the_transition_to_expired_writes_one_record_per_observer_and_a_second_look_writes_nothing() {
     on_bed("c1-expiry", |b, journal_file| async move {
         for (i, (observer, observed_by, action, admin)) in [
-            (Observer::Approve, 1, 41, true),
-            (Observer::Deny, 2, 42, true),
-            (Observer::Redeem, 3, 43, false),
+            (Observer::Approve, 1, 57, true),
+            (Observer::Deny, 2, 58, true),
+            (Observer::Redeem, 3, 59, false),
         ]
         .into_iter()
         .enumerate()
@@ -1213,7 +1213,7 @@ fn a_fingerprint_mismatch_records_both_fingerprints_and_the_third_also_records_t
             assert_eq!(
                 (r.action, r.denied.as_deref(), r.principal.as_deref()),
                 (
-                    41,
+                    57,
                     Some("CON_FINGERPRINT_MISMATCH"),
                     Some(b.principal.as_str())
                 )
@@ -1276,7 +1276,7 @@ fn a_fingerprint_mismatch_records_both_fingerprints_and_the_third_also_records_t
 }
 
 /// Pending and slow_down polls are poll bookkeeping: no C1 record (nv-stx3's ruling, 9 November 2026; their poll
-/// metric `nvstx_console_enrollment_polls_total{outcome}` is owed, the console has no metrics path). The third
+/// metric, a console enrollment-poll counter by outcome, is owed: the console has no metrics path). The third
 /// slow_down is the transition to Expired and writes its one record, observed by redeem, anonymous.
 #[test]
 fn pending_and_slow_down_polls_write_no_c1_record_and_the_third_slow_down_records_the_expiry() {
@@ -1319,7 +1319,7 @@ fn pending_and_slow_down_polls_write_no_c1_record_and_the_third_slow_down_record
         let [x] = expired.as_slice() else {
             panic!("one expiry record: {expired:?}")
         };
-        assert_eq!((x.action, x.principal.as_deref()), (43, None));
+        assert_eq!((x.action, x.principal.as_deref()), (59, None));
         assert!(matches!(
             details(x),
             Some(Details::ConEnrollmentExpired(e)) if e.observed_by == 3

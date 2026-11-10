@@ -145,6 +145,39 @@ pub const CON_DEVICE_GROUP_CHANGED: u32 = 0x000B_0012;
 /// `con.source.changed` (owner SEAM-23).
 pub const CON_SOURCE_CHANGED: u32 = 0x000B_0013;
 
+/// `con.enrollment.requested` (owner SEAM-23).
+pub const CON_ENROLLMENT_REQUESTED: u32 = 0x000B_0017;
+
+/// `con.enrollment.approved` (owner SEAM-23).
+pub const CON_ENROLLMENT_APPROVED: u32 = 0x000B_0018;
+
+/// `con.enrollment.denied` (owner SEAM-23).
+pub const CON_ENROLLMENT_DENIED: u32 = 0x000B_0019;
+
+/// `con.enrollment.redeemed` (owner SEAM-23).
+pub const CON_ENROLLMENT_REDEEMED: u32 = 0x000B_001A;
+
+/// `con.device.updated` (owner SEAM-23).
+pub const CON_DEVICE_UPDATED: u32 = 0x000B_001B;
+
+/// `con.job.created` (owner SEAM-23).
+pub const CON_JOB_CREATED: u32 = 0x000B_001C;
+
+/// `con.dev_session.created` (owner SEAM-23).
+pub const CON_DEV_SESSION_CREATED: u32 = 0x000B_001D;
+
+/// `con.dev_session.operation` (owner SEAM-23).
+pub const CON_DEV_SESSION_OPERATION: u32 = 0x000B_001E;
+
+/// `con.store.recovered` (owner SEAM-23).
+pub const CON_STORE_RECOVERED: u32 = 0x000B_001F;
+
+/// `con.enrollment.mismatch` (owner SEAM-23).
+pub const CON_ENROLLMENT_MISMATCH: u32 = 0x000B_0020;
+
+/// `con.enrollment.expired` (owner SEAM-23).
+pub const CON_ENROLLMENT_EXPIRED: u32 = 0x000B_0021;
+
 /// `tel.audit.reserve_tier_changed` (owner SEAM-18).
 pub const TEL_AUDIT_RESERVE_TIER_CHANGED: u32 = 0x000C_0001;
 

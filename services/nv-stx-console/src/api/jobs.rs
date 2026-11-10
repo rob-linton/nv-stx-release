@@ -29,7 +29,7 @@
 //! The executor re-runs both before its first call to the card (revalidation, INV-CON-24). The console's precheck is
 //! never authority: the card runs its own full verification (INV-CON-20).
 //!
-//! A recorded job (`created` or `failed`) writes its C1 `con.job.created` record (SEAM-17 audit code 45, nv-stx3's
+//! A recorded job (`created` or `failed`) writes its C1 `con.job.created` record (SEAM-17 audit code 61, nv-stx3's
 //! ruling of 9 November 2026) in the batch with the job and its rollout, so an unknown outcome reconciles by request ID.
 
 use std::fs::File;
@@ -532,7 +532,7 @@ pub(crate) fn create_blocking(
         if e.jobs.len() >= MAX_JOBS {
             return Err(err::ERR_LIMIT_EXCEEDED);
         }
-        // con.job.created (audit code 45), recorded `created` or `failed` (then denied with the artifact's code); target
+        // con.job.created (audit code 61), recorded `created` or `failed` (then denied with the artifact's code); target
         // the console, details the job, its kind (1 stage) and its card count
         let record = audit::record(
             e,

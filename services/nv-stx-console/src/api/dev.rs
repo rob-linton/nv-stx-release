@@ -69,8 +69,8 @@
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
-//! (`con.dev_session.created`, audit code 46), `start` and the fence, and stop, OS actions, builds, build cancels,
-//! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 47-53; nv-stx3's ruling,
+//! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
+//! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
 //! 9 November 2026).
 
 use std::sync::Arc;
@@ -339,7 +339,7 @@ pub(crate) async fn create(
                 return Err(err::ERR_LIMIT_EXCEEDED);
             }
             let answer = view(&rec);
-            // con.dev_session.created (audit code 46): the session and its pinned cards, in the session's order
+            // con.dev_session.created (audit code 62): the session and its pinned cards, in the session's order
             let mut node_ids = Vec::with_capacity(rec.cards.len() * 16);
             for n in &rec.cards {
                 let n = NodeId::parse_text(n).map_err(|_| err::ERR_INTERNAL)?;

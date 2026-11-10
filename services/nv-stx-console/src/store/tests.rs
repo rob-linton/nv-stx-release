@@ -706,7 +706,7 @@ fn recoveries(s: &ConsoleStore) -> Vec<C1View> {
 /// The ninth kind, `con.store.recovered` 0x000B001F (nv-stx3's approval, 9 November 2026), both halves:
 ///
 /// - ALLOW: the first open in another boot after a poisoned batch replays it, writes exactly one recovery record as
-///   the next C1 record (actor system, action 54, details the marker's boot, this boot and the last C1 index
+///   the next C1 record (actor system, action 70, details the marker's boot, this boot and the last C1 index
 ///   replayed), and only then removes the marker; a later open writes none.
 /// - DENY: with that record's batch failing (the sync failure injected before the open), the marker stays, rewritten
 ///   with this boot's ID, no recovery record is in memory, the store writes nothing more, and the next open in the same
@@ -745,7 +745,7 @@ fn a_reboot_after_a_poisoned_batch_records_one_recovery_before_the_marker_goes()
     assert_eq!(chain.len(), 3);
     assert_eq!(r[0].index, 3);
     assert_eq!(chain[2].prev, chain[1].digest());
-    assert_eq!(r[0].action, 54);
+    assert_eq!(r[0].action, 70);
     assert!(matches!(
         r[0].event.actor.as_ref().and_then(|a| a.actor.as_ref()),
         Some(Actor::System(_))
