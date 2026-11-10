@@ -6,6 +6,8 @@
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
+//! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
+//!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
@@ -91,7 +93,7 @@ use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
 use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
-    CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
+    CAPABILITIES_PATH, Capabilities, OPENAPI_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH,
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
@@ -116,6 +118,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
      readiness show\n          \
      api get <path>\n          \
+     api matrix\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -127,7 +130,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -168,6 +171,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("capabilities show", "discovery.capabilities.get"),
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
+    ("api matrix", "discovery.openapi.get"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -249,6 +253,8 @@ pub(crate) enum Command {
     ReadinessShow,
     /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
     ApiGet(String),
+    /// `api matrix` (S0.7 WP-M0-07 task 7): `GET /v1/openapi.json`, printed as the action/role matrix table.
+    ApiMatrix,
     /// `node show [<node_id>]` (S6-R8): `GET /v1/system/nodes/{node_id}`; `None` reads the ID from `/v1/readiness`.
     NodeShow(Option<String>),
     /// `node roles [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/roles`; `None` reads the ID from readiness.
@@ -285,7 +291,8 @@ pub(crate) enum Command {
     MeShow,
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>]
     /// [--cursor <cursor>] [--count] [--facet <field>]...` (S4.2 c, f; `--content-type` S4.2 (d), through the
-    /// bucket's Ready content-type index): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
+    /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
+    /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
     /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -652,6 +659,62 @@ pub(crate) fn config_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `api matrix` table (S0.7 WP-M0-07 task 7; ADMIN §8 L245): OPERATION, METHOD, PATH, ACTION and ROLES, one row
+/// per operation of the OpenAPI document, sorted by path then method. ACTION is the operation's `x-nv-stx-action`,
+/// ROLES its `x-nv-stx-roles` comma-joined (`-` when the row needs no node role). `None` when the body is not an
+/// OpenAPI document whose every operation carries both extensions, and the raw body is printed instead.
+pub(crate) fn matrix_table(body: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut rows = Vec::new();
+    for (path, item) in doc.get("paths")?.as_object()? {
+        for (method, op) in item.as_object()? {
+            // a path item also holds `parameters`; only HTTP methods are operations
+            if !["get", "put", "post", "delete", "patch"].contains(&method.as_str()) {
+                continue;
+            }
+            let roles: Vec<&str> = op
+                .get("x-nv-stx-roles")?
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<_>>()?;
+            rows.push([
+                op.get("operationId")?.as_str()?.to_owned(),
+                method.to_ascii_uppercase(),
+                path.clone(),
+                op.get("x-nv-stx-action")?.as_str()?.to_owned(),
+                if roles.is_empty() {
+                    "-".to_owned()
+                } else {
+                    roles.join(",")
+                },
+            ]);
+        }
+    }
+    rows.sort_by(|a, b| (&a[2], &a[1]).cmp(&(&b[2], &b[1])));
+    rows.insert(
+        0,
+        ["OPERATION", "METHOD", "PATH", "ACTION", "ROLES"].map(str::to_owned),
+    );
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -677,6 +740,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CapabilitiesShow => Some(CAPABILITIES_PATH.to_owned()),
         Command::ReadinessShow => Some(READINESS_PATH.to_owned()),
         Command::ApiGet(p) => Some(p.clone()),
+        Command::ApiMatrix => Some(OPENAPI_PATH.to_owned()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
@@ -917,6 +981,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // S4.2 h: `search`'s size range
+    let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
     let (mut count, mut facets) = (false, Vec::new());
     let mut it = argv.iter();
@@ -981,6 +1047,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--size-min" => &mut size_min,
+            "--size-max" => &mut size_max,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1084,6 +1152,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .ok_or_else(|| format!("--page-size {p} is not a decimal"))
                 })
                 .transpose()?;
+            // S4.2 h: each bound a canonical decimal u64 (the server refuses min above max)
+            let bound = |flag: &str, v: Option<&str>| {
+                v.map(|t| {
+                    nv_stx_mgmt_api::search::size_bound(t)
+                        .map(|_| t.to_owned())
+                        .ok_or_else(|| format!("{flag} {t} is not a decimal byte count"))
+                })
+                .transpose()
+            };
+            let (min, max) = (
+                bound("--size-min", size_min)?,
+                bound("--size-max", size_max)?,
+            );
+            let size = (min.is_some() || max.is_some())
+                .then_some(nv_stx_mgmt_api::search::SizeFilter { min, max });
             Command::Search(nv_stx_mgmt_api::search::SearchRequest {
                 tenant_id: t.to_owned(),
                 namespace_id: n.to_owned(),
@@ -1094,6 +1177,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
                 want_count: count,
                 facets: facets.clone(),
+                size,
             })
         }
         (["trust", "show"], None) => Command::TrustShow,
@@ -1129,14 +1213,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
+        (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -1158,12 +1243,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || bucket.is_some()
         || prefix.is_some()
         || content_type.is_some()
+        || size_min.is_some()
+        || size_max.is_some()
         || count
         || !facets.is_empty())
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket, --prefix, --content-type, --count and --facet belong to `search` only"
+            "--tenant, --namespace, --bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
                 .to_owned(),
         );
     }
@@ -1813,6 +1900,7 @@ pub(crate) fn run_paced(
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
                     Command::CapabilitiesShow => capabilities_table(&body),
+                    Command::ApiMatrix => matrix_table(&body),
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),

@@ -713,6 +713,7 @@ fn cli_calls_resolve_to_their_operations() {
             "api get /v1/openapi.json",
             get(Command::ApiGet("/v1/openapi.json".to_owned())),
         ),
+        ("api matrix", get(Command::ApiMatrix)),
         ("node footprint", get(Command::NodeFootprint)),
         ("plugins upload", client.reserve(key, "{}").unwrap()),
         (
@@ -3243,6 +3244,7 @@ fn the_search_verb_parses_and_renders_its_table() {
             content_type: None,
             want_count: false,
             facets: vec![],
+            size: None,
         }))
     );
     // S4.2 (d): --content-type rides in the body
@@ -3258,6 +3260,7 @@ fn the_search_verb_parses_and_renders_its_table() {
             content_type: Some("text/plain".to_owned()),
             want_count: false,
             facets: vec![],
+            size: None,
         }))
     );
     // S4.2 f: --count and a repeatable --facet ride in the same body
@@ -3279,8 +3282,46 @@ fn the_search_verb_parses_and_renders_its_table() {
             content_type: None,
             want_count: true,
             facets: vec!["content_type".to_owned(), "size".to_owned()],
+            size: None,
         }))
     );
+    // S4.2 h: --size-min / --size-max ride in the body as the `size` filter, each bound alone or both
+    let sized = |min: Option<&str>, max: Option<&str>| {
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: Some(nv_stx_mgmt_api::search::SizeFilter {
+                min: min.map(str::to_owned),
+                max: max.map(str::to_owned),
+            }),
+        }))
+    };
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--size-min", "1048576", "--size-max", "67108864"]
+            ]
+            .concat()
+        ),
+        sized(Some("1048576"), Some("67108864"))
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-min", "0"]].concat()),
+        sized(Some("0"), None)
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-max", "18446744073709551615"]].concat()),
+        sized(None, Some("18446744073709551615"))
+    );
+    assert!(USAGE.contains("[--size-min <bytes>] [--size-max <bytes>]"));
     assert!(
         USAGE.contains("search --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
     );
@@ -3294,6 +3335,13 @@ fn the_search_verb_parses_and_renders_its_table() {
         &["config", "show", "--facet", "content_type"],
         &[&base[..], &["--count", "--count"]].concat(),
         &[&base[..], &["--facet"]].concat(),
+        &[&base[..], &["--size-min", "01"]].concat(),
+        &[&base[..], &["--size-max", "-1"]].concat(),
+        &[&base[..], &["--size-max", "18446744073709551616"]].concat(),
+        &[&base[..], &["--size-min", "1", "--size-min", "2"]].concat(),
+        &[&base[..], &["--size-max"]].concat(),
+        &["health", "show", "--size-min", "1"],
+        &["config", "show", "--size-max", "1"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -3309,6 +3357,82 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\nCOUNT 3 (at least: the search budget ended early)\nFACET content_type\n\
          VALUE       COUNT\nimage/jpeg  2\ntext/plain  1\n"
     );
+}
+
+/// `api matrix` (S0.7 WP-M0-07 task 7). ALLOW: the verb parses, sends `GET /v1/openapi.json`, and over the committed
+/// OpenAPI document prints one row per compiled `/v1` route whose ACTION and ROLES are that route's (`-` for no role). DENY:
+/// an extra word is a usage error, and a body that is not such a document (no `paths`, an operation without
+/// `x-nv-stx-roles`, a non-string role) prints the raw body instead of a table.
+#[test]
+fn the_api_matrix_verb() {
+    use nv_stx_mgmt_api::ROUTES;
+    use nv_stx_mgmt_api::route::ActionSelector;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["api", "matrix"]), Ok(Command::ApiMatrix));
+    assert!(parse(&["api", "matrix", "extra"]).is_err());
+    assert!(USAGE.contains("api matrix"));
+    assert_eq!(
+        get_target(&Command::ApiMatrix).as_deref(),
+        Some("/v1/openapi.json")
+    );
+
+    let doc = include_str!("../../../../schemas/openapi/nv-stx-management.v1.openapi.json");
+    let t = matrix_table(doc.as_bytes()).unwrap();
+    let mut lines = t.lines();
+    let head: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(head, ["OPERATION", "METHOD", "PATH", "ACTION", "ROLES"]);
+    let mut got: Vec<Vec<String>> = lines
+        .map(|l| l.split_whitespace().map(str::to_owned).collect())
+        .collect();
+    // the published document covers `/v1`; the local-socket row (`/local/v1/node/claim`) is not in it
+    let mut want: Vec<Vec<String>> = ROUTES
+        .iter()
+        .filter(|r| r.path_template.starts_with("/v1/"))
+        .map(|r| {
+            let ActionSelector::Fixed(a) = r.action;
+            vec![
+                r.operation.0.to_owned(),
+                r.method.as_str().to_owned(),
+                r.path_template.to_owned(),
+                a.0.to_owned(),
+                if r.roles.is_empty() {
+                    "-".to_owned()
+                } else {
+                    r.roles.join(",")
+                },
+            ]
+        })
+        .collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    assert!(t.contains("system.config.get"));
+    assert!(
+        t.lines()
+            .any(|l| l.starts_with("system.config.get ") && l.ends_with(" node.admin"))
+    );
+    assert!(
+        t.lines()
+            .any(|l| l.starts_with("auth.sessions.create ") && l.ends_with(" -"))
+    );
+
+    let op =
+        |ext: &str| format!(r#"{{"paths":{{"/v1/x":{{"get":{{"operationId":"x.get",{ext}}}}}}}}}"#);
+    let ok = op(r#""x-nv-stx-action":"mgmt:x.get","x-nv-stx-roles":["node.admin"]"#);
+    assert_eq!(
+        matrix_table(ok.as_bytes()).unwrap(),
+        "OPERATION  METHOD  PATH   ACTION      ROLES\nx.get      GET     /v1/x  mgmt:x.get  node.admin\n"
+    );
+    for bad in [
+        op(r#""x-nv-stx-action":"mgmt:x.get""#),
+        op(r#""x-nv-stx-action":"mgmt:x.get","x-nv-stx-roles":[1]"#),
+        op(r#""x-nv-stx-roles":[]"#),
+        r#"{"openapi":"3.1.0"}"#.to_owned(),
+        "not json".to_owned(),
+    ] {
+        assert_eq!(matrix_table(bad.as_bytes()), None, "{bad}");
+    }
 }
 
 /// `me show` (S0.7 WP-M0-07 task 7). ALLOW: the verb parses, sends `GET /v1/me`, and prints the caller's principal,

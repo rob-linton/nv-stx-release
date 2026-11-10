@@ -11,7 +11,7 @@
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
-//! event is not written yet.
+//! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index).
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
@@ -26,11 +26,12 @@ use nv_stx_metadata::records::publication::{
     PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId, UploadId};
 use nv_stx_types::name::ObjectKey;
 
 use super::gc_handoff::{self, Handoff};
 use super::publication::{PUBLISH_CONFLICT_RETRIES, fenced_bucket};
+use super::removed_event;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -50,6 +51,10 @@ pub struct DeleteRequest<'a> {
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event the DELETE commits with (SEAM-02 0x0022),
     /// kernel-minted by the caller.
     pub handoff_event_id: OutboxEventId,
+    /// (S4.2 (h) follow-up) The ID of the `object.version-deleted` outbox event the DELETE commits with
+    /// ([`super::removed_event`], for the built-in index consumer), kernel-minted by the caller; `None` (a node with no
+    /// built-in index) writes no such event.
+    pub removed_event_id: Option<OutboxEventId>,
     /// When the DELETE runs (the event's advisory time; informational, never a decision, SEAM-06 INV-LK-31).
     pub now_ns: i64,
 }
@@ -154,17 +159,50 @@ async fn attempt<T: GuardedTxn + Send>(
         generation: req.generation,
     })?;
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the removed version commits with the
-    // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06)
+    // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06).
+    // design v2 H1: a Complete's version (linked, field 23) owns no record, so it hands off its upload instead of a
+    // root: the parts are the upload's, reclaimed only by the upload-level gate once no completion's version exists
+    let link = version
+        .record
+        .upload_link()
+        .and_then(|u| UploadId::from_bytes(u).ok());
+    let mut events = Vec::with_capacity(2);
     if let Some(root) = &version.record.manifest_root {
-        let h = Handoff::Deleted {
-            bucket: req.bucket,
-            key: req.key.clone(),
-            generation: req.generation,
-            root: root.clone(),
+        let h = match link {
+            Some(upload) => Handoff::CompletionRemoved {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                upload,
+            },
+            None => Handoff::Deleted {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                root: root.clone(),
+            },
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        txn.emit(ev).await?;
+        events.push(ev);
+    }
+    // S4.2 (h) follow-up: with a built-in index, the removed version's content type and length commit with the DELETE
+    // (the version row is gone afterwards), so the index consumer removes its entries; the same partition as the
+    // handoff, so one head read for both
+    if let Some(id) = req.removed_event_id {
+        let r = removed_event::Removed {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            length: version.record.logical_length,
+            content_type: version.record.content_type.clone(),
+        };
+        let ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
+    }
+    if !events.is_empty() {
+        txn.emit_all(events).await?;
     }
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
     Ok(version.record.manifest_root)

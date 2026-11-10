@@ -72,7 +72,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::index_feed::{INDEX_TICK, IndexFeed};
+use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -400,6 +400,8 @@ pub(crate) struct ExecHost {
     executions: Arc<Executions>,
     rt: Handle,
     service: LocalService,
+    /// SEAM-13: storage's own admission, re-verified each time a crash replay builds its recovery view.
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
@@ -439,8 +441,8 @@ pub(crate) struct ExecHost {
     committed: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
-    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
-    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
+    /// default, `namespace_profiles.content_type_index` and `size_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
@@ -482,11 +484,13 @@ impl ExecHost {
         Arc::clone(&self.replayed)
     }
 
-    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
+    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest;
+    /// `admitted` answers whether `service`'s admission verifies now (the crash replay mints only while it does).
     pub(crate) fn new(
         meta: SharedAuthority,
         source: SharedBedSource,
         service: LocalService,
+        admitted: Arc<dyn super::bench_replay::AdmittedNow>,
         device_context_digest: [u8; 16],
         rt: Handle,
         seal_key: Option<SealSigner>,
@@ -524,6 +528,7 @@ impl ExecHost {
             executions: Arc::new(Executions::new()),
             rt,
             service,
+            admitted,
             device_context_digest,
             pool_root,
             pool_ref,
@@ -550,15 +555,20 @@ impl ExecHost {
         }
     }
 
-    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
-    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
-    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
-    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
-        if enabled {
-            let index = Arc::new(IndexFeed::default());
+    /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
+    /// from here writes its `object.committed` event with its version, and a background thread writes the enabled
+    /// built-in indexes' IndexEntry rows and watermarks from it (content type, size), after the commit (the XO's async
+    /// ruling: never in the publication).
+    pub(crate) fn with_builtin_indexes(mut self, fields: IndexFields) -> Self {
+        if fields.any() {
+            let index = Arc::new(IndexFeed::new(fields));
             spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
             self.index = Some(index);
-            tracing::info!("exec: the content_type index consumer runs");
+            tracing::info!(
+                content_type = fields.content_type,
+                size = fields.size,
+                "exec: the built-in index consumer runs"
+            );
         }
         self
     }
@@ -696,7 +706,10 @@ impl ExecHost {
             buckets.dedup();
             let live = self
                 .rt
-                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .block_on(
+                    self.reads
+                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
+                )
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
             let port = MdReplay {
                 meta: self.meta.clone(),
@@ -1050,8 +1063,8 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     }
 }
 
-/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
-/// It blocks this thread only, never a request.
+/// S4.2 slice (d), (h): the built-in index consumer's thread, one pass every [`INDEX_TICK`] for the life of the
+/// process. It blocks this thread only, never a request.
 fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("md-index-ct".into())
@@ -2822,6 +2835,14 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // S4.2 (h) follow-up: with a built-in index, the removed version's `object.version-deleted` event commits with
+        // the DELETE, so the index consumer removes its entries (no ID refuses the DELETE rather than leave them)
+        let index = self.host.index.clone();
+        let removed_event_id = match index.as_deref().map(IndexFeed::event_id) {
+            None => None,
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -2829,6 +2850,7 @@ impl SessionExec {
             generation,
             commit_id,
             handoff_event_id,
+            removed_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
         };
         let meta = self.host.meta.authority();
@@ -2887,6 +2909,14 @@ impl SessionExec {
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
                 self.host.reclaim.note(&a.ctx, cap);
+                // S4.2 (h) follow-up: its object.version-deleted event committed with it, in the object's partition
+                if let Some(index) = index.as_deref() {
+                    index.committed(
+                        &a.ctx,
+                        bucket,
+                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                    );
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -2909,6 +2939,10 @@ impl SessionExec {
                 } else {
                     engine_status(&e)
                 };
+                // an error that names a reconcile may have committed the event: the namespace is queued
+                if let Some(index) = index.as_deref() {
+                    index.publish_failed(&a.ctx, bucket, &e);
+                }
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
                 failure(status, &e)
             }

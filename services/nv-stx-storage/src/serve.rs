@@ -67,6 +67,11 @@ impl core::fmt::Display for StartError {
     }
 }
 
+/// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
+/// (the node does not start) past this long.
+#[cfg(feature = "bed-config-source")]
+const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
@@ -536,6 +541,56 @@ async fn start_and_serve(
         }
         None => None,
     };
+    // S4.2 (h) review M1 option (b) (XO GO, 9 November 2026): the built-in index consumers' start. With a field's
+    // switch off, this node publishes without that field's events, so its definitions in every bucket of the
+    // namespaces this node serves go back to Building once, before anything is served; a failure, a timeout or more
+    // definitions than the bound refuses the start before any pool or socket file is written (fail closed)
+    #[cfg(feature = "bed-config-source")]
+    if let Some(b) = &bed {
+        let fields = crate::exec::index_feed::IndexFields {
+            content_type: cfg.content_type_index,
+            size: cfg.size_index,
+        };
+        let source = b.source.source();
+        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
+        // lb's node, and an empty list here demoted nothing (bed run hbed, 9 November 2026: `namespaces: 0`, and a
+        // search answered `exact` without an object published while the switches were off)
+        let namespaces = source.namespaces();
+        let pass = crate::exec::index_feed::demote_switched_off_at_start(
+            b.meta.authority(),
+            &namespaces,
+            fields,
+        );
+        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+            Ok(Ok(rewritten)) => tracing::info!(
+                rewritten,
+                namespaces = namespaces.len(),
+                content_type = fields.content_type,
+                size = fields.size,
+                "storage: built-in index definitions of switched-off fields moved back to Building"
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    code = %e.code(),
+                    "storage: the switched-off built-in index definitions could not be moved back to Building; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back ({})",
+                    e.code()
+                )));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                    "storage: the switched-off built-in index definitions were not moved back in time; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back within {} s",
+                    INDEX_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
+    }
     // step 5
     prepare_pools(cfg)?;
     // step 6
@@ -557,6 +612,8 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
@@ -565,7 +622,10 @@ async fn start_and_serve(
             .with_inline_max(cfg.inline_max)
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
-            .with_content_type_index(cfg.content_type_index);
+            .with_builtin_indexes(crate::exec::index_feed::IndexFields {
+                content_type: cfg.content_type_index,
+                size: cfg.size_index,
+            });
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());

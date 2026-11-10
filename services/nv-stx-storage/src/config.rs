@@ -256,6 +256,11 @@ struct NamespaceProfiles {
     /// changes.
     #[serde(default)]
     content_type_index: bool,
+    /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
+    /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
+    /// event). Absent or false: off.
+    #[serde(default)]
+    size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
@@ -523,6 +528,10 @@ pub(crate) struct StorageConfig {
     /// every path as it was.
     #[cfg(feature = "bed-config-source")]
     pub(crate) content_type_index: bool,
+    /// S4.2 (h): the built-in size index is written too (`namespace_profiles.size_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
     #[cfg(feature = "bed-config-source")]
     pub(crate) writer_lock_acquire: bool,
@@ -931,6 +940,7 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
+        size_index: v.namespace_profiles.size_index,
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,

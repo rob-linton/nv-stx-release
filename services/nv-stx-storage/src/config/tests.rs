@@ -818,6 +818,27 @@ fn s42d_the_bed_build_takes_the_content_type_index_switch() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
+/// S4.2 (h): `namespace_profiles.size_index` beside `content_type_index`, each on its own; absent is off. DENY: a value
+/// that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42h_the_bed_build_takes_the_size_index_switch() {
+    let absent = parse_t(&file(values("size-index-absent"), ROLE)).expect("valid");
+    assert!(
+        !absent.size_index && !absent.content_type_index,
+        "absent: off"
+    );
+    for (ct, size) in [(false, true), (true, true), (true, false)] {
+        let mut v = values("size-index");
+        v["namespace_profiles"] = json!({ "content_type_index": ct, "size_index": size });
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!((got.content_type_index, got.size_index), (ct, size));
+    }
+    let mut v = values("size-index-bad");
+    v["namespace_profiles"] = json!({"size_index": 1});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a number is refused");
+}
+
 /// S4.6 (XO ruling, 9 November 2026): `namespace_profiles.writer_lock_acquire` is off when absent (every acquire refused
 /// until slice 3) and on only when set true. DENY: a value that is not a boolean is refused (exit 78), never read as on.
 #[cfg(feature = "bed-config-source")]

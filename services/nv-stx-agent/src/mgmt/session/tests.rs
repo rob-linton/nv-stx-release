@@ -4166,6 +4166,91 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
+/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
+/// A page without the watermark a size search needs is a broker fault (503).
+#[test]
+fn search_forwards_the_size_range_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
+    let d = tmp("search-size");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![1],
+            }),
+            ..SearchPage::default()
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sized = |size: &str| {
+        search_body().replace(
+            r#""page_size":2"#,
+            &format!(r#""page_size":2,"size":{size}"#),
+        )
+    };
+    let (status, _, out) = ask(
+        &h,
+        &search_request(
+            Some(&token),
+            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
+    assert_eq!(status, 200, "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: Some(1_048_576),
+                max: Some(u64::MAX)
+            })
+        );
+        assert!(s.content_type.is_none());
+        let BrokerOp::Search(s) = &seen[1].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: None,
+                max: Some(0)
+            })
+        );
+    }
+    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
+    for bad in [
+        r#"{}"#,
+        r#"{"min":"01"}"#,
+        r#"{"min":"-1"}"#,
+        r#"{"max":"18446744073709551616"}"#,
+        r#"{"min":5}"#,
+        r#"{"min":"9","max":"8"}"#,
+        r#"{"min":"1","lo":"1"}"#,
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a page without a watermark answers a size search wrongly: 503, never forwarded
+    let d2 = tmp("search-size-nowm");
+    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h2, "admin");
+    let token2 = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
+    );
+    assert_eq!(status, 503, "{body}");
+}
+
 #[test]
 fn search_forwards_want_count_and_facets_and_renders_them() {
     use nv_stx_metadata::broker::{
@@ -4298,4 +4383,86 @@ fn search_without_a_reachable_broker_is_503() {
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
+}
+
+/// S0.7 WP-M0-07 task 7, the API's limit schema: every served row that takes a body publishes its bound as
+/// `x-nv-stx-max-body-bytes`, and the agent enforces exactly that number. DENY: a request declaring one byte more is
+/// 413, for the admin's full session with every header the row needs. ALLOW: a body of exactly the bound is never 413
+/// (whatever the handler then says about its content). A row with no body publishes no bound.
+#[test]
+fn every_served_body_row_enforces_the_bound_it_publishes() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("body-bounds");
+    let (_poll_rt, h, _journal) = served_host(&d.0);
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let mut bodies = 0;
+    for r in nv_stx_mgmt_api::ROUTES {
+        let (method, path) = (r.method.as_str(), r.path_template);
+        let op = &doc["paths"][path][method.to_lowercase()];
+        let bound = match r.body {
+            nv_stx_mgmt_api::route::BodyKind::Json { max_bytes }
+            | nv_stx_mgmt_api::route::BodyKind::Chunk { max_bytes } => max_bytes,
+            nv_stx_mgmt_api::route::BodyKind::None => {
+                assert!(
+                    op.get("x-nv-stx-max-body-bytes").is_none(),
+                    "{method} {path}: {op}"
+                );
+                continue;
+            }
+        };
+        // the LocalOnly row is not in the network document and not served on this listener
+        if r.class != nv_stx_mgmt_api::route::RouteClass::Builtin {
+            continue;
+        }
+        assert_eq!(
+            op["x-nv-stx-max-body-bytes"],
+            serde_json::json!(bound),
+            "{method} {path}"
+        );
+        bodies += 1;
+        // a chunk answers only on an upload session this caller owns, one larger than both bodies sent
+        let upload = if path.contains("{upload_id}") {
+            let body = br#"{"artifact_kind":"plugin","release":{"package_id":"p","release_id":"r","version":"1.0.0"},"expected_digest":"sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","total_size":4194304}"#;
+            let mut req = format!(
+                "POST /v1/system/plugin-packages/uploads HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds{bodies:014}\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            let (s, _, b) = ask(&h, &req);
+            assert_eq!(s, 201, "{b}");
+            json(&b)["upload_id"].as_str().unwrap().to_owned()
+        } else {
+            String::new()
+        };
+        let target = path
+            .replace("{upload_id}", &upload)
+            .replace("{offset}", "0")
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect::<Vec<_>>()
+            .join("/");
+        let head = |len: u32| {
+            format!(
+                "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds00000000000001\r\nif-match: \"1\"\r\n\
+                 {}: {}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n",
+                nv_stx_mgmt_api::package::CHUNK_SHA256_HEADER,
+                "0".repeat(64)
+            )
+            .into_bytes()
+        };
+        let (status, _, body) = ask(&h, &head(bound + 1));
+        assert_eq!(status, 413, "{method} {path} above its bound: {body}");
+        let mut at = head(bound);
+        at.extend(std::iter::repeat_n(b' ', bound as usize));
+        let (status, _, body) = ask(&h, &at);
+        assert_ne!(status, 413, "{method} {path} at its bound: {body}");
+    }
+    assert!(bodies >= 6, "the test proves nothing: {bodies} body rows");
 }

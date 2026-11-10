@@ -104,12 +104,22 @@
             "maxItems": 4,
             "uniqueItems": true,
             "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+          },
+          "size": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "description": "S4.2 (h): only objects whose size in bytes is in [min, max] (inclusive; min <= max), through the bucket's built-in size index, in (size, key) order; refused 503 MD_INDEX_NOT_READY unless that index is Ready; never together with content_type (ERR_FEATURE_DISABLED)",
+            "properties": {
+              "min": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The smallest size, inclusive; absent is 0" },
+              "max": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The largest size, inclusive; absent is unbounded" }
+            }
           }
         }
       },
       "SearchPage": {
         "type": "object",
-        "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
+        "description": "One page of POST /v1/search in key order ((size, key) order for a size search): nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "required": ["hits", "next_cursor"],
         "properties": {
           "hits": {
@@ -129,7 +139,7 @@
           "next_cursor": { "type": ["string", "null"] },
           "watermark": {
             "type": "object",
-            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "description": "An indexed (content_type or size) page's SEAM-03 IndexWatermark: what the hits reflect",
             "required": ["snapshot_ts", "frontier"],
             "properties": {
               "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },

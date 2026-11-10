@@ -10,8 +10,8 @@ blocks separated by a blank line.
     python3 -I tools/fixture-ref/md_broker.py --check   fail if the committed file differs
 
 Each block names its decoder (`op`: `request`, `answer`, or `answer-to:<request case>`, an answer decoded for the
-search of that request case, which it must fit: an index watermark exactly for a content_type search, a count exactly
-when asked, the requested facets in order). `expect: ok` cases must decode in the Rust mirror
+search of that request case, which it must fit: an index watermark exactly for a content_type or size_range search, a
+count exactly when asked, the requested facets in order). `expect: ok` cases must decode in the Rust mirror
 (`nv_stx_metadata::broker`) to the values the test builds and re-encode byte for byte. `expect: reject` cases break one
 rule each (`why` names it) and must be refused by the decoder.
 """
@@ -67,9 +67,19 @@ def f_msg(field, b):
     return key(field, 2) + varint(len(b)) + b
 
 
-def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", ct=b"", want_count=False, facets=()):
+def f_opt(field, v):
+    """A proto3 `optional` scalar: written whenever present, even when 0."""
+    return b"" if v is None else key(field, 0) + varint(v)
+
+
+def size_range(lo=None, hi=None):
+    return f_opt(1, lo) + f_opt(2, hi)
+
+
+def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", ct=b"", want_count=False, facets=(), size=None):
     return (f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor) + f_bytes(5, ct)
-            + f_varint(6, 1 if want_count else 0) + b"".join(f_str(7, f) for f in facets))
+            + f_varint(6, 1 if want_count else 0) + b"".join(f_str(7, f) for f in facets)
+            + (b"" if size is None else f_msg(8, size)))
 
 
 def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True):
@@ -156,6 +166,19 @@ CASES = [
     # S4.2 (d) with (f): the indexed filter beside the count and a facet
     ("request-content-type-count-facets", "request", "ok", "content_type text/plain with want_count and a facet",
      request(op=search(page=10, ct=b"text/plain", want_count=True, facets=[b"content_type"]))),
+    # S4.2 (h): size_range (8), inclusive, at least one bound, min <= max
+    ("request-size-range", "request", "ok", "size 1 MiB..=64 MiB with want_count and a facet, page 10",
+     request(op=search(page=10, want_count=True, facets=[b"content_type"], size=size_range(1 << 20, 64 << 20)))),
+    ("request-size-min-zero", "request", "ok", "min 0 present (explicit presence), no max",
+     request(op=search(size=size_range(lo=0)))),
+    ("request-size-max-only", "request", "ok", "max 2^64-1 only", request(op=search(size=size_range(hi=(1 << 64) - 1)))),
+    ("request-size-one-value", "request", "ok", "min == max", request(op=search(size=size_range(7, 7)))),
+    ("request-size-with-content-type", "request", "ok",
+     "size_range with content_type decodes; the broker refuses it ERR_FEATURE_DISABLED before any read",
+     request(op=search(ct=b"text/plain", size=size_range(1, 2)))),
+    ("request-size-min-above-max", "request", "reject", "size_range min above max",
+     request(op=search(size=size_range(8, 7)))),
+    ("request-size-no-bound", "request", "reject", "size_range names neither bound", request(op=search(size=b""))),
     ("answer-page", "answer", "ok", "one hit and a 20-byte next", answer(pg=page(nxt=bytes([3] * 20)))),
     ("answer-empty-page", "answer", "ok", "an empty last page: page present, no hits, no next", answer(pg=b"")),
     ("answer-refused", "answer", "ok", "ERR_CONCEALED_NOT_FOUND", answer(refused=ERR_CONCEALED_NOT_FOUND, with_page=False)),
@@ -207,6 +230,12 @@ CASES = [
      "an index watermark answering a prefix-only search", answer(pg=page(wm=watermark()))),
     ("answer-watermark-missing", "answer-to:request-content-type", "reject",
      "no index watermark though the search named a content_type", answer(pg=page())),
+    ("answer-fits-size-range", "answer-to:request-size-range", "ok",
+     "a size-range page: the watermark, the count and the facet the request asked for",
+     answer(pg=page(wm=watermark(), cnt=count(3, True),
+                    facets=[facet(values=[facet_value(b"image/jpeg", 2), facet_value(b"text/plain", 1)], exact=True)]))),
+    ("answer-size-watermark-missing", "answer-to:request-size-min-zero", "reject",
+     "no index watermark though the search named a size_range", answer(pg=page())),
 ]
 
 

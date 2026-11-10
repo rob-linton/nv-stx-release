@@ -317,6 +317,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -1118,6 +1119,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -1398,6 +1400,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             generation: generation(0x54),
             commit_id: CommitId::from_bytes([0xD4; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -1527,6 +1530,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             generation: generation(0x52),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -1577,6 +1581,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             generation: generation(0x62),
             commit_id: CommitId::from_bytes([0xD2; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -1671,4 +1676,80 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
         state(&md, &ctx, record_of(0x21)),
         ProtectionState::Protected
     );
+}
+
+/// q87 MP2a DENY (design v2 H1; the MP2a review's HIGH): acked Completes A and B of one upload share part 2, and a
+/// PUT P is ordered between them (A 100 < P 150 < B 200), published A, P, B. P hands A off; A is linked to its upload
+/// (ObjectVersion field 23), so retire walks none of A's parts and B, the head, keeps every record it names. A DELETE
+/// of B hands off its upload (`CompletionRemoved`), never its root, and still retires no part. PRESERVE: P's own
+/// version, superseded by B, retires its record as any overwrite's does.
+#[test]
+fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::multipart::tests::{
+        E1, E2, T0, head_current, ordered, plan, two_parts, upload_id,
+    };
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let second = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut p = case.req(&ctx);
+    p.committed_at_ns = T0 + 150;
+    p.tso_ordered = true;
+    block_on(publish(&md, &p)).unwrap();
+    ordered(&md, &ctx, &second, 0xD2, 200).unwrap();
+    assert_eq!(head_current(&md, &ctx), vec![0xD2 ^ 0x0F; 16]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let consume = |md: &Mem| {
+        block_on(consume_handoffs(
+            md,
+            &maintenance(&ctx),
+            partition(bucket_ctx().bucket, &key),
+            bucket_ctx().bucket,
+            &LiveLeases::default(),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    consume(&md);
+    assert_eq!(state(&md, &ctx, record_of(0x43)), ProtectionState::Retiring);
+    for r in [0x21, 0x22] {
+        assert_eq!(
+            state(&md, &ctx, record_of(r)),
+            ProtectionState::Protected,
+            "part record {r:#x} of the head B"
+        );
+    }
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: InternalGenerationId::from_bytes([0xD2 ^ 0x0F; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: T0 + 300,
+        },
+    ))
+    .unwrap();
+    let (_, _, last) = handoffs(&md, &ctx)
+        .into_iter()
+        .max_by_key(|(_, o, _)| *o)
+        .unwrap();
+    assert!(
+        matches!(last, Handoff::CompletionRemoved { upload, .. } if upload == upload_id()),
+        "{last:?}"
+    );
+    consume(&md);
+    for r in [0x21, 0x22] {
+        assert_eq!(state(&md, &ctx, record_of(r)), ProtectionState::Protected);
+    }
 }
