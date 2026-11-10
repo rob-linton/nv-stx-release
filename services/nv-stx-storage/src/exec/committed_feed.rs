@@ -67,6 +67,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
+use super::binding_gate::{Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs};
@@ -168,7 +169,8 @@ struct Work {
 /// What one page runs under ([`CommittedFeed::page_scope`]).
 enum PageScope {
     /// The page's scope, and the bucket its commits' markers name (`None` under a grant: the page's own events').
-    Ready(MetadataScope, Option<BucketId>),
+    /// (boxed: a scope is over 200 bytes since the bootstrap scope's CommitId, P9 9b-1)
+    Ready(Box<MetadataScope>, Option<BucketId>),
     /// The grant was refused at revalidation: the namespace is dropped.
     Dropped,
     /// The live view was not read: retried next tick.
@@ -208,6 +210,9 @@ pub(crate) struct FeedRun {
     /// (Slice 4) Events whose job ended with a recorded outcome other than success (dead-letter, cancelled): consumed
     /// and accounted for by the job, not delivered.
     pub(crate) recorded: usize,
+    /// (WP-D1-07 task 3 part 2) Events of a bucket whose stored binding records observe nothing now: consumed with no
+    /// job and no delivery.
+    pub(crate) skipped: usize,
 }
 
 /// What came of one event's job ([`CommittedFeed::deliver_job`]).
@@ -215,6 +220,8 @@ pub(crate) struct FeedRun {
 enum Settled {
     /// Its job succeeded: delivered.
     Delivered,
+    /// Its bucket's binding records observe nothing now: consumed with no job.
+    Skipped,
     /// Its job ended `dead-letter` or `cancelled`: the outcome is on the durable job, and the cursor moves past it.
     Recorded,
     /// Not settled: delivered again later.
@@ -370,9 +377,10 @@ impl CommittedFeed {
     async fn page_scope(&self, auth: &FeedAuthority) -> PageScope {
         let deadline = Deadline::after(Instant::now(), STEP_DEADLINE);
         match auth {
-            FeedAuthority::Live { ctx, bucket } => {
-                PageScope::Ready(MetadataScope::for_maintenance(ctx, deadline), Some(*bucket))
-            }
+            FeedAuthority::Live { ctx, bucket } => PageScope::Ready(
+                Box::new(MetadataScope::for_maintenance(ctx, deadline)),
+                Some(*bucket),
+            ),
             FeedAuthority::Grant(grant) => {
                 let Some(port) = self.grant_live.as_deref() else {
                     return PageScope::Dropped;
@@ -384,7 +392,7 @@ impl CommittedFeed {
                 // SEAM-14 INV-AUZ-30: S6.25 (F) condition 1, revalidated before every page; a refusal is logged there
                 match outbox_scan::delivery_scope(&*live, &port.local(), grant, CONSUMER, deadline)
                 {
-                    Ok(s) => PageScope::Ready(s, None),
+                    Ok(s) => PageScope::Ready(Box::new(s), None),
                     Err(_) => PageScope::Dropped,
                 }
             }
@@ -465,17 +473,30 @@ impl CommittedFeed {
         ns: NsKey,
         partition: u16,
         order: u64,
-        ev: &CommittedEvent,
+        (plan, ev): (Plan, &CommittedEvent),
     ) -> Settled {
-        if self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
+        let at = (ns, partition, order);
+        let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
+        // part 2: an event whose job exists is recorded work and runs on; a new one follows its bucket's records
+        // (`plan`, read with the page), and only a bucket without records keeps the list's answer
+        let bound = known.is_some()
+            || match plan {
+                Plan::Run => true,
+                Plan::NoRecords => false,
+                Plan::Empty => return Settled::Skipped,
+                Plan::Refuse(code) => {
+                    // SEAM-16 INV-EXT-18: a binding that must observe the event cannot now; it is held, never dropped
+                    tracing::warn!(code = %code, "object.committed feed: the bucket's binding cannot take the event now; held");
+                    return Settled::Retry;
+                }
+            };
+        if !bound && self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
             return Settled::Delivered;
         }
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
             return Settled::Retry;
         };
-        let at = (ns, partition, order);
-        let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
         let job = match known {
             Some(j) => j,
             None => {
@@ -988,7 +1009,7 @@ impl CommittedFeed {
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        let page = read_page(&mut t, &ck, partition).await;
+        let page = read_page(&mut t, &ck, partition, self.deliver.package()).await;
         let _ = t.rollback().await;
         let Page {
             acked,
@@ -1010,9 +1031,9 @@ impl CommittedFeed {
         let mut last = through;
         let mut stopped = None;
         for (i, (order, ev)) in events.iter().enumerate() {
-            let Some(ev) = ev else { continue };
+            let Some((plan, ev)) = ev else { continue };
             match self
-                .deliver_job(md, scope, bucket, ns, partition, *order, ev)
+                .deliver_job(md, scope, bucket, ns, partition, *order, (*plan, ev))
                 .await
             {
                 Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
@@ -1020,6 +1041,7 @@ impl CommittedFeed {
                     run.recorded = run.recorded.saturating_add(1);
                     self.note_recorded(ns);
                 }
+                Settled::Skipped => run.skipped = run.skipped.saturating_add(1),
                 Settled::Retry => {
                     stopped = Some(i);
                     last = order.saturating_sub(1);
@@ -1138,12 +1160,13 @@ enum Drained {
     Stopped,
 }
 
-/// One page read in step 1: the cursor, each `object.committed` event's commit order with its delivery (`None`: its
-/// payload does not decode, consumed unseen), the last order the read covered (other classes up to it are consumed
-/// unseen), and whether the page was full.
+/// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
+/// (part 2, read once per bucket in the same transaction) and its delivery (`None`: its payload does not decode,
+/// consumed unseen), the last order the read covered (other classes up to it are consumed unseen), and whether the page
+/// was full.
 struct Page {
     acked: u64,
-    events: Vec<(u64, Option<CommittedEvent>)>,
+    events: Vec<(u64, Option<(Plan, CommittedEvent)>)>,
     through: u64,
     /// (Slice 6) Each event's `time_ns`, by the index of `events`: when its publication committed.
     times: Vec<i64>,
@@ -1152,10 +1175,12 @@ struct Page {
     first_bucket: Option<BucketId>,
 }
 
+/// Step 1 for `partition`; `package` is the release the feed's port delivers to (`binding_gate::committed_plan_in`).
 async fn read_page<T: GuardedTxn + Send>(
     t: &mut T,
     ck: &OutboxConsumerKey,
     partition: u16,
+    package: Option<[u8; 32]>,
 ) -> Result<Page, NvStxError> {
     let acked = t
         .get::<OutboxConsumer>(ck)
@@ -1172,6 +1197,7 @@ async fn read_page<T: GuardedTxn + Send>(
         .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
+    let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
     let mut events = Vec::with_capacity(rows.events.len());
     let mut times = Vec::with_capacity(rows.events.len());
     let mut first_bucket = None;
@@ -1198,6 +1224,15 @@ async fn read_page<T: GuardedTxn + Send>(
                 n
             }
         };
+        // part 2: a read failure fails the page, so its events are held and read again (never guessed, INV-EXT-18)
+        let plan = match plans.get(c.bucket.as_bytes()) {
+            Some(p) => *p,
+            None => {
+                let p = committed_plan_in(t, c.bucket, package).await?;
+                plans.insert(*c.bucket.as_bytes(), p);
+                p
+            }
+        };
         let version = t
             .get::<ObjectVersion>(&ObjectVersionKey {
                 bucket: c.bucket,
@@ -1217,15 +1252,18 @@ async fn read_page<T: GuardedTxn + Send>(
         });
         events.push((
             k.commit_order,
-            Some(CommittedEvent {
-                operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
-                bucket: name,
-                key: c.key.as_bytes().to_vec(),
-                size: c.length,
-                content_type,
-                user_metadata,
-                generation: *c.generation.as_bytes(),
-            }),
+            Some((
+                plan,
+                CommittedEvent {
+                    operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
+                    bucket: name,
+                    key: c.key.as_bytes().to_vec(),
+                    size: c.length,
+                    content_type,
+                    user_metadata,
+                    generation: *c.generation.as_bytes(),
+                },
+            )),
         ));
     }
     Ok(Page {
