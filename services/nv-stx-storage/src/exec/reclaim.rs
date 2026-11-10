@@ -9,7 +9,8 @@
 //!
 //! The delay is SEAM-05 §3.23's conservative reclamation delay (default 1 hour): a GET that resolved the old version
 //! before the overwrite finishes long before its records go. `NVSTX_BED_RECLAIM_DELAY_S` shortens it on a bed only
-//! (this module is bed-only, `bed-config-source`).
+//! ([`Reclaimer::from_env`], `bed-config-source`; the module compiles in every `data-path` build since P3b-2 S4, and a
+//! product host takes [`Reclaimer::product`], which reads no environment variable).
 //!
 //! The namespace's scope comes from the latest request context and capability noted for it (the kernel minted both;
 //! the maintenance scope changes only the deadline, `MetadataScope::for_maintenance`). Residual: after a restart a
@@ -211,12 +212,9 @@ pub(crate) struct Reclaimer {
     trim_held: core::sync::atomic::AtomicU64,
     /// When each namespace last warned of a held trim.
     held_warned: Mutex<HashMap<NamespaceKey, Instant>>,
-}
-
-/// The bed's system clock (SEAM-13 §3.15a, `bed_system_clock`): this module is bed-only. It times only the
-/// reclamation delay, never anything on disk (SEAM-04 INV-PF-41).
-fn now_ms() -> u64 {
-    crate::acceptor::bed_system_clock().0
+    /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
+    /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
+    clock: crate::stamp::TickStamp,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -226,8 +224,8 @@ fn mint() -> Result<CommitId, NvStxError> {
 }
 
 impl Reclaimer {
-    /// A reclaimer whose rows become reclaimable `delay` after they are retired.
-    pub(crate) fn new(delay: Duration) -> Self {
+    /// A reclaimer whose rows become reclaimable `delay` after they are retired, timed by `clock`.
+    pub(crate) fn new(delay: Duration, clock: crate::stamp::StampClock) -> Self {
         Self {
             delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             inner: Mutex::new(Inner {
@@ -238,11 +236,11 @@ impl Reclaimer {
             trimmed: core::sync::atomic::AtomicU64::new(0),
             trim_held: core::sync::atomic::AtomicU64::new(0),
             held_warned: Mutex::new(HashMap::new()),
+            clock: crate::stamp::TickStamp::new(clock, "reclaim"),
         }
     }
 
     /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn hold(&self, segments: impl IntoIterator<Item = [u8; 16]>) {
         let mut held = self
             .held
@@ -273,8 +271,21 @@ impl Reclaimer {
         }
     }
 
-    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds).
-    pub(crate) fn from_env() -> Self {
+    /// The reclamation delay in milliseconds (tests).
+    #[cfg(test)]
+    pub(crate) fn delay_ms(&self) -> u64 {
+        self.delay_ms
+    }
+
+    /// [`RECLAIM_DELAY`]: a product host's (P3b-2 S4, F5).
+    pub(crate) fn product(clock: crate::stamp::StampClock) -> Self {
+        Self::new(RECLAIM_DELAY, clock)
+    }
+
+    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds). A bed build only: a product host
+    /// takes [`Self::product`].
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn from_env(clock: crate::stamp::StampClock) -> Self {
         let delay = std::env::var("NVSTX_BED_RECLAIM_DELAY_S")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -283,7 +294,7 @@ impl Reclaimer {
             delay_s = delay.as_secs(),
             "exec: reclaimer ready (basic CP-017: whole dead segments)"
         );
-        Self::new(delay)
+        Self::new(delay, clock)
     }
 
     /// The pass interval: [`RECLAIM_TICK`], or the delay when a bed shortens it below that (at least 1 s).
@@ -301,7 +312,10 @@ impl Reclaimer {
         store: &S,
         scope_of: impl Fn(&RequestContext, [u8; 16], StoreOps) -> Option<StoreScope>,
     ) -> ReclaimRun {
-        let now = now_ms();
+        // P3b-2 S2: no reading, no pass (nothing is retired or unlinked); the next tick retries
+        let Some(now) = self.clock.unix_ms() else {
+            return ReclaimRun::default();
+        };
         let spaces = match self.inner.lock() {
             Ok(inner) => inner.namespaces.values().cloned().collect::<Vec<_>>(),
             Err(_) => return ReclaimRun::default(),

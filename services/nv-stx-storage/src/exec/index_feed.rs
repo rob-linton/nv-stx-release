@@ -120,11 +120,12 @@ const DEFINITIONS_PAGE: u32 = nv_stx_metadata::authority::MAX_OUTBOX_READ;
 
 /// The built-in content-type index consumer: the namespaces and partitions queued for indexing, the buckets whose
 /// definitions are being backfilled, and the namespaces whose `Building` definitions were picked up in this process.
-#[derive(Default)]
 pub(crate) struct IndexFeed {
     spaces: Mutex<HashMap<NsKey, Space>>,
     backfill: Mutex<HashMap<JobKey, Backfill>>,
     swept: Mutex<HashSet<NsKey>>,
+    /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, writing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl core::fmt::Debug for IndexFeed {
@@ -134,6 +135,16 @@ impl core::fmt::Debug for IndexFeed {
 }
 
 impl IndexFeed {
+    /// An index consumer with nothing queued, stamping its cursor from `stamp`.
+    pub(crate) fn new(stamp: crate::stamp::StampClock) -> Self {
+        Self {
+            spaces: Mutex::default(),
+            backfill: Mutex::default(),
+            swept: Mutex::default(),
+            stamp: crate::stamp::TickStamp::new(stamp, "content-type index"),
+        }
+    }
+
     /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
     /// entropy source fails, and the PUT then refuses (`ERR_INTERNAL`) rather than commit without its event.
     pub(crate) fn event_id(&self) -> Option<OutboxEventId> {
@@ -187,6 +198,10 @@ impl IndexFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one whose page
     /// failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> IndexRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return IndexRun::default();
+        }
         let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>)> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
@@ -384,7 +399,7 @@ impl IndexFeed {
         }
         // step 2: entries, watermarks and the cursor in one commit
         let indexed = page.entries.len();
-        let building = write_page(md, scope, bucket, &ck, partition, &page).await?;
+        let building = write_page(md, scope, bucket, &ck, partition, &page, &self.stamp).await?;
         run.indexed = run.indexed.saturating_add(indexed);
         run.pages = run.pages.saturating_add(1);
         Ok((page.full, building))
@@ -522,6 +537,7 @@ async fn write_page<M: MetadataAuthority>(
     ck: &OutboxConsumerKey,
     partition: u16,
     page: &Page,
+    stamp: &crate::stamp::TickStamp,
 ) -> Result<Vec<BucketId>, NvStxError> {
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -588,9 +604,7 @@ async fn write_page<M: MetadataAuthority>(
         for k in &page.entries {
             t.put(k, &IndexEntry {})?;
         }
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = stamp.unix_ns()?;
         t.put_if_revision(
             ck,
             &OutboxConsumer {

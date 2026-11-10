@@ -91,7 +91,10 @@ fn trim(mem: &Mem, r: &Reclaimer, now_ns: i64) -> usize {
 
 #[test]
 fn an_event_acked_by_every_mandatory_consumer_and_older_than_24_h_is_trimmed() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     for o in 1..=3 {
         event(&mem, o, OLD);
     }
@@ -110,7 +113,10 @@ fn an_event_acked_by_every_mandatory_consumer_and_older_than_24_h_is_trimmed() {
 
 #[test]
 fn an_event_unacked_by_any_mandatory_consumer_is_kept() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     for o in 1..=3 {
         event(&mem, o, OLD);
     }
@@ -123,7 +129,10 @@ fn an_event_unacked_by_any_mandatory_consumer_is_kept() {
 
 #[test]
 fn an_event_inside_24_h_is_kept() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     event(&mem, 1, OLD);
     event(&mem, 2, OLD);
     event(&mem, 3, FRESH);
@@ -136,7 +145,10 @@ fn an_event_inside_24_h_is_kept() {
 
 #[test]
 fn a_mandatory_consumer_that_lags_holds_the_trim_and_is_counted() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     for o in 1..=4 {
         event(&mem, o, OLD);
     }
@@ -167,7 +179,10 @@ fn a_mandatory_consumer_that_lags_holds_the_trim_and_is_counted() {
 
 #[test]
 fn a_mandatory_consumer_with_no_cursor_row_holds_the_trim() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     event(&mem, 1, OLD);
     cursor(&mem, SEALER, 1);
     assert_eq!(trim(&mem, &r, NOW), 0);
@@ -177,7 +192,10 @@ fn a_mandatory_consumer_with_no_cursor_row_holds_the_trim() {
 
 #[test]
 fn nothing_is_trimmed_before_the_commit_clock_has_issued_a_time() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     event(&mem, 1, OLD);
     cursor(&mem, SEALER, 1);
     cursor(&mem, RECLAIM_CONSUMER, 1);
@@ -187,7 +205,10 @@ fn nothing_is_trimmed_before_the_commit_clock_has_issued_a_time() {
 
 #[test]
 fn an_optional_consumer_behind_a_trim_resets_to_the_first_retained_event() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     for o in 1..=3 {
         event(&mem, o, OLD);
     }
@@ -225,7 +246,10 @@ fn an_optional_consumer_behind_a_trim_resets_to_the_first_retained_event() {
 /// stays within CP-019's `MAX_MUTATIONS` (256); the reclaimer's pass takes the rest in further transactions.
 #[test]
 fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_rest() {
-    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
     for o in 1..=600 {
         event(&mem, o, OLD);
     }

@@ -2711,7 +2711,7 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
         assert_eq!(started["state"], "active");
         assert_eq!(
             started["development_epochs"],
-            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": 5}])
+            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": "5"}])
         );
         assert_eq!(session_view(&b, &ds).await, started);
         let r = records(&b, "con.dev_session.started");
@@ -3210,6 +3210,149 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
         // DENY: a card the session did not pin
         let (st, body) = read(other.node.to_text()).await.unwrap();
         assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
+/// nv-stx3's ruling (3), 10 November 2026: `GET D/cards/{node_id}/capabilities` and `…/state` are `dev.session` read
+/// rows of the action gate, through the real route. ALLOW: the session's owner, demoted to console.read-only, reads
+/// both (200, the card's answer). DENY: as console.read-only, `D/start` and `D/stop` stay console.admin (403
+/// `AUZ_DENIED`, the session stays `active`); with a role that holds no `dev.session` row (an unknown role code) both
+/// reads are 403 `AUZ_DENIED` before anything is sent to the card.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_card_reads_are_read_rows_and_start_and_stop_stay_console_admin() {
+    use crate::store::{ConsoleRole as AdminRole, DevSessionState};
+    use nv_stx_console_proto::envelope::{
+        DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+    };
+    use nv_stx_types::id::PrincipalId;
+    rt().block_on(async {
+        let b = bed("chan-dev-read-role").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x4f, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |what: &'static str| {
+            let (http, addr, token, ds, node) =
+                (b.http.clone(), b.addr, b.token.clone(), ds.clone(), node.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{node}/{what} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let inline = |req: &ChannelRequest, body: Vec<u8>| ChannelResponse {
+            request_id: req.request_id,
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(body),
+            critical_keys: Vec::new(),
+        };
+        let owner = PrincipalId::parse_text(
+            &b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.created_by.clone()))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        b.console
+            .store()
+            .set_role(owner, AdminRole::ReadOnly)
+            .unwrap();
+
+        // ALLOW: console.read-only reads the card's capabilities
+        let p = read("capabilities");
+        let (stream, req) = s.dev_request().await;
+        let caps = DevCapabilities {
+            ops: vec!["dev.capabilities.get".to_owned()],
+            ..DevCapabilities::default()
+        };
+        s.respond(stream, &inline(&req, caps.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+        );
+
+        // ALLOW: and its state
+        let p = read("state");
+        let (stream, req) = s.dev_request_of(DEV_STATE_SNAPSHOT_OP).await;
+        let snapshot = DevStateSnapshot {
+            binding_generation: NonZeroU64::new(g).unwrap(),
+            credential_generation: NonZeroU64::MIN,
+            delegation_revision: 2,
+            key_epoch: 1,
+            mode: ModeCode::Development,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+            journal_high_seq: 9,
+            loaded_core: None,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline(&req, snapshot.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["mode"].clone(), v["development_epoch"].clone()), (serde_json::json!("development"), serde_json::json!("5")));
+
+        // DENY: D/start and D/stop stay console.admin; the session is still active
+        for verb in ["start", "stop"] {
+            let (st, body) = ask(
+                &b.http,
+                b.addr,
+                admin_req("POST", &format!("/dev/v1/sessions/{ds}/{verb}"), &b.token, ""),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{verb}: {body}"
+            );
+        }
+        assert_eq!(
+            b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.state))
+                .unwrap(),
+            Some(DevSessionState::Active)
+        );
+
+        // DENY: a role without dev.session (an unknown role code): both reads refused before the card is asked
+        b.console
+            .store()
+            .set_role(owner, AdminRole::Unknown(9))
+            .unwrap();
+        for what in ["capabilities", "state"] {
+            let (st, body) = read(what).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{what}: {body}"
+            );
+        }
+        // the next frame the card sees is the PONG to its PING: no dev.* REQUEST was sent
         s.still_up().await;
     });
 }

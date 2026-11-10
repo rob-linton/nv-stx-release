@@ -589,7 +589,17 @@ pub async fn seed_credential_in<T: SeedTxn>(
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
         None
     } else {
-        Some(namespace_stripe_rows(&rec.scope, s)?)
+        // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
+        // accepted); CP-019's check refuses a stripe-0 creation without it. An existing namespace gets none (no backfill)
+        let mut rows = namespace_stripe_rows(&rec.scope, s)?;
+        rows.push(crate::backup_coverage::creation_row(&rec.scope)?);
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::row_reads(&rows)? {
+            let v = txn.get(&key).await?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_rows(&rows, &stored)?;
+        Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
     let mirror = principal_mirror_row(txn, rec).await?;
