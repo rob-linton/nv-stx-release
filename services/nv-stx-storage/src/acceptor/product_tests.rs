@@ -207,6 +207,7 @@ impl World {
             secret_rings: None,
             ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
             bootstrap_statement: None,
+            meta: None,
         };
         fs::write(&s.trust_bundle, self.root.sign_bundle(content).unwrap()).unwrap();
         fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
