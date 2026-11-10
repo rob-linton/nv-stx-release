@@ -1161,3 +1161,277 @@ fn cp006_without_its_family_release_or_account_is_never_running() {
         "CP-006's nvpv.sock was dialled without an admitted release"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// S4.22 S2b-2: the CP-006 session served: CONFIG_APPLY of the stored configuration and the metrics_snapshot method
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The agent's series as a fixed source: one system-scope sample and one opaque sample, which must never cross.
+struct FixedMemory;
+
+impl SystemMetricSource for FixedMemory {
+    fn families(&self) -> Vec<nv_stx_telemetry::export::prometheus::Family> {
+        use nv_stx_telemetry::export::prometheus::{ExportScope, Family, Number, Sample, Value};
+        let sample = |scope, kind: &str, v| Sample {
+            scope,
+            labels: vec![("service", "agent".to_owned()), ("kind", kind.to_owned())],
+            value: Value::Gauge(Number::U64(v)),
+        };
+        vec![Family {
+            desc: &nv_stx_telemetry::metric::metrics::CORE_MEMORY_BYTES,
+            samples: vec![
+                sample(ExportScope::System, "rss", 4096),
+                sample(ExportScope::Opaque, "pss", 8192),
+            ],
+        }]
+    }
+}
+
+/// CP-006's own session loop ([`nv_stx_cp_006_telemetry_export::provider::serve_listener_with`]) on its socket.
+struct Cp006 {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    rt: nv_stx_cp_006_telemetry_export::provider::Runtime,
+    thread: Option<std::thread::JoinHandle<u64>>,
+}
+
+impl Cp006 {
+    fn start(b: &Bed, host_uid: u32) -> Self {
+        use nv_stx_cp_006_telemetry_export::provider;
+        let path = b.0.join("run").join(CP006.socket);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let cfg = provider::ProviderConfig {
+            release_digest: exe006_digest(),
+            host_uid,
+        };
+        let rt = provider::Runtime::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, r) = (Arc::clone(&stop), rt.clone());
+        let thread =
+            std::thread::spawn(move || provider::serve_listener_with(&listener, &cfg, &s, &r));
+        Self {
+            path,
+            stop,
+            rt,
+            thread: Some(thread),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.rt.exporter.lock().unwrap().generation()
+    }
+
+    fn wait_generation(&self, want: u64, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if self.generation() == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        let n = self.thread.take().unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&self.path);
+        n
+    }
+}
+
+/// `PUT` of `doc` straight to the store, as the route calls it; the answer's body and entity tag.
+fn put_config(
+    store: &ObservabilityHost,
+    if_match: Option<&str>,
+    key: &str,
+    doc: &str,
+) -> (Vec<u8>, String) {
+    let answer = store.update(
+        nv_stx_types::id::PrincipalId::from_bytes([0x11; 16]).unwrap(),
+        key,
+        if_match,
+        doc.as_bytes(),
+        &nv_stx_types::id::RequestId::from_bytes([0x22; 16]).unwrap(),
+        nv_stx_mgmt_api::observability::ProviderView {
+            instance: "cp-006".to_owned(),
+            state: "running".to_owned(),
+        },
+    );
+    match answer {
+        super::super::session::Answer::Tagged(200, body, tag) => (body, tag),
+        _ => panic!("the PUT was not accepted"),
+    }
+}
+
+fn sinks_json(body: &[u8]) -> Vec<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    v["sinks"].as_array().unwrap().clone()
+}
+
+/// S4.22 S2b-2, end to end over a real socket with CP-006's own session loop and exporter round:
+/// - ALLOW: the stored configuration reaches the provider as `CONFIG_APPLY` (its exporter applies generation 1), and
+///   again when the stored generation changes (2). A `metrics_snapshot` request is answered with this agent's
+///   system-scope series only (the opaque sample never crosses), decoded by CP-006's own decoder; its round exports
+///   (here to a loopback endpoint the production egress policy refuses, so the batch is counted failed and nothing is
+///   dialled), and the next request's status reaches `GET`'s view: `export` with the counts and `last_success`.
+/// - DENY: an undeclared host method is answered `ERR_UNSUPPORTED` and a malformed body `ERR_MALFORMED_MESSAGE`, and
+///   the session serves on; a report for another generation is not shown.
+/// - PRESERVE: the report never changes a `PUT` answer (no `export` member) or the entity tag.
+#[test]
+fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
+    use nv_stx_cp_006_telemetry_export::export::{self as cp006_export, ExportEnv, Round};
+    use nv_stx_extension_api::provider_channel::host::STATUS_UNSUPPORTED;
+    use nv_stx_telemetry::export::channel::{SinkStatus, SnapshotRequest, decode_snapshot};
+    use prost::Message as _;
+
+    let b = bed("c06export");
+    let uid = own_uid(&b);
+    let jdir = b.0.join("journal");
+    std::fs::create_dir_all(&jdir).unwrap();
+    let journal: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(
+        crate::journal::store::Store::open_settled(&jdir, [0x06; 16]).unwrap(),
+    ));
+    let store = Arc::new(ObservabilityHost::open(journal, 1_762_400_000_000).unwrap());
+    let doc = |path: &str| {
+        format!(
+            r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{{"name":"otel","kind":"otlp","endpoint":"https://127.0.0.1:4318{path}","planes":["metrics"],"audit_ack":"none"}}]}}"#
+        )
+    };
+    let (put1, tag1) = put_config(&store, None, "obs-config-key-000001", &doc("/a"));
+    assert_eq!(tag1, "\"1\"");
+
+    let p = Cp006::start(&b, uid);
+    let status = ExportStatus::default();
+    let ctx = Arc::new(ExportContext {
+        observability: Arc::clone(&store),
+        metrics: Arc::new(FixedMemory),
+        status: status.clone(),
+        producer_instance: 0x0123_4567_89ab_cdef,
+        service_instance_id: "node-under-test".to_owned(),
+    });
+    let (s06, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006).with_export(Some(ctx)));
+    assert!(wait_for(
+        &s06,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert!(
+        p.wait_generation(1, Duration::from_secs(5)),
+        "ALLOW: CONFIG_APPLY carried generation 1"
+    );
+
+    // the agent's answer, read by CP-006's own decoder: system scope only, the agent's producer and identity
+    let ask = |method: u16, body: &[u8]| {
+        p.rt.requester
+            .request(0, method, body, Duration::from_secs(5))
+            .unwrap()
+    };
+    let report = SnapshotRequest {
+        generation: 1,
+        sinks: vec![SinkStatus {
+            name: "otel".to_owned(),
+            exported_batches: 3,
+            last_success_unix_ms: 1_762_400_000_123,
+            failed_batches: 0,
+        }],
+    };
+    let reply = ask(1, &report.encode_to_vec());
+    assert_eq!(reply.status, "");
+    let snap = decode_snapshot(&reply.body).unwrap();
+    assert_eq!(
+        (
+            snap.producer_instance,
+            snap.service_name.as_str(),
+            snap.service_instance_id.as_str()
+        ),
+        (0x0123_4567_89ab_cdef, "nv-stx-agent", "node-under-test")
+    );
+    assert_eq!(snap.families.len(), 1);
+    assert_eq!(snap.families[0].desc.name, "nvstx_core_memory_bytes");
+    assert_eq!(
+        snap.families[0].samples.len(),
+        1,
+        "the opaque sample never crosses"
+    );
+
+    // GET's view carries the report for the stored generation; the entity tag does not move
+    let provider = || nv_stx_mgmt_api::observability::ProviderView {
+        instance: "cp-006".to_owned(),
+        state: "running".to_owned(),
+    };
+    let (view, tag) = store.view(provider(), status.get().as_ref());
+    assert_eq!(
+        tag, tag1,
+        "PRESERVE: the report is not part of the revision"
+    );
+    let e = view.sinks[0]
+        .export
+        .as_ref()
+        .expect("ALLOW: GET shows export");
+    assert_eq!(
+        (e.exported_batches.as_str(), e.failed_batches.as_str()),
+        ("3", "0")
+    );
+    assert_eq!(
+        e.last_success.as_ref().map(|t| String::from(t.clone())),
+        Some("2025-11-06T03:33:20.123Z".to_owned())
+    );
+
+    // DENY: an undeclared method and a malformed body are refused; the session serves on
+    assert_eq!(ask(2, b"").status, STATUS_UNSUPPORTED);
+    assert_eq!(ask(1, &[0xff, 0xff]).status, "ERR_MALFORMED_MESSAGE");
+    assert_eq!(s06.get(), ProviderState::Running);
+
+    // CP-006's own round: the snapshot decodes and the batch is attempted; the production egress policy refuses the
+    // loopback collector, so it is counted failed, and the next round's request reports that to the agent
+    let env = ExportEnv {
+        sleep: Arc::new(|_| {}),
+        ..ExportEnv::production(&[])
+    };
+    assert!(matches!(
+        cp006_export::round(&p.rt.exporter, &p.rt.requester, &env),
+        Round::Exported
+    ));
+    assert!(matches!(
+        cp006_export::round(&p.rt.exporter, &p.rt.requester, &env),
+        Round::Exported
+    ));
+    let (view, _) = store.view(provider(), status.get().as_ref());
+    let e = view.sinks[0].export.as_ref().unwrap();
+    assert_eq!(
+        (
+            e.exported_batches.as_str(),
+            e.failed_batches.as_str(),
+            e.last_success.is_none()
+        ),
+        ("0", "1", true)
+    );
+
+    // a new generation is carried again; a report of the old one is not shown, and PUT answers never carry export
+    let (put2, tag2) = put_config(&store, Some("\"1\""), "obs-config-key-000002", &doc("/b"));
+    assert_eq!(tag2, "\"2\"");
+    assert!(
+        p.wait_generation(2, Duration::from_secs(5)),
+        "ALLOW: CONFIG_APPLY carried generation 2"
+    );
+    status.set(ExportReport {
+        generation: 1,
+        sinks: report.sinks.clone(),
+    });
+    let (view, _) = store.view(provider(), status.get().as_ref());
+    assert!(
+        view.sinks[0].export.is_none(),
+        "DENY: another generation's report"
+    );
+    for put in [&put1, &put2] {
+        assert!(
+            sinks_json(put)[0].get("export").is_none(),
+            "PRESERVE: a PUT answer never carries export"
+        );
+    }
+    sup.unwrap().stop();
+    assert!(p.finish() >= 1);
+}

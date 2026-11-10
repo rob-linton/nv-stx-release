@@ -22,9 +22,12 @@ use std::time::Instant;
 use nv_stx_config::observability_record::{self as rec, ObservabilityRecord, RecordError};
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_journal::frame::Frame;
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, ObservabilityConfigView, ProviderView, SinkConfigView, UPDATE_OPERATION,
+    AuditCopy, ObservabilityConfigView, ProviderView, SinkConfigView, SinkExportView,
+    UPDATE_OPERATION,
 };
+use nv_stx_telemetry::export::channel::{self as export_channel, SinkStatus};
 use nv_stx_telemetry::export::sink::{Plane, SinkSet};
 use nv_stx_types::id::{PrincipalId, RequestId};
 
@@ -111,9 +114,38 @@ fn fold_frames<'a>(
 }
 
 /// The view of `stored` (generation `"0"` and no sinks when `None`), with `provider` (S4.22 S2a: the CP-006 process's
-/// state, read by the route from its supervisor). Never an endpoint (class S3, SEAM-18 §3.2).
+/// state, read by the route from its supervisor). Never an endpoint (class S3, SEAM-18 §3.2), and never an export
+/// report: this is the view a `PUT` answers and replays.
 pub(crate) fn view_of(stored: Option<&Stored>, provider: ProviderView) -> ObservabilityConfigView {
-    let (generation, sinks) = stored_view(stored);
+    view_with_export(stored, provider, None)
+}
+
+/// [`view_of`], with each sink's `export` member from `report` (S4.22 S2b-2) when the report is for the stored
+/// generation. `GET` only.
+fn view_with_export(
+    stored: Option<&Stored>,
+    provider: ProviderView,
+    report: Option<&ExportReport>,
+) -> ObservabilityConfigView {
+    let (generation, mut sinks) = stored_view(stored);
+    // SEAM-18 INV-TEL-36: a report for another generation describes another configuration, so it is not shown
+    if let (Some(s), Some(r)) = (stored, report)
+        && r.generation == s.generation
+    {
+        for v in &mut sinks {
+            v.export = r
+                .sinks
+                .iter()
+                .find(|x| x.name == v.name)
+                .map(|x| SinkExportView {
+                    exported_batches: x.exported_batches.to_string(),
+                    failed_batches: x.failed_batches.to_string(),
+                    last_success: (x.last_success_unix_ms > 0)
+                        .then(|| Rfc3339Millis::from_unix_millis(x.last_success_unix_ms))
+                        .flatten(),
+                });
+        }
+    }
     ObservabilityConfigView {
         generation,
         sinks,
@@ -139,9 +171,39 @@ fn stored_view(stored: Option<&Stored>) -> (String, Vec<SinkConfigView>) {
                 .planes()
                 .contains(Plane::Audit)
                 .then_some(AuditCopy::Unavailable),
+            export: None,
         })
         .collect();
     (s.generation.to_string(), sinks)
+}
+
+/// The export provider's last report (S4.22 S2b-2): the generation it applied and its sinks' status, as its
+/// `metrics_snapshot` request carried them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExportReport {
+    pub(crate) generation: u64,
+    pub(crate) sinks: Vec<SinkStatus>,
+}
+
+/// Where the CP-006 supervisor leaves the provider's last [`ExportReport`] and `GET` reads it. Display data only:
+/// it never changes the configuration, its revision or a `PUT` answer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExportStatus(Arc<Mutex<Option<ExportReport>>>);
+
+impl ExportStatus {
+    pub(crate) fn set(&self, report: ExportReport) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+    }
+
+    pub(crate) fn get(&self) -> Option<ExportReport> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// One accepted PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
@@ -212,12 +274,29 @@ impl ObservabilityHost {
         }
     }
 
-    /// The stored configuration's view, with `provider`, and its entity tag (the stored generation only: the provider's
-    /// state is not part of the revision).
-    pub(crate) fn view(&self, provider: ProviderView) -> (ObservabilityConfigView, String) {
+    /// The stored configuration's view, with `provider` and, for the stored generation, the export provider's
+    /// `report` (S4.22 S2b-2), and its entity tag (the stored generation only: neither the provider's state nor its
+    /// report is part of the revision).
+    pub(crate) fn view(
+        &self,
+        provider: ProviderView,
+        report: Option<&ExportReport>,
+    ) -> (ObservabilityConfigView, String) {
         let st = self.state();
         let g = st.current.as_ref().map_or(0, |c| c.generation);
-        (view_of(st.current.as_ref(), provider), format!("\"{g}\""))
+        (
+            view_with_export(st.current.as_ref(), provider, report),
+            format!("\"{g}\""),
+        )
+    }
+
+    /// The stored configuration as the export provider's `CONFIG_APPLY` carries it (S4.22 S2b-2): its generation and
+    /// its export sinks ([`export_channel::encode_config`]; audit sinks never cross). `None` while nothing is stored.
+    pub(crate) fn export_config(&self) -> Option<(u64, Vec<u8>)> {
+        let st = self.state();
+        st.current
+            .as_ref()
+            .map(|c| (c.generation, export_channel::encode_config(&c.set)))
     }
 
     /// `PUT /v1/system/observability/config` after the route's head checks: `principal`'s replace of the configuration

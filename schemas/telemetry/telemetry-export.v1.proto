@@ -1,0 +1,80 @@
+// x-nv-stx-seam: SEAM-18
+// x-nv-stx-seam-version: 1.0
+//
+// The bodies of CP-006's nvpv/1 family nv-stx.telemetry-export.v1 (SEAM-18 owner ruling Q1; SEAM-16 §3.19.5; S4.22
+// S2b-2). body_encoding protobuf. The Rust messages are written by hand with prost derive in
+// crates/nv-stx-telemetry/src/export/channel.rs. Field numbers are append-only.
+//
+//   CONFIG_APPLY (0x08, host -> CP-006, the generation in the frame) ... ExportConfig
+//   REQUEST 0x14 method 1 metrics_snapshot (CP-006 -> host) ........... SnapshotRequest
+//   RESPONSE 0x15 to it (host -> CP-006) .............................. MetricsSnapshot
+//
+// Methods 2 audit_batches and 3 audit_ack (nv-stx6's C3/C4) are S4's and have no body here yet.
+syntax = "proto3";
+
+package nvstx.telemetry.export.v1;
+
+// One export sink. Only sinks that carry no audit travel; the provider re-runs the sink-document check
+// (nv-stx.telemetry-sinks.v1) on them before any is used. endpoint is class S3 (SEAM-18 §3.2).
+message SinkEntry {
+  string name = 1;
+  string kind = 2;
+  string endpoint = 3;
+  repeated string planes = 4;
+  string audit_ack = 5;
+}
+
+// The CONFIG_APPLY body.
+message ExportConfig {
+  repeated SinkEntry sinks = 1;
+}
+
+// One sink's export status since its generation was applied.
+message SinkStatus {
+  string name = 1;
+  uint64 exported_batches = 2;       // accepted by the collector (200, profile-v1 body)
+  uint64 last_success_unix_ms = 3;   // 0 = never
+  uint64 failed_batches = 4;         // rejected, refused by the egress grant, or failing after the retries
+}
+
+// The metrics_snapshot REQUEST body: the generation applied (0 = none) and its sinks' status.
+message SnapshotRequest {
+  uint64 generation = 1;
+  repeated SinkStatus sinks = 2;
+}
+
+message LabelPair {
+  string key = 1;
+  string value = 2;
+}
+
+message HistogramValue {
+  repeated uint64 buckets = 1;       // per bucket, not cumulative; one per registered bound, the last +Inf
+  double sum = 2;
+}
+
+message SampleValue {
+  repeated LabelPair labels = 1;
+  oneof value {
+    uint64 counter_u64 = 2;
+    double counter_f64 = 3;
+    uint64 gauge_u64 = 4;
+    double gauge_f64 = 5;
+    bool info = 6;
+    HistogramValue histogram = 7;
+  }
+}
+
+// One registered metric (metrics.v1.toml name) exported at system scope, with its system-scope samples.
+message FamilyValue {
+  string name = 1;
+  repeated SampleValue samples = 2;
+}
+
+// The metrics_snapshot RESPONSE body.
+message MetricsSnapshot {
+  uint64 producer_instance = 1;      // random per producer process; a change re-anchors the producer epoch
+  string service_name = 2;
+  string service_instance_id = 3;
+  repeated FamilyValue families = 4;
+}

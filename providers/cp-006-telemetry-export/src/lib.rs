@@ -7,11 +7,15 @@
 //! `[providers]` names `cp-006`. `main` adopts that one listener through `nv_stx_provider_sdk::activation::listener`
 //! (SEAM-16 OD-EXT-36 (a)) and serves it.
 //!
-//! Not in this slice: the methods (`metrics_snapshot`, `audit_batches`, `audit_ack`; every dispatch is
-//! `ERR_FEATURE_PLANNED`), `CONFIG_APPLY` of the sink configuration (S2b), the OTLP exporter and egress (S2b), the
-//! spool (S3) and R2 audit delivery (S4).
+//! S4.22 S2b-2 adds the OTLP metrics exporter ([`export`]): the agent's `CONFIG_APPLY` sets the sinks, the export
+//! thread calls the host method `metrics_snapshot`, encodes with OTLP export profile v1 and posts each batch over
+//! HTTP/1.1 ([`http`]) and TLS 1.3 under the sink's E-10 egress grant (`nv_stx_net::egress`).
+//!
+//! Not in this slice: the spool and its long backoff (S3), R2 audit delivery (`audit_batches`, `audit_ack`; S4).
 #![forbid(unsafe_code)]
 
+pub mod export;
+pub mod http;
 pub mod provider;
 
 pub use provider::serve_listener;

@@ -2017,6 +2017,7 @@ dependencies = [
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
+ "nv-stx-cp-006-telemetry-export",
  "nv-stx-cp-020-rack-telemetry",
  "nv-stx-cp-023-admin",
  "nv-stx-errors",
@@ -2191,8 +2192,14 @@ name = "nv-stx-cp-006-telemetry-export"
 version = "0.1.0"
 dependencies = [
  "nv-stx-extension-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
+ "nv-stx-types",
+ "prost 0.14.4",
+ "rcgen",
+ "rustls",
  "tracing",
 ]
 
