@@ -125,10 +125,10 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     let args: Vec<std::ffi::OsString> = args.into_iter().collect();
     // S1.23 P6: the `check-front` subcommand (#1834's phase-2 contract), the one argv besides `--config <path>`
     #[cfg(feature = "first-tenant")]
-    if let Some((first, rest)) = args.split_first() {
-        if first == first_tenant::CHECK_FRONT {
-            return check_front(rest);
-        }
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::CHECK_FRONT
+    {
+        return check_front(rest);
     }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
