@@ -170,6 +170,12 @@ impl PutMetadata {
         self
     }
 
+    /// What `put.admit` sees of the PUT (S2.7): its `Content-Type` (empty for none) and its `x-amz-meta-*` entries,
+    /// sorted by name, never the tags or the body (SEAM-16 INV-EXT-32).
+    pub(crate) fn gate_view(&self) -> (&[u8], &[px::UserMetadataEntry]) {
+        (&self.content_type, &self.user_metadata)
+    }
+
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
     /// (`S3_METADATA_TOO_LARGE`) and a repeated name before any dispatch; the entries are sorted by name bytes here, so
     /// the wire has one encoding and storage stores them in a deterministic order.
@@ -495,7 +501,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         tokio::time::timeout(idle, async move {
             // R4: the head's own write is the child span `lb.reply_head` (bed_spans); a direct GET's empty head is none
             if let Some(h) = head.filter(|h| !h.is_empty()) {
-                let timer = crate::bed_spans::Timer::start();
+                let timer = crate::spans::Timer::start();
                 let wrote = out.write_all(&h).await;
                 timer.end("lb.reply_head", wrote.is_ok());
                 wrote?;
@@ -646,6 +652,7 @@ impl<T> core::ops::Deref for Picked<'_, T> {
 impl<T> Drop for Picked<'_, T> {
     fn drop(&mut self) {
         self.load.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        nv_stx_runtime::placement::leave();
     }
 }
 
@@ -811,6 +818,8 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
+                // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
+                nv_stx_runtime::placement::enter();
                 return Some(Picked {
                     member: member.current(),
                     load,
@@ -1191,12 +1200,12 @@ impl ExecClient {
         part: Option<PartPermit>,
     ) -> Result<PutStream, ExecFail> {
         // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let held = self.slot(h, SlotWait::Stream).await;
         timer.end("exec.slot", held.is_ok());
         let held = held?;
         let h = &held.header;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
@@ -1209,7 +1218,7 @@ impl ExecClient {
         };
         op.early_windows(early)
             .map_err(|_| internal("early windows outside a single-shot PUT"))?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
         timer.end("exec.dispatch", dispatched.is_ok());
         let stream = Owned(dispatched?, None);
@@ -1319,13 +1328,13 @@ impl ExecClient {
     ) -> Result<(), ExecFail> {
         // R4: the GET's stream steps are child spans (bed_spans), as the PUT's stream start; then `exec.accepted`,
         // `exec.stream` and `exec.tail` below
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let held = self.slot(h, SlotWait::Stream).await;
         timer.end("exec.slot", held.is_ok());
         let held = held?;
         let h = &held.header;
         let until = until(h.deadline);
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await;
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
@@ -1339,7 +1348,7 @@ impl ExecClient {
         // the window this GET's plan names (the dispatch's `window_size`): storage serves a declined relay GET inline in
         // windows of this size, so every inline window of this GET is bounded by it, never by the inline plan's
         let window = plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size()));
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let dispatched = self
             .dispatch(
                 h,
@@ -1352,9 +1361,9 @@ impl ExecClient {
             .await;
         timer.end("exec.dispatch", dispatched.is_ok());
         // R4: Dispatch sent to `Accepted`, `Accepted` to `StreamEnd`, `StreamEnd` to `Completed` handled
-        let mut to_accepted = Some(crate::bed_spans::Timer::start());
-        let mut to_stream_end: Option<crate::bed_spans::Timer> = None;
-        let mut to_completed: Option<crate::bed_spans::Timer> = None;
+        let mut to_accepted = Some(crate::spans::Timer::start());
+        let mut to_stream_end: Option<crate::spans::Timer> = None;
+        let mut to_completed: Option<crate::spans::Timer> = None;
         let mut stream = Owned(
             dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
@@ -1425,7 +1434,7 @@ impl ExecClient {
                             if let Some(t) = to_accepted.take() {
                                 t.end("exec.accepted", true);
                             }
-                            to_stream_end = Some(crate::bed_spans::Timer::start());
+                            to_stream_end = Some(crate::spans::Timer::start());
                             // operator q44 R-E, the size band: storage serves this GET inline, announced before any
                             // window (INV-RPC-04); only a relay plan may be declined
                             relay = relay_after_accepted(relay, a.served_inline)?;
@@ -1548,7 +1557,7 @@ impl ExecClient {
                             if let Some(t) = to_stream_end.take() {
                                 t.end("exec.stream", true);
                             }
-                            to_completed = Some(crate::bed_spans::Timer::start());
+                            to_completed = Some(crate::spans::Timer::start());
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
@@ -1986,7 +1995,7 @@ impl core::fmt::Debug for PutStream {
 impl PutStream {
     /// Waits for `Accepted`, as the `exec.accepted` child span (D37 item C).
     async fn take_accepted(&mut self) -> Result<(), ExecFail> {
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let accepted = self.accepted().await;
         timer.end("exec.accepted", accepted.is_ok());
         accepted
@@ -2175,7 +2184,7 @@ impl PutStream {
         validated: u32,
     ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let settled = self.settle().await;
         timer.end("exec.settle", settled.is_ok());
         settled?;
@@ -2252,7 +2261,7 @@ impl PutStream {
         for (i, e) in events.into_iter().enumerate() {
             send(&self.stream, e, i == last, idle()).await?;
         }
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let completed = self.await_completed().await;
         timer.end("exec.completed", completed.is_ok());
         completed
@@ -3201,7 +3210,7 @@ mod get_out_tests {
     /// owned one.
     #[test]
     fn a_frame_window_is_written_from_its_frame() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3234,7 +3243,7 @@ mod get_out_tests {
     /// accepted `Completed`). A GET that fails before `finish` has therefore never handed the client its whole body.
     #[test]
     fn a_streamed_body_stays_one_window_behind_and_its_last_window_waits_for_completed() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec());
@@ -3259,7 +3268,9 @@ mod get_out_tests {
     /// cuObject GET used RDMA. ALLOW: a direct GET's windows go to the client's region through the provider as it does
     /// them (`relay::direct_get`: a `GetOut` with an empty head over a `DirectSink`), each one `rdma.write` (three
     /// windows: `calls` 3), and its empty head is no reply write. DENY: the same windows streamed over the connection
-    /// record no `rdma.write`; their head's write is the one `lb.reply_head`.
+    /// record no `rdma.write`; their head's write is the one `lb.reply_head`. The spans are the bed's (a product build
+    /// records none, `crate::spans`).
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn a_direct_get_counts_its_rdma_writes_and_an_inline_get_none() {
         use nv_stx_transport::cuobject::{Descriptor, DirectClientWriter, WriteFuture};
@@ -3273,7 +3284,7 @@ mod get_out_tests {
         const TOKEN: &str =
             "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
         let windows = [&b"w0"[..], b"w1", b"w2"];
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let landed = Arc::new(Landed(StdMutex::new(Vec::new())));
             let region = Descriptor::parse(TOKEN.as_bytes()).expect("descriptor");
             let writer: Arc<dyn DirectClientWriter> = landed.clone();
@@ -3317,7 +3328,7 @@ mod get_out_tests {
     /// without `finish`, and the client holds fewer bytes than the head's `Content-Length`.
     #[test]
     fn a_streamed_get_that_stops_before_completed_never_writes_its_last_window() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3329,7 +3340,7 @@ mod get_out_tests {
             assert_eq!(tap.seen(), b"H|aabb", "the last window never left");
         });
         // a one-window object: the whole response waits for Completed, so a failure renders a plain error
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3350,7 +3361,7 @@ mod get_out_tests {
         use tokio::io::AsyncReadExt as _;
         let idle = Duration::from_millis(300);
         let window = vec![7u8; 32];
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             // a 64-byte pipe drained every 25 ms: each write waits at most one drain
             let (mut conn, mut client) = tokio::io::duplex(64);
             let reader = tokio::spawn(async move {
@@ -3381,7 +3392,7 @@ mod get_out_tests {
             );
             assert_eq!(reader.await.expect("reader"), 2 + 40 * 32);
         });
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             // a client that never reads: the pipe holds two windows, the third write stalls
             let (mut conn, _client) = tokio::io::duplex(64);
             let mut out = GetOut::with_idle(&mut conn, b"H|".to_vec(), idle);

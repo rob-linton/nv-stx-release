@@ -11,6 +11,9 @@ pub const SEAM_VERSION: &str = "1.0";
 pub mod exit;
 pub mod notify;
 pub mod panic;
+/// Quiet placement (SEAM-19 §3.10 table `placement`): the lb's and storage's feature, never the agent's.
+#[cfg(feature = "placement")]
+pub mod placement;
 pub mod service;
 
 pub use panic::{

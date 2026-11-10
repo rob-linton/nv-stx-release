@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -570,6 +570,9 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00020002 `io.replay.record_quarantined` (SEAM-05).
+        #[prost(message, tag = "131074")]
+        IoReplayRecordQuarantined(super::IoReplayRecordQuarantined),
         /// 0x00080004 `ext.installation.activating` (SEAM-16).
         #[prost(message, tag = "524292")]
         ExtInstallationActivating(super::ExtInstallationChange),
@@ -597,6 +600,9 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000C `mgt.recovery.policy_set` (SEAM-17; WP-D1-18 slice 1a).
+        #[prost(message, tag = "458764")]
+        MgtRecoveryPolicySet(super::MgtRecoveryPolicySet),
         /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
         #[prost(message, tag = "458765")]
         MgtAccountCreated(super::MgtAccountChanged),
@@ -630,6 +636,39 @@ pub mod audit_details {
         /// 0x000B0013 `con.source.changed` (SEAM-23; WP-D3-29 task 2).
         #[prost(message, tag = "720915")]
         ConSourceChanged(super::ConSourceChanged),
+        /// 0x000B0017 `con.enrollment.requested` (SEAM-23).
+        #[prost(message, tag = "720919")]
+        ConEnrollmentRequested(super::ConEnrollmentRequested),
+        /// 0x000B0018 `con.enrollment.approved` (SEAM-23).
+        #[prost(message, tag = "720920")]
+        ConEnrollmentApproved(super::ConEnrollmentApproved),
+        /// 0x000B0019 `con.enrollment.denied` (SEAM-23).
+        #[prost(message, tag = "720921")]
+        ConEnrollmentDenied(super::ConEnrollmentDenied),
+        /// 0x000B001A `con.enrollment.redeemed` (SEAM-23).
+        #[prost(message, tag = "720922")]
+        ConEnrollmentRedeemed(super::ConEnrollmentRedeemed),
+        /// 0x000B001B `con.device.updated` (SEAM-23).
+        #[prost(message, tag = "720923")]
+        ConDeviceUpdated(super::ConDeviceUpdated),
+        /// 0x000B001C `con.job.created` (SEAM-23).
+        #[prost(message, tag = "720924")]
+        ConJobCreated(super::ConJobCreated),
+        /// 0x000B001D `con.dev_session.created` (SEAM-23).
+        #[prost(message, tag = "720925")]
+        ConDevSessionCreated(super::ConDevSessionCreated),
+        /// 0x000B001E `con.dev_session.operation` (SEAM-23).
+        #[prost(message, tag = "720926")]
+        ConDevSessionOperation(super::ConDevSessionOperation),
+        /// 0x000B001F `con.store.recovered` (SEAM-23).
+        #[prost(message, tag = "720927")]
+        ConStoreRecovered(super::ConStoreRecovered),
+        /// 0x000B0020 `con.enrollment.mismatch` (SEAM-23).
+        #[prost(message, tag = "720928")]
+        ConEnrollmentMismatch(super::ConEnrollmentMismatch),
+        /// 0x000B0021 `con.enrollment.expired` (SEAM-23).
+        #[prost(message, tag = "720929")]
+        ConEnrollmentExpired(super::ConEnrollmentExpired),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -711,6 +750,23 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+}
+
+/// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryPolicySet {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced policy's generation; 0 when there was none.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation` + 1.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 1..=8 SHA-256 digests of 32 bytes each (the keys' `key_id`s), in policy order.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_ids: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
@@ -1000,6 +1056,164 @@ pub struct ConAdminRoleChanged {
     pub to_role: Option<u32>,
 }
 
+/// `ConEnrollmentRequested` (SEAM-23 §3.4.2; nv-stx3's shape, 9 November 2026). IDs only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentRequested {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 32 bytes, the card's v1 `NodeFingerprint`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `ConEnrollmentApproved` (SEAM-23 §3.4.3).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentApproved {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0-8 bytes, the delegated groups' SEAM-23 §3.5.3 codes (1-8), strictly ascending.
+    #[prost(bytes = "vec", tag = "3")]
+    pub action_groups: Vec<u8>,
+    /// 0-16: the distinct delegated names that are not §3.5.3 group names (they grant nothing).
+    #[prost(uint32, tag = "4")]
+    pub unrecognized_count: u32,
+}
+
+/// `ConEnrollmentDenied` (SEAM-23 §3.4.3).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentDenied {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+}
+
+/// `ConEnrollmentRedeemed` (SEAM-23 §3.4.4).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentRedeemed {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0 or 16 bytes, the `ConsoleBindingId` the console knows (empty until the card's HELLO names it).
+    #[prost(bytes = "vec", tag = "3")]
+    pub binding_id: Vec<u8>,
+    /// 1 first (the consumption), 2 redelivery (the stored credential re-delivered, INV-CON-06).
+    #[prost(uint32, tag = "4")]
+    pub delivery: u32,
+}
+
+/// `ConDeviceUpdated` (SEAM-23 §11 `S/registered-devices` PATCH).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDeviceUpdated {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// 1-3 bytes, strictly ascending: 1 labels, 2 groups, 3 `delegated_actions`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub changed_fields: Vec<u8>,
+}
+
+/// `ConJobCreated` (SEAM-23 §3.18).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConJobCreated {
+    /// 16 bytes, the `DeploymentJobId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// 1 stage (the job's action).
+    #[prost(uint32, tag = "2")]
+    pub job_kind: u32,
+    /// At least 1: the job's target cards.
+    #[prost(uint32, tag = "3")]
+    pub device_count: u32,
+}
+
+/// `ConDevSessionCreated` (SEAM-23 §3.20.1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionCreated {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 16 bytes per pinned card, 1-16 cards, in the session's order.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_ids: Vec<u8>,
+}
+
+/// `ConDevSessionOperation` (SEAM-23 §3.19, §3.20).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionOperation {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 1 stop, 2 `os_action`, 3 build, 4 `build_cancel`, 5 artifact, 6 bundle, 7 `core_bootstrap`.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    /// At least 1 when present: the record's seq in the session.
+    #[prost(uint64, optional, tag = "3")]
+    pub seq: Option<u64>,
+    /// 0 or 32 bytes: the SHA-256 artifact digest the record names.
+    #[prost(bytes = "vec", tag = "4")]
+    pub digest: Vec<u8>,
+}
+
+/// `ConStoreRecovered` (SEAM-23; the console store's poison-marker recovery).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConStoreRecovered {
+    /// 16 bytes, the poison marker's `boot_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub poisoned_boot_id: Vec<u8>,
+    /// 16 bytes, the running boot's `boot_id`, never `poisoned_boot_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub current_boot_id: Vec<u8>,
+    /// The last C1 index replayed; 0 when none.
+    #[prost(uint64, tag = "3")]
+    pub chain_index: u64,
+}
+
+/// `ConEnrollmentMismatch` (SEAM-23 §3.4.3, §3.4.6; nv-stx3's shape, 9 November 2026). Fingerprints only, never key
+/// bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentMismatch {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0 or 32 bytes: the administrator's `expected_fingerprint` as a v1 `NodeFingerprint` (empty when it is not one).
+    #[prost(bytes = "vec", tag = "3")]
+    pub expected_fingerprint: Vec<u8>,
+    /// 32 bytes, the card's v1 `NodeFingerprint`, as presented at create.
+    #[prost(bytes = "vec", tag = "4")]
+    pub presented_fingerprint: Vec<u8>,
+}
+
+/// `ConEnrollmentExpired` (SEAM-23 §3.4.7; nv-stx3's shape, 9 November 2026).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentExpired {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// The route that observed the transition: 1 approve, 2 deny, 3 redeem.
+    #[prost(uint32, tag = "3")]
+    pub observed_by: u32,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -1012,9 +1226,21 @@ pub struct ConBindingRemoved {
     /// At least 1 (`0x8021` key 6).
     #[prost(uint64, tag = "3")]
     pub binding_generation: u64,
-    /// 1-8, the `0x8023` key 11 claim-cause code.
+    /// 1-8, the `0x8023` key 11 claim-cause code; 0 in the unregister form.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+    /// The unregister form (SEAM-23 §3.7.3): 1 active, 3 revoked or 4 removed (`0x8021` key 14 before); else 0.
+    #[prost(uint32, tag = "5")]
+    pub from_state: u32,
+    /// The unregister form: `0x8021` key 7, 0 when never established; else 0.
+    #[prost(uint64, tag = "6")]
+    pub credential_generation: u64,
+    /// The unregister form: true exactly when `from_state` is 4 (a no-op, SEAM-13 §3.3 item 8).
+    #[prost(bool, tag = "7")]
+    pub unchanged: bool,
+    /// The unregister form: 1 local; else 0.
+    #[prost(uint32, tag = "8")]
+    pub initiator: u32,
 }
 
 /// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
@@ -1054,6 +1280,29 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoReplayRecordQuarantined {
+    /// 16 bytes, SEAM-04 `SegmentId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub segment_id: Vec<u8>,
+    /// The record's offset in its segment.
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// The quarantined span's length; 0 = to the segment's end.
+    #[prost(uint64, tag = "3")]
+    pub len: u64,
+    /// The SEAM-20 `ErrorCode` that refused it; never 0.
+    #[prost(uint32, tag = "4")]
+    pub reason_code: u32,
+    /// Empty, or 16 bytes, SEAM-02 `CommitId`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
+    /// Empty, or 16 bytes, `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub internal_generation: Vec<u8>,
 }
 
 /// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and

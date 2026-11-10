@@ -78,7 +78,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::catalog::{Catalog, duplicate, field};
+use crate::catalog::{Catalog, DocumentError, duplicate, field};
 use crate::lb_adapter::{
     EndpointDirectory, FencedFacts, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
     ServiceAssignments,
@@ -589,7 +589,17 @@ pub async fn seed_credential_in<T: SeedTxn>(
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
         None
     } else {
-        Some(namespace_stripe_rows(&rec.scope, s)?)
+        // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
+        // accepted); CP-019's check refuses a stripe-0 creation without it. An existing namespace gets none (no backfill)
+        let mut rows = namespace_stripe_rows(&rec.scope, s)?;
+        rows.push(crate::backup_coverage::creation_row(&rec.scope)?);
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::row_reads(&rows)? {
+            let v = txn.get(&key).await?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_rows(&rows, &stored)?;
+        Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
     let mirror = principal_mirror_row(txn, rec).await?;
@@ -1400,15 +1410,15 @@ impl BedConfigSource {
         domain: &DevTrustDomain,
         uids: UidView,
     ) -> Result<Self, BedSourceError> {
-        let (catalog, file) = Catalog::parse(bytes, |td| {
+        let (catalog, file) = Catalog::parse_unsigned(bytes, |td| {
             // a second check, never the gate: the gate is the verified domain the caller holds
             if td == domain.as_str() {
                 Ok(())
             } else {
-                Err(field(
-                    "trust_domain",
-                    "differs from the node's verified trust domain",
-                ))
+                Err(DocumentError::Field {
+                    key: "trust_domain",
+                    rule: "differs from the node's verified trust domain",
+                })
             }
         })?;
         let token_ids: Vec<u32> = file.token_root.iter().map(|r| r.key_id).collect();

@@ -33,6 +33,7 @@ use crate::outbox::EventClass;
 use crate::records::audit_batch::{
     AUDIT_BATCH_SCHEMA_ID, AUDIT_BATCH_SCHEMA_VERSION, AuditBatchBody,
 };
+use crate::records::backup;
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
@@ -1675,6 +1676,93 @@ impl object_tags::ObjectTags {
     }
 }
 
+/// The BackupRecord family tag (§3.4.4; SEAM-24 §3.3 kinds).
+pub const FAMILY_BACKUP_RECORD: u8 = 0xB0;
+/// BackupRecord kind `0x0B` BackupKeyDependency (SEAM-24 §3.12.1).
+pub const BACKUP_KIND_KEY_DEPENDENCY: u8 = 0x0B;
+/// BackupRecord kind `0x0C` BackupCoverage (XO ruling (ii), 9 November 2026; pilot, owed to the SEAM-24 kind table).
+pub const BACKUP_KIND_COVERAGE: u8 = 0x0C;
+
+/// BackupCoverage key: `(kind 0x0C, id = the namespace's own NamespaceId)`, one row per namespace. A row stored under
+/// another namespace's id is refused on read and write ([`Record::self_key_in`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupCoverageKey {
+    pub namespace: nv_stx_types::id::NamespaceId,
+}
+
+impl ReadSetKey for BackupCoverageKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_COVERAGE).id(self.namespace.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// BackupKeyDependency key (SEAM-24 §3.3): `(kind 0x0B, id = key_id, sub:u64 = key_version)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupKeyDependencyKey {
+    /// The SEAM-15 `KeyId` (16 bytes, non-zero).
+    pub key_id: [u8; 16],
+    pub key_version: u64,
+}
+
+impl ReadSetKey for BackupKeyDependencyKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_KEY_DEPENDENCY)
+            .id(&self.key_id)?
+            .u64(self.key_version);
+        Ok(())
+    }
+}
+
+read_set_key!(BackupCoverageKey, BackupKeyDependencyKey);
+
+impl Record for backup::BackupCoverage {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = backup::BACKUP_COVERAGE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = backup::BACKUP_SCHEMA_VERSION;
+    type Key = BackupCoverageKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, backup::BACKUP_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BackupCoverageKey>, MdError> {
+        // the body names nothing; the key's own namespace is checked where the namespace is known (self_key_in)
+        Ok(None)
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: one row per namespace, stored under that namespace's own id (R9's rule)
+        Ok(Some(
+            BackupCoverageKey {
+                namespace: ns.namespace,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+impl Record for backup::BackupKeyDependency {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = backup::BACKUP_KEY_DEPENDENCY_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = backup::BACKUP_SCHEMA_VERSION;
+    type Key = BackupKeyDependencyKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, backup::BACKUP_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// (P9 9b-1) The administrative ClusterBootstrap family tag: the system-scope first-tenant bootstrap latch (tag
 /// cleared with nv-stx5 and nv-stx, 10 Nov 2026; the §3.4.6 row follows in the daily docs PR).
 pub const FAMILY_CLUSTER_BOOTSTRAP: u8 = 0x2B;
@@ -1718,6 +1806,36 @@ impl Record for crate::records::cluster_bootstrap::ClusterBootstrap {
         )?;
         Ok(bodies::decode_body(body)?)
     }
+}
+
+/// SEAM-24 §3.12.1 (XO ruling (ii) condition 2, 9 November 2026): the one typed writer of a BackupKeyDependency `0x0B`
+/// row. It writes `dep` at `k` and, in the same transaction, puts the namespace's BackupCoverage as accepted: a row
+/// already accepted keeps its `first_accepted_seq` (the first stays the first, never lowered), and an absent or
+/// never-accepted row becomes `accepted_seq`. CP-019's commit refuses a `0x0B` put without that coverage put, so a
+/// writer that bypasses this function cannot commit either.
+///
+/// # Errors
+/// The transaction's read and write errors.
+pub async fn upsert_key_dependency<T: GuardedTxn>(
+    txn: &mut T,
+    namespace: nv_stx_types::id::NamespaceId,
+    k: &BackupKeyDependencyKey,
+    dep: &backup::BackupKeyDependency,
+    accepted_seq: core::num::NonZeroU64,
+) -> Result<(), MdError> {
+    let ck = BackupCoverageKey { namespace };
+    let stored = txn
+        .get_for_update::<backup::BackupCoverage>(&ck)
+        .await?
+        .and_then(|v| v.record.first_accepted_seq);
+    let first = stored.unwrap_or(accepted_seq.get());
+    txn.put(
+        &ck,
+        &backup::BackupCoverage {
+            first_accepted_seq: Some(first),
+        },
+    )?;
+    txn.put(k, dep)
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
@@ -3290,6 +3408,13 @@ pub trait MetadataAuthority: Send + Sync + 'static {
         scope: &MetadataScope,
         sel: &ObjectSelector,
     ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send;
+
+    /// SEAM-05 OD-IO-05 (G2): the undetermined commit `commit` is now settled (a reconcile read its `Committed` or
+    /// `Abandoned` marker, or wrote `Abandoned` by CAS on absence, INV-MD-60), so it can no longer commit later. A
+    /// broker that held it for a policy writer's drain releases it. The default holds nothing.
+    fn commit_settled(&self, commit: CommitId) {
+        let _ = commit;
+    }
 }
 
 /// [`GuardedTxn::get_fenced_lock_ahead_also`]'s answer: the fenced record and the extra one, each `None` when absent.

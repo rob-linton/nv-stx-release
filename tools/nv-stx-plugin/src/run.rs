@@ -414,7 +414,8 @@ pub(crate) fn run_test(a: &TestArgs) -> Result<TestReport, Failure> {
         ));
     }
     let triple = host_triple(&a.dir);
-    let (host, stderr_tail) = if !a.dir.join("Cargo.lock").is_file() {
+    // a nested workspace's member uses its workspace root's lock (WP-D2-01 slice 2)
+    let (host, stderr_tail) = if !crate::build::lock_root(&a.dir).join("Cargo.lock").is_file() {
         // a failed pre-run health gate: --locked needs the committed lockfile
         let h = HostSuite::new(
             RunOutcome::NoData,
