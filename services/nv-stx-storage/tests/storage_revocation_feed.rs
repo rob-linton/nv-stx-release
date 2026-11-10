@@ -693,8 +693,14 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
         fifo: None,
     };
     let (mut identity, topology) = files.write(&dir);
+    // one voter: the verifier's one member, at its address, its leaf naming the host node it runs on (the SEAM-13
+    // restart read of one is the single-member development case, unchanged)
     identity["feed"] = json!({
-        "verifier": run.addr.to_string(),
+        "voters": [{
+            "member_id": run.member_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "node": host.node.to_text(),
+            "addr": run.addr.to_string(),
+        }],
         "cluster_id": run.feed_cluster_hex,
         "max_staleness_s": MAX_STALENESS_S,
     });

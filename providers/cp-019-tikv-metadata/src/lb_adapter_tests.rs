@@ -13,6 +13,7 @@ use super::*;
 use crate::record_value::credential_rows;
 use crate::test_doubles::MemPolicyStore;
 use aws_lc_rs::rand::SystemRandom;
+use core::num::NonZeroU16;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
     Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
@@ -20,8 +21,15 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_metadata::lb_adapter::LookupCredential;
 use nv_stx_types::CredentialRef;
+use nv_stx_types::Selection;
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NamespaceId, NodeId, PrincipalId, TenantId};
+use nv_stx_types::generation::{NamespaceEpoch, ProfileVersion, ProviderProfileGeneration};
+use nv_stx_types::id::{
+    CredentialId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+};
+use nv_stx_types::principal::PrincipalKind;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -3235,6 +3243,69 @@ mod policy_state {
         );
     }
 
+    /// S1.23 P6 slice 2 (lane nv-stx8's OD-MD-36 conditions 1 and 5), through the real `ReadPolicyState`: a product
+    /// build without a catalog (`ProductStandIns::None`) refuses `MD_VALUE_MALFORMED` before any read, exactly as
+    /// `NoStandIns`; with a catalog it answers the catalog's `namespace_authority` view. (The catalog's signature,
+    /// pin, domain and floor are `catalog_tests.rs`'s; here it is parsed in-crate.)
+    #[test]
+    fn p6_product_stand_ins_refuse_without_a_catalog_and_answer_with_one() {
+        use crate::catalog::{Catalog, ProductStandIns};
+        let _g = callsite_lock();
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&r).unwrap();
+        let m = seeded();
+        let adapter = |guards: ProductStandIns| {
+            LbAdapter::new(AdapterPorts {
+                endpoints: Endpoints,
+                assignments: Both,
+                store: &m,
+                guards,
+                opener: (),
+                clock: (),
+                ring: (),
+                holders: (),
+                cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            })
+        };
+        let e = run(adapter(ProductStandIns::None).read_policy_state(&lb(), &bytes)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 0, "no read");
+        let s = scope(0x11, 0x22);
+        let doc = serde_json::json!({
+            "schema": crate::catalog::SCHEMA,
+            "trust_domain": "prod",
+            "cluster": nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap().to_text(),
+            "namespaces": [{
+                "tenant": s.tenant.to_text(),
+                "namespace": s.namespace.to_text(),
+                "tenant_mirror": 2,
+                "default_bucket_profile": "none",
+                "namespace_authority": {
+                    "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                    "profile_version": 2,
+                    "trust_class": "trusted-infrastructure",
+                    "namespace_epoch": 3,
+                    "storage_format_version": 1,
+                    "authz_selection": "0001",
+                    "read_audit": "not-required",
+                    "storage_provider_profile_generation": 5,
+                },
+            }],
+        });
+        let (cat, _) =
+            Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+        let with = adapter(ProductStandIns::Catalog(std::sync::Arc::new(cat)));
+        let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
+            &run(with.read_policy_state(&lb(), &bytes)).unwrap(),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(
+            ans.namespace_authority,
+            stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
+        );
+    }
+
     /// C1 both halves: the product path (`NoStandIns`: no test-doubles, no bed source) answers a registered `MD_*`
     /// refusal before any read and never stand-in values; the sealed fixture path answers the view.
     #[test]
@@ -3285,8 +3356,8 @@ mod policy_state {
         );
     }
 
-    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins.
-    #[cfg(feature = "bed-config-source")]
+    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins (every build
+    /// since S1.23 P3b-2).
     mod exec_reads {
         use super::*;
         use crate::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
@@ -3731,6 +3802,82 @@ mod policy_state {
             .encode_in(&ns(NS_A))
             .unwrap();
             assert_eq!(m.reads_of(&stripe0), 0);
+        }
+
+        /// A product catalog (S1.23 P6) holding NS_A's namespace authority (`stand_in(0x60)`), parsed in-crate as
+        /// `p6_product_stand_ins_refuse_without_a_catalog_and_answer_with_one` parses it.
+        fn product_catalog_for_ns_a() -> crate::catalog::ProductStandIns {
+            use crate::catalog::{Catalog, ProductStandIns};
+            let s = ns(NS_A);
+            let doc = serde_json::json!({
+                "schema": crate::catalog::SCHEMA,
+                "trust_domain": "prod",
+                "cluster": nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap().to_text(),
+                "namespaces": [{
+                    "tenant": s.tenant.to_text(),
+                    "namespace": s.namespace.to_text(),
+                    "tenant_mirror": 2,
+                    "default_bucket_profile": "none",
+                    "namespace_authority": {
+                        "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                        "profile_version": 2,
+                        "trust_class": "trusted-infrastructure",
+                        "namespace_epoch": 3,
+                        "storage_format_version": 1,
+                        "authz_selection": "0001",
+                        "read_audit": "not-required",
+                        "storage_provider_profile_generation": 5,
+                    },
+                }],
+            });
+            let (cat, _) =
+                Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+            ProductStandIns::Catalog(std::sync::Arc::new(cat))
+        }
+
+        // SEAM-03 OD-MD-36: (C1; S1.23 P3b-2, the exec reads now in every build) DENY: a product build without a
+        // catalog (`ProductStandIns::None`) gives no namespace authority, so storage refuses the `Dispatch` before any
+        // namespace read: NsPolicy stripe 0 is never read, no endpoint is answered, and no stand-in value appears
+        #[test]
+        fn exec_reads_over_product_stand_ins_none_answer_no_namespace() {
+            let m = seeded();
+            let f = facts(
+                &m,
+                crate::catalog::ProductStandIns::None,
+                NS_A,
+                Some(PHOTOS),
+            )
+            .unwrap();
+            assert_eq!(
+                f.namespace, None,
+                "no namespace authority without a catalog"
+            );
+            assert!(f.endpoints.is_empty(), "no endpoint without a catalog");
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            assert_eq!(m.reads_of(&stripe0), 0, "no namespace read");
+        }
+
+        // PRESERVE twin (the SEAM-03 owner's C3): the same exec read over product stand-ins holding a catalog with
+        // NS_A's namespace answers the catalog's namespace authority at NsPolicy stripe 0's generation, and the
+        // owned Active bucket's context, in one snapshot (default build: no bed source, no test-doubles stand-ins)
+        #[test]
+        fn exec_reads_over_a_product_catalog_answer_its_namespace() {
+            let m = seeded();
+            let f = facts(&m, product_catalog_for_ns_a(), NS_A, Some(PHOTOS)).unwrap();
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x60).view(PolicyGeneration::new(4).unwrap()))
+            );
+            assert_eq!(f.bucket, Some(ctx(PHOTOS, 5)));
+            assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
+            // DENY half of the twin: the catalog holds NS_A only, so NS_B (same tenant) gets no namespace authority
+            let other = facts(&m, product_catalog_for_ns_a(), NS_B, None).unwrap();
+            assert_eq!(other.namespace, None);
         }
 
         // DENY: a namespace with a stand-in but no NsPolicy stripe 0 is malformed state (a structural key)

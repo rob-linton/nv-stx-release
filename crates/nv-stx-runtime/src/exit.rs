@@ -27,30 +27,42 @@ mod tests {
 
     use super::*;
 
+    /// The sorted `RestartPreventExitStatus=` of the shipped unit `rel` (relative to `packaging/`).
+    fn restart_prevented(rel: &str) -> Vec<u8> {
+        let unit = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packaging")
+                .join(rel),
+        )
+        .unwrap_or_else(|e| panic!("harness: {rel} is not readable (NO DATA): {e}"));
+        let line = unit
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("RestartPreventExitStatus="))
+            .unwrap_or_else(|| panic!("harness: no RestartPreventExitStatus= in {rel} (NO DATA)"));
+        let mut listed: Vec<u8> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        listed.sort_unstable();
+        listed
+    }
+
     /// SEAM-19 §3.5 and INV-DEP-30 (CT-DEP-28's unit half): the six statuses and their values, and the never-restarted
-    /// set equals the agent unit's `RestartPreventExitStatus=` (an independent oracle: the shipped unit text).
+    /// set equals the agent unit's and the console unit's `RestartPreventExitStatus=` (an independent oracle: the
+    /// shipped unit text).
     #[test]
     fn ct_dep_28_exit_statuses_match_the_units_restart_prevention() {
         assert_eq!(
             [OK, USAGE, UNAVAILABLE, INTERNAL, TEMPORARY, CONFIG],
             [0, 64, 69, 70, 75, 78]
         );
-        let unit = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packaging/core/systemd/nv-stx-agent.service"),
-        )
-        .unwrap_or_else(|e| panic!("harness: the agent unit is not readable (NO DATA): {e}"));
-        let line = unit
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("RestartPreventExitStatus="))
-            .unwrap_or_else(|| {
-                panic!("harness: no RestartPreventExitStatus= in the unit (NO DATA)")
-            });
-        let mut listed: Vec<u8> = line
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
-        listed.sort_unstable();
-        assert_eq!(listed, NEVER_RESTARTED);
+        assert_eq!(
+            restart_prevented("core/systemd/nv-stx-agent.service"),
+            NEVER_RESTARTED
+        );
+        assert_eq!(
+            restart_prevented("console/systemd/nv-stx-console.service"),
+            NEVER_RESTARTED
+        );
     }
 }

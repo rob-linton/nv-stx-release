@@ -32,6 +32,7 @@ use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_types::id::{BucketId, CommitKind, IdEntropy, InternalGenerationKind, JobId, JobKind};
 
 use super::entropy::OsEntropy;
+use crate::stamp::StampClock;
 
 /// SEAM-16 §3.18.2: a lease lasts 60 s.
 pub(crate) const LEASE_MS: u64 = 60_000;
@@ -103,7 +104,7 @@ pub(crate) enum Finish {
 /// The job coordinator of one storage process: its holder token and its clock (Unix ms).
 pub(crate) struct Jobs {
     holder: [u8; 16],
-    now_ms: fn() -> u64,
+    now_ms: JobClock,
     /// Every job this coordinator enqueued, in order (tests read the records through them).
     #[cfg(test)]
     pub(crate) enqueued: std::sync::Mutex<Vec<JobId>>,
@@ -115,21 +116,30 @@ impl core::fmt::Debug for Jobs {
     }
 }
 
-/// The bed's wall clock in Unix ms.
-pub(crate) fn bed_now_ms() -> u64 {
-    crate::acceptor::bed_system_clock().0
+/// A coordinator's clock (P3b-2 S2): the host's [`StampClock`], or a test's own.
+#[derive(Clone, Copy)]
+enum JobClock {
+    Stamp(StampClock),
+    #[cfg(test)]
+    Test(fn() -> u64),
 }
 
 impl Jobs {
-    /// A coordinator with a fresh random holder token; `None` when the entropy source fails.
-    pub(crate) fn new(now_ms: fn() -> u64) -> Option<Self> {
+    /// A coordinator with a fresh random holder token, timed by `clock`; `None` when the entropy source fails.
+    pub(crate) fn new(clock: StampClock) -> Option<Self> {
         let mut holder = [0u8; 16];
         OsEntropy::new().fill(&mut holder).ok()?;
-        Some(Self::with_holder(holder, now_ms))
+        Some(Self::holding(holder, JobClock::Stamp(clock)))
     }
 
-    /// A coordinator holding leases as `holder` (never all zero: the record refuses an all-zero token).
+    /// A coordinator holding leases as `holder` (never all zero: the record refuses an all-zero token), timed by the
+    /// test's `now_ms`.
+    #[cfg(test)]
     pub(crate) fn with_holder(holder: [u8; 16], now_ms: fn() -> u64) -> Self {
+        Self::holding(holder, JobClock::Test(now_ms))
+    }
+
+    fn holding(holder: [u8; 16], now_ms: JobClock) -> Self {
         Self {
             holder,
             now_ms,
@@ -138,9 +148,18 @@ impl Jobs {
         }
     }
 
-    /// This coordinator's clock (Unix ms).
-    pub(crate) fn clock(&self) -> u64 {
-        (self.now_ms)()
+    /// This coordinator's clock (Unix ms); `None` when the clock gives no reading (P3b-2 S2: the caller skips).
+    pub(crate) fn clock(&self) -> Option<u64> {
+        match self.now_ms {
+            JobClock::Stamp(c) => c.unix_ms(),
+            #[cfg(test)]
+            JobClock::Test(f) => Some(f()),
+        }
+    }
+
+    /// The clock for a write: no reading refuses it retryable (`AUZ_TIME_UNTRUSTED`) before anything is written.
+    fn now(&self) -> Result<u64, NvStxError> {
+        self.clock().ok_or_else(crate::stamp::time_untrusted)
     }
 
     /// A new `queued` job for `input`, claimable now; or (slice 5) the job that already holds `input`'s idempotency
@@ -155,7 +174,7 @@ impl Jobs {
     ) -> Result<JobId, NvStxError> {
         let job = ids::mint::<Storage, JobKind>(&mut OsEntropy::new())
             .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
-        let now = (self.now_ms)();
+        let now = self.now()?;
         let body = Job {
             job_id: job.as_bytes().to_vec(),
             kind: JOB_KIND_HOOK_DELIVERY,
@@ -554,7 +573,7 @@ impl Jobs {
         M: MetadataAuthority,
         F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
     {
-        let now = (self.now_ms)();
+        let now = self.now()?;
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;

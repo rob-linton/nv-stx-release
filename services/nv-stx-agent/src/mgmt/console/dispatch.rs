@@ -5,8 +5,13 @@
 //! verification); its answer goes back as the RESPONSE.
 //!
 //! - **Routes.** The package upload routes, the core-upgrade plan, start and view (`crate::mgmt::upgrades`, group
-//!   `core_upgrade`) and `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) are delegable (SEAM-17 registry); a
+//!   `core_upgrade`), `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) and `GET /v1/system/trust`
+//!   (`system.trust.get`, group `observe`; nv-stx3's SEAM-17/23 ruling C1-C4) are delegable (SEAM-17 registry); a
 //!   row the registry marks delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
+//!   `PUT /v1/system/trust` is never delegable, so check 6 refuses it before this module.
+//! - **Trust.** `system.trust.get` answers with the local route's body ([`package::trust_body`]): 200, the
+//!   `TrustView`, `content-type` and, when a policy is in force, its generation as the ETag. Without a packages store
+//!   that is the view with `source` `none`, as on the local route.
 //! - **Group by kind** (SEAM-17 §3.14 `ByArtifactKind`; nv-stx3's ruling of 8 November 2026): an upload's channel group
 //!   is `core_upgrade` for a `core` artifact and `packages` for every other kind. The reserve takes it from the body's
 //!   `artifact_kind`, the other four routes from the session's stored kind; a request whose group is not that one is
@@ -29,6 +34,7 @@ use nv_stx_console_proto::envelope::{
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::config::CONFIG_PATH;
 use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
+use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{ConsoleBindingId, OperationId, PrincipalId, RequestId};
 
@@ -58,6 +64,10 @@ pub(crate) async fn http(
     binding: ConsoleBindingId,
     packages: Option<&Arc<PackageHost>>,
 ) -> ChannelResponse {
+    // SEAM-23 INV-CON-14: checks 6 and 7 admitted the registry's observe row; the local route's own body answers it
+    if call.method == "GET" && call.path == TRUST_PATH {
+        return trust(request_id, packages.map(Arc::as_ref));
+    }
     let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
     let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
     let config = call.method == "GET" && call.path == CONFIG_PATH;
@@ -138,6 +148,29 @@ fn channel_head(call: HttpCall) -> (Head, Vec<u8>) {
         call.body.len(),
     );
     (head, call.body)
+}
+
+/// The RESPONSE of `system.trust.get` over `packages` (module doc, "Trust").
+fn trust(request_id: RequestId, packages: Option<&PackageHost>) -> ChannelResponse {
+    match package::trust_body(packages) {
+        Ok((body, generation)) if body.len() <= MAX_INLINE_BODY => {
+            let mut headers = vec![(ResponseHeader::ContentType, "application/json".to_owned())];
+            if let Some(g) = generation {
+                headers.push((ResponseHeader::Etag, format!("\"{g}\"")));
+            }
+            ChannelResponse {
+                request_id,
+                http_status: 200,
+                error: None,
+                headers,
+                operation_id: None,
+                body: BodyDescriptor::Inline(body),
+                critical_keys: Vec::new(),
+            }
+        }
+        Ok(_) => refusal(request_id, err::ERR_INTERNAL),
+        Err(code) => refusal(request_id, code),
+    }
 }
 
 /// The RESPONSE of a route's answer.
