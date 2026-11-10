@@ -1334,3 +1334,221 @@ fn s22_5db1_no_start_for_a_node_toml_instance_or_an_unreadable_journal() {
     assert_eq!(asked.lock().unwrap()[0].1, 4);
     set.stop_all();
 }
+
+// S2.2 task 5d-b-1 fix 2 (fsp01, 11 November 2026): a socket file a stopped unit left in /run refused every dial with
+// ECONNREFUSED, which was never read as missing, so the owed Start was never re-issued.
+
+/// A socket file nobody listens on at `dir`'s CP-023 socket path: bound, then its listener closed, as a stopped socket
+/// unit without `RemoveOnStop=` leaves it. The independent oracle: a plain connect to it is refused
+/// (`ConnectionRefused`, not `NotFound`).
+fn stale_socket(dir: &Path) -> PathBuf {
+    let path = dir.join("run").join(SOCKET);
+    let _ = std::fs::remove_file(&path);
+    drop(UnixListener::bind(&path).unwrap());
+    assert_eq!(
+        UnixStream::connect(&path).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    path
+}
+
+/// ALLOW: CP-023 in the run set from the journal (active at seq 4) and a stale socket file at its path: the dial is
+/// refused with ECONNREFUSED, which is flagged missing, so its Start is re-issued bound to seq 4. The first is refused
+/// (the stale file stays, still refused) and re-issued after the restart interval, never sooner; the second executes
+/// (the starter replaces the stale file with a listening socket, as systemd's socket start would) and the session comes
+/// up, after which nothing more is re-issued.
+#[test]
+fn s22_5db1_a_stale_socket_file_is_missing_and_its_start_is_reissued() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("stale");
+    let uid = own_uid(&b);
+    let stale = stale_socket(&b.0);
+    let interval = Duration::from_millis(1200);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(20)),
+    );
+    let journal = journal_of(vec![install_frame(4, "cp-023", Active, 1)], false);
+    set.reconcile(&journal);
+    assert!(
+        wait_missing(&set),
+        "a dial refused with ECONNREFUSED was not flagged missing"
+    );
+    // flagged from the refusal, not from a NotFound: the file is still there
+    assert!(stale.exists());
+    let asked: Asked = Arc::default();
+    let provider: Arc<Mutex<Option<Provider>>> = Arc::default();
+    let (a, p, dir) = (Arc::clone(&asked), Arc::clone(&provider), b.0.clone());
+    let started = Instant::now();
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            let mut a = a.lock().unwrap();
+            a.push((instance, seq));
+            if a.len() == 1 {
+                return false; // the helper refused it; the stale file stays
+            }
+            *p.lock().unwrap() = Some(Provider::start_at(&dir, exe_digest(), uid));
+            true
+        }),
+    );
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let first = started.elapsed();
+    assert!(asked_at_least(&asked, 2, Duration::from_secs(5)) >= 2);
+    let second = started.elapsed();
+    assert!(
+        second.saturating_sub(first) >= interval.saturating_sub(Duration::from_millis(30)),
+        "re-issued {:?} after the first, inside the {interval:?} interval",
+        second.saturating_sub(first)
+    );
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
+    let [s23, s20] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    assert!(!set.any_missing());
+    // the socket listens: nothing more is re-issued
+    std::thread::sleep(interval.saturating_mul(2));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    set.stop_all();
+    let p = provider.lock().unwrap().take().unwrap();
+    assert!(p.finish() >= 1);
+}
+
+/// The Starts a storm test's starter was asked for: `(instance, seq, asked at, returned at)`.
+type Timed = Arc<Mutex<Vec<(HostedInstance, u64, Instant, Option<Instant>)>>>;
+
+/// Polls until `calls` holds at least `n` entries (or `within` passes); the count then.
+fn timed_at_least(calls: &Timed, n: usize, within: Duration) -> usize {
+    let until = Instant::now() + within;
+    while calls.lock().unwrap().len() < n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    calls.lock().unwrap().len()
+}
+
+/// DENY (no restart storm): a socket that refuses every dial with ECONNREFUSED goes through the same rate limit and
+/// one-in-flight guard as a missing one. Across many ticks (and reconciles) inside one interval exactly one Start is
+/// queued; while that one is still in flight, past the interval, none more; each later Start comes only after the
+/// previous returned and at least an interval after the previous was queued, each bound to seq 4.
+#[test]
+fn s22_5db1_a_refusing_socket_queues_one_start_per_interval_and_one_in_flight() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("refuse-storm");
+    let uid = own_uid(&b);
+    let stale = stale_socket(&b.0);
+    let interval = Duration::from_millis(300);
+    let tick = Duration::from_millis(5);
+    // the first Start stays in flight for three intervals
+    let hold = Duration::from_millis(900);
+    let set = Arc::new(provider_set(&b, uid, &[]).with_restart_timing(interval, tick));
+    let journal = journal_of(vec![install_frame(4, "cp-023", Active, 1)], false);
+    set.reconcile(&journal);
+    assert!(wait_missing(&set));
+    let calls: Timed = Arc::default();
+    let c = Arc::clone(&calls);
+    let t0 = Instant::now();
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            let i = {
+                let mut c = c.lock().unwrap();
+                c.push((instance, seq, Instant::now(), None));
+                c.len() - 1
+            };
+            if i == 0 {
+                std::thread::sleep(hold);
+            }
+            c.lock().unwrap()[i].3 = Some(Instant::now());
+            false // the helper refused it; the socket keeps refusing
+        }),
+    );
+    // inside the first interval: ~40 ticks and 20 reconciles, exactly one Start
+    std::thread::sleep(Duration::from_millis(200));
+    for _ in 0..20 {
+        set.reconcile(&journal);
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "a storm inside one interval"
+    );
+    // past the interval, the first still in flight: still one
+    std::thread::sleep(
+        (t0 + hold - Duration::from_millis(150)).saturating_duration_since(Instant::now()),
+    );
+    for _ in 0..20 {
+        set.reconcile(&journal);
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "a second Start while the first was in flight"
+    );
+    assert!(timed_at_least(&calls, 3, Duration::from_secs(5)) >= 3);
+    set.stop_all();
+    let calls = calls.lock().unwrap();
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    for w in calls.windows(2) {
+        let (prev, next) = (&w[0], &w[1]);
+        let returned = prev.3.expect("the previous Start returned");
+        assert!(
+            next.2 >= returned,
+            "a Start was queued while one was in flight"
+        );
+        assert!(
+            next.2.duration_since(prev.2) >= interval.saturating_sub(Duration::from_millis(30)),
+            "re-issued {:?} after the previous, inside the {interval:?} interval",
+            next.2.duration_since(prev.2)
+        );
+    }
+    assert!(calls.iter().all(|(i, seq, ..)| *i == cp023 && *seq == 4));
+    // the trigger was the refusal throughout: the stale file is still there
+    assert!(stale.exists());
+}
+
+/// DENY: a listening socket whose provider fails the HELLO (a digest other than the admitted release) is never
+/// flagged missing, and no Start is queued for it, however long it stays unavailable.
+#[test]
+fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("hello-fail");
+    let uid = own_uid(&b);
+    let mut other = exe_digest();
+    other[0] ^= 0xFF;
+    let p = Provider::start(&b, other, uid);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(Duration::ZERO, Duration::from_millis(10)),
+    );
+    let journal = journal_of(vec![install_frame(4, "cp-023", Active, 1)], false);
+    set.reconcile(&journal);
+    let asked: Asked = Arc::default();
+    let a = Arc::clone(&asked);
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            a.lock().unwrap().push((instance, seq));
+            true
+        }),
+    );
+    let [s23, _] = set.statuses();
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert!(!set.any_missing(), "a HELLO failure was flagged missing");
+        assert_ne!(s23.get(), ProviderState::Running);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    set.reconcile(&journal);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    assert_eq!(s23.get(), ProviderState::Unavailable);
+    set.stop_all();
+    // not vacuous: the provider was reached and its sessions refused by the host
+    assert!(p.finish() >= 1);
+}

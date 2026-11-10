@@ -299,8 +299,9 @@ impl Control {
 pub(crate) struct Supervisor {
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
-    /// Set while the last dial found no socket at the instance's path (`EXT_PROVIDER_MISSING`): the unit is not
-    /// listening, so a `UnitControl Start` may be owed ([`ProviderSet::restart_missing`]).
+    /// Set while the last dial found no socket at the instance's path (`EXT_PROVIDER_MISSING`), or a socket file
+    /// nobody listens on ([`refused`]): the unit is not listening, so a `UnitControl Start` may be owed
+    /// ([`ProviderSet::restart_missing`]).
     missing: Arc<AtomicBool>,
 }
 
@@ -697,7 +698,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
 /// Why [`open`] did not bring a session up.
 struct OpenError {
     why: String,
-    /// The dial found no socket at the path (`ChannelError::Missing`): the unit is not listening.
+    /// The dial found no socket at the path (`ChannelError::Missing`), or one nobody listens on ([`refused`]): the
+    /// unit is not listening.
     socket_missing: bool,
 }
 
@@ -718,7 +720,7 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), O
     let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
     let stream = HostSession::dial(&cfg.socket).map_err(|e| OpenError {
-        socket_missing: matches!(e, ChannelError::Missing(_)),
+        socket_missing: matches!(e, ChannelError::Missing(_)) || refused(&e),
         why: format!("{e:?}"),
     })?;
     let watch = stream
@@ -750,6 +752,19 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), O
         .set_read_timeout(None)
         .map_err(|e| format!("socket timeout reset failed: {}", e.kind()))?;
     Ok((session, watch, digest))
+}
+
+/// Whether a dial was refused with `ECONNREFUSED`: the socket file is there but nothing listens on it, so its socket
+/// unit is not active (a file a stopped unit left in `/run`; S2.2 5d-b-1, fsp01 11 November 2026). For the re-issue
+/// trigger that is a missing socket; the log keeps the `Unavailable` reason. Only the connect's `ECONNREFUSED` counts:
+/// `HostSession::dial` reports it as `Unavailable("<path>: connect failed: <io error>")`, and the expected text is
+/// rendered here from the errno, never typed. Any other error (EACCES, a timeout, a HELLO failure) is not missing.
+fn refused(e: &ChannelError) -> bool {
+    let ChannelError::Unavailable(detail) = e else {
+        return false;
+    };
+    let refused = std::io::Error::from_raw_os_error(rustix::io::Errno::CONNREFUSED.raw_os_error());
+    detail.ends_with(&format!(": connect failed: {refused}"))
 }
 
 /// Blocks until the provider ends the session. In `nvpv/1` an idle provider sends nothing unsolicited, so end of file
