@@ -1566,6 +1566,55 @@ impl Store {
         self.write(e, |txn| self.add_version_in(txn, e, scope, key_id, c))
     }
 
+    /// `GetKey` through `KmsAdmin` (SEAM-22 §3.19 op 0x0228, read-only), in one write transaction that changes no key
+    /// state: reads the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown
+    /// one) and its versions above `after`, at most `limit` of them in version order, then persists the admitted `nonce`
+    /// (SEAM-14 OD-AUZ-27), so no answer is given for a nonce that is not on disk.
+    ///
+    /// # Errors
+    /// `NotFound("lineage")`; `Corrupt` for a version below `next_version` with no record; [`NonceWriteFailed`]. On any
+    /// `Err` nothing is written.
+    pub(crate) fn read_key_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        after: u64,
+        limit: usize,
+        nonce: &AdmittedNonce,
+    ) -> Result<KeyRead, E> {
+        self.write_or(e, |txn| {
+            let read = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let lineage: KeyLineageRecord = self
+                    .get_in(&lt, &lineage_key(scope, key_id))?
+                    .ok_or(StoreError::NotFound("lineage"))?;
+                let vt = Self::open_table(txn, Family::Version)?;
+                let end = lineage.next_version.get();
+                let mut versions = Vec::new();
+                let mut v = after.saturating_add(1);
+                while v < end && versions.len() < limit {
+                    let rec: KeyVersionRecord = self
+                        .get_in(&vt, &version_key(scope, key_id, v))?
+                        .ok_or(StoreError::Corrupt {
+                        family: Family::Version.code(),
+                    })?;
+                    versions.push(rec);
+                    v = v.saturating_add(1);
+                }
+                KeyRead {
+                    lineage,
+                    versions,
+                    more: v < end,
+                }
+            };
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits before its answer leaves
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(read)
+        })
+    }
+
     /// `RotateKey` through `KmsAdmin` (SEAM-22 §3.7 "Generate / Rotate", op 0x0220), in one write transaction: reads
     /// the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown one), requires
     /// a current `Active` version, asks `material` for the next version's [`VersionCreate`] given that version's
@@ -2068,6 +2117,17 @@ pub(crate) type AdminReplayState = (u64, Vec<([u8; 16], u64)>);
 /// The admitted op's nonce could not be written in its transaction: nothing of the op commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NonceWriteFailed;
+
+/// What op 0x0228 `GetKey` reads ([`Store::read_key_admitted`]): the lineage and one page of its versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyRead {
+    /// The lineage record.
+    pub(crate) lineage: KeyLineageRecord,
+    /// Its versions above the asked one, ascending.
+    pub(crate) versions: Vec<KeyVersionRecord>,
+    /// Versions above the last one listed exist.
+    pub(crate) more: bool,
+}
 
 /// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
 #[derive(Debug, Clone, PartialEq, Eq)]
