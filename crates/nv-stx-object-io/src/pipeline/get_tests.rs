@@ -829,6 +829,7 @@ fn head_body(
             etag: Vec::new(),
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: fresh().to_vec(),

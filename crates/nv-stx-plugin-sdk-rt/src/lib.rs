@@ -30,6 +30,10 @@ pub type WireHookFn = fn(&proto::MetadataInput) -> proto::Decision;
 /// An `object.committed` observer on the wire: the committed object in, `Ok` (an `Ack`) or a typed error out.
 pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerError>;
 
+/// An `object.pre-publish` gate on the wire: the candidate in, a `PrePublish`, a `Decision` (deny or indeterminate)
+/// or a typed error out. The author's bounds are checked by the generated adapter before this returns.
+pub type WireCandidateFn = fn(&proto::CandidateInput) -> proto::hook_result::Result;
+
 /// The generated adapter around the author's handler, by hook kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Handler {
@@ -37,6 +41,8 @@ pub enum Handler {
     Gate(WireHookFn),
     /// An asynchronous observer (`object.committed`).
     Event(WireEventFn),
+    /// A synchronous candidate gate (`object.pre-publish`, WP-D2-02 slice 1).
+    Candidate(WireCandidateFn),
 }
 
 /// One registered hook, emitted by `#[hook("…")]`.

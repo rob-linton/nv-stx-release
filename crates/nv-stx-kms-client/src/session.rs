@@ -1,0 +1,578 @@
+//! One `nvkms/1` client session to the colocated development KMS on `kms.local` (SEAM-15 §3.12-§3.13; WP-D3-15
+//! slice 1). Blocking, one request at a time:
+//!
+//! 1. connect the Unix stream socket (SEAM-12 `kms.local` 0x0032; the path is the caller's, normally
+//!    `/run/nv-stx/kms/local.sock`, SEAM-19 §3.9);
+//! 2. the `kms-mtls-v1` handshake with `nv_stx_identity::tls::kms_client_config_pinned_uri` (TLS 1.3 only, exactly
+//!    `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384`, no early data, no resumption; the KMS authenticated by its
+//!    pinned root and its one `role/kms` identity URI), then `verify_negotiated` against `TlsProfile::KmsMtlsV1`
+//!    before any frame is sent;
+//! 3. `HELLO` → `HELLO_ACK`: the server's own transport report must meet `hybrid-kms@1`;
+//! 4. each [`KmsSession::acquire`]: one `REQUEST` `AcquireLease` → `RESPONSE` with a `LeaseGrant`, checked against the
+//!    request, the session's recipient and the highest authority stamp seen, and returned as a [`Lease`] whose
+//!    deadline is anchored at the request's first send ([`crate::lease`]).
+//!
+//! The client role filter ([`crate::filter`], SEAM-15 §3.4 "the client filters by its compiled role as defence in
+//! depth") runs on this path: [`KmsSession::connect`] builds it from `HelloParams::role` and `lb_ingress` and checks
+//! the `HELLO` purposes before the socket is opened; [`KmsSession::acquire`] checks the request's purpose and
+//! operations before anything else, and a refused request writes no frame.
+//!
+//! Frames go through `nv_stx_kms_proto::frame` (header checked before the body is read). A `SECRET_BODY` frame is
+//! refused before its body is read: this client has no locked arena yet (SEAM-15 OD-KEY-07), so it requests only
+//! modes whose grant carries no material. Any failure past the filter leaves the session unusable; the caller opens a
+//! new one.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::tls::{
+    NegotiatedSecurity, TlsConfigError, TlsProfile, TlsProfileError, kms_client_config_pinned_uri,
+    verify_negotiated,
+};
+use nv_stx_kms_proto::frame::{
+    ALPN, DEFAULT_MAX_BODY, Flags, FrameError, FrameHeader, HEADER_LEN, decode_body, encode_frame,
+};
+use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, TransportMismatch};
+use nv_stx_kms_proto::messages::{
+    self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN,
+};
+use nv_stx_kms_proto::registry::{
+    KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile,
+};
+use nv_stx_locks::MonotonicClock;
+use nv_stx_types::id::{InstanceId, NodeId};
+use nv_stx_types::scope::NamespaceScope;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConnection, StreamOwned};
+
+use crate::KeyError;
+use crate::filter::{ClientRoleFilter, FilterError, LbKeyPath};
+use crate::lease::{GrantFacts, Lease, LeaseRequest, MonoInstant};
+
+/// The name the colocated client dials (SEAM-12 `kms.local`). Never the KMS's identity: the pinned-URI verifier
+/// ignores it.
+pub const KMS_LOCAL_SERVER_NAME: &str = "kms.local";
+
+/// The transport profile every session of this client requires.
+const REQUIRED_PROFILE: TransportProfile = TransportProfile::HybridKms1;
+
+/// How to reach and authenticate the colocated KMS, and authenticate to it.
+pub struct LocalKmsConfig {
+    /// The `kms.local` socket path.
+    pub socket: PathBuf,
+    /// The one trust anchor the KMS chain must end at.
+    pub pinned_root: CertificateDer<'static>,
+    /// The KMS identity URI, `nvstx://<domain>/<cluster>/node/<node>/role/kms`.
+    pub expected_kms_uri: String,
+    /// This service's certificate chain, leaf first.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// This service's private key.
+    pub key: PrivateKeyDer<'static>,
+    /// Bound on the handshake and on every later read and write.
+    pub io_timeout: Duration,
+    /// `Request.deadline_ms` of each call (non-zero).
+    pub call_deadline_ms: u32,
+}
+
+/// What the client declares in `HELLO` (SEAM-15 §3.12.4). The codec checks every field when the frame is encoded.
+#[derive(Debug, Clone)]
+pub struct HelloParams {
+    /// The session's one namespace scope; every request repeats it.
+    pub scope: NamespaceScope,
+    /// The key role.
+    pub role: KmsClientRole,
+    /// This node.
+    pub node_id: NodeId,
+    /// This service instance.
+    pub instance_id: InstanceId,
+    /// Its generation, non-zero.
+    pub instance_generation: u64,
+    /// The SEAM-13 signed admission result, 1..=4096 bytes.
+    pub admission_result: Vec<u8>,
+    /// `NODE_MODE_PRODUCTION` or `NODE_MODE_DEVELOPMENT`.
+    pub node_mode: u32,
+    /// 0 in production, non-zero in development.
+    pub development_epoch: u64,
+    /// SHA-256 of the running release (audit only).
+    pub software_digest: [u8; 32],
+    /// The purposes this session will use (role-filtered: each must be one `role` may request some operation of).
+    pub purposes: Vec<KeyPurpose>,
+    /// The last revocation sequence this client applied.
+    pub last_revocation_seq: u64,
+    /// The lb's configured ingress purposes (SEAM-15 §3.20; OD-KEY-04 (a): empty by default). Not sent: it feeds the
+    /// client role filter ([`ClientRoleFilter`]) with `role`, and must be empty for every role but `Lb`.
+    pub lb_ingress: Vec<KeyPurpose>,
+}
+
+/// Why a session or a call failed. Every variant leaves the session unusable, except a [`ClientError::Refused`] from
+/// the client role filter (`error_code` and `retry` 0), which wrote nothing.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ClientError {
+    /// The `kms-mtls-v1` client configuration could not be built.
+    Config(TlsConfigError),
+    /// The role and ingress configuration is refused by [`ClientRoleFilter::new`] (for example an lb ingress purpose
+    /// that is not one per §3.20): `connect` fails before the socket is opened.
+    RoleConfig(FilterError),
+    /// The socket failed or the stream ended.
+    Io(io::Error),
+    /// The TLS handshake failed; a refused KMS certificate is `InvalidCertificate`.
+    Handshake(rustls::Error),
+    /// The negotiated version, group or suite is not `kms-mtls-v1`'s (SEAM-15 INV-KEY-15).
+    Downgrade(TlsProfileError),
+    /// The KMS's own transport report does not meet `hybrid-kms@1`.
+    Transport(TransportMismatch),
+    /// A frame could not be encoded, or the KMS sent one the codec refuses.
+    Frame(FrameError),
+    /// The KMS sent a frame carrying key material, which this client cannot hold (OD-KEY-07).
+    SecretBody,
+    /// The KMS ended the session with `SESSION_ERROR` and this raw status.
+    SessionClosed(u32),
+    /// The KMS refused the request: its `KeyStatus` and the `ErrorStatus` code and retry class the client acts on. The
+    /// client role filter refuses with the `KeyStatus` the KMS would answer (`DENIED_ROLE`, or `PROTOCOL_VIOLATION`
+    /// for a malformed operation set), `error_code` and `retry` 0 (no `ErrorStatus`), before any byte is written.
+    Refused {
+        /// The `KeyStatus`.
+        status: KeyStatus,
+        /// The SEAM-20 `ErrorCode`.
+        error_code: u32,
+        /// The SEAM-20 `RetryClass` wire value.
+        retry: u32,
+    },
+    /// The KMS answered with something other than the expected frame, or a grant that does not answer the request
+    /// (the named field).
+    Unexpected(&'static str),
+    /// A key-path refusal (for example [`KeyError::StaleAuthority`]).
+    Key(KeyError),
+    /// The session already failed.
+    Unusable,
+}
+
+impl From<io::Error> for ClientError {
+    fn from(e: io::Error) -> Self {
+        ClientError::Io(e)
+    }
+}
+
+impl From<FrameError> for ClientError {
+    fn from(e: FrameError) -> Self {
+        ClientError::Frame(e)
+    }
+}
+
+/// A request the role filter refused, as the refusal the KMS would answer; no `ErrorStatus` (code and retry 0).
+fn filter_refusal(e: FilterError) -> ClientError {
+    match e.status() {
+        Some(status) => ClientError::Refused {
+            status,
+            error_code: 0,
+            retry: 0,
+        },
+        None => ClientError::RoleConfig(e),
+    }
+}
+
+/// Checks that `role` may request at least one operation of each `HELLO` purpose (§3.12.4: "role-filtered").
+fn check_hello_purposes(
+    filter: &ClientRoleFilter,
+    purposes: &[KeyPurpose],
+) -> Result<(), ClientError> {
+    for &purpose in purposes {
+        let supported = purpose.ops();
+        let may_request_one = (0..u16::BITS)
+            .filter_map(|bit| KeyOps::from_bits(1u16 << bit))
+            .filter(|op| supported.contains(*op))
+            .any(|op| filter.check(purpose, op).is_ok());
+        if !may_request_one {
+            return Err(filter_refusal(FilterError::DeniedRole {
+                role: filter.role(),
+                purpose,
+                ops: supported,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// A handshake I/O error: the rustls error inside it when there is one.
+fn handshake_error(e: io::Error) -> ClientError {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => ClientError::Handshake(tls.clone()),
+        None => ClientError::Io(e),
+    }
+}
+
+type Tls = StreamOwned<ClientConnection, UnixStream>;
+
+/// One established `nvkms/1` session.
+pub struct KmsSession {
+    tls: Tls,
+    negotiated: NegotiatedSecurity,
+    hello: HelloParams,
+    /// The compiled role and the lb's ingress purposes; every request passes it before a byte is written.
+    filter: ClientRoleFilter,
+    client_spki_sha256: [u8; 32],
+    authority_id: Vec<u8>,
+    /// The highest stamp seen (`HELLO_ACK`'s, then each grant's); `None` only before `HELLO_ACK`.
+    highest_stamp: Option<AuthorityStamp>,
+    highest_revocation_seq: u64,
+    max_body: u32,
+    call_deadline_ms: u32,
+    next_stream: u64,
+    usable: bool,
+}
+
+impl KmsSession {
+    /// Connects to the colocated KMS, completes and checks the handshake, and runs `HELLO`.
+    ///
+    /// # Errors
+    /// [`ClientError`]: the configuration, the socket, the handshake (a KMS leaf that is not the pinned identity is
+    /// [`ClientError::Handshake`] with `InvalidCertificate`, before any frame), the negotiated profile, or `HELLO`.
+    /// Before the socket is opened: a role and ingress configuration the filter refuses
+    /// ([`ClientError::RoleConfig`]; an lb with no ingress purpose is `RoleConfig(FilterError::LbWithoutIngress)`: its
+    /// key path is `Absent` and it opens no session), and a `HELLO` purpose the role may request no operation of
+    /// ([`ClientError::Refused`] with `DENIED_ROLE`).
+    pub fn connect(cfg: &LocalKmsConfig, hello: HelloParams) -> Result<KmsSession, ClientError> {
+        // SEAM-15 INV-KEY-09: the role filter is built before the socket is opened, so an lb configured with a purpose
+        // it may never receive (object-record, fingerprint, ...) sends nothing; the KMS enforces the same table
+        let filter = if hello.role == KmsClientRole::Lb {
+            // SEAM-15 INV-KEY-09 OD-KEY-04: (a), §3.20 [ARCH]: an lb with no configured ingress purpose is
+            // KeyProviderHandle::Absent and opens no KMS session at all
+            match LbKeyPath::for_lb(&hello.lb_ingress).map_err(ClientError::RoleConfig)? {
+                LbKeyPath::Absent(_) => {
+                    return Err(ClientError::RoleConfig(FilterError::LbWithoutIngress));
+                }
+                LbKeyPath::Configured(filter) => filter,
+            }
+        } else {
+            ClientRoleFilter::new(hello.role, &hello.lb_ingress).map_err(ClientError::RoleConfig)?
+        };
+        check_hello_purposes(&filter, &hello.purposes)?;
+        let client_spki_sha256 = cfg
+            .chain
+            .first()
+            .and_then(|leaf| leaf_spki_sha256(leaf.as_ref()))
+            .ok_or(ClientError::Unexpected("client chain"))?;
+        let mut tls_cfg = kms_client_config_pinned_uri(
+            cfg.pinned_root.clone(),
+            &cfg.expected_kms_uri,
+            cfg.chain.clone(),
+            cfg.key.clone_key(),
+        )
+        .map_err(ClientError::Config)?;
+        // SEAM-15 INV-KEY-16: no early data and no resumption, so every session is a fresh hybrid exchange
+        if tls_cfg.enable_early_data {
+            return Err(ClientError::Unexpected("early data enabled"));
+        }
+        tls_cfg.alpn_protocols = vec![ALPN.to_vec()];
+        let sock = UnixStream::connect(&cfg.socket)?;
+        sock.set_read_timeout(Some(cfg.io_timeout))?;
+        sock.set_write_timeout(Some(cfg.io_timeout))?;
+        let name = ServerName::try_from(KMS_LOCAL_SERVER_NAME)
+            .map_err(|_| ClientError::Unexpected("server name"))?;
+        let conn =
+            ClientConnection::new(Arc::new(tls_cfg), name).map_err(ClientError::Handshake)?;
+        let mut tls = StreamOwned::new(conn, sock);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(handshake_error)?;
+        }
+        // SEAM-15 INV-KEY-15: the version, group and suite are verified before the first frame is sent
+        let negotiated = match verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1) {
+            Ok(n) => n,
+            Err(e) => {
+                // the client-side `key.downgrade.rejected` audit (SEAM-15 §3.12.2) arrives with the audit wiring
+                close(&mut tls);
+                return Err(ClientError::Downgrade(e));
+            }
+        };
+        let mut session = KmsSession {
+            tls,
+            negotiated,
+            hello,
+            filter,
+            client_spki_sha256,
+            authority_id: Vec::new(),
+            highest_stamp: None,
+            highest_revocation_seq: 0,
+            max_body: DEFAULT_MAX_BODY,
+            call_deadline_ms: cfg.call_deadline_ms,
+            next_stream: 1,
+            usable: true,
+        };
+        match session.run_hello() {
+            Ok(()) => Ok(session),
+            Err(e) => {
+                close(&mut session.tls);
+                Err(e)
+            }
+        }
+    }
+
+    /// What the handshake negotiated (verified against `kms-mtls-v1`).
+    #[must_use]
+    pub const fn negotiated(&self) -> &NegotiatedSecurity {
+        &self.negotiated
+    }
+
+    /// The authority this session's `HELLO_ACK` named.
+    #[must_use]
+    pub fn authority_id(&self) -> &[u8] {
+        &self.authority_id
+    }
+
+    fn run_hello(&mut self) -> Result<(), ClientError> {
+        let h = &self.hello;
+        let (profile_id, profile_version) = REQUIRED_PROFILE
+            .as_str()
+            .split_once('@')
+            .and_then(|(id, v)| Some((id, v.parse::<u32>().ok()?)))
+            .ok_or(ClientError::Unexpected("transport profile"))?;
+        let mut purposes: Vec<u32> = h.purposes.iter().map(|p| u32::from(p.code())).collect();
+        purposes.sort_unstable();
+        purposes.dedup();
+        let msg = Message::Hello(wire::Hello {
+            version: Some(ProtocolVersion::CURRENT),
+            required_features: 0,
+            optional_features: 0,
+            scope: Some(wire::SessionScope::namespace(&h.scope)),
+            role: u32::from(h.role.code()),
+            node_id: h.node_id.as_bytes().to_vec(),
+            instance_id: h.instance_id.as_bytes().to_vec(),
+            instance_generation: h.instance_generation,
+            admission_result: h.admission_result.clone(),
+            transport_profile: Some(wire::ProfileRef {
+                id: profile_id.to_owned(),
+                version: profile_version,
+            }),
+            node_mode: h.node_mode,
+            development_epoch: h.development_epoch,
+            max_body: DEFAULT_MAX_BODY,
+            software_digest: h.software_digest.to_vec(),
+            purposes,
+            last_revocation_seq: h.last_revocation_seq,
+        });
+        self.send(0, &msg)?;
+        let ack = match self.recv()? {
+            (_, Message::HelloAck(a)) => a,
+            (_, Message::SessionError(e)) => return Err(ClientError::SessionClosed(e.status)),
+            _ => return Err(ClientError::Unexpected("HELLO answer")),
+        };
+        // SEAM-15 INV-KEY-15: the server's observation of the same handshake must meet the required profile too
+        ack.transport_report()?
+            .meets_profile(REQUIRED_PROFILE)
+            .map_err(ClientError::Transport)?;
+        let stamp = ack
+            .stamp
+            .as_ref()
+            .ok_or(ClientError::Unexpected("HELLO_ACK stamp"))?
+            .to_typed()?;
+        let limits = ack
+            .limits
+            .as_ref()
+            .ok_or(ClientError::Unexpected("HELLO_ACK limits"))?;
+        self.authority_id = ack.authority_id.clone();
+        self.highest_stamp = Some(stamp);
+        self.highest_revocation_seq = ack.revocation_seq;
+        self.max_body = DEFAULT_MAX_BODY.min(limits.max_body);
+        Ok(())
+    }
+
+    /// Sends `req` (its first attempt or a retry, with the same `request_id` and body) and returns the granted
+    /// [`Lease`]. The deadline is anchored at the request's first send, read from `clock` just before the frame is
+    /// written, so a slow answer or a retry never moves it later.
+    ///
+    /// # Errors
+    /// [`ClientError`]: a refusal ([`ClientError::Refused`]), a grant that does not answer `req`, a stale authority
+    /// ([`KeyError::StaleAuthority`]), or a failed session. Any error leaves this session unusable, except the role
+    /// filter's refusal: `DENIED_ROLE` (or `PROTOCOL_VIOLATION` for an empty or unsupported operation set) with
+    /// `error_code` and `retry` 0, returned before any frame is written and before `req` is marked sent.
+    pub fn acquire(
+        &mut self,
+        req: &mut LeaseRequest,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<Lease, ClientError> {
+        // SEAM-15 INV-KEY-09: the client filters by its compiled role first (defence in depth): a refused request never
+        // reaches the wire, and the refusal carries the KeyStatus the KMS would answer
+        self.filter
+            .check(req.domain.purpose(), req.ops)
+            .map_err(filter_refusal)?;
+        if !self.usable {
+            return Err(ClientError::Unusable);
+        }
+        let r = self.acquire_once(req, trace_context, clock);
+        if r.is_err() {
+            self.usable = false;
+            close(&mut self.tls);
+        }
+        r
+    }
+
+    fn acquire_once(
+        &mut self,
+        req: &mut LeaseRequest,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<Lease, ClientError> {
+        let stream = self.next_stream;
+        self.next_stream = stream
+            .checked_add(2)
+            .ok_or(ClientError::Unexpected("stream ids exhausted"))?;
+        let msg = Message::Request(wire::Request {
+            method: u32::from(Method::AcquireLease.code()),
+            request_id: req.request_id.as_bytes().to_vec(),
+            deadline_ms: self.call_deadline_ms,
+            trace_context: trace_context.to_vec(),
+            scope: Some(wire::SessionScope::namespace(&self.hello.scope)),
+            body: Some(wire::request::Body::AcquireLease(wire::AcquireLease::new(
+                &req.domain,
+                &req.selector,
+                req.ops,
+                req.mode,
+                req.requested_ttl_ms,
+                "",
+            ))),
+        });
+        let frame = encode_frame(stream, &msg, self.max_body)?;
+        // SEAM-15 INV-KEY-30: t_send is read from the monotonic clock before the bytes leave, never at receipt
+        let anchor = req.mark_sent(MonoInstant::now(clock));
+        self.tls.write_all(frame.wire())?;
+        self.tls.flush()?;
+        let resp = match self.recv()? {
+            (h, Message::Response(r)) if h.stream_id == stream => r,
+            (_, Message::SessionError(e)) => return Err(ClientError::SessionClosed(e.status)),
+            _ => return Err(ClientError::Unexpected("RESPONSE")),
+        };
+        let status = u8::try_from(resp.status)
+            .ok()
+            .and_then(KeyStatus::from_code)
+            .ok_or(ClientError::Unexpected("status"))?;
+        if status != KeyStatus::Ok {
+            // SEAM-15 OD-KEY-20: the client acts on the ErrorStatus code and retry class, not on KeyStatus alone
+            let (error_code, retry) = resp.error.as_ref().map_or((0, 0), |e| (e.code, e.retry));
+            return Err(ClientError::Refused {
+                status,
+                error_code,
+                retry,
+            });
+        }
+        let g = resp
+            .lease_grant()
+            .ok_or(ClientError::Unexpected("LeaseGrant"))?;
+        let facts = self.check_grant(req, g)?;
+        Ok(Lease::from_grant(facts, req.requested_ttl_ms, anchor))
+    }
+
+    /// The grant answers `req` on this session, and is not stale.
+    fn check_grant(
+        &mut self,
+        req: &LeaseRequest,
+        g: &wire::LeaseGrant,
+    ) -> Result<GrantFacts, ClientError> {
+        let key = g.key_ref()?;
+        if key.authority().as_bytes().as_slice() != self.authority_id.as_slice() {
+            return Err(ClientError::Unexpected("grant.key.authority"));
+        }
+        // SEAM-15 INV-KEY-10: the grant is for the requested domain and selected key, never another namespace's
+        if key.domain() != &req.domain {
+            return Err(ClientError::Unexpected("grant.key.domain"));
+        }
+        if let KeySelector::Exact { key_id, version } = req.selector
+            && (key.key_id() != &key_id || key.version() != version)
+        {
+            return Err(ClientError::Unexpected("grant.key.version"));
+        }
+        let ops = u16::try_from(g.ops)
+            .ok()
+            .and_then(KeyOps::from_bits)
+            .filter(|o| !o.is_empty() && req.ops.contains(*o))
+            .ok_or(ClientError::Unexpected("grant.ops"))?;
+        let mode = u8::try_from(g.mode)
+            .ok()
+            .and_then(ReleaseMode::from_code)
+            .filter(|m| *m == req.mode)
+            .ok_or(ClientError::Unexpected("grant.mode"))?;
+        if g.material.is_some() {
+            return Err(ClientError::SecretBody);
+        }
+        // SEAM-15 INV-KEY-05: the grant names this session's recipient and its mTLS key
+        let h = &self.hello;
+        let recipient_ok = g.recipient.as_ref().is_some_and(|r| {
+            r.node_id == h.node_id.as_bytes()
+                && r.instance_id == h.instance_id.as_bytes()
+                && r.instance_generation == h.instance_generation
+                && r.role == u32::from(h.role.code())
+                && r.client_spki_sha256 == self.client_spki_sha256
+        });
+        if !recipient_ok {
+            return Err(ClientError::Unexpected("grant.recipient"));
+        }
+        let stamp = g.stamp()?;
+        // SEAM-15 INV-KEY-08: a lower stamp or revocation sequence than already seen is STALE_AUTHORITY
+        let Some(highest) = self.highest_stamp else {
+            return Err(ClientError::Unexpected("grant before HELLO_ACK"));
+        };
+        if stamp.is_stale_against(&highest) || g.revocation_seq < self.highest_revocation_seq {
+            return Err(ClientError::Key(KeyError::StaleAuthority));
+        }
+        self.highest_stamp = Some(stamp);
+        self.highest_revocation_seq = g.revocation_seq;
+        Ok(GrantFacts {
+            lease_id: g.lease_id()?,
+            key,
+            ops,
+            mode,
+            stamp,
+            policy_generation: g.policy_generation,
+            revocation_seq: g.revocation_seq,
+            version_state: g.version_state,
+            ttl_ms: g.ttl_ms,
+        })
+    }
+
+    fn send(&mut self, stream: u64, msg: &Message) -> Result<(), ClientError> {
+        let f = encode_frame(stream, msg, self.max_body)?;
+        self.tls.write_all(f.wire())?;
+        self.tls.flush()?;
+        Ok(())
+    }
+
+    /// Reads one frame: the header is checked before the body is read or allocated.
+    fn recv(&mut self) -> Result<(FrameHeader, Message), ClientError> {
+        let mut head = [0u8; HEADER_LEN];
+        self.tls.read_exact(&mut head)?;
+        let header = FrameHeader::decode(&head, self.max_body)?;
+        // SEAM-15 INV-KEY-12: key material is decoded only into locked memory, which this client does not have yet
+        // (OD-KEY-07), so a SECRET_BODY frame is refused before its body is read
+        if header.flags.contains(Flags::SECRET_BODY) {
+            return Err(ClientError::SecretBody);
+        }
+        let len =
+            usize::try_from(header.body_len).map_err(|_| ClientError::Unexpected("body length"))?;
+        let mut body = vec![0u8; len];
+        self.tls.read_exact(&mut body)?;
+        let msg = decode_body(&header, &body)?;
+        Ok((header, msg))
+    }
+}
+
+impl Drop for KmsSession {
+    fn drop(&mut self) {
+        close(&mut self.tls);
+    }
+}
+
+/// Sends `close_notify`, best effort.
+fn close(tls: &mut Tls) {
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}

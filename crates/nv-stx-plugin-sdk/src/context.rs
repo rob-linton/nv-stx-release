@@ -55,6 +55,81 @@ impl MetadataContext {
     }
 }
 
+/// What an `object.pre-publish` gate sees of the exact candidate (SEAM-16 §3.9 0x0006, W5 before the commit
+/// transaction): its bucket, key and length, and the request's content type and user metadata. It holds no handle to
+/// object bytes (the hook's byte access is none, INV-EXT-32).
+///
+/// [DESIGN] interim (WP-D2-02 slice 1): SEAM-16 §3.13 sketches `CandidateContext<Settings>` by value with binding
+/// state and the candidate's validation receipts; state calls (`state_get`, §3.12.4 0x0006) and receipts arrive with
+/// the host-call runtime and WP-D2-03.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CandidateContext {
+    bucket: String,
+    key: String,
+    size: u64,
+    user_metadata: BTreeMap<String, String>,
+    content_type: String,
+}
+
+impl CandidateContext {
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    pub fn new(
+        bucket: &str,
+        key: &str,
+        size: u64,
+        user_metadata: BTreeMap<String, String>,
+        content_type: &str,
+    ) -> CandidateContext {
+        CandidateContext {
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            size,
+            user_metadata,
+            content_type: content_type.to_owned(),
+        }
+    }
+
+    pub(crate) fn from_input(input: &proto::CandidateInput) -> CandidateContext {
+        CandidateContext::new(
+            &input.bucket,
+            &input.key,
+            input.size,
+            input.user_metadata.clone(),
+            &input.content_type,
+        )
+    }
+
+    /// The bucket name.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The object key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The candidate's length in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// One user metadata value.
+    pub fn user_metadata(&self, key: &str) -> Option<&str> {
+        self.user_metadata.get(key).map(String::as_str)
+    }
+
+    /// Every user metadata key, in order.
+    pub fn user_metadata_keys(&self) -> impl Iterator<Item = &str> {
+        self.user_metadata.keys().map(String::as_str)
+    }
+
+    /// The content type.
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+}
+
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
 /// key and length, and the request's content type and user metadata. It runs after the PUT is acknowledged, so its
 /// answer never changes that PUT (INV-EXT-24), and it holds no handle to object bytes.

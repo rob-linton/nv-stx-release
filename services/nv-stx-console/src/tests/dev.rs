@@ -72,6 +72,9 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         revision: 0,
         revoked_credential_floor: 0,
         pending_delegation: None,
+        desired: None,
+        desired_receipt: None,
+        desired_state_revision_seen: None,
     }
 }
 

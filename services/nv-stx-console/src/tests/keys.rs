@@ -58,6 +58,9 @@ fn console_with_device(tag: &str, chain: Option<Vec<String>>) -> std::path::Path
             revision: 0,
             revoked_credential_floor: 0,
             pending_delegation: None,
+            desired: None,
+            desired_receipt: None,
+            desired_state_revision_seen: None,
         };
         let r: Result<(), TxnError<()>> = store.transact(|_| Ok((vec![Rec::Device(device)], ())));
         assert!(r.is_ok(), "the device record is written");

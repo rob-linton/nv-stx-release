@@ -307,6 +307,12 @@ if(BUILD_TESTING AND NVSTX_NULL_BACKEND)
            COMMAND bash -c "set -euo pipefail; o=$($1 $2 nvstx_null0); echo \"$o\"; grep -q '\"null_backend\":true' <<<\"$o\"; grep -q '\"name\":\"nvstx_null0\"' <<<\"$o\"; grep -q '\"support\":\"SIMULATED\"' <<<\"$o\"; p=$($1 $2 mlx5_0); grep -q '\"devices\":\\[\\]' <<<\"$p\""
                    _ $<TARGET_FILE:nvstx_capability_probe> $<TARGET_FILE:nvstx_nvidia_shim>)
 
+  # S0.9: the probe's process block (registration budget) is present and typed: a memlock value (a number or
+  # "unlimited"), the locked bytes, CAP_IPC_LOCK as a boolean and the page size, each read, never defaulted to 0.
+  add_test(NAME capability_probe_process
+           COMMAND bash -c "set -euo pipefail; o=$($1 $2 nvstx_null0); grep -qE '\"process\":\\{\"memlock_soft\":([0-9]+|\"unlimited\"),\"memlock_hard\":([0-9]+|\"unlimited\"),\"locked_bytes\":[0-9]+,\"cap_ipc_lock\":(true|false),\"page_size\":[1-9][0-9]*\\}' <<<\"$o\""
+           _ $<TARGET_FILE:nvstx_capability_probe> $<TARGET_FILE:nvstx_nvidia_shim>)
+
   # Artifact checks: exports, NEEDED, glibc ceiling, build-id, RELRO/BIND_NOW.
   set(max_glibc "${NVSTX_MAX_GLIBC}")
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")

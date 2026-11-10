@@ -14,7 +14,8 @@ package nvstx.ext.worker.v1;
 // The result of one hook invocation. A worker error is never success.
 message HookResult {
   oneof result {
-    Decision decision = 1;   // metadata gates
+    Decision decision = 1;   // metadata gates; also object.pre-publish's DENY / INDETERMINATE
+    PrePublish prepublish = 3;  // object.pre-publish: publish, proposing custom metadata (WP-D2-02 slice 1)
     Ack ack = 5;             // observers and notifications (object.committed, WP-D1-07 task 5)
     WorkerError error = 15;  // typed author error
   }
@@ -22,6 +23,24 @@ message HookResult {
 
 // An observer handled the event. Carries nothing: it is never a decision, a grant or a receipt.
 message Ack {}
+
+// object.pre-publish's answer when it does not veto: publish, with these proposed custom metadata entries (possibly
+// none). It is a proposal (SEAM-16 §3.14.1 `metadata.propose`): the kernel prefixes each name with
+// `x-nvstx-plugin-<binding>-` and rechecks it before the commit (WP-D2-03); the worker never writes metadata. The SDK
+// refuses, as a WorkerError, a proposal outside its bounds: at most 16 entries, distinct names of 1-64 bytes
+// `[a-z0-9][a-z0-9-]*` not starting `x-amz-` or `x-nvstx-`, values of at most 256 printable ASCII bytes, at most 2,048
+// bytes in all (SEAM-07 INV-S3-36).
+// Entries are repeated, not a map, so a duplicate name stays visible to the broker. A second `prepublish` merges
+// (protobuf), appending its entries.
+message PrePublish {
+  repeated MetadataProposal metadata = 1;
+}
+
+// One proposed custom metadata entry: the name is the author's suffix, never a full header name.
+message MetadataProposal {
+  string name = 1;
+  string value = 2;
+}
 
 // A metadata gate's decision (SEAM-16 §3.9 "Permitted result"; GateOutcome §3.9).
 message Decision {

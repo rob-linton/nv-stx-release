@@ -6,7 +6,10 @@
 //!   `packaging/core/tmpfiles.d/nv-stx.conf` must equal it exactly, so a fragment line that drifts from the seam, or a
 //!   seam row the fragment lacks, turns this red.
 //! - L2: every `ReadWritePaths=` entry of `packaging/core/systemd/nv-stx-agent.service` without a `-` prefix is a
-//!   listed `d` path (a missing one stops the unit from starting).
+//!   listed `d` path (a missing one stops the unit from starting), and none of them is under `/run/`: `/run` is
+//!   empty at every boot and systemd sets up the namespace before ExecStartPre's `prepare` can create the path, so a
+//!   required `/run` entry fails every cold start with 226/NAMESPACE (fsp01-bf3, 9 November 2026). A `/run` entry
+//!   carries `-` and is itself a listed `d` path, so `prepare` creates it before ExecStart.
 //! - L3: the parse of the shipped `packaging/core/sysusers.d/nv-stx.conf` equals the SEAM-19 §3.4 account list.
 //! - DENY, each paired with the PRESERVE that the shipped fragment parses: every grammar refusal of the plan's U7/U8
 //!   and the CT-DEP-80 fragment list (a non-`d` line, a path outside the roots, `..`, a duplicate, a setuid mode, a
@@ -19,8 +22,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_config::core_layout::{
-    AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, DirSpec, FragmentError, FragmentRule,
-    MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers, parse_tmpfiles,
+    AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, CORE_ACCOUNT_NAMES, DirSpec,
+    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers,
+    parse_tmpfiles,
 };
 
 fn read_packaging(rel: &str) -> String {
@@ -136,20 +140,45 @@ fn ct_dep_80_l2_agent_read_write_paths_are_listed_d_paths() {
         .into_iter()
         .map(|s| s.path)
         .collect();
-    let required: Vec<&str> = unit
+    let entries: Vec<&str> = unit
         .lines()
         .filter_map(|l| l.trim().strip_prefix("ReadWritePaths="))
         .flat_map(str::split_whitespace)
+        .collect();
+    let required: Vec<&str> = entries
+        .iter()
+        .copied()
         .filter(|p| !p.starts_with('-'))
         .collect();
     assert!(
         !required.is_empty(),
         "harness: the agent unit has no required ReadWritePaths= entry (NO DATA)"
     );
-    for path in required {
+    for path in &required {
+        assert!(
+            listed.contains(*path),
+            "ReadWritePaths={path} is not a listed d path"
+        );
+        // DENY: a required /run entry is absent at every cold boot, before `prepare` can run (226/NAMESPACE)
+        assert!(
+            !path.starts_with("/run/"),
+            "ReadWritePaths={path} is under /run without a \"-\" prefix: every cold start fails 226/NAMESPACE"
+        );
+    }
+    // PRESERVE: the agent still writes both request queues, and `prepare` creates them before ExecStart
+    let run_optional: Vec<&str> = entries
+        .iter()
+        .filter_map(|p| p.strip_prefix('-'))
+        .filter(|p| p.starts_with("/run/"))
+        .collect();
+    assert_eq!(
+        run_optional,
+        ["/run/nv-stx/helper/queue", "/run/nv-stx/updater/queue"]
+    );
+    for path in run_optional {
         assert!(
             listed.contains(path),
-            "ReadWritePaths={path} is not a listed d path"
+            "-{path} is not a listed d path, so `prepare` never creates it"
         );
     }
 }
@@ -159,11 +188,20 @@ fn ct_dep_80_l3_shipped_sysusers_equals_the_seam_3_4_accounts() {
     let spec =
         parse_sysusers(sysusers().as_bytes()).expect("the shipped sysusers.d fragment parses");
     // the seam's §3.4 text: "the nvstx-agent account and the groups the agent joins (nvstx-admin, nvstx-recovery,
-    // nvstx-mdadmin)"; table row nvstx-agent: supplementary groups nvstx-admin, nvstx-recovery, nvstx-mdadmin
-    let seam_groups: BTreeSet<&str> = ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"].into();
+    // nvstx-mdadmin)"; table row nvstx-agent: supplementary groups nvstx-admin, nvstx-recovery, nvstx-mdadmin;
+    // nvstx-svcadmit: the XO order of 9 November 2026 (the agent's agent/svcadmit.sock, nvstx-agent:nvstx-svcadmit
+    // 0660, SEAM-12 0x0008 agent.svcadmit.local), whose §3.4 group row and nvstx-agent membership the daily docs PR
+    // writes (contracts follow code)
+    let seam_groups: BTreeSet<&str> = [
+        "nvstx-admin",
+        "nvstx-recovery",
+        "nvstx-mdadmin",
+        "nvstx-svcadmit",
+    ]
+    .into();
     let groups: BTreeSet<&str> = spec.groups.iter().map(String::as_str).collect();
     assert_eq!(groups, seam_groups);
-    assert_eq!(spec.groups.len(), 3);
+    assert_eq!(spec.groups.len(), 4);
     assert_eq!(spec.user.name, "nvstx-agent");
     // §3.9: agent/ is the agent's home ("Owns /var/lib/nv-stx/agent"); the shipped u line's quoted GECOS (plan R19)
     assert_eq!(spec.user.home, "/var/lib/nv-stx/agent");
@@ -176,7 +214,7 @@ fn ct_dep_80_l3_shipped_sysusers_equals_the_seam_3_4_accounts() {
     let seam_memberships: BTreeSet<(&str, &str)> =
         seam_groups.iter().map(|g| ("nvstx-agent", *g)).collect();
     assert_eq!(memberships, seam_memberships);
-    assert_eq!(spec.memberships.len(), 3);
+    assert_eq!(spec.memberships.len(), 4);
 }
 
 #[test]
@@ -194,7 +232,22 @@ fn ct_dep_80_constants_name_the_seam_paths() {
     assert_eq!(AGENT_ACCOUNT, "nvstx-agent");
     assert_eq!(
         AGENT_GROUPS,
-        ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"]
+        [
+            "nvstx-admin",
+            "nvstx-recovery",
+            "nvstx-mdadmin",
+            "nvstx-svcadmit"
+        ]
+    );
+    assert_eq!(
+        CORE_ACCOUNT_NAMES,
+        [
+            "nvstx-agent",
+            "nvstx-admin",
+            "nvstx-recovery",
+            "nvstx-mdadmin",
+            "nvstx-svcadmit"
+        ]
     );
     assert_eq!(AGENT_HOME, "/var/lib/nv-stx/agent");
     assert_eq!(
@@ -490,6 +543,9 @@ fn ct_dep_80_sysusers_refuses_an_unknown_account() {
         "m nvstx-agent root",
         "m nvstx-admin nvstx-recovery",
         "m root nvstx-admin",
+        // a role account joins nvstx-svcadmit from its own release's fragment, never from the core's
+        "m nvstx-kms nvstx-svcadmit",
+        "m nvstx-svcadmit nvstx-admin",
     ] {
         let (text, number) = sysusers_plus(line);
         sysusers_refuses(&text, number, FragmentRule::UnknownAccount);
