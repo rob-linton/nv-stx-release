@@ -38,6 +38,11 @@ const BED: [&str; 6] = [
     "span.v1.jsonl.1",
 ];
 
+/// A fixed wall clock: the writer reads none of its own.
+fn wall() -> i64 {
+    1_762_732_800_000_000_000
+}
+
 /// Distinct IDs per draw, so no two events share an `event_id`.
 struct Counter(u64);
 impl IdEntropy for Counter {
@@ -187,7 +192,7 @@ fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back(
         "1\n",
         "boot-seq is written back before the first segment"
     );
-    let w = S1Audit::start(Some(spool), NODE, Counter(0)).unwrap();
+    let w = S1Audit::start(Some(spool), NODE, Counter(0), wall).unwrap();
     w.rejected(rejection(0x11, 0xa1));
     w.rejected(rejection(0x11, 0xa2));
     w.rejected(rejection(0x11, 0xa3));
@@ -228,7 +233,7 @@ fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back(
 #[test]
 fn superseded_is_deduped_by_commit_id() {
     let bed = Bed::new("dedupe");
-    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0)).unwrap();
+    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0), wall).unwrap();
     w.superseded(superseded(1));
     w.superseded(superseded(1));
     w.superseded(superseded(2));
@@ -253,7 +258,7 @@ fn superseded_is_deduped_by_commit_id() {
 
 #[test]
 fn an_unavailable_spool_counts_and_writes_nothing() {
-    let w = S1Audit::start(None, NODE, Counter(0)).unwrap();
+    let w = S1Audit::start(None, NODE, Counter(0), wall).unwrap();
     w.rejected(rejection(0x11, 1));
     w.superseded(superseded(1));
     assert!(w.flush());
@@ -264,7 +269,7 @@ fn an_unavailable_spool_counts_and_writes_nothing() {
 #[test]
 fn ct_tel_63_refusals_stop_at_the_recovery_floor_counted_and_tier_changes_are_written() {
     let bed = Bed::new("tiers");
-    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0)).unwrap();
+    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0), wall).unwrap();
     // distinct peers: each refusal is its key's first, so each is a record of its own
     let n: u32 = 400;
     for i in 0..n {
@@ -334,7 +339,7 @@ fn ct_tel_62_open_removes_a_temporary_and_takes_the_next_boot() {
 #[test]
 fn ct_tel_62_a_torn_tail_is_truncated_and_mid_file_damage_is_corrupt() {
     let bed = Bed::new("torn");
-    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0)).unwrap();
+    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0), wall).unwrap();
     w.superseded(superseded(1));
     w.superseded(superseded(2));
     w.stop();

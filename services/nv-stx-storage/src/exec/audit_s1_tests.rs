@@ -95,7 +95,13 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn ct_tel_61_a_real_refusal_is_recorded_after_its_answer_and_names_nothing_of_the_request() {
     let d = Dirs::new("refusal");
-    let s1 = S1Audit::start(Some(d.open().unwrap()), NODE, OsEntropy::new()).unwrap();
+    let s1 = S1Audit::start(
+        Some(d.open().unwrap()),
+        NODE,
+        OsEntropy::new(),
+        crate::exec::audit_s1::wall_ns,
+    )
+    .unwrap();
     // the product path's own refusal: check 1, a namespace outside the peer's, concealed
     let mut fx = Fx::from(Spec {
         peer: vec![B],
@@ -155,7 +161,13 @@ fn ct_tel_61_a_real_refusal_is_recorded_after_its_answer_and_names_nothing_of_th
 #[test]
 fn an_answer_that_is_not_a_peer_refusal_writes_nothing() {
     let d = Dirs::new("ok");
-    let s1 = S1Audit::start(Some(d.open().unwrap()), NODE, OsEntropy::new()).unwrap();
+    let s1 = S1Audit::start(
+        Some(d.open().unwrap()),
+        NODE,
+        OsEntropy::new(),
+        crate::exec::audit_s1::wall_ns,
+    )
+    .unwrap();
     let env = get(A, "token-get-a", 1);
     let ok = proto::ResponseEnvelope {
         status: RpcStatus::Ok.to_wire(),

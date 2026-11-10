@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use nv_stx_telemetry::audit::encode;
 use nv_stx_telemetry::audit::kinds::{
@@ -144,12 +144,17 @@ struct Writer<E> {
     held: Vec<Superseded>,
     tier: Option<ReserveTier>,
     epoch: Instant,
+    clock: WallClock,
     counters: Arc<S1Counters>,
 }
 
+/// The caller's wall clock in Unix nanoseconds, for `occurred_unix_ns`. The kernel reads no wall clock itself
+/// (SEAM-06): every event this writer builds says `ClockState::Unqualified`.
+pub type WallClock = fn() -> i64;
+
 impl S1Audit {
     /// Starts the writer over `spool` (`None`: unavailable, so every event is counted and none admitted) for node
-    /// `node`, minting event IDs from `entropy`.
+    /// `node`, minting event IDs from `entropy` and stamping events with `clock`.
     ///
     /// # Errors
     /// The thread could not be spawned.
@@ -157,6 +162,7 @@ impl S1Audit {
         spool: Option<Spool>,
         node: [u8; 16],
         entropy: E,
+        clock: WallClock,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let counters = Arc::new(S1Counters::default());
@@ -171,6 +177,7 @@ impl S1Audit {
             held: Vec::new(),
             tier,
             epoch: Instant::now(),
+            clock,
             counters: Arc::clone(&counters),
         };
         let thread = std::thread::Builder::new()
@@ -297,15 +304,6 @@ fn tier_steps(from: ReserveTier, to: ReserveTier) -> Vec<(ReserveTier, ReserveTi
         .collect()
 }
 
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .unwrap_or(1)
-        .max(1)
-}
-
 impl<E: IdEntropy> Writer<E> {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -402,7 +400,8 @@ impl<E: IdEntropy> Writer<E> {
                 stream_kind: proto::StreamKind::S1 as i32,
                 partition: Vec::new(),
             }),
-            occurred_unix_ns: now_ns(),
+            // a clock that reads before the epoch or fails still gives a valid (non-zero) Unqualified stamp
+            occurred_unix_ns: (self.clock)().max(1),
             clock: Some(proto::ClockQualityStamp {
                 state: proto::ClockState::Unqualified as i32,
                 uncertainty_ns: None,

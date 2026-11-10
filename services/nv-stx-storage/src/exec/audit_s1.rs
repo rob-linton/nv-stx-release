@@ -61,6 +61,18 @@ pub(crate) fn skip_names() -> &'static [&'static str] {
     }
 }
 
+/// `occurred_unix_ns` of an S1 record: the host's wall clock, which every S1 record labels `ClockState::Unqualified`
+/// in its `ClockQualityStamp`; SEAM-06 TrustedTime is not wired to the spool, and no decision reads this value.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "an Unqualified audit timestamp, informational like the bed span lines (spans.rs); never a SEAM-06 decision"
+)]
+pub(crate) fn wall_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
 fn owned(st: &Stat) -> bool {
     nv_stx_identity::keystore::check_uid_is_process(st.st_uid).is_ok()
 }
@@ -150,7 +162,7 @@ pub(crate) fn start(
             None
         }
     };
-    match S1Audit::start(spool, node, super::entropy::OsEntropy::new()) {
+    match S1Audit::start(spool, node, super::entropy::OsEntropy::new(), wall_ns) {
         Ok(w) => Some(Arc::new(w)),
         Err(e) => {
             tracing::error!(error = %e, "audit S1: the writer thread did not start; refusals are not recorded");

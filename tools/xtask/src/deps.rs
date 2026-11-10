@@ -784,7 +784,7 @@ pub fn check_optional_via_resolved(
                             {
                                 f.err(format!("{}: release {what} resolves {}", rule.rule, n.name));
                             }
-                            if n.name == v.package && n.features.iter().any(|x| *x == v.feature) {
+                            if n.name == v.package && n.features.contains(&v.feature) {
                                 f.err(format!(
                                     "{}: release {what} resolves {}/{}, granted only to {:?}",
                                     rule.rule, v.package, v.feature, v.grantees
