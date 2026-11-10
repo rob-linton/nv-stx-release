@@ -24,6 +24,9 @@ pub mod evidence;
 mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
+pub mod metrics_registry;
+pub mod net_registry;
+pub mod package_console;
 pub mod package_core;
 pub mod route_registry;
 pub mod schemas;
@@ -85,10 +88,16 @@ const USAGE: &str = "usage: cargo xtask <command>
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
                                     --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
-  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel] [--nextest]
-                                    the pilot gates (builds, tests, check-secrets, dependency guards); --all every
+  package-console --console DIR --out DIR --source-date-epoch N [--version V]
+                                    the console management-service .deb from one generic-host x86_64 dist output,
+                                    installed-bytes budget; no .nvx (SEAM-19; WP-D3-29)
+  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--skip STEP]... [--full] [--parallel]
+     [--nextest]
+                                    the pilot gates (static checks first, then builds and tests); --all every
                                     gate; --only runs the named steps (repeatable, one exact name each),
-                                    --preflight the static pre-flight set (no compile step) (CT-WS-67); the tests
+                                    --preflight the static pre-flight set (fmt, check-seams, check-allow-all,
+                                    evidence validate, check-secrets, the three cargo deny steps and its one compile
+                                    step, test (xtask)) (CT-WS-67); --skip drops the named steps; the tests
                                     cover the changed packages and their reverse deps (--full: the workspace);
                                     --parallel runs the feature-package tests beside the default tests;
                                     --nextest runs the tests under cargo-nextest, then the doctests";
@@ -264,6 +273,30 @@ pub fn run(args: &[String]) -> Result<bool> {
                 },
             )
         }
+        Some("package-console") => {
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(dist), Some(out)) = (dir("--console"), dir("--out")) else {
+                bail!("package-console needs --console and --out\n{USAGE}")
+            };
+            // SOURCE_DATE_EPOCH: the flag, else the environment; never the clock (a reproducible package)
+            let Some(epoch) = flag(args, "--source-date-epoch")
+                .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok())
+            else {
+                bail!("package-console needs --source-date-epoch N (or SOURCE_DATE_EPOCH)")
+            };
+            let source_date_epoch = epoch.parse().map_err(|_| {
+                anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
+            })?;
+            package_console::run(
+                &root,
+                &package_console::Opts {
+                    dist,
+                    out,
+                    version: flag(args, "--version"),
+                    source_date_epoch,
+                },
+            )
+        }
         Some("dist-compare") => match (args.get(1), args.get(2)) {
             (Some(a), Some(b)) => {
                 dist::run_compare(std::path::Path::new(a), std::path::Path::new(b))
@@ -273,7 +306,10 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("ci") => {
             // CT-WS-67: a step selection; an unknown name or both flags exit 2 with the valid names
             let only = ci::only_args(args)?;
-            let select = ci::resolve(&only, has("--preflight"), has("--all"))?;
+            let select = ci::without(
+                ci::resolve(&only, has("--preflight"), has("--all"))?,
+                &ci::skip_args(args)?,
+            )?;
             ci::run(
                 &root,
                 &ci::Opts {

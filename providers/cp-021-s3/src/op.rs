@@ -27,6 +27,8 @@ pub enum Op {
     GetBucketLocation,
     /// (WP-D3-02) `GET /{b}?versioning` (SEAM-07 §3.8 row 6): the bucket's versioning state.
     GetBucketVersioning,
+    /// (S4.6 slice 1) `PUT /{b}?versioning` (SEAM-07 §3.8 row 7): decided by the version-lifecycle provider.
+    PutBucketVersioning,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
@@ -42,6 +44,11 @@ pub enum Op {
     HeadObject,
     /// (S4.6, pilot) `GET /{bucket}/{key}?tagging`: the current version's tag set. A `versionId` with it is not served.
     GetObjectTagging,
+    /// (S4.6 tagging slice 2) `PUT /{bucket}/{key}?tagging`: replace the current version's tag set from the `Tagging`
+    /// document in the body. A `versionId` with it is not served.
+    PutObjectTagging,
+    /// (S4.6 tagging slice 2) `DELETE /{bucket}/{key}?tagging`: remove the current version's tag set.
+    DeleteObjectTagging,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -55,6 +62,21 @@ pub enum Op {
     /// S3 credential. An nv-stx extension of the S3 surface (`S3OperationId::CreateTenantPrincipal`, 55); its
     /// SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
     CreateTenantPrincipal,
+    /// (WP-D2-05 task 2 PR-2, pilot) `POST /{b}?x-nv-stx-destination-grants=<release digest>`: the bucket's owner grants
+    /// one extension release the right to write derived output into the bucket (`S3OperationId::CreateDestinationGrant`,
+    /// 56); its SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    CreateDestinationGrant,
+    /// (WP-D2-05 task 2 PR-2, pilot) `DELETE /{b}?x-nv-stx-destination-grant=<grant ID>`: its revoke
+    /// (`S3OperationId::RevokeDestinationGrant`, 57).
+    RevokeDestinationGrant,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-acquire`: acquire the key's writer lock (SEAM-06
+    /// §3.7; `S3OperationId::WriterLockAcquire`, 58). An nv-stx extension of the S3 surface; its SEAM-07 §3.8 row and
+    /// the SEAM-06 §3.13 note (the management route form) are owed in the docs PR.
+    WriterLockAcquire,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-heartbeat` with a signed `x-nv-stx-lock-token`.
+    WriterLockHeartbeat,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-release` with a signed `x-nv-stx-lock-token`.
+    WriterLockRelease,
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -147,6 +169,18 @@ fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
 }
 
+/// Exactly one parameter, `versionId`, whose value is the literal `null` as received (case-sensitive, never decoded):
+/// the null version (SEAM-07 §3.12; the warp-mixed fix, XO and the SEAM-07 owner, 10 November 2026). `Null`, `NULL`,
+/// an empty value, an encoded `%6Eull` or any other version ID is not it, and keeps the not-served answer.
+fn only_null_version(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    matches!(ps, [(n, Some(v))] if *n == b"versionId" && *v == b"null")
+}
+
+/// Whether a GetObject's or HeadObject's raw query names the null version ([`classify`] admits no other `versionId`).
+pub fn null_version_selected(query: &[u8]) -> bool {
+    only_null_version(&params(Some(query)))
+}
+
 /// Classify a request from its method, its **once-decoded** path, its raw query and whether `x-amz-copy-source` is
 /// present.
 pub fn classify<'a>(
@@ -193,8 +227,10 @@ pub fn classify<'a>(
             {
                 Op::GetBucketLocation
             }
-            // exactly `versioning`, with no value or an empty one (PutBucketVersioning is not served)
+            // exactly `versioning`, with no value or an empty one
             b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
+            // S4.6 slice 1: the write reaches storage, whose version-lifecycle provider decides (none installed: 501)
+            b"PUT" if only_flag(&ps, b"versioning") => Op::PutBucketVersioning,
             b"GET"
                 if ps
                     .iter()
@@ -205,6 +241,14 @@ pub fn classify<'a>(
                         .all(|(n, _)| LIST_V2_PARAMS.contains(n)) =>
             {
                 Op::ListObjectsV2
+            }
+            // WP-D2-05 task 2 PR-2: exactly the one nv-stx parameter (names are case-sensitive); its value is checked by
+            // `bucket::create_destination_grant_args` / `revoke_destination_grant_args` (400, never 501)
+            b"POST" if matches!(ps.as_slice(), [(n, _)] if *n == b"x-nv-stx-destination-grants") => {
+                Op::CreateDestinationGrant
+            }
+            b"DELETE" if matches!(ps.as_slice(), [(n, _)] if *n == b"x-nv-stx-destination-grant") => {
+                Op::RevokeDestinationGrant
             }
             // `?delete` and nothing else, no value (botocore sends `delete`; `delete=` is the same empty value)
             b"POST" if matches!(ps.as_slice(), [(n, v)] if *n == b"delete" && v.is_none_or(<[u8]>::is_empty)) => {
@@ -222,6 +266,8 @@ pub fn classify<'a>(
         },
         // An object.
         (false, false) => match method {
+            // S4.6 slice 2: exactly `tagging`, as GetObjectTagging; with a copy source it is no operation
+            b"PUT" if only_flag(&ps, b"tagging") && !copy_source => Op::PutObjectTagging,
             b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
                 match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
                     (false, false, false) => Op::PutObject,
@@ -232,15 +278,17 @@ pub fn classify<'a>(
                     _ => return Classified::NotImplemented,
                 }
             }
-            b"GET" if names_within(&ps, none) => Op::GetObject,
+            // the current version, or `versionId=null` (the null version, resolved only on a never-versioned bucket)
+            b"GET" if names_within(&ps, none) || only_null_version(&ps) => Op::GetObject,
             // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
-            b"HEAD" if names_within(&ps, none) => Op::HeadObject,
+            b"HEAD" if names_within(&ps, none) || only_null_version(&ps) => Op::HeadObject,
             b"DELETE" if ps.is_empty() => Op::DeleteObject,
+            b"DELETE" if only_flag(&ps, b"tagging") => Op::DeleteObjectTagging,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::AbortMultipartUpload
             }
@@ -249,6 +297,16 @@ pub fn classify<'a>(
             }
             b"POST" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::CompleteMultipartUpload
+            }
+            // S4.6 writer locks: exactly one of the three flags, no value; with a copy source it is no operation
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-acquire") && !copy_source => {
+                Op::WriterLockAcquire
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-heartbeat") && !copy_source => {
+                Op::WriterLockHeartbeat
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-release") && !copy_source => {
+                Op::WriterLockRelease
             }
             _ => return Classified::NotImplemented,
         },
@@ -309,6 +367,13 @@ mod tests {
                 false,
                 Op::ListObjects,
             ),
+            (
+                "PUT",
+                "/b",
+                Some("versioning"),
+                false,
+                Op::PutBucketVersioning,
+            ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
             (
@@ -321,6 +386,14 @@ mod tests {
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
+            ("PUT", "/b/k", Some("tagging"), false, Op::PutObjectTagging),
+            (
+                "DELETE",
+                "/b/k",
+                Some("tagging="),
+                false,
+                Op::DeleteObjectTagging,
+            ),
             (
                 "GET",
                 "/b/k/x",
@@ -416,6 +489,48 @@ mod tests {
         );
     }
 
+    /// The warp-mixed fix: ALLOW, exactly `versionId=null` on a GET or HEAD is that operation (`x-id` dropped as ever);
+    /// DENY, every other spelling or value, a second parameter, and every other method keeps the 501.
+    #[test]
+    fn only_the_literal_null_version_id_classifies_a_get_or_head() {
+        for (m, q, want) in [
+            ("GET", "versionId=null", Op::GetObject),
+            ("HEAD", "versionId=null", Op::HeadObject),
+            ("GET", "versionId=null&x-id=GetObject", Op::GetObject),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
+            assert!(null_version_selected(q.as_bytes()), "{q}");
+        }
+        for (m, q) in [
+            ("GET", "versionId=Null"),
+            ("GET", "versionId=NULL"),
+            ("HEAD", "versionId=Null"),
+            ("HEAD", "versionId=NULL"),
+            ("GET", "versionId="),
+            ("GET", "versionId"),
+            ("HEAD", "versionId="),
+            ("GET", "versionId=%6Eull"),
+            ("GET", "versionId=null%20"),
+            ("GET", "versionId=1abc"),
+            ("GET", "versionId=null&versionId=null"),
+            ("GET", "versionId=null&tagging"),
+            ("GET", "versionId=null&response-content-type=x"),
+            ("DELETE", "versionId=null"),
+            ("PUT", "versionId=null"),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), None, "{m} {q}");
+        }
+        assert!(!null_version_selected(b""));
+        assert!(!null_version_selected(b"versionId=NULL"));
+        // a copy source with the null version is no operation either (COPY of a version stays 501)
+        assert_eq!(op("PUT", "/b/k", Some("versionId=null"), true), None);
+        // a bucket's GET with versionId=null is not an object read
+        assert_ne!(
+            op("GET", "/b", Some("versionId=null"), false),
+            Some(Op::GetObject)
+        );
+    }
+
     #[test]
     fn the_encodings_sigv4_treats_as_one_classify_as_one() {
         use crate::http::pct::decode_once;
@@ -448,6 +563,60 @@ mod tests {
             op("DELETE", "/b/k", Some("uploadId=u"), false),
             Some(Op::AbortMultipartUpload)
         );
+    }
+
+    /// S4.6 writer locks: an object POST with exactly one of the three lock flags (no value) is that operation, on
+    /// the object's bucket and key; a bucket or service path, another method, a value, an extra parameter, two flags
+    /// or a copy source is not.
+    #[test]
+    fn writer_lock_ops_classify_only_as_the_object_post_flag() {
+        for (q, want) in [
+            ("x-nv-stx-lock-acquire", Op::WriterLockAcquire),
+            ("x-nv-stx-lock-acquire=", Op::WriterLockAcquire),
+            ("x-nv-stx-lock-heartbeat", Op::WriterLockHeartbeat),
+            ("x-nv-stx-lock-release", Op::WriterLockRelease),
+        ] {
+            assert_eq!(
+                classify(b"POST", b"/b/k/x", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: Some(&b"k/x"[..])
+                },
+                "{q}"
+            );
+        }
+        for (m, p, q, copy) in [
+            ("PUT", "/b/k", "x-nv-stx-lock-acquire", false), // another method
+            ("GET", "/b/k", "x-nv-stx-lock-heartbeat", false),
+            ("DELETE", "/b/k", "x-nv-stx-lock-release", false),
+            ("POST", "/b", "x-nv-stx-lock-acquire", false), // a bucket path
+            ("POST", "/", "x-nv-stx-lock-acquire", false),  // the service
+            ("POST", "/b/k", "x-nv-stx-lock-acquire=1", false), // a value
+            ("POST", "/b/k", "x-nv-stx-lock-acquire&acl", false), // an extra parameter
+            (
+                "POST",
+                "/b/k",
+                "x-nv-stx-lock-acquire&x-nv-stx-lock-release",
+                false,
+            ),
+            ("POST", "/b/k", "x-nv-stx-lock", false), // another name
+            ("POST", "/b/k", "X-NV-STX-LOCK-ACQUIRE", false), // names are case-sensitive
+            ("POST", "/b/k", "x-nv-stx-lock-acquire", true), // a copy source
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), copy),
+                Classified::NotImplemented,
+                "{m} {p}?{q} copy={copy}"
+            );
+        }
+        for (op, code) in [
+            (Op::WriterLockAcquire, 58),
+            (Op::WriterLockHeartbeat, 59),
+            (Op::WriterLockRelease, 60),
+        ] {
+            assert_eq!(crate::adapter::operation_id(op).code(), code);
+        }
     }
 
     /// S1.14 task 3: the service-root POST with exactly the `x-nv-stx-principals` flag is CreateTenantPrincipal, with
@@ -487,6 +656,64 @@ mod tests {
         }
     }
 
+    /// WP-D2-05 task 2 PR-2: a bucket POST with exactly `x-nv-stx-destination-grants` is CreateDestinationGrant and a
+    /// bucket DELETE with exactly `x-nv-stx-destination-grant` is RevokeDestinationGrant, whatever the value (the args
+    /// check refuses a bad one with 400); another method, the service or an object path, an extra parameter or another
+    /// spelling is not.
+    #[test]
+    fn destination_grant_writes_classify_only_as_their_bucket_parameter() {
+        for (m, q, want) in [
+            (
+                "POST",
+                "x-nv-stx-destination-grants=00ff",
+                Op::CreateDestinationGrant,
+            ),
+            (
+                "POST",
+                "x-nv-stx-destination-grants",
+                Op::CreateDestinationGrant,
+            ),
+            (
+                "DELETE",
+                "x-nv-stx-destination-grant=gt_x",
+                Op::RevokeDestinationGrant,
+            ),
+            (
+                "DELETE",
+                "x-nv-stx-destination-grant=",
+                Op::RevokeDestinationGrant,
+            ),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/b", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: None
+                },
+                "{m} {q}"
+            );
+        }
+        for (m, p, q) in [
+            ("GET", "/b", "x-nv-stx-destination-grants=00"), // another method
+            ("PUT", "/b", "x-nv-stx-destination-grants=00"),
+            ("DELETE", "/b", "x-nv-stx-destination-grants=00"), // the create's name on a DELETE
+            ("POST", "/b", "x-nv-stx-destination-grant=gt_x"),  // the revoke's name on a POST
+            ("POST", "/", "x-nv-stx-destination-grants=00"),    // the service path
+            ("POST", "/b/k", "x-nv-stx-destination-grants=00"), // an object path
+            ("DELETE", "/b/k", "x-nv-stx-destination-grant=gt_x"),
+            ("POST", "/b", "x-nv-stx-destination-grants=00&acl"), // an extra parameter
+            (
+                "DELETE",
+                "/b",
+                "x-nv-stx-destination-grant=a&x-nv-stx-destination-grant=b",
+            ),
+            ("POST", "/b", "X-NV-STX-DESTINATION-GRANTS=00"), // names are case-sensitive
+        ] {
+            assert_eq!(op(m, p, Some(q), false), None, "{m} {p} {q}");
+        }
+    }
+
     #[test]
     fn everything_outside_the_subset_is_not_implemented() {
         for (m, p, q, copy) in [
@@ -508,18 +735,22 @@ mod tests {
             ("GET", "/b", Some("policyStatus"), false),         // policy status is not served
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
-            ("PUT", "/b", Some("versioning"), false), // PutBucketVersioning is not served
+            ("PUT", "/b", Some("versioning=x"), false), // PutBucketVersioning takes no value
+            ("PUT", "/b/k", Some("versioning"), false), // nor a key
             ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
             ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
             ("GET", "/b/k", Some("versioning"), false), // nor a key
-            ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
+            ("GET", "/b/k", Some("tagging=x"), false),  // GetObjectTagging takes no value
             ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
-            ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
-            ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
+            ("PUT", "/b/k", Some("tagging&versionId=1abc"), false), // a version's PutObjectTagging
+            ("PUT", "/b/k", Some("tagging"), true), // a copy source on PutObjectTagging
+            ("PUT", "/b", Some("tagging"), false), // PutBucketTagging
+            ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
+            ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1"), true), // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), true),  // half a part copy's pair
             ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),

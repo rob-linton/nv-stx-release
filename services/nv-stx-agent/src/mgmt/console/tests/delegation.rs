@@ -24,14 +24,19 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, DELEGATION_UPDATE_OP, DelegationUpdate, HttpMethod,
     TRANSFER_OFFER_OP,
 };
+use nv_stx_console_proto::envelope::{
+    DEV_CAPABILITIES_GET_OP, DevBinding, DevCapabilities, console_op_group,
+};
+use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_identity::cert::MGMT_CREDENTIAL_TTL_S;
 use nv_stx_telemetry::audit::kinds::CON_DELEGATION_UPDATED;
-use nv_stx_types::id::{ConsoleId, RequestId};
+use nv_stx_types::id::{ConsoleId, DevSessionId, PrincipalId, RequestId};
 use tokio::time::Instant;
 
 use super::*;
@@ -120,7 +125,18 @@ impl DelegationCard {
                 .store
                 .current(Self::binding_id())
                 .expect("the channel target"),
+            false,
         )
+    }
+
+    /// The session view of a binding recorded with `role`, `channel.dev` negotiated or not (T6c).
+    fn dev_auth(&self, role: ConsoleRole, negotiated: bool) -> SessionAuth {
+        let mut t = self
+            .store
+            .current(Self::binding_id())
+            .expect("the channel target");
+        t.console_role = role;
+        SessionAuth::new(&t, negotiated)
     }
 
     fn frames(&self) -> usize {
@@ -187,6 +203,7 @@ fn request(
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: 30_000,
+        dev: None,
         body: BodyDescriptor::Inline(body(approval, rev + 1).encode().unwrap()),
         critical_keys: Vec::new(),
     }
@@ -204,7 +221,7 @@ fn update_req(id: u8, rev: u64) -> ChannelRequest {
 
 fn check(a: &mut SessionAuth, r: &ChannelRequest) -> Result<ConsoleOp, ErrorCode> {
     let now = Instant::now();
-    a.authorize(r, now, now)
+    a.authorize(r, now, now, (ModeCode::Production, 1))
 }
 
 #[test]
@@ -277,7 +294,12 @@ fn the_section_3_12_checks_refuse_each_case_and_serve_the_paired_one() {
     let r = update_req(11, 1);
     let received = Instant::now();
     assert_eq!(
-        a.authorize(&r, received, received + Duration::from_millis(30_001)),
+        a.authorize(
+            &r,
+            received,
+            received + Duration::from_millis(30_001),
+            (ModeCode::Production, 1)
+        ),
         Err(con::CON_REQUEST_EXPIRED)
     );
     // check 9: no operation_key
@@ -402,4 +424,956 @@ fn after_an_applied_update_the_session_refuses_the_old_revision_and_serves_the_n
         (t.delegation_revision, t.delegated_actions),
         (2, vec![ActionGroup::Observe])
     );
+}
+
+/// The node's mode and epoch in the T6c tests: `Development` at epoch 4.
+const DEV_NOW: (ModeCode, u64) = (ModeCode::Development, 4);
+
+/// `dev.capabilities.get` with request ID byte `id`: group `dev`, no operation key, key 14 for this card at g 1 and
+/// epoch 4, both TTLs 30 s.
+fn dev_req(id: u8) -> ChannelRequest {
+    ChannelRequest {
+        request_id: RequestId::from_bytes([id; 16]).unwrap(),
+        seq: NonZeroU64::new(u64::from(id)).unwrap(),
+        target: node(LAST),
+        binding_generation: NonZeroU64::MIN,
+        credential_generation: NonZeroU64::MIN,
+        delegation_revision: 1,
+        action_group: ActionGroup::Dev,
+        op: ChannelOp::Named(DEV_CAPABILITIES_GET_OP.to_owned()),
+        operation_key: None,
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: 30_000,
+        dev: Some(DevBinding {
+            node_id: node(LAST),
+            binding_generation: NonZeroU64::MIN,
+            principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
+            dev_session_id: DevSessionId::from_bytes([0x62; 16]).unwrap(),
+            development_epoch: NonZeroU64::new(4).unwrap(),
+            grant_id: None,
+            ttl_ms: 30_000,
+        }),
+        body: BodyDescriptor::Empty,
+        critical_keys: Vec::new(),
+    }
+}
+
+fn dev_check(
+    a: &mut SessionAuth,
+    r: &ChannelRequest,
+    mode: (ModeCode, u64),
+) -> Result<ConsoleOp, ErrorCode> {
+    let now = Instant::now();
+    a.authorize(r, now, now, mode)
+}
+
+/// WP-D1-01 T6c, §3.12 checks 6, 7 and 8 for `dev.*` (nv-stx3's rulings; the XO's T6a MED). ALLOW: `channel.dev`
+/// negotiated on a binding recorded `pdk`, `dev` delegated, key 14 naming this card, g and the current epoch in
+/// `Development`: served, with or without an operation key (a read). DENY, each `CON_ACTION_NOT_DELEGATED` at 6/7:
+/// not negotiated; a binding recorded `production` (whatever the HELLO_ACK claimed); `dev` not delegated. DENY at 8:
+/// another card (`CON_TARGET_MISMATCH`), another g (`CON_BINDING_STALE`), `Production` or another epoch
+/// (`CON_MODE_EPOCH_STALE`), past either TTL (`CON_REQUEST_EXPIRED`).
+#[test]
+fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the_current_epoch() {
+    let card = DelegationCard::new("deleg-dev");
+    let served = |r: Result<ConsoleOp, ErrorCode>| matches!(r, Ok(ConsoleOp::Dev(op)) if op.name == DEV_CAPABILITIES_GET_OP);
+    // ALLOW
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    assert!(served(dev_check(&mut a, &dev_req(1), DEV_NOW)));
+    // check 9: a read carrying an operation key is not refused
+    let mut keyed = dev_req(2);
+    keyed.operation_key = Some("con-dev-0123456789abcdef".to_owned());
+    assert!(served(dev_check(&mut a, &keyed, DEV_NOW)));
+
+    // checks 6 and 7
+    for (role, negotiated, effective) in [
+        (
+            ConsoleRole::Pdk,
+            false,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (
+            ConsoleRole::Production,
+            true,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (ConsoleRole::Pdk, true, vec![ActionGroup::Observe]),
+    ] {
+        let mut d = card.dev_auth(role, negotiated);
+        d.effective = effective.clone();
+        assert_eq!(
+            dev_check(&mut d, &dev_req(3), DEV_NOW),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{role:?} negotiated {negotiated} {effective:?}"
+        );
+    }
+
+    // check 8
+    let mut other_card = dev_req(4);
+    other_card.dev.as_mut().unwrap().node_id = node(LAST + 1);
+    assert_eq!(
+        dev_check(&mut a, &other_card, DEV_NOW),
+        Err(con::CON_TARGET_MISMATCH)
+    );
+    let mut other_g = dev_req(5);
+    other_g.dev.as_mut().unwrap().binding_generation = NonZeroU64::new(2).unwrap();
+    assert_eq!(
+        dev_check(&mut a, &other_g, DEV_NOW),
+        Err(con::CON_BINDING_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &dev_req(6), (ModeCode::Production, 4)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &dev_req(7), (ModeCode::Development, 5)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    let mut short14 = dev_req(8);
+    short14.dev.as_mut().unwrap().ttl_ms = 1_000;
+    let mut short12 = dev_req(9);
+    short12.ttl_ms = 1_000;
+    for r in [short14, short12] {
+        let received = Instant::now();
+        assert_eq!(
+            a.authorize(
+                &r,
+                received,
+                received + Duration::from_millis(1_001),
+                DEV_NOW
+            ),
+            Err(con::CON_REQUEST_EXPIRED)
+        );
+    }
+    // the same request inside both TTLs is served
+    let received = Instant::now();
+    assert!(served(a.authorize(
+        &dev_req(10),
+        received,
+        received + Duration::from_millis(999),
+        DEV_NOW
+    )));
+}
+
+/// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes checks 6-9 in group `dev` (a write
+/// carrying its operation key) and every read is answered 200 (the one write, `dev.faults.arm`, is answered by the
+/// WP-D1-11 tests below on both builds), and `dev.capabilities.get` lists exactly the table's names, sorted; an op not
+/// in the table is not dispatched (`dev.traces.query` is refused at check 6 until a slice lists it).
+#[test]
+fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
+    use crate::mgmt::console::dev::{DEV_OPS, DevContext, answer, capabilities, lookup};
+    let card = DelegationCard::new("deleg-dev-table");
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    let t = card.store.current(DelegationCard::binding_id()).unwrap();
+    let ctx = DevContext {
+        target: &t,
+        mode: DEV_NOW.0,
+        development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+        devmode: None,
+    };
+    let mut names: Vec<&str> = DEV_OPS.iter().map(|o| o.name).collect();
+    names.sort_unstable();
+    assert_eq!(capabilities().ops, names);
+    for (i, op) in DEV_OPS.iter().enumerate() {
+        assert_eq!(
+            console_op_group(op.name),
+            Some(ActionGroup::Dev),
+            "{}",
+            op.name
+        );
+        let mut r = dev_req(20 + u8::try_from(i).unwrap());
+        r.op = ChannelOp::Named(op.name.to_owned());
+        if !op.read {
+            r.operation_key = Some(format!("con-dev-write-{i:032x}"));
+        }
+        assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
+        if op.read {
+            let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
+            assert_eq!(
+                (resp.http_status, resp.error.is_none()),
+                (200, true),
+                "{}",
+                op.name
+            );
+        }
+        assert!(lookup(op.name).is_some());
+    }
+    let resp = answer(
+        lookup(DEV_CAPABILITIES_GET_OP).unwrap(),
+        &dev_req(9),
+        Instant::now(),
+        Instant::now(),
+        &ctx,
+    );
+    let BodyDescriptor::Inline(b) = resp.body else {
+        panic!("an inline answer")
+    };
+    assert_eq!(DevCapabilities::decode(&b).unwrap(), capabilities());
+    let mut unlisted = dev_req(40);
+    unlisted.op = ChannelOp::Named("dev.traces.query".to_owned());
+    assert!(lookup("dev.traces.query").is_none());
+    assert_eq!(
+        dev_check(&mut a, &unlisted, DEV_NOW),
+        Err(con::CON_ACTION_NOT_DELEGATED)
+    );
+}
+
+/// WP-D1-01 T6d, `dev.state.snapshot` (nv-stx3's ruling (5)): the card answers its binding as the JOURNAL holds it at
+/// the request (oracle: the latest `0x8021` record and the last frame's seq, read from the journal, never the
+/// session's target) and the mode and epoch check 8 read; after a delegation update the next snapshot carries the new
+/// revision and the higher seq. No loaded core is reported (key 8 absent).
+#[test]
+fn the_state_snapshot_reads_the_journal_at_the_request() {
+    use nv_stx_console_proto::envelope::{DEV_STATE_SNAPSHOT_OP, DevStateSnapshot};
+
+    use crate::mgmt::console::dev::{DevContext, answer, lookup};
+    let card = DelegationCard::new("deleg-dev-snapshot");
+    let op = lookup(DEV_STATE_SNAPSHOT_OP).expect("listed");
+    let read = || {
+        let t = card.store.current(DelegationCard::binding_id()).unwrap();
+        let resp = answer(
+            op,
+            &dev_req(7),
+            Instant::now(),
+            Instant::now(),
+            &DevContext {
+                target: &t,
+                mode: DEV_NOW.0,
+                development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+                devmode: None,
+            },
+        );
+        assert_eq!((resp.http_status, resp.error), (200, None));
+        let BodyDescriptor::Inline(b) = resp.body else {
+            panic!("an inline answer")
+        };
+        DevStateSnapshot::decode(&b).unwrap()
+    };
+    let oracle = || {
+        let b = card.latest();
+        let e = b.established.clone().unwrap();
+        let seq = card.journal.lock().unwrap().frames().last().unwrap().seq;
+        (
+            b.binding_generation,
+            e.credential_generation,
+            e.delegation_revision,
+            e.key_epoch,
+            seq,
+        )
+    };
+    let fields = |x: &DevStateSnapshot| {
+        (
+            x.binding_generation.get(),
+            x.credential_generation.get(),
+            x.delegation_revision,
+            x.key_epoch,
+            x.journal_high_seq,
+        )
+    };
+    let first = read();
+    assert_eq!(fields(&first), oracle());
+    assert_eq!(
+        (first.mode, first.development_epoch.get(), first.loaded_core),
+        (ModeCode::Development, 4, None)
+    );
+    card.update(1, &[ActionGroup::Observe], 2).unwrap();
+    let second = read();
+    assert_eq!(fields(&second), oracle());
+    assert_eq!(second.delegation_revision, 2);
+    assert!(second.journal_high_seq > first.journal_high_seq);
+}
+
+/// A console HTTP request `method path` in `group`, request ID byte `id`, with an operation key.
+fn http_req(id: u8, method: HttpMethod, path: &str, group: ActionGroup) -> ChannelRequest {
+    let mut r = update_req(id, 1);
+    r.op = ChannelOp::Http {
+        method,
+        path: path.to_owned(),
+        query: None,
+    };
+    r.action_group = group;
+    r.body = BodyDescriptor::Empty;
+    r
+}
+
+/// WP-D1-02 E1, SEAM-23 §3.12 checks 6, 7 and 9 for a console HTTP op, against the route registry (SEAM-14 deny/allow
+/// pair). DENY: a node route that is not channel-delegable (`GET /v1/capabilities`), a delegable upload route in the
+/// wrong group (`observe`), a delegable route whose group is outside the effective set, a query string, and an upload
+/// mutation without an operation key (`ERR_IDEMPOTENCY_KEY_REQUIRED`). ALLOW: the upload reserve in `packages` with the
+/// group delegated becomes an [`ConsoleOp::Http`] carrying its method, path, group, key and body; a read needs no key.
+#[test]
+fn a_console_http_op_is_served_only_for_a_delegable_route_in_its_delegated_group() {
+    let card = DelegationCard::new("deleg-http");
+    let mut a = card.auth();
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let get_one = format!("{uploads}/up_0123456789ABCDEFGHJKMNPQRS");
+
+    // DENY, check 6: a non-delegable node route, and a delegable route in the wrong group
+    let route = http_req(1, HttpMethod::Get, "/v1/capabilities", ActionGroup::Observe);
+    let wrong_group = http_req(2, HttpMethod::Post, uploads, ActionGroup::Observe);
+    let unknown = http_req(
+        3,
+        HttpMethod::Get,
+        "/v1/no-such-route",
+        ActionGroup::Packages,
+    );
+    let mut query = http_req(4, HttpMethod::Get, &get_one, ActionGroup::Packages);
+    query.op = ChannelOp::Http {
+        method: HttpMethod::Get,
+        path: get_one.clone(),
+        query: Some("x=1".to_owned()),
+    };
+    a.effective.push(ActionGroup::Packages);
+    for r in [route, wrong_group, unknown, query] {
+        assert_eq!(
+            check(&mut a, &r),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{:?}",
+            r.op
+        );
+    }
+
+    // DENY, check 7: the right group, but not in the effective set
+    a.effective.retain(|g| *g != ActionGroup::Packages);
+    let r = http_req(5, HttpMethod::Post, uploads, ActionGroup::Packages);
+    assert_eq!(check(&mut a, &r), Err(con::CON_ACTION_NOT_DELEGATED));
+    a.effective.push(ActionGroup::Packages);
+
+    // DENY, check 9: a mutation without an operation key
+    let mut keyless = http_req(6, HttpMethod::Post, uploads, ActionGroup::Packages);
+    keyless.operation_key = None;
+    assert_eq!(
+        check(&mut a, &keyless),
+        Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+
+    // ALLOW: the reserve, with its key and body, and a keyless read
+    let mut reserve = http_req(7, HttpMethod::Post, uploads, ActionGroup::Packages);
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    match check(&mut a, &reserve) {
+        Ok(ConsoleOp::Http(c)) => {
+            assert_eq!((c.method, c.path.as_str()), ("POST", uploads));
+            assert_eq!(c.group, ActionGroup::Packages);
+            assert_eq!(c.operation_key, reserve.operation_key);
+            assert_eq!(c.body, b"{}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut read = http_req(8, HttpMethod::Get, &get_one, ActionGroup::Packages);
+    read.operation_key = None;
+    assert!(matches!(check(&mut a, &read), Ok(ConsoleOp::Http(_))));
+}
+
+/// The channel glue of `console_channel`: the §3.12 checks, then the admitted node route's dispatcher (step 10, no
+/// packages store), else the refusal.
+fn serve(
+    a: &mut SessionAuth,
+    r: &ChannelRequest,
+) -> nv_stx_console_proto::envelope::ChannelResponse {
+    match check(a, r) {
+        Ok(ConsoleOp::Http(call)) => rt().block_on(crate::mgmt::console::dispatch::http(
+            call,
+            r.request_id,
+            DelegationCard::binding_id(),
+            None,
+        )),
+        Ok(other) => panic!("not a node route: {other:?}"),
+        Err(code) => crate::mgmt::console::delegation::refusal(r.request_id, code),
+    }
+}
+
+/// CT-MGT-69 (off-card half; SEAM-23 §3.12 checks 6-7 and step 10, INV-CON-14; nv-stx3's SEAM-17/23 ruling C1-C4): a
+/// node route is served over the channel only when its compiled registry row is node authority, `channel_delegable`
+/// and tagged with the request's group, and that group is in the effective set.
+/// - ALLOW: `GET /v1/system/trust` in `observe` runs the trust handler: 200, `content-type`, the trust view (`source`
+///   `none` without a packages store, so no ETag).
+/// - DENY, each `CON_ACTION_NOT_DELEGATED` (403, no body, no handler run): `PUT /v1/system/trust` (never delegable),
+///   the trust `GET` in another delegated group (`dev`), an undelegable row (`GET /v1/capabilities`), a `/local/v1`
+///   row, a path no row serves, and the trust `GET` once `observe` is outside the effective set.
+/// - Nothing is journalled either way. (No cluster-only row exists on main, so the `CON_AUTHORITY_MISMATCH` arm is
+///   untested here.)
+#[test]
+fn ct_mgt_69_a_channel_request_is_served_only_for_a_delegable_row_in_its_group() {
+    use nv_stx_console_proto::envelope::ResponseHeader;
+    use nv_stx_mgmt_api::trust::{TRUST_PATH, TrustSourceWire, TrustView};
+    let card = DelegationCard::new("chan-trust");
+    let mut a = card.auth();
+    let before = card.frames();
+
+    // ALLOW: admitted as the node route, then answered by the trust handler
+    let mut get = http_req(1, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    get.operation_key = None;
+    match check(&mut a, &get) {
+        Ok(ConsoleOp::Http(c)) => {
+            assert_eq!((c.method, c.path.as_str()), ("GET", TRUST_PATH));
+            assert_eq!(c.group, ActionGroup::Observe);
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut get = http_req(2, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    get.operation_key = None;
+    let resp = serve(&mut a, &get);
+    assert_eq!((resp.http_status, resp.error), (200, None));
+    assert_eq!(
+        resp.headers,
+        vec![(ResponseHeader::ContentType, "application/json".to_owned())]
+    );
+    let BodyDescriptor::Inline(body) = &resp.body else {
+        panic!("an inline trust view")
+    };
+    let view: TrustView = serde_json::from_slice(body).unwrap();
+    assert_eq!(view.source, TrustSourceWire::None);
+
+    // DENY
+    let mut put = http_req(3, HttpMethod::Put, TRUST_PATH, ActionGroup::Observe);
+    put.expected_revision = Some("\"7\"".to_owned());
+    put.body = BodyDescriptor::Inline(b"{}".to_vec());
+    let denied = [
+        put,
+        http_req(4, HttpMethod::Get, TRUST_PATH, ActionGroup::Dev),
+        http_req(5, HttpMethod::Get, "/v1/capabilities", ActionGroup::Observe),
+        http_req(
+            6,
+            HttpMethod::Post,
+            "/local/v1/node/claim",
+            ActionGroup::Observe,
+        ),
+        http_req(
+            7,
+            HttpMethod::Get,
+            "/v1/system/no-such-route",
+            ActionGroup::Observe,
+        ),
+    ];
+    for r in &denied {
+        let resp = serve(&mut a, r);
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(con::CON_ACTION_NOT_DELEGATED.get()),
+            "{:?}",
+            r.op
+        );
+        assert_eq!(resp.http_status, 403, "{:?}", r.op);
+        assert!(matches!(resp.body, BodyDescriptor::Empty), "{:?}", r.op);
+    }
+    a.effective = vec![ActionGroup::Dev];
+    let mut outside = http_req(8, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    outside.operation_key = None;
+    assert_eq!(check(&mut a, &outside), Err(con::CON_ACTION_NOT_DELEGATED));
+    // a refused request runs no handler and writes nothing; the read wrote nothing either
+    assert_eq!(card.frames(), before);
+}
+
+/// SEAM-23 §3.12 check 6 for a node route in the `dev` group (deny/allow pair; fail closed). No registry row is in
+/// that group today, so the row is the real upload-reserve row with its group set to `dev`.
+/// - DENY: without `channel.dev` on a `pdk` binding (`dev` false), the dev-group row is refused, under `dev` and
+///   under every other group.
+/// - ALLOW: with the gate open, the dev-group row passes under `dev`, and the registry's `packages` row still passes
+///   either way.
+/// - ALLOW, wired: a session with `channel.dev` on a `pdk` binding still routes the real upload reserve.
+#[test]
+fn a_dev_group_node_route_needs_channel_dev_on_a_pdk_binding() {
+    use crate::mgmt::console::delegation::node_route_delegable;
+    use nv_stx_mgmt_api::route::{self, ChannelGroup, RouteSpec};
+
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let (packages, _) = route::resolve("POST", uploads).expect("the upload reserve row");
+    assert_eq!(packages.channel_group, Some(ChannelGroup::Packages));
+    let dev_row = RouteSpec {
+        channel_group: Some(ChannelGroup::Dev),
+        ..*packages
+    };
+
+    // DENY: the gate closed
+    assert!(!node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        false
+    ));
+    for g in [ActionGroup::Packages, ActionGroup::Observe] {
+        assert!(!node_route_delegable(&dev_row, g, false, false), "{g:?}");
+        assert!(!node_route_delegable(&dev_row, g, false, true), "{g:?}");
+    }
+    // ALLOW: the gate open, and a packages row with the gate open or closed
+    assert!(node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        true
+    ));
+    for dev in [false, true] {
+        assert!(node_route_delegable(
+            packages,
+            ActionGroup::Packages,
+            true,
+            dev
+        ));
+    }
+
+    // ALLOW, wired: a negotiated pdk session still routes the reserve in packages, in Production (check 8 is for the
+    // dev group only)
+    let card = DelegationCard::new("deleg-devgroup");
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    a.effective.push(ActionGroup::Packages);
+    let mut reserve = http_req(1, HttpMethod::Post, uploads, ActionGroup::Packages);
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
+
+/// SEAM-23 §3.12 check 8 for a node route in the `dev` group (deny/allow pair; fail closed). Check 6 already passed
+/// (`dev` true), and the session opened at epoch 3. An HTTP op carries no key 14, so the session's HELLO epoch is the
+/// one compared.
+/// - DENY: the node in Production, in any other mode, or in Development at an epoch entered after the session
+///   opened (or an older one).
+/// - ALLOW: the node in Development at the session's epoch.
+#[test]
+fn a_dev_group_node_route_needs_development_mode_at_the_session_epoch() {
+    use crate::mgmt::console::delegation::dev_route_mode_ok;
+
+    for m in [
+        ModeCode::Production,
+        ModeCode::EnteringDevelopment,
+        ModeCode::Disabling,
+        ModeCode::ProductionIneligible,
+    ] {
+        assert!(!dev_route_mode_ok((m, 3), 3), "{m:?}");
+    }
+    assert!(!dev_route_mode_ok((ModeCode::Development, 4), 3));
+    assert!(!dev_route_mode_ok((ModeCode::Development, 2), 3));
+    assert!(dev_route_mode_ok((ModeCode::Development, 3), 3));
+}
+
+/// WP-D1-01 S2.1 (SEAM-23 INV-CON-14, SEAM-17 INV-MGT-28). DENY: the console unregister,
+/// `DELETE /v1/system/console-bindings/{binding_id}` (a `LocalOnly` registry row, not `channel_delegable`), is refused by
+/// check 6 in every action group, even with every group delegated, and journals nothing: the binding stays active.
+/// ALLOW (the pairing): on the same session a delegable row, the upload reserve in its group `packages`, passes.
+#[test]
+fn the_console_unregister_is_never_carried_over_the_channel() {
+    let card = DelegationCard::new("deleg-unbind");
+    let mut a = card.auth();
+    a.effective = ActionGroup::ALL.to_vec();
+    let target = format!(
+        "{}/{}",
+        nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH,
+        DelegationCard::binding_id().to_text()
+    );
+    let before = card.frames();
+    for (i, g) in (10u8..).zip(ActionGroup::ALL) {
+        let r = http_req(i, HttpMethod::Delete, &target, g);
+        assert_eq!(
+            check(&mut a, &r),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{g:?}"
+        );
+    }
+    assert_eq!(card.frames(), before, "nothing journalled");
+    assert_eq!(card.latest().state, BindingState::Active);
+    let mut reserve = http_req(
+        30,
+        HttpMethod::Post,
+        nv_stx_mgmt_api::package::UPLOADS_PATH,
+        ActionGroup::Packages,
+    );
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
+
+// ---- WP-D1-11: dev.faults.arm (per SEAM-17 §3.18.4, §3.18.6)
+
+/// A card with the T6c binding (`DelegationCard`) and a real development-mode state in `Development` at epoch 2 (the
+/// devmode tests' card, enabled by root), whose registry `dev.faults.arm` arms into.
+struct FaultsCard {
+    deleg: DelegationCard,
+    _d: crate::devmode::tests::TmpDir,
+    dev: crate::devmode::tests::DevCard,
+}
+
+impl FaultsCard {
+    fn new(tag: &str) -> Self {
+        let d = crate::devmode::tests::tmp(tag);
+        let dev = crate::devmode::tests::dev_card(&d.0, true);
+        dev.dev
+            .enable(
+                crate::devmode::tests::ROOT,
+                &crate::devmode::tests::request(Some("area")),
+            )
+            .unwrap();
+        Self {
+            deleg: DelegationCard::new(tag),
+            _d: d,
+            dev,
+        }
+    }
+
+    /// The node's (mode code, epoch) now, as the channel reads it for check 8.
+    fn mode(&self) -> (ModeCode, u64) {
+        let s = self.dev.dev.state();
+        (
+            crate::mgmt::console_channel::mode_code(s.mode),
+            s.epoch.get(),
+        )
+    }
+
+    /// `r` through the §3.12 checks and, if they pass, its dev op's answer, received and answered at `at`.
+    fn run(
+        &self,
+        a: &mut SessionAuth,
+        r: &ChannelRequest,
+        at: Instant,
+    ) -> nv_stx_console_proto::envelope::ChannelResponse {
+        use crate::mgmt::console::delegation::refusal;
+        use crate::mgmt::console::dev::{DevContext, answer};
+        let mode = self.mode();
+        match a.authorize(r, at, at, mode) {
+            Ok(ConsoleOp::Dev(op)) => {
+                let t = self
+                    .deleg
+                    .store
+                    .current(DelegationCard::binding_id())
+                    .unwrap();
+                answer(
+                    op,
+                    r,
+                    at,
+                    at,
+                    &DevContext {
+                        target: &t,
+                        mode: mode.0,
+                        development_epoch: NonZeroU64::new(mode.1).unwrap(),
+                        devmode: Some(self.dev.dev.as_ref()),
+                    },
+                )
+            }
+            Ok(other) => panic!("not a dev op: {other:?}"),
+            Err(code) => refusal(r.request_id, code),
+        }
+    }
+
+    /// The journals' frame counts (the binding's and the development state's).
+    fn written(&self) -> (usize, usize) {
+        (self.deleg.frames(), self.dev.frames().len())
+    }
+
+    /// The registry's live entries at `at`.
+    fn armed(&self, at: Instant) -> usize {
+        self.dev.dev.faults().len(at)
+    }
+}
+
+/// A valid fault on the card `n`: `io.w6.before_commit` on `nv-stx-storage`, `delay{5}`, `always`, 10 hits, 60 s.
+fn fault(n: NodeId, seq: u32) -> nv_stx_console_proto::envelope::DevFaultArm {
+    use nv_stx_console_proto::envelope::{
+        DevFaultArm, FaultAction, FaultCleanup, FaultLifetime, FaultTarget, FaultTrigger,
+    };
+    DevFaultArm {
+        seq: std::num::NonZeroU32::new(seq).unwrap(),
+        failpoint: "io.w6.before_commit".to_owned(),
+        target: FaultTarget {
+            node_id: n,
+            service: "nv-stx-storage".to_owned(),
+            instance: None,
+        },
+        action: FaultAction::Delay { ms: 5 },
+        trigger: FaultTrigger::Always,
+        lifetime: FaultLifetime {
+            max_hits: 10,
+            expires_ms: 60_000,
+        },
+        cleanup: FaultCleanup::Auto,
+        critical_keys: Vec::new(),
+    }
+}
+
+/// `dev.faults.arm` of `f` with request ID byte `id`: group `dev`, an operation key, key 14 for this card at g 1 and
+/// development epoch 2.
+fn arm_req(id: u8, f: &nv_stx_console_proto::envelope::DevFaultArm) -> ChannelRequest {
+    use nv_stx_console_proto::envelope::DEV_FAULTS_ARM_OP;
+    let mut r = dev_req(id);
+    r.op = ChannelOp::Named(DEV_FAULTS_ARM_OP.to_owned());
+    r.operation_key = Some(format!("con-fault-{id:032x}"));
+    r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+    r.body = BodyDescriptor::Inline(f.encode().unwrap());
+    r
+}
+
+fn code_of(resp: &nv_stx_console_proto::envelope::ChannelResponse) -> Option<ErrorCode> {
+    resp.error
+        .as_ref()
+        .map(|e| ErrorCode::from_wire(e.code).unwrap())
+}
+
+/// What a valid arm answers on this build: per SEAM-17 §3.18.6, without `dev-failpoints` the kind
+/// `unsupported_feature` (`ERR_UNSUPPORTED`, 501); with it, 200 `armed`.
+#[cfg(not(feature = "dev-failpoints"))]
+fn assert_valid_arm_answer(resp: &nv_stx_console_proto::envelope::ChannelResponse) {
+    assert_eq!(
+        (resp.http_status, code_of(resp)),
+        (501, Some(err::ERR_UNSUPPORTED))
+    );
+    let e = resp.error.as_ref().unwrap();
+    assert_eq!(
+        e.kind,
+        u32::from(nv_stx_errors::ErrorKind::UnsupportedFeature.to_wire())
+    );
+}
+
+#[cfg(feature = "dev-failpoints")]
+fn assert_valid_arm_answer(resp: &nv_stx_console_proto::envelope::ChannelResponse) {
+    assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+}
+
+/// WP-D1-11 DENY (both builds), each with nothing armed and nothing written, beside the valid arm that reaches the
+/// arming step (the paired positive, so no refusal below passes vacuously):
+/// - (a) the faults delegation: on the card it is group `dev` (no finer `faults` permission exists), so an arm
+///   without `dev` delegated is `CON_ACTION_NOT_DELEGATED` at check 7;
+/// - (b) an unpinned card: a target node that is not this card, and a development binding for another node (check
+///   8), are `CON_TARGET_MISMATCH`;
+/// - (c) expires_ms 0 and 3 600 001, max_hits 0 and 1 000 001 are `ERR_MALFORMED_MESSAGE`;
+/// - (d) a failpoint in two parts, in uppercase, with a leading digit, or 129 bytes long is `ERR_MALFORMED_MESSAGE`;
+///   the 128-byte name passes (d).
+#[test]
+fn dev_faults_arm_refusals_arm_nothing_and_write_nothing() {
+    let card = FaultsCard::new("faults-deny");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let before = card.written();
+    let at = Instant::now();
+    let mut id = 100u8;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let refused = |a: &mut SessionAuth, r: ChannelRequest, want: ErrorCode, what: &str| {
+        let resp = card.run(a, &r, at);
+        assert_eq!(code_of(&resp), Some(want), "{what}");
+        assert_eq!(card.armed(at), 0, "{what}: nothing armed");
+        assert_eq!(card.written(), before, "{what}: nothing written");
+    };
+
+    // (a) group dev not delegated
+    let mut no_dev = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    no_dev.effective = vec![ActionGroup::Observe];
+    refused(
+        &mut no_dev,
+        arm_req(next(), &fault(me, 1)),
+        con::CON_ACTION_NOT_DELEGATED,
+        "(a) dev not delegated",
+    );
+
+    // (b) another card as the target; a development binding for another card
+    refused(
+        &mut a,
+        arm_req(next(), &fault(node(LAST + 1), 1)),
+        con::CON_TARGET_MISMATCH,
+        "(b) target another node",
+    );
+    let mut other_binding = arm_req(next(), &fault(me, 1));
+    other_binding.dev.as_mut().unwrap().node_id = node(LAST + 1);
+    refused(
+        &mut a,
+        other_binding,
+        con::CON_TARGET_MISMATCH,
+        "(b) DevBinding another node",
+    );
+
+    // (c) the lifetime
+    for (max_hits, expires_ms) in [(10, 0), (10, 3_600_001), (0, 60_000), (1_000_001, 60_000)] {
+        let mut f = fault(me, 1);
+        f.lifetime = nv_stx_console_proto::envelope::FaultLifetime {
+            max_hits,
+            expires_ms,
+        };
+        refused(
+            &mut a,
+            arm_req(next(), &f),
+            err::ERR_MALFORMED_MESSAGE,
+            &format!("(c) max_hits {max_hits} expires_ms {expires_ms}"),
+        );
+    }
+
+    // (d) the failpoint form
+    let long = |mid: usize| format!("{}.{}.c", "a".repeat(64), "b".repeat(mid));
+    assert_eq!((long(62).len(), long(61).len()), (129, 128));
+    for bad in [
+        "io.before_commit".to_owned(),
+        "IO.w6.before_commit".to_owned(),
+        "1o.w6.before_commit".to_owned(),
+        long(62),
+    ] {
+        let mut f = fault(me, 1);
+        f.failpoint.clone_from(&bad);
+        refused(
+            &mut a,
+            arm_req(next(), &f),
+            err::ERR_MALFORMED_MESSAGE,
+            &format!("(d) {bad}"),
+        );
+    }
+
+    // the paired positives: the valid fault, and the 128-byte name, reach the arming step
+    let resp = card.run(&mut a, &arm_req(next(), &fault(me, 1)), at);
+    assert_valid_arm_answer(&resp);
+    let mut f = fault(me, 2);
+    f.failpoint = long(61);
+    assert_valid_arm_answer(&card.run(&mut a, &arm_req(next(), &f), at));
+}
+
+/// WP-D1-11 ALLOW, default build (per SEAM-17 §3.18.6): a valid arm answers `unsupported_feature`, nothing is armed
+/// (a build without `dev-failpoints` has no registry storage) and nothing is written.
+#[cfg(not(feature = "dev-failpoints"))]
+#[test]
+fn without_dev_failpoints_a_valid_arm_is_unsupported_and_arms_nothing() {
+    let card = FaultsCard::new("faults-default");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let before = card.written();
+    let at = Instant::now();
+    let resp = card.run(&mut a, &arm_req(1, &fault(node(LAST), 1)), at);
+    assert_valid_arm_answer(&resp);
+    assert_eq!(resp.body, BodyDescriptor::Empty);
+    assert_eq!(card.armed(at), 0);
+    assert_eq!(card.written(), before);
+}
+
+/// WP-D1-11 ALLOW, `dev-failpoints` build: a valid arm answers 200 `armed` and the registry holds exactly that entry;
+/// a repeat (a new request, the same session and seq, the same fault) answers the same entry and writes nothing; the
+/// same key with another fault is `ERR_IDEMPOTENCY_KEY_REUSED`; the entry ends once the injected clock passes its
+/// monotonic deadline (receipt + expires_ms) and after `max_hits` hits; a mode change clears the registry.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_an_arm_is_held_until_its_deadline_hits_or_a_mode_change() {
+    use nv_stx_console_proto::envelope::{DevFaultArmed, FaultArmState, FaultLifetime};
+
+    use crate::mgmt::console::faults::ArmKey;
+    let card = FaultsCard::new("faults-armed");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let before = card.written();
+    let at = Instant::now();
+    let armed = |resp: &nv_stx_console_proto::envelope::ChannelResponse| {
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        DevFaultArmed::decode(b).unwrap()
+    };
+    let first = armed(&card.run(&mut a, &arm_req(1, &fault(me, 1)), at));
+    assert_eq!(
+        (first.armed_id.get(), first.expires_in_ms, first.state),
+        (1, 60_000, FaultArmState::Armed)
+    );
+    let key = ArmKey {
+        dev_session: [0x62; 16],
+        seq: 1,
+    };
+    let reg = card.dev.dev.faults();
+    assert_eq!(card.armed(at), 1);
+    let e = reg.get(&key, at).unwrap();
+    assert_eq!(
+        (e.armed_id, e.fault.clone(), e.deadline, e.hits),
+        (
+            first.armed_id,
+            fault(me, 1),
+            at + Duration::from_millis(60_000),
+            0
+        )
+    );
+    // the repeat: the same entry, nothing new
+    let later = at + Duration::from_millis(1_000);
+    let again = armed(&card.run(&mut a, &arm_req(2, &fault(me, 1)), later));
+    assert_eq!(
+        (again.armed_id, again.expires_in_ms),
+        (first.armed_id, 59_000)
+    );
+    assert_eq!(card.armed(later), 1);
+    // the same key, another fault
+    let mut other = fault(me, 1);
+    other.failpoint = "io.w6.after_commit".to_owned();
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(3, &other), later)),
+        Some(err::ERR_IDEMPOTENCY_KEY_REUSED)
+    );
+    assert_eq!(reg.get(&key, later).unwrap().fault, fault(me, 1));
+    // the deadline, on the injected clock
+    assert_eq!(card.armed(at + Duration::from_millis(59_999)), 1);
+    assert_eq!(card.armed(at + Duration::from_millis(60_000)), 0);
+    assert!(!reg.hit(&key, at + Duration::from_millis(60_000)));
+    // max_hits: two hits end an entry of max_hits 2
+    let mut two = fault(me, 2);
+    two.lifetime = FaultLifetime {
+        max_hits: 2,
+        expires_ms: 60_000,
+    };
+    let t = Instant::now();
+    armed(&card.run(&mut a, &arm_req(4, &two), t));
+    let key2 = ArmKey { seq: 2, ..key };
+    assert!(reg.hit(&key2, t));
+    assert_eq!(reg.get(&key2, t).unwrap().hits, 1);
+    assert!(reg.hit(&key2, t));
+    assert!(reg.get(&key2, t).is_none());
+    assert!(!reg.hit(&key2, t));
+    // nothing of it was journalled
+    assert_eq!(card.written(), before);
+    // a mode change clears the registry
+    armed(&card.run(&mut a, &arm_req(5, &fault(me, 3)), t));
+    assert_eq!(card.armed(t), 1);
+    card.dev
+        .dev
+        .disable(crate::devmode::tests::ROOT, "done")
+        .unwrap();
+    assert_eq!(card.armed(t), 0);
+    // and the node is no longer in Development at that epoch: check 8 refuses a new arm
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(6, &fault(me, 4)), t)),
+        Some(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(card.armed(t), 0);
+}
+
+/// WP-D1-11, `dev-failpoints` build: the registry holds at most 64 live entries; the 65th distinct arm is
+/// `ERR_LIMIT_EXCEEDED` and arms nothing, while a repeat of an armed one still answers.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_the_65th_distinct_arm_is_refused() {
+    use crate::mgmt::console::faults::MAX_ARMED;
+    let card = FaultsCard::new("faults-limit");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let at = Instant::now();
+    assert_eq!(MAX_ARMED, 64);
+    for seq in 1..=64u32 {
+        let id = u8::try_from(100 + seq).unwrap();
+        assert_eq!(
+            card.run(&mut a, &arm_req(id, &fault(me, seq)), at)
+                .http_status,
+            200,
+            "seq {seq}"
+        );
+    }
+    assert_eq!(card.armed(at), 64);
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(170, &fault(me, 65)), at)),
+        Some(err::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(card.armed(at), 64);
+    assert_eq!(
+        card.run(&mut a, &arm_req(171, &fault(me, 64)), at)
+            .http_status,
+        200
+    );
+}
+
+/// WP-D1-11: `dev.capabilities.get` lists `dev.faults.arm` on every build (without `dev-failpoints` the op answers
+/// `unsupported_feature`, so it is listed, never hidden), in group `dev`, and names no failpoint.
+#[test]
+fn capabilities_list_the_arm_op_on_every_build() {
+    use nv_stx_console_proto::envelope::DEV_FAULTS_ARM_OP;
+
+    use crate::mgmt::console::dev::{capabilities, lookup};
+    let c = capabilities();
+    assert!(c.ops.iter().any(|o| o == DEV_FAULTS_ARM_OP), "{:?}", c.ops);
+    assert!(c.faults.is_empty());
+    assert_eq!(console_op_group(DEV_FAULTS_ARM_OP), Some(ActionGroup::Dev));
+    assert!(!lookup(DEV_FAULTS_ARM_OP).unwrap().read);
 }

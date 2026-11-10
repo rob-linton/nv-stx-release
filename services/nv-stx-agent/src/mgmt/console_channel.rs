@@ -48,10 +48,11 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
 use h2::{RecvStream, SendStream};
 use nv_stx_console_proto::action_groups::ActionGroup;
+use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RENEW_TTL_MS,
-    RenewRequest, RenewResponse,
+    BINDING_RELEASED_OP, BindingReleased, BodyDescriptor, ChannelOp, ChannelRequest,
+    ChannelResponse, RENEW_OP, RENEW_TTL_MS, ReleaseReason, RenewRequest, RenewResponse,
 };
 use nv_stx_console_proto::frame::{
     DEFAULT_MAX_FRAME_BODY, FLAG_END_STREAM, FrameError, FrameHeader, FrameType, HEADER_LEN, Side,
@@ -80,10 +81,16 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
-use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
+use super::console::delegation::{
+    ConsoleOp, SessionAuth, answered, receipt_accepted, refusal, update_delegation,
+};
+use super::console::desired::accept_receipt;
+use super::console::dev;
+use super::console::dispatch;
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
+use super::package::PackageHost;
 use crate::identity_floors::Keys;
 
 /// R-C7: a console silent for this many heartbeats is dead.
@@ -96,8 +103,17 @@ pub(crate) const OUTGOING_LIMIT: usize = 16 * 1024;
 const HEARTBEAT_MS: (u64, u64) = (10, 600_000);
 /// How long a closing session's last frame may take to leave.
 const FLUSH: Duration = Duration::from_secs(1);
-/// R-C3: the only feature the card implements in C1b.
-const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+/// How long a released session waits for the console to end its side after `con.binding.released` and `GOAWAY` (below
+/// the unregister's own wait for the task, `console::RELEASE_WAIT`, 2 s; a bound of this host's, not a contract value).
+const RELEASE_DRAIN: Duration = Duration::from_secs(1);
+/// The features the card offers: `channel.core`, and `channel.dev` (WP-D1-01 T6a), which a session may use only when the
+/// console enables it in HELLO_ACK key 12 (nv-stx3's ruling, 8 November 2026), and `channel.desired-state-receipt`
+/// (WP-D1-01 T5, SEAM-23 §3.15.3), negotiated the same way: `con.desired_state.put` is served only on a session whose
+/// HELLO_ACK enabled it.
+pub(crate) const SUPPORTED: FeatureSet = FeatureSet::EMPTY
+    .with(feature::CHANNEL_CORE)
+    .with(feature::CHANNEL_DEV)
+    .with(feature::CHANNEL_DESIRED_STATE_RECEIPT);
 
 /// The reconnect backoff (R-C7); tests inject short ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,10 +316,44 @@ fn renew_request(
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: RENEW_TTL_MS,
+        dev: None,
         body: BodyDescriptor::Inline(body),
         critical_keys: Vec::new(),
     };
     Some((request_id, req.encode().ok()?))
+}
+
+/// The `con.binding.released` REQUEST of `t` for `reason`, request `seq` (SEAM-23 §3.13: a card-originated
+/// `ChannelOp::Named`, body `{1: reason}`), or `None` when no request ID can be drawn or nothing encodes.
+fn released_request(t: &ChannelTarget, seq: NonZeroU64, reason: ReleaseReason) -> Option<Vec<u8>> {
+    let body = BindingReleased {
+        reason,
+        critical_keys: Vec::new(),
+    }
+    .encode()
+    .ok()?;
+    let request_id = ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new())).ok()?;
+    ChannelRequest {
+        request_id,
+        seq,
+        target: t.node_id,
+        binding_generation: t.g,
+        credential_generation: t.credential_generation,
+        delegation_revision: t.delegation_revision,
+        // as RN-2: key 7 is Observe; for a card-originated con.* name the session itself is the authority
+        action_group: ActionGroup::Observe,
+        op: ChannelOp::Named(BINDING_RELEASED_OP.to_owned()),
+        // a notice, sent once and never retried: no idempotency key
+        operation_key: None,
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: RENEW_TTL_MS,
+        dev: None,
+        body: BodyDescriptor::Inline(body),
+        critical_keys: Vec::new(),
+    }
+    .encode()
+    .ok()
 }
 
 /// What a RESPONSE to the renewal `request_id` of `t` came to: the installed generation, or the failure's cause and
@@ -369,11 +419,34 @@ fn process_instance() -> [u8; 16] {
 pub(crate) struct ChannelState {
     connected: AtomicBool,
     last_close: Mutex<Option<Close>>,
+    /// Set once, after the binding left `active` durably (SEAM-23 §3.13): the session sends `con.binding.released`
+    /// with this reason, then closes, and the task never dials again.
+    release: Mutex<Option<ReleaseReason>>,
+    /// Wakes the session to send that notice.
+    release_wake: tokio::sync::Notify,
 }
 
 impl ChannelState {
     pub(crate) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Asks the task to send `con.binding.released` (`reason`) in its session, if one is up, and then to end.
+    pub(crate) fn release(&self, reason: ReleaseReason) {
+        *self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+        // a stored permit: a session that is between two selects still sees it
+        self.release_wake.notify_one();
+    }
+
+    /// The reason of a requested release, if any.
+    fn released(&self) -> Option<ReleaseReason> {
+        *self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, up: bool) {
@@ -423,12 +496,73 @@ pub(crate) struct ChannelTarget {
     pub(crate) delegated_actions: Vec<ActionGroup>,
     /// Key 21 (§3.12 check 3).
     pub(crate) revoked_credential_floor: Option<u64>,
+    /// Key 19's revision: the last accepted desired-state receipt, reported as HELLO key 24 (§3.15.3).
+    pub(crate) desired_state_revision_seen: Option<u64>,
     /// Key 8.
     pub(crate) key_epoch: u64,
     /// Key 9: `[leaf, CA]` DER.
     pub(crate) chain: Vec<CertificateDer<'static>>,
     /// The journal's last seq when the channel started.
     pub(crate) journal_high_seq: u64,
+    /// `0x8021` key 16: the role of the console this card bound (WP-D1-01 T6c). A HELLO_ACK claiming another is
+    /// refused, and only a `pdk` binding's sessions serve `dev.*`.
+    pub(crate) console_role: ConsoleRole,
+    /// HELLO key 12: the node's mode, read from the agent's development-mode state before every attempt
+    /// (WP-D1-01 T6a); `Production` when the agent has none.
+    pub(crate) mode: ModeCode,
+    /// HELLO key 13: the node's development epoch, read with `mode` (1 = never entered).
+    pub(crate) development_epoch: NonZeroU64,
+    /// HELLO key 15: the running core's measured artifact digest, all zero while it is unknown (WP-D1-03 T6a), read
+    /// from the packages store before every attempt.
+    pub(crate) loaded_core: [u8; 32],
+    /// HELLO key 16: the journal's `core_generation` (+1 per completed core upgrade), read with `loaded_core`.
+    pub(crate) core_generation: u64,
+}
+
+/// The HELLO mode code of a SEAM-19 §3.21 node mode (the same codes, SEAM-23 §3.10.1 key 12).
+pub(crate) const fn mode_code(m: nv_stx_config::devmode::NodeMode) -> ModeCode {
+    use nv_stx_config::devmode::NodeMode;
+    match m {
+        NodeMode::Production => ModeCode::Production,
+        NodeMode::EnteringDevelopment => ModeCode::EnteringDevelopment,
+        NodeMode::Development => ModeCode::Development,
+        NodeMode::Disabling => ModeCode::Disabling,
+        NodeMode::ProductionIneligible => ModeCode::ProductionIneligible,
+    }
+}
+
+/// `t` with the node's current mode and epoch from `devmode` (unchanged without one).
+fn with_mode(mut t: ChannelTarget, devmode: Option<&crate::devmode::DevMode>) -> ChannelTarget {
+    if let Some(d) = devmode {
+        (t.mode, t.development_epoch) = mode_now(d);
+    }
+    t
+}
+
+/// `t` with the core's facts from `packages` (unchanged without a store; a `core_generation` that cannot be read keeps
+/// the last one, logged).
+fn with_core(mut t: ChannelTarget, packages: Option<&PackageHost>) -> ChannelTarget {
+    if let Some(p) = packages {
+        let (loaded, generation) = p.core_facts();
+        t.loaded_core = loaded;
+        match generation {
+            Some(g) => t.core_generation = g,
+            None => tracing::warn!(
+                core_generation = t.core_generation,
+                "nvcc/1 HELLO: the journal's core_generation cannot be read; the last one is reported"
+            ),
+        }
+    }
+    t
+}
+
+/// The node's mode and development epoch as `devmode` holds them now.
+fn mode_now(d: &crate::devmode::DevMode) -> (ModeCode, NonZeroU64) {
+    let s = d.state();
+    (
+        mode_code(s.mode),
+        NonZeroU64::new(s.epoch.get()).unwrap_or(NonZeroU64::MIN),
+    )
 }
 
 /// Why a session (or an attempt) ended.
@@ -461,6 +595,9 @@ pub(crate) enum Close {
     /// The renewal in flight had no RESPONSE within `RENEW_TTL_MS`: the card closed with `GOAWAY`; the task reconnects
     /// with the normal backoff and the next session renews at once (the RN-5 retry).
     RenewTimeout,
+    /// The binding left `active` locally: the card sent `con.binding.released` and `GOAWAY(CON_BINDING_STALE)`, or had
+    /// no session to send them in; the task ends (SEAM-23 §3.7.3, §3.13).
+    Released,
 }
 
 impl Close {
@@ -479,6 +616,7 @@ impl Close {
             Close::Backpressure => "backpressure",
             Close::Renewed => "renewed",
             Close::RenewTimeout => "renew_timeout",
+            Close::Released => "released",
         }
     }
 
@@ -502,6 +640,15 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
     if !ack.unknown_required(SUPPORTED).is_empty() {
         return Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY);
     }
+    // nv-stx3's T6 rulings: key 12 names only features this card offered; the console's role is the one this card
+    // bound (0x8021 key 16, T6c), and channel.dev is enabled only on a pdk binding
+    let enabled = ack.enabled();
+    if !enabled.unknown_in(SUPPORTED).is_empty()
+        || ack.console_role != t.console_role
+        || (enabled.contains(feature::CHANNEL_DEV) && t.console_role != ConsoleRole::Pdk)
+    {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
     // SEAM-23 INV-CON-03: R-C6, the console that answers is the binding's (key 5)
     if ack.console_id != t.console_id {
         return Err(con::CON_WRONG_CONSOLE);
@@ -513,9 +660,10 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
     Ok(())
 }
 
-/// The card's HELLO (§3.10.1). Keys 12-20 report what C1b knows: production mode, development epoch 1, no loaded-core
-/// digest or capabilities digest yet (the slices that report them fill them).
-fn hello(t: &ChannelTarget) -> Hello {
+/// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 15-16 the core's
+/// facts (WP-D1-03 T6a); the others report what C1b knows: no capabilities digest yet, and no pending operations (key
+/// 21 needs each operation's `idempotency_key`, which the core-upgrade record does not keep).
+pub(crate) fn hello(t: &ChannelTarget) -> Hello {
     Hello {
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
@@ -527,14 +675,15 @@ fn hello(t: &ChannelTarget) -> Hello {
         credential_generation: t.credential_generation,
         delegation_revision: t.delegation_revision,
         key_epoch: t.key_epoch,
-        mode: ModeCode::Production,
-        development_epoch: NonZeroU64::MIN,
+        mode: t.mode,
+        development_epoch: t.development_epoch,
         process: ProcessInstance {
             boot_id: process_instance(),
             start_counter: 1,
         },
-        loaded_core: ArtifactDigest::from_cbe([0; 32]),
-        core_generation: 0,
+        // keys 15-16 (WP-D1-03 T6a): what the packages store measured (zero while the loaded core is unknown)
+        loaded_core: ArtifactDigest::from_cbe(t.loaded_core),
+        core_generation: t.core_generation,
         journal_high_seq: t.journal_high_seq,
         capabilities_digest: [0; 32],
         inventory_revision: 0,
@@ -546,7 +695,8 @@ fn hello(t: &ChannelTarget) -> Hello {
         pending_operations: Vec::new(),
         resume: None,
         limits_offer: ChannelLimits::DEFAULT,
-        desired_state_revision_seen: None,
+        // §3.15.3: the revision of the last receipt this binding accepted (0x8021 key 19)
+        desired_state_revision_seen: t.desired_state_revision_seen,
         critical_keys: Vec::new(),
     }
 }
@@ -559,16 +709,39 @@ pub(crate) async fn run(
     timing: ChannelTiming,
     state: Arc<ChannelState>,
     renew: Arc<RenewStore>,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+    packages: Option<Arc<PackageHost>>,
 ) {
     let mut t = t;
     // RN-7: f is drawn once for this binding generation (the task's)
     let mut renewal = Renewal::new(renew, timing);
     let mut failures: u32 = 0;
     loop {
+        // a released binding is never dialled again (SEAM-23 §3.7.3)
+        if state.released().is_some() {
+            state.set(false);
+            state.closed(Close::Released);
+            tracing::info!(
+                binding_generation = t.g.get(),
+                "nvcc/1 channel ended: the binding was released"
+            );
+            return;
+        }
         if let Some(fresh) = renewal.store.current(t.binding_id) {
             t = fresh;
         }
-        let close = attempt(&t, &keys, &state, &mut renewal).await;
+        // T6a: every HELLO reports the mode and epoch as they are at this attempt, and (WP-D1-03 T6a) the core's facts
+        t = with_mode(t, devmode.as_deref());
+        t = with_core(t, packages.as_deref());
+        let close = attempt(
+            &t,
+            &keys,
+            &state,
+            &mut renewal,
+            devmode.as_ref(),
+            packages.as_ref(),
+        )
+        .await;
         let was_up = state.is_connected();
         state.set(false);
         state.closed(close);
@@ -581,6 +754,13 @@ pub(crate) async fn run(
             failures = 0;
             continue;
         }
+        if close == Close::Released {
+            tracing::info!(
+                binding_generation = t.g.get(),
+                "nvcc/1 channel closed after con.binding.released"
+            );
+            return;
+        }
         tracing::warn!(
             binding_generation = t.g.get(),
             cause = close.cause(),
@@ -591,7 +771,11 @@ pub(crate) async fn run(
             failures = 0;
         }
         failures = failures.saturating_add(1);
-        tokio::time::sleep(backoff(timing, failures, jitter())).await;
+        // a release during the backoff ends the task at the loop's top
+        tokio::select! {
+            () = tokio::time::sleep(backoff(timing, failures, jitter())) => {}
+            () = state.release_wake.notified() => {}
+        }
     }
 }
 
@@ -601,6 +785,8 @@ async fn attempt(
     keys: &Keys,
     state: &ChannelState,
     renewal: &mut Renewal,
+    devmode: Option<&Arc<crate::devmode::DevMode>>,
+    packages: Option<&Arc<PackageHost>>,
 ) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
@@ -643,7 +829,7 @@ async fn attempt(
     };
     let close = tokio::select! {
         _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state, keys, renewal) => c,
+        c = exchange(client, t, &origin, state, keys, renewal, devmode, packages) => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -651,6 +837,10 @@ async fn attempt(
 }
 
 /// The POST, then HELLO / HELLO_ACK and the session loop.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection's parts, the renewal and the two hosts"
+)]
 async fn exchange(
     client: h2::client::SendRequest<Bytes>,
     t: &ChannelTarget,
@@ -658,6 +848,8 @@ async fn exchange(
     state: &ChannelState,
     keys: &Keys,
     renewal: &mut Renewal,
+    devmode: Option<&Arc<crate::devmode::DevMode>>,
+    packages: Option<&Arc<PackageHost>>,
 ) -> Close {
     let Ok(mut client) = client.ready().await else {
         return Close::H2;
@@ -701,8 +893,51 @@ async fn exchange(
         recv: resp.into_body(),
         buf: Vec::new(),
         unsent: 0,
+        devmode: devmode.cloned(),
+        packages: packages.cloned(),
     };
     s.run(t, state, handshake, keys, renewal).await
+}
+
+/// WP-D1-02 E1's agent-only e2e: [`exchange`] (the POST, HELLO / HELLO_ACK and the session) over an h2 connection the
+/// test made, with production timing. TCP and the pinned TLS are [`attempt`]'s, tested on their own.
+#[cfg(test)]
+pub(crate) async fn exchange_over(
+    client: h2::client::SendRequest<Bytes>,
+    t: &ChannelTarget,
+    keys: &Keys,
+    renew: Arc<RenewStore>,
+    packages: Option<Arc<PackageHost>>,
+) -> Close {
+    exchange_over_state(client, t, keys, renew, packages, &ChannelState::default()).await
+}
+
+/// [`exchange_over`] with the test's own `state`, so it can watch the session come up and ask for a release in it.
+#[cfg(test)]
+pub(crate) async fn exchange_over_state(
+    client: h2::client::SendRequest<Bytes>,
+    t: &ChannelTarget,
+    keys: &Keys,
+    renew: Arc<RenewStore>,
+    packages: Option<Arc<PackageHost>>,
+    state: &ChannelState,
+) -> Close {
+    let Some(origin) = Origin::of(&t.console_url) else {
+        return Close::Config;
+    };
+    let mut renewal = Renewal::new(renew, ChannelTiming::PRODUCTION);
+    exchange(
+        client,
+        t,
+        &origin,
+        state,
+        keys,
+        &mut renewal,
+        // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
+        None,
+        packages.as_ref(),
+    )
+    .await
 }
 
 /// Why the frame reader stopped.
@@ -745,6 +980,10 @@ struct Session {
     buf: Vec<u8>,
     /// Bytes handed to h2 beyond the stream's send capacity since the window was last open.
     unsent: usize,
+    /// The node's development-mode state, read at every `dev.*` request (§3.12 check 8, T6c).
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The packages store behind the channel-delegable upload routes (WP-D1-02 E1).
+    packages: Option<Arc<PackageHost>>,
 }
 
 impl Session {
@@ -907,7 +1146,7 @@ impl Session {
             "nvcc/1 channel connected"
         );
         let hb = ack.heartbeat_ms.get().clamp(HEARTBEAT_MS.0, HEARTBEAT_MS.1);
-        self.heartbeat(hb, &ack, t, keys, renewal).await
+        self.heartbeat(hb, &ack, t, state, keys, renewal).await
     }
 
     /// The session after HELLO_ACK: PING every `hb` ms, PONG every PING, dead after 3 × `hb` of silence; the RN-7
@@ -917,13 +1156,18 @@ impl Session {
         hb: u64,
         ack: &HelloAck,
         t: &ChannelTarget,
+        state: &ChannelState,
         keys: &Keys,
         renewal: &mut Renewal,
     ) -> Close {
         // C3 (R-C3-9): the session's target follows an applied delegation update, so a renewal REQUEST carries the
         // new key 13; the §3.12 view of console requests
         let mut tt = t.clone();
-        let mut auth = SessionAuth::new(t);
+        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV))
+            .with_receipts(
+                ack.enabled()
+                    .contains(feature::CHANNEL_DESIRED_STATE_RECEIPT),
+            );
         let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -938,6 +1182,45 @@ impl Session {
         let mut wake = renewal.wake(&tt, failed_here);
         loop {
             tokio::select! {
+                // the release arm is polled first: a frame that is ready in the same wakeup never wins over it
+                biased;
+                // the binding left `active` durably (SEAM-23 §3.7.3, §3.13): the notice goes before the close, and no
+                // answer is awaited (the binding is no longer the card's to act under)
+                () = state.release_wake.notified() => {
+                    let Some(reason) = state.released() else {
+                        continue;
+                    };
+                    match released_request(&tt, seq, reason) {
+                        Some(body) => {
+                            if let Err(c) = self.send_frame_on(next_stream, FrameType::Request, 0, &body) {
+                                tracing::warn!(
+                                    binding_generation = tt.g.get(),
+                                    cause = c.cause(),
+                                    "nvcc/1 con.binding.released was not queued; the channel closes without it"
+                                );
+                            }
+                        }
+                        None => tracing::warn!(
+                            binding_generation = tt.g.get(),
+                            "nvcc/1 con.binding.released was not built; the channel closes without it"
+                        ),
+                    }
+                    self.goaway(con::CON_BINDING_STALE.get());
+                    // the GOAWAY ended the card's side; the session's handles must outlive the write: a dropped h2
+                    // stream is reset and its unwritten frames discarded, so the notice would never leave (the
+                    // console double received 0 bytes then RST_STREAM(CANCEL) without this). Wait, bounded, for the
+                    // console to end its side; whatever it sends meanwhile is not acted on
+                    let drain = async {
+                        while let Ok(Some(_)) = self.next(max_body).await {}
+                    };
+                    if tokio::time::timeout(RELEASE_DRAIN, drain).await.is_err() {
+                        tracing::warn!(
+                            binding_generation = tt.g.get(),
+                            "nvcc/1 con.binding.released: the console did not end its side in time"
+                        );
+                    }
+                    return Close::Released;
+                }
                 // RN-7: a renewal is due, or the one in flight had no RESPONSE within RENEW_TTL_MS
                 () = tokio::time::sleep_until(wake) => {
                     if inflight.take().is_some() {
@@ -1037,7 +1320,20 @@ impl Session {
                                 if let Err(code) = auth.seq(&req) {
                                     return self.error(code);
                                 }
-                                let resp = match auth.authorize(&req, received, Instant::now()) {
+                                // check 8 reads the node's mode and epoch as they are now, never the HELLO's; a card
+                                // without development-mode state is in Production
+                                let (mode, epoch) = self
+                                    .devmode
+                                    .as_deref()
+                                    .map_or((ModeCode::Production, NonZeroU64::MIN), mode_now);
+                                // SEAM-23 INV-CON-16: a binding that left `active` durably acts on nothing more, even a
+                                // request read in the same wakeup as the release (the release arm runs first, biased)
+                                let authorized = if state.released().is_some() {
+                                    Err(con::CON_BINDING_STALE)
+                                } else {
+                                    auth.authorize(&req, received, Instant::now(), (mode, epoch.get()))
+                                };
+                                let resp = match authorized {
                                     Ok(ConsoleOp::DelegationUpdate(u)) => match update_delegation(
                                         &renewal.store,
                                         tt.binding_id,
@@ -1054,7 +1350,36 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
+                                    Ok(ConsoleOp::Dev(op)) => {
+                                        // T6d: the binding as the journal holds it now (this session's view if the
+                                        // binding is no longer active), the mode and epoch check 8 just read
+                                        let now = renewal.store.current(tt.binding_id);
+                                        let ctx = dev::DevContext {
+                                            target: now.as_ref().unwrap_or(&tt),
+                                            mode,
+                                            development_epoch: epoch,
+                                            devmode: self.devmode.as_deref(),
+                                        };
+                                        dev::answer(op, &req, received, Instant::now(), &ctx)
+                                    }
+                                    // T5 (§3.15.3): verified and journalled, executes nothing; an ordinary RESPONSE
+                                    Ok(ConsoleOp::DesiredStatePut(put)) => {
+                                        match accept_receipt(&renewal.store, tt.binding_id, &put) {
+                                            Ok(_) => receipt_accepted(req.request_id),
+                                            Err(code) => refusal(req.request_id, code),
+                                        }
+                                    }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
+                                    // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
+                                    Ok(ConsoleOp::Http(call)) => {
+                                        dispatch::http(
+                                            call,
+                                            req.request_id,
+                                            tt.binding_id,
+                                            self.packages.as_ref(),
+                                        )
+                                        .await
+                                    }
                                     Err(code) => refusal(req.request_id, code),
                                 };
                                 if let Some(e) = &resp.error {
@@ -1132,9 +1457,15 @@ mod tests {
             delegation_revision: 1,
             delegated_actions: vec![ActionGroup::Observe],
             revoked_credential_floor: None,
+            desired_state_revision_seen: None,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,
+            console_role: ConsoleRole::Pdk,
+            mode: ModeCode::Production,
+            development_epoch: NonZeroU64::MIN,
+            loaded_core: [0; 32],
+            core_generation: 0,
         }
     }
 
@@ -1251,6 +1582,7 @@ mod tests {
             heartbeat_ms: NonZeroU64::new(30_000).unwrap(),
             renew_nonce: [5; 32],
             console_time_ms: 0,
+            features_enabled: None,
             critical_keys: Vec::new(),
         }
     }
@@ -1273,17 +1605,108 @@ mod tests {
         a.binding_generation = NonZeroU64::new(5).unwrap();
         assert_eq!(check_ack(&a, &t), Err(con::CON_BINDING_STALE));
         let mut a = ack(&t);
-        a.features_required = FeatureSet::EMPTY.with(feature::CHANNEL_DEV);
+        a.features_required = FeatureSet::EMPTY.with(9);
         assert_eq!(check_ack(&a, &t), Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY));
     }
 
-    /// The HELLO offers `channel.core` only, requires nothing, and carries the binding's identity and generations; it
-    /// encodes and decodes to itself.
+    /// WP-D1-01 T6a, HELLO_ACK key 12 (nv-stx3's ruling): ALLOW channel.dev enabled by a PDK console, and an absent key
+    /// (an older console: only the required features); DENY channel.dev enabled by a production console, and a bit
+    /// the card never offered, each a SESSION_ERROR.
+    #[test]
+    fn hello_ack_enables_channel_dev_only_from_a_pdk_console_and_only_what_the_card_offered() {
+        let t = target();
+        let dev = FeatureSet::EMPTY
+            .with(feature::CHANNEL_CORE)
+            .with(feature::CHANNEL_DEV);
+        let mut a = ack(&t);
+        a.features_enabled = Some(dev);
+        assert_eq!(check_ack(&a, &t), Ok(()));
+        assert!(a.enabled().contains(feature::CHANNEL_DEV));
+        let a = ack(&t);
+        assert_eq!(a.features_enabled, None);
+        assert!(!a.enabled().contains(feature::CHANNEL_DEV));
+        assert_eq!(check_ack(&a, &t), Ok(()));
+
+        let mut a = ack(&t);
+        a.features_enabled = Some(dev);
+        a.console_role = ConsoleRole::Production;
+        assert_eq!(check_ack(&a, &t), Err(err::ERR_MALFORMED_MESSAGE));
+        let mut a = ack(&t);
+        a.features_enabled = Some(FeatureSet::EMPTY.with(feature::CHANNEL_CORE).with(9));
+        assert_eq!(check_ack(&a, &t), Err(err::ERR_MALFORMED_MESSAGE));
+        let mut a = ack(&t);
+        a.features_enabled = Some(FeatureSet::EMPTY.with(feature::CHANNEL_DATA));
+        assert_eq!(check_ack(&a, &t), Err(err::ERR_MALFORMED_MESSAGE));
+    }
+
+    /// WP-D1-01 T6c (the XO's T6a MED; nv-stx3's ruling): the console's role is the one the card bound (`0x8021` key
+    /// 16), never the HELLO_ACK's. DENY: a binding recorded `production` whose console claims `pdk` (with or without
+    /// channel.dev), and a `production` ack enabling channel.dev on it; a `pdk` binding whose console claims
+    /// `production`. ALLOW: a `pdk` binding with a `pdk` ack enabling channel.dev; a `production` binding with a
+    /// `production` ack and channel.core only.
+    #[test]
+    fn hello_ack_role_must_be_the_bound_role_and_channel_dev_needs_a_pdk_binding() {
+        let core = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+        let dev = core.with(feature::CHANNEL_DEV);
+        let with = |role: ConsoleRole| {
+            let mut t = target();
+            t.console_role = role;
+            t
+        };
+        let acked = |t: &ChannelTarget, role: ConsoleRole, f: FeatureSet| {
+            let mut a = ack(t);
+            a.console_role = role;
+            a.features_enabled = Some(f);
+            a
+        };
+        let prod = with(ConsoleRole::Production);
+        let pdk = with(ConsoleRole::Pdk);
+        for (t, role, f) in [
+            (&prod, ConsoleRole::Pdk, dev),
+            (&prod, ConsoleRole::Pdk, core),
+            (&prod, ConsoleRole::Production, dev),
+            (&pdk, ConsoleRole::Production, core),
+        ] {
+            assert_eq!(
+                check_ack(&acked(t, role, f), t),
+                Err(err::ERR_MALFORMED_MESSAGE),
+                "bound {:?}, ack {role:?}",
+                t.console_role
+            );
+        }
+        assert_eq!(check_ack(&acked(&pdk, ConsoleRole::Pdk, dev), &pdk), Ok(()));
+        assert_eq!(
+            check_ack(&acked(&prod, ConsoleRole::Production, core), &prod),
+            Ok(())
+        );
+    }
+
+    /// The HELLO offers `channel.core` and `channel.dev`, requires nothing, and carries the binding's identity and
+    /// generations and the node's mode and epoch (T6a: never a constant); it encodes and decodes to itself.
     #[test]
     fn hello_offers_channel_core_and_carries_the_binding() {
-        let t = target();
+        let mut t = target();
+        // WP-D1-03 T6a: keys 15-16 are the target's core facts (with_core fills them before every attempt)
+        t.loaded_core = [5; 32];
+        t.core_generation = 2;
         let h = hello(&t);
+        assert_eq!(
+            (h.loaded_core, h.core_generation),
+            (ArtifactDigest::from_cbe([5; 32]), 2)
+        );
         assert_eq!(h.features_supported, SUPPORTED);
+        assert!(SUPPORTED.contains(feature::CHANNEL_DEV));
+        assert_eq!(
+            (h.mode, h.development_epoch),
+            (ModeCode::Production, NonZeroU64::MIN)
+        );
+        t.mode = mode_code(nv_stx_config::devmode::NodeMode::Development);
+        t.development_epoch = NonZeroU64::new(3).unwrap();
+        let h = hello(&t);
+        assert_eq!(
+            (h.mode, h.development_epoch),
+            (ModeCode::Development, NonZeroU64::new(3).unwrap())
+        );
         assert!(h.features_required.is_empty());
         assert_eq!(
             (h.node_id, h.binding_id, h.console_id),
@@ -1294,6 +1717,32 @@ mod tests {
             (t.g, t.credential_generation)
         );
         assert_eq!(Hello::decode(&h.encode().unwrap()).unwrap(), h);
+    }
+
+    /// T6a: before every attempt the HELLO's mode and epoch are read from the node's development-mode state, so an
+    /// enable (Production at 1 to Development at 2) is what the next HELLO reports.
+    #[test]
+    fn every_attempt_reports_the_node_mode_and_epoch_it_reads_then() {
+        use crate::devmode::tests::{ROOT, dev_card, request};
+        let d = std::env::temp_dir().join(format!("nvstx-channel-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c = dev_card(&d, true);
+        let t = with_mode(target(), Some(&c.dev));
+        assert_eq!(
+            (t.mode, t.development_epoch.get()),
+            (ModeCode::Production, 1)
+        );
+        c.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+        let t = with_mode(t, Some(&c.dev));
+        let h = hello(&t);
+        assert_eq!(
+            (h.mode, h.development_epoch.get()),
+            (ModeCode::Development, 2)
+        );
+        // without a development-mode state the target is unchanged
+        assert_eq!(with_mode(t.clone(), None).mode, ModeCode::Development);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// R-C7 backoff: 1 s doubling to 60 s in production, each wait jittered into [d/2, d].
@@ -1312,5 +1761,272 @@ mod tests {
                 "{d:?}"
             );
         }
+    }
+
+    /// A scratch directory removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An empty renewal store (its journal holds no binding, so `current` keeps the session's target) and its keys.
+    fn renew_store(tag: &str) -> (Scratch, Keys, Arc<RenewStore>) {
+        let d = Scratch(std::env::temp_dir().join(format!(
+            "nvstx-chan-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = std::fs::remove_dir_all(&d.0);
+        std::fs::create_dir_all(&d.0).unwrap();
+        let store = crate::journal::store::Store::open_settled(&d.0.join("j"), [0x42; 16]).unwrap();
+        let j: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(store));
+        let keys: Keys =
+            Arc::new(nv_stx_identity::keystore::FileKeyStore::create(d.0.join("k")).unwrap());
+        let rs = Arc::new(RenewStore::new(
+            j,
+            Arc::clone(&keys),
+            std::time::Instant::now(),
+            0,
+        ));
+        (d, keys, rs)
+    }
+
+    /// The next whole frame of the card's request body other than a PING.
+    async fn card_frame(recv: &mut h2::RecvStream, buf: &mut Vec<u8>) -> (FrameHeader, Vec<u8>) {
+        match try_card_frame(recv, buf).await {
+            Ok(f) => f,
+            Err(e) => panic!("the card's body: {e}"),
+        }
+    }
+
+    /// [`card_frame`], or what ended the card's body (an h2 error or its end), with the bytes still buffered.
+    async fn try_card_frame(
+        recv: &mut h2::RecvStream,
+        buf: &mut Vec<u8>,
+    ) -> Result<(FrameHeader, Vec<u8>), String> {
+        loop {
+            if buf.len() >= HEADER_LEN {
+                let mut h = [0u8; HEADER_LEN];
+                h.copy_from_slice(buf.get(..HEADER_LEN).unwrap());
+                let header = FrameHeader::decode(&h, DEFAULT_MAX_FRAME_BODY).unwrap();
+                let end = HEADER_LEN + usize::try_from(header.body_len).unwrap();
+                if buf.len() >= end {
+                    let body = buf.get(HEADER_LEN..end).unwrap().to_vec();
+                    buf.drain(..end);
+                    if header.frame_type == FrameType::Ping {
+                        continue;
+                    }
+                    return Ok((header, body));
+                }
+            }
+            let chunk = match recv.data().await {
+                None => return Err(format!("ended, {} bytes buffered", buf.len())),
+                Some(Err(e)) => return Err(format!("{e:?}, {} bytes buffered", buf.len())),
+                Some(Ok(c)) => c,
+            };
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    /// The card's two frames after a release: the notice (header, body), then the GOAWAY (header, body).
+    type NoticeFrames = (FrameHeader, Vec<u8>, FrameHeader, Vec<u8>);
+
+    /// One session against an h2 console double that answers the POST and HELLO, waits for the card to be connected,
+    /// then (with `release`) asks the card's state for a release: the frames the card sent after HELLO (`None` for a
+    /// quiet 300 ms) and how the session closed. Without `release` the console ends its body after the quiet wait.
+    /// With `racing_request` the console queues a console REQUEST just before the release, in the same wakeup.
+    fn session(release: bool, racing_request: bool) -> (Option<NoticeFrames>, Close) {
+        let (_d, keys, renew) = renew_store(match (release, racing_request) {
+            (false, _) => "quiet",
+            (true, false) => "rel",
+            (true, true) => "race",
+        });
+        let t = target();
+        let state = Arc::new(ChannelState::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let a = ack(&t);
+        rt.block_on(async move {
+            let (card_io, console_io) = tokio::io::duplex(1 << 20);
+            let st = Arc::clone(&state);
+            let console = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(console_io).await.unwrap();
+                let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+                tokio::spawn(async move { while conn.accept().await.is_some() {} });
+                let mut recv = req.into_body();
+                let ok = http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, CHANNEL_CONTENT_TYPE)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(ok, false).unwrap();
+                let mut buf = Vec::new();
+                let (hello, _) = card_frame(&mut recv, &mut buf).await;
+                assert_eq!(hello.frame_type, FrameType::Hello);
+                send.send_data(
+                    frame(FrameType::HelloAck, 0, 0, &a.encode().unwrap()).unwrap(),
+                    false,
+                )
+                .unwrap();
+                while !st.is_connected() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if !release {
+                    // the card sends nothing on its own while its binding is held (the heartbeat is 30 s away)
+                    let quiet = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        card_frame(&mut recv, &mut buf),
+                    )
+                    .await;
+                    assert!(quiet.is_err(), "the card sent {:?}", quiet.map(|f| f.0));
+                    send.send_data(Bytes::new(), true).unwrap();
+                    return None;
+                }
+                if racing_request {
+                    // a REQUEST on the console's first odd stream, with no await before the release: both are ready
+                    // when the card's session is next polled
+                    send.send_data(frame(FrameType::Request, 0, 1, &[0xA0]).unwrap(), false)
+                        .unwrap();
+                }
+                st.release(ReleaseReason::Removed);
+                // every frame up to the end of the card's body, so a lost notice shows what did arrive
+                let mut got = Vec::new();
+                let end = loop {
+                    match try_card_frame(&mut recv, &mut buf).await {
+                        Ok(f) => got.push(f),
+                        Err(e) => break e,
+                    }
+                };
+                let types: Vec<_> = got.iter().map(|f| f.0.frame_type).collect();
+                assert_eq!(got.len(), 2, "the card sent {types:?}, then: {end}");
+                assert!(
+                    end.starts_with("ended"),
+                    "the card's body ended cleanly: {end}"
+                );
+                // a conforming console ends its own side after the card's GOAWAY
+                send.send_data(Bytes::new(), true).unwrap();
+                let mut got = got.into_iter();
+                let (first, first_body) = got.next().unwrap();
+                let (last, last_body) = got.next().unwrap();
+                Some((first, first_body, last, last_body))
+            });
+            let (client, conn) = h2::client::handshake(card_io).await.unwrap();
+            tokio::spawn(conn);
+            let close = exchange_over_state(client, &t, &keys, renew, None, &state).await;
+            (console.await.unwrap(), close)
+        })
+    }
+
+    /// SEAM-23 §3.7.3 and §3.13, the card's half of the unregister's close. DENY (the paired control): with no release
+    /// the connected card sends no REQUEST, and the session ends only when the console ends it. ALLOW: a release in the
+    /// session sends exactly one card-originated REQUEST on the first even stream, `ChannelOp::Named`
+    /// `con.binding.released` with body `{1: 3}` (removed), key 7 Observe, the binding's generations and no operation
+    /// key, then `GOAWAY(CON_BINDING_STALE)` ending the card's body, and the session closes `Released`.
+    #[test]
+    fn a_release_sends_con_binding_released_then_goaway() {
+        let (seen, close) = session(false, false);
+        assert!(seen.is_none());
+        assert_eq!(
+            close,
+            Close::Ended,
+            "DENY: no release, no close by the card"
+        );
+
+        let (seen, close) = session(true, false);
+        let (h1, b1, last, last_body) = seen.expect("the card's frames");
+        assert_eq!(close, Close::Released);
+        assert_eq!((close.cause(), close.code()), ("released", 0));
+        assert_eq!((h1.frame_type, h1.stream_id), (FrameType::Request, 2));
+        let req = ChannelRequest::decode(&b1).unwrap();
+        assert_eq!(req.op, ChannelOp::Named(BINDING_RELEASED_OP.to_owned()));
+        assert_eq!(req.seq, NonZeroU64::MIN);
+        assert_eq!(req.action_group, ActionGroup::Observe);
+        assert_eq!(req.operation_key, None);
+        let t = target();
+        assert_eq!(
+            (
+                req.target,
+                req.binding_generation,
+                req.credential_generation
+            ),
+            (t.node_id, t.g, t.credential_generation)
+        );
+        let BodyDescriptor::Inline(body) = &req.body else {
+            panic!("an inline body: {:?}", req.body);
+        };
+        assert_eq!(body.as_slice(), [0xA1, 0x01, 0x03], "{{1: 3}}");
+        assert_eq!(
+            BindingReleased::decode(body).unwrap().reason,
+            ReleaseReason::Removed
+        );
+        assert_eq!((last.frame_type, last.stream_id), (FrameType::GoAway, 0));
+        assert_eq!(last.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+        assert_eq!(
+            GoAway::decode(&last_body).unwrap().reason,
+            con::CON_BINDING_STALE.get()
+        );
+    }
+
+    /// SEAM-23 INV-CON-16 (review MED-1): a console REQUEST that is ready in the same wakeup as the release is never
+    /// acted on. The session's select is biased to the release arm, so the card's only frames are the notice and the
+    /// GOAWAY (`session` asserts exactly two), with no RESPONSE or SESSION_ERROR to the request. Repeated, because an
+    /// unbiased select picks a ready arm at random.
+    #[test]
+    fn a_request_racing_the_release_is_never_answered() {
+        for _ in 0..8 {
+            let (seen, close) = session(true, true);
+            let (h1, b1, last, _) = seen.expect("the card's frames");
+            assert_eq!(close, Close::Released);
+            assert_eq!((h1.frame_type, h1.stream_id), (FrameType::Request, 2));
+            assert_eq!(
+                ChannelRequest::decode(&b1).unwrap().op,
+                ChannelOp::Named(BINDING_RELEASED_OP.to_owned())
+            );
+            assert_eq!(last.frame_type, FrameType::GoAway);
+        }
+    }
+
+    /// The task half: a released task never dials again (it ends at once, `Released`); PRESERVE, the paired control:
+    /// the same task without a release keeps retrying an unreachable console and does not end.
+    #[test]
+    fn a_released_channel_task_ends_and_never_redials() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut t = target();
+        // port 1 on loopback refuses at once: the attempt fails fast with no console
+        t.console_url = "https://127.0.0.1:1".to_owned();
+        let fast = ChannelTiming {
+            backoff_base: Duration::from_millis(5),
+            backoff_cap: Duration::from_millis(20),
+            ..ChannelTiming::PRODUCTION
+        };
+
+        let (_d, keys, renew) = renew_store("task-held");
+        let held = Arc::new(ChannelState::default());
+        let task = run(t.clone(), keys, fast, Arc::clone(&held), renew, None, None);
+        let ended =
+            rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), task).await });
+        assert!(
+            ended.is_err(),
+            "PRESERVE: a held binding's task keeps retrying"
+        );
+        assert_ne!(held.last_close(), Some(Close::Released));
+        assert!(held.last_close().is_some(), "it attempted");
+
+        let (_d2, keys, renew) = renew_store("task-released");
+        let released = Arc::new(ChannelState::default());
+        released.release(ReleaseReason::Removed);
+        let task = run(t, keys, fast, Arc::clone(&released), renew, None, None);
+        let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await });
+        assert!(ended.is_ok(), "a released task ends");
+        assert_eq!(released.last_close(), Some(Close::Released));
     }
 }

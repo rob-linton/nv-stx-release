@@ -4,9 +4,26 @@
 //! `nv-stxctl [--profile <name>] [--authority console] [--endpoint https://<host>[:<port>]] [--pin sha256:<hex>]
 //! [--token-file <path>] [--output table|json] <command>`
 //!
-//! - `console devices list`: `GET /v1/system/registered-devices`, the console's registry.
+//! - `console devices list [--label <key>:<value>]... [--group gp_…]...`: `GET /v1/system/registered-devices`, the
+//!   console's registry, per SEAM-23 §3.22 (filters `label` and `group`). Each `--label` is
+//!   `label=<key>:<value>` and each `--group` is `group=gp_…` in the query, in argv order; the console ANDs them. Each
+//!   filter is checked by the console's own rules before any connection (exit 2, nothing sent), and with no filter
+//!   the request is the bare path.
 //! - `console devices show <node_id>` (slice 3): `GET /v1/system/registered-devices/{node_id}`, one registered card; an
 //!   unknown card is the console's concealed 404, exit 5.
+//! - `console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups]
+//!   [--actions a,b,…]`: `PATCH /v1/system/registered-devices/{node_id}`; each member given replaces that set whole
+//!   ([`devices_set`]).
+//! - `console devices desired-state get <node_id>` and `console devices desired-state put <node_id> --if-match <rev>
+//!   --file <json>` (S2.1 task 5; SEAM-23 §3.15.2): `GET` and `PUT /v1/system/registered-devices/{node_id}/desired-state`,
+//!   the card's desired state and its ETag `"r<revision>"`; the `PUT` replaces the whole document under `If-Match`
+//!   ([`devices_desired`]).
+//! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
+//!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
+//!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
+//!   ends the console's management of the card (a card is never unclaimed or reset by either, INV-CON-10, -11); a
+//!   repeat answers the same device with nothing written. An unknown card is the concealed 404 (5); a lost answer is
+//!   12.
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
@@ -27,6 +44,26 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console trust show` and `console trust set --file <policy.json> --if-match <generation>` (WP-D3-29 task 4,
+//!   [`trust`]): `GET` and `PUT /v1/system/trust`, the console's package trust policy.
+//! - `console grants list` and `console grants show <eg_id>` (WP-D1-14; SEAM-23 §3.4.5):
+//!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
+//!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
+//!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
+//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
+//! - `console administrators create <login> --role <role> --password-file <path>` and
+//!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
+//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
+//!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
+//!   answer to either write is 12.
+//! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
+//!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
+//!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]` and
+//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23 §3.18, §3.19, §3.23): a
+//!   deployment job that stages one cached package on one card over its channel, or upgrades its core, and its
+//!   per-card rollout states ([`jobs`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -38,19 +75,39 @@
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
 //!   [`load_token`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
+//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
+//!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
+//!   the access token to the token file (0600, atomic), and `DELETE /v1/auth/sessions/current` ends the session, after
+//!   which the token file is removed whatever the answer. A password is never an argument.
 //! - Output and exit codes are the node grammar's (SEAM-20 §3.26): 0 for a 2xx, a problem by its kind and effect, 13
 //!   when no verified connection was made, 2 for usage.
+//! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/os-actions` records.
+//! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/artifacts` records.
+//! - `console dev bundles create|list|show <ds> …` (WP-D1-04, [`dev_bundles`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
+//! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
+//! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
+//! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/runs` scenario-run records, which the runner moves on.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::DeviceAuthorizationId;
+use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId};
 
+use crate::remote::login::{self, Wire};
+use crate::remote::upload::{Link, run_over};
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
     parse_endpoint, problem_exit, transport_exit,
@@ -60,6 +117,8 @@ use crate::remote::{
 const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
 /// The device authorizations (SEAM-23 §3.4.3).
 const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
+/// The unattended enrollment grants (SEAM-23 §3.4.5).
+const ENROLLMENT_GRANTS_PATH: &str = "/v1/system/enrollment-grants";
 /// The seam's default delegation for an enrolled card (SEAM-23 §3.5.3, the PDK-role default column): `standard` (groups
 /// 1-6) plus `dev`, in code order; group 8 `transfer` is never in a default (OD-CON-14).
 const DEFAULT_ACTIONS: [&str; 7] = [
@@ -73,18 +132,38 @@ const DEFAULT_ACTIONS: [&str; 7] = [
 ];
 /// The approve `reason` when `--reason` is absent.
 const DEFAULT_REASON: &str = "approved with nv-stxctl";
+/// The revoke `reason` when `--reason` is absent.
+const DEFAULT_REVOKE_REASON: &str = "revoked with nv-stxctl";
 /// The deny `reason` when `--reason` is absent.
 const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
+/// The console's package cache (SEAM-23 §3.16.4, §3.22).
+const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
 /// A console-authority command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConsoleCommand {
-    /// `console devices list`: `GET /v1/system/registered-devices`.
-    DevicesList,
+    /// `console devices list [--label k:v]... [--group gp_…]...`: `GET /v1/system/registered-devices[?…]`.
+    DevicesList {
+        /// The query items (`label=<key>:<value>`, `group=gp_…`), checked, in argv order; empty for no query.
+        filters: Vec<String>,
+    },
     /// `console devices show <node_id>`: `GET /v1/system/registered-devices/{node_id}`.
     DevicesShow(String),
+    /// `console devices set <node_id> --if-match <rev> …` ([`devices_set`]).
+    DevicesSet(devices_set::SetCommand),
+    /// `console devices desired-state get|put …` ([`devices_desired`]).
+    DevicesDesired(devices_desired::DesiredCommand),
+    /// `console devices revoke <node_id> [--reason …]`: `POST …/{node_id}/credentials/revoke`.
+    DevicesRevoke {
+        /// The card's `nd_…` ID.
+        node_id: String,
+        /// The revocation's reason.
+        reason: String,
+    },
+    /// `console devices remove <node_id>`: `DELETE …/{node_id}`.
+    DevicesRemove(String),
     /// `console authorizations list [--user-code <code>]`.
     AuthorizationsList {
         /// The user code a card displays; `None` lists every pending authorization.
@@ -98,6 +177,18 @@ pub(crate) enum ConsoleCommand {
         /// The denial's reason.
         reason: String,
     },
+    /// `console packages upload <file.nvx> [--resume <upload_id>]`: the SEAM-17 §3.14.2 upload contract against the
+    /// console's `S/plugin-packages/uploads` (SEAM-23 §3.22), the same flow as a node's `plugins upload`.
+    PackagesUpload {
+        /// The `.nvx` artifact.
+        file: PathBuf,
+        /// A session to resume (`pu_…`).
+        resume: Option<String>,
+    },
+    /// `console packages cache`: `GET /v1/system/package-cache`.
+    PackagesCache,
+    /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
+    PackagesCacheEvict(String),
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -108,8 +199,48 @@ pub(crate) enum ConsoleCommand {
         /// The approval's reason.
         reason: String,
     },
+    /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
+    DevOsActions(dev_os_actions::DevOsActionsCommand),
+    /// `console dev artifacts …` (WP-D1-04; [`dev_artifacts`]).
+    DevArtifacts(dev_artifacts::DevArtifactsCommand),
+    /// `console dev bundles …` (WP-D1-04; [`dev_bundles`]).
+    DevBundles(dev_bundles::DevBundlesCommand),
+    /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
+    DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
+    /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
+    DevBuilds(dev_builds::DevBuildsCommand),
+    /// `console dev runs …` (WP-D1-04; [`dev_runs`]).
+    DevRuns(dev_runs::DevRunsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
+    Trust(trust::TrustCommand),
+    /// `console grants list`: `GET /v1/system/enrollment-grants`.
+    GrantsList,
+    /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
+    GrantsShow(String),
+    /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
+    DevSessions(dev_sessions::DevSessionsCommand),
+    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2): `POST /v1/auth/sessions`; the access
+    /// token goes to the token file.
+    Login {
+        /// The console administrator's login name.
+        username: String,
+        /// The 0600 file holding the password; `None` prompts on a terminal with echo off (WP-D1-14 (15)).
+        password_file: Option<PathBuf>,
+    },
+    /// `logout` (WP-D1-14 task 2): `DELETE /v1/auth/sessions/current`, then the token file is removed.
+    Logout,
+    /// `console administrators create|set-role …` (WP-D1-14; [`admins`]).
+    Administrators(admins::AdministratorsCommand),
+    /// `console grants create|revoke …` ([`grant_writes`]).
+    Grants(grant_writes::GrantsCommand),
+    /// `console deploy …` and `console jobs …` (WP-D1-02; [`jobs`]).
+    Jobs(jobs::JobsCommand),
+    /// `console sources …` (WP-D3-29 task 2; [`sources`]).
+    Sources(sources::SourcesCommand),
+    /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
+    PackagesImport(import::ImportCommand),
 }
 
 impl ConsoleCommand {
@@ -117,9 +248,25 @@ impl ConsoleCommand {
     fn mutation(&self) -> bool {
         matches!(
             self,
-            Self::AuthorizationsApprove { .. } | Self::AuthorizationsDeny { .. }
+            Self::AuthorizationsApprove { .. }
+                | Self::AuthorizationsDeny { .. }
+                | Self::Trust(trust::TrustCommand::Set { .. })
+                | Self::DevicesSet(_)
+                | Self::DevicesDesired(devices_desired::DesiredCommand::Put { .. })
+                | Self::DevicesRevoke { .. }
+                | Self::DevicesRemove(_)
+                | Self::PackagesUpload { .. }
+                | Self::Jobs(jobs::JobsCommand::Deploy { .. })
+                | Self::PackagesCacheEvict(_)
         )
     }
+}
+
+/// A node ID argument: the canonical SEAM-02 `nd_…` text only, so it can never reshape the path.
+fn node_id(s: &str) -> Result<String, String> {
+    nv_stx_types::id::NodeId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a node ID (nd_…)"))
 }
 
 /// A user code: 1-16 of `[A-Za-z0-9-]` (the console normalises case and `-`, SEAM-23 §3.4.3), so it can never reshape
@@ -144,6 +291,37 @@ fn actions(s: &str) -> Result<Vec<String>, String> {
             })
         })
         .collect()
+}
+
+/// One `devices list` filter as its query item: `--label <key>:<value>` is `label=<key>:<value>` and `--group gp_…` is
+/// `group=gp_…`, per SEAM-23 §3.22 (the registry's `label` and `group` filters) and §3.15.1 (`labels`, `groups`).
+///
+/// Each is held to the console's own rules (`services/nv-stx-console/src/api/enroll.rs` `devices`): a key is 1-63 of
+/// `[a-z0-9._/-]`, a value 0-63 of `[A-Za-z0-9._-]`, and a group is a canonical `DeviceGroupId`. Those sets also make
+/// query injection impossible: no `&`, `=`, `%`, `?`, `#`, `+`, space, control byte or other separator survives them
+/// (the one `:` is the split the console itself makes), so an item can never reshape the query or the request line.
+fn filter(flag: &str, v: &str) -> Result<String, String> {
+    if flag == "--group" {
+        return DeviceGroupId::parse_text(v)
+            .map(|_| format!("group={v}"))
+            .map_err(|_| "--group is a device group ID (gp_…)".to_owned());
+    }
+    let ok = v.split_once(':').is_some_and(|(k, val)| {
+        (1..=63).contains(&k.len())
+            && k.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'/' | b'-')
+            })
+            && val.len() <= 63
+            && val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    });
+    ok.then(|| format!("label={v}")).ok_or_else(|| {
+        "--label is <key>:<value>: a key of 1-63 [a-z0-9._/-] and a value of 0-63 [A-Za-z0-9._-]"
+            .to_owned()
+    })
 }
 
 /// One console-authority invocation.
@@ -210,26 +388,102 @@ pub(crate) fn parse_argv_with(
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
-    let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
+    let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
+    // slice 7: `packages upload`'s own option
+    let mut resume = None;
+    // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
     let mut if_match = None;
+    // WP-D3-29 task 4 and task 2, S2.1 task 5: `--file`, the document file of `console trust set`, of `console sources
+    // create|update` and of `console devices desired-state put`; one slot, because a second `"--file"` match arm
+    // would never be reached
+    let mut file_flag = None;
+    // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
+    // filters, taken from here by that verb (#1581)
+    let mut set_flags = Vec::new();
+    let mut dev_flags = Vec::new();
+    // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
+    // that verb's alone. The password itself never comes from argv
+    let (mut username, mut password_file, mut role_flag) = (None, None, None);
+    // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
+    let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
+    // WP-D1-02: `console deploy`'s own options
+    let (mut targets, mut action, mut idempotency_key) = (None, None, None);
+    // slice 2 (WP-D3-29): `console packages import`'s own options
+    let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
+        (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if devices_set::SWITCHES.contains(&a) {
+            set_flags.push((a, None));
+            continue;
+        }
+        if devices_set::REPEATED.contains(&a) {
+            let v = it
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{a} needs a value"))?;
+            set_flags.push((a, Some(*v)));
+            continue;
+        }
+        if a == "--fingerprint" {
+            let v = it.next().filter(|v| !v.is_empty());
+            fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
+            continue;
+        }
         let slot = match a {
+            "--username" => &mut username,
+            "--password-file" => &mut password_file,
+            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
+            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
+                return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            _ if a.starts_with("--") && a.contains('=') => {
+                return Err(format!(
+                    "{}=…: an option and its value are two arguments (the value is not shown)",
+                    a.split('=').next().unwrap_or("--")
+                ));
+            }
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
-            "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
+            "--ttl" => &mut ttl,
+            "--out" => &mut out_file,
             "--reason" => &mut reason,
+            "--resume" => &mut resume,
             "--if-match" => &mut if_match,
+            "--file" => &mut file_flag,
+            "--role" => &mut role_flag,
+            "--targets" => &mut targets,
+            "--action" => &mut action,
+            "--idempotency-key" => &mut idempotency_key,
+            "--source" => &mut source_flag,
+            "--reference" => &mut reference_flag,
+            "--digest" => &mut digest_flag,
+            "--size" => &mut size_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
                         .to_owned(),
                 );
+            }
+            // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
+            // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
+            _ if dev_sessions::FLAGS.contains(&a)
+                || dev_os_actions::FLAGS.contains(&a)
+                || dev_artifacts::FLAGS.contains(&a)
+                || dev_bundles::FLAGS.contains(&a)
+                || dev_core_bootstraps::FLAGS.contains(&a)
+                || dev_builds::FLAGS.contains(&a)
+                || dev_runs::FLAGS.contains(&a) =>
+            {
+                let v = it.next().filter(|v| !v.is_empty());
+                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
+                continue;
             }
             _ if a.starts_with("--") => {
                 return Err(format!("{a} does not apply at console authority"));
@@ -248,20 +502,118 @@ pub(crate) fn parse_argv_with(
         }
     }
     let command = match words.as_slice() {
-        ["console", "devices", "list"] => ConsoleCommand::DevicesList,
-        ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(
-            nv_stx_types::id::NodeId::parse_text(id)
-                .map(|_| (*id).to_owned())
-                .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
+        // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
+        ["login" | "logout"] if argv.iter().any(|a| login::looks_secret(a)) => {
+            return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        ["login"] => {
+            let Some(u) = username else {
+                return Err(format!(
+                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
+                    login::PASSWORD_ARGUMENT
+                ));
+            };
+            ConsoleCommand::Login {
+                username: login::username(u)?,
+                password_file: password_file.take().map(PathBuf::from),
+            }
+        }
+        ["logout"] => ConsoleCommand::Logout,
+        // `--label` and `--group` are filters here (#1581), collected with `devices set`'s flags in argv order; that
+        // verb's switches are not
+        ["console", "devices", "list"] => ConsoleCommand::DevicesList {
+            filters: std::mem::take(&mut set_flags)
+                .into_iter()
+                .map(|(flag, v)| {
+                    v.ok_or_else(|| format!("{flag} belongs to `console devices set` only"))
+                        .and_then(|v| filter(flag, v))
+                })
+                .collect::<Result<_, _>>()?,
+        },
+        ["console", "devices", "set", id] => ConsoleCommand::DevicesSet(devices_set::parse(
+            id,
+            if_match.take(),
+            actions_flag.take(),
+            &std::mem::take(&mut set_flags),
+        )?),
+        ["console", "devices", "desired-state", rest @ ..] => ConsoleCommand::DevicesDesired(
+            devices_desired::parse(rest, if_match.take(), file_flag.take())?,
         ),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
+        ["console", "dev", "sessions", rest @ ..] => {
+            // `--ttl` is also `grants create`'s flag and the scan above filed it there; `create` takes it here
+            if let Some(t) = ttl.take() {
+                dev_flags.push(("--ttl", t));
+            }
+            ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "os-actions", rest @ ..] => {
+            // `--action` is also `deploy`'s flag and the scan above filed it there; `report` takes it here
+            if let Some(a) = action.take() {
+                dev_flags.push(("--action", a));
+            }
+            ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "artifacts", rest @ ..] => {
+            ConsoleCommand::DevArtifacts(dev_artifacts::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "bundles", rest @ ..] => {
+            ConsoleCommand::DevBundles(dev_bundles::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "core-bootstraps", rest @ ..] => {
+            ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "builds", rest @ ..] => {
+            ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "runs", rest @ ..] => {
+            ConsoleCommand::DevRuns(dev_runs::parse(rest, &dev_flags)?)
+        }
+        ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
+        ["console", "devices", "revoke", id] => {
+            let reason = reason.unwrap_or(DEFAULT_REVOKE_REASON);
+            if reason.len() > 256 {
+                return Err("--reason is at most 256 bytes".to_owned());
+            }
+            ConsoleCommand::DevicesRevoke {
+                node_id: node_id(id)?,
+                reason: reason.to_owned(),
+            }
+        }
+        ["console", "devices", "remove", id] => ConsoleCommand::DevicesRemove(node_id(id)?),
+        ["console", "packages", "upload", f] => ConsoleCommand::PackagesUpload {
+            file: PathBuf::from(f),
+            resume: resume.map(str::to_owned),
+        },
+        ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
+        ["console", "packages", "cache", "evict", d] => {
+            ConsoleCommand::PackagesCacheEvict(cache::digest(d)?)
+        }
+        ["console", "administrators", rest @ ..] => ConsoleCommand::Administrators(admins::parse(
+            rest,
+            role_flag.take(),
+            password_file.take(),
+        )?),
+        ["console", "sources", rest @ ..] => {
+            ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
+        }
+        ["console", "packages", "import"] => ConsoleCommand::PackagesImport(import::parse(
+            source_flag.take(),
+            reference_flag.take(),
+            digest_flag.take(),
+            size_flag.take(),
+        )?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
         ["console", "authorizations", "approve", code] => {
-            let fp = fingerprint.ok_or("authorizations approve needs --fingerprint nvfp1:…")?;
+            let fp = match fingerprints.as_slice() {
+                [fp] => *fp,
+                [] => return Err("authorizations approve needs --fingerprint nvfp1:…".to_owned()),
+                _ => return Err("--fingerprint given twice".to_owned()),
+            };
             // the canonical display form, so the console compares like with like
             let fingerprint = NodeFingerprint::parse_display(fp)
                 .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
@@ -287,32 +639,149 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "trust", rest @ ..] => {
+            ConsoleCommand::Trust(trust::parse(rest, file_flag.take(), if_match.take())?)
+        }
+        ["console", "grants", "list"] => ConsoleCommand::GrantsList,
+        ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
+            EnrollmentGrantId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not an enrollment grant ID (eg_…)"))?,
+        ),
+        // after `grants list` and `grants show`: every other `grants` verb is `create` or `revoke` (#1576)
+        ["console", "grants", rest @ ..] => {
+            let flags = grant_writes::GrantFlags {
+                fingerprints: std::mem::take(&mut fingerprints),
+                actions: actions_flag.take(),
+                ttl: ttl.take(),
+                out: out_file.take(),
+                reason: reason.take(),
+            };
+            ConsoleCommand::Grants(grant_writes::parse(rest, flags)?)
+        }
+        ["console", "deploy", digest] => ConsoleCommand::Jobs(jobs::parse_deploy(
+            digest,
+            targets.take(),
+            action.take(),
+            idempotency_key.take(),
+        )?),
+        ["console", "jobs", rest @ ..] => ConsoleCommand::Jobs(jobs::parse(rest)?),
         _ => {
             return Err(
-                "console authority serves `console devices list|show <node_id>`, `console authorizations list \
+                "console authority serves `console devices list [--label <key>:<value>]... [--group gp_…]...`, \
+                 `console devices show|remove <node_id>`, `console devices set <node_id> \
+                 --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
+                 `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
+                 --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console packages cache evict \
+                 <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
+                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
+                 stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
+                 `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
+                 create|list|show|stop`, `console dev os-actions report|list`, `console dev artifacts \
+                 record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
+                 record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
+                 submit|list|show|cancel`, `login --username <name> [--password-file <path>]` and `logout`; \
+                 node verbs need node authority"
                     .to_owned(),
             );
         }
     };
+    // `console deploy` took its own: what is left was given to another verb
+    if targets.is_some() || action.is_some() || idempotency_key.is_some() {
+        return Err(
+            "--targets, --action and --idempotency-key belong to `console deploy` only".to_owned(),
+        );
+    }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if let (Some((f, _)), false) = (
+        dev_flags.first(),
+        matches!(
+            command,
+            ConsoleCommand::DevSessions(_)
+                | ConsoleCommand::DevOsActions(_)
+                | ConsoleCommand::DevArtifacts(_)
+                | ConsoleCommand::DevBundles(_)
+                | ConsoleCommand::DevCoreBootstraps(_)
+                | ConsoleCommand::DevBuilds(_)
+                | ConsoleCommand::DevRuns(_)
+        ),
+    ) {
+        return Err(format!(
+            "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
+             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record`, `console dev \
+             builds request` or `console dev runs submit` only"
+        ));
+    }
+    if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
+        return Err("--username belongs to `login` only".to_owned());
+    }
+    // `groups::parse`, `devices_set::parse` and `trust::parse` take the flag; one still here belongs to none of them
     if if_match.is_some() {
-        return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+        return Err(
+            "--if-match belongs to `console groups rename|delete`, `console sources update|delete`, `console devices \
+             set`, `console devices desired-state put` and `console trust set` only"
+                .to_owned(),
+        );
+    }
+    // `devices list` and `devices set` took theirs: what is left was given to another verb
+    if !set_flags.is_empty() {
+        return Err(
+            "--label and --group belong to `console devices list` only as filters, and to `console devices set` as \
+             its sets; --no-labels and --no-groups to `console devices set` only"
+                .to_owned(),
+        );
+    }
+    // `login` and `administrators create` took theirs: what is left was given to another verb
+    if role_flag.is_some() || password_file.is_some() {
+        return Err(
+            "--role belongs to `console administrators create` only, --password-file to it and `login`"
+                .to_owned(),
+        );
+    }
+    if file_flag.is_some() {
+        return Err(
+            "--file belongs to `console trust set`, `console sources create|update` and `console devices \
+             desired-state put` only"
+                .to_owned(),
+        );
+    }
+    if source_flag.is_some()
+        || reference_flag.is_some()
+        || digest_flag.is_some()
+        || size_flag.is_some()
+    {
+        return Err(
+            "--source, --reference, --digest and --size belong to `console packages import` only"
+                .to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
     }
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
-    if !approve && (fingerprint.is_some() || actions_flag.is_some()) {
+    if ttl.is_some() || out_file.is_some() {
+        return Err("--ttl and --out belong to `console grants create` only".to_owned());
+    }
+    if !approve && (!fingerprints.is_empty() || actions_flag.is_some()) {
         return Err(
-            "--fingerprint and --actions belong to `console authorizations approve` only"
+            "--fingerprint belongs to `console authorizations approve` only, --actions to it and `console \
+             devices set`"
                 .to_owned(),
         );
     }
-    if !approve && !deny && reason.is_some() {
-        return Err("--reason belongs to `console authorizations approve|deny` only".to_owned());
+    let revoke = matches!(command, ConsoleCommand::DevicesRevoke { .. });
+    if resume.is_some() && !matches!(command, ConsoleCommand::PackagesUpload { .. }) {
+        return Err("--resume belongs to `console packages upload` only".to_owned());
+    }
+    if !approve && !deny && !revoke && reason.is_some() {
+        return Err(
+            "--reason belongs to `console authorizations approve|deny` and `console devices revoke` only"
+                .to_owned(),
+        );
     }
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
@@ -342,15 +811,22 @@ pub(crate) fn parse_argv_with(
     })
 }
 
-/// The `POST` head for `path` with a JSON body of `len` bytes: [`get_request`]'s head (its host and token checks, its
-/// header order) with the method and the body headers. `None` if that head is not the shape this expects.
-fn post_head(path: &str, host: &str, token: Option<&str>, len: usize) -> Option<String> {
+/// The `method` head for `path`: [`get_request`]'s head (its host and token checks, its header order) with the method
+/// and, for a JSON body of `json_len` bytes, the body headers. `None` if that head is not the shape this expects.
+fn head_for(
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    json_len: Option<usize>,
+) -> Option<String> {
     let head = get_request(path, host, token, USER_AGENT).ok()?;
     let rest = head.strip_prefix("GET ")?;
     let rest = rest.strip_suffix("Connection: close\r\n\r\n")?;
-    Some(format!(
-        "POST {rest}Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
-    ))
+    let body = json_len.map_or_else(String::new, |len| {
+        format!("Content-Type: application/json\r\nContent-Length: {len}\r\n")
+    });
+    Some(format!("{method} {rest}{body}Connection: close\r\n\r\n"))
 }
 
 /// One request to the console over a new connection verified by the pinned anchor (SEAM-23 INV-CON-13): the console is
@@ -393,6 +869,42 @@ fn answer(
     } else {
         let _ = writeln!(err, "HTTP {status}");
         problem_exit(body)
+    }
+}
+
+/// The console as an upload's [`Link`]: each request on its own connection verified by the pinned anchor.
+struct ConsoleLink<'a> {
+    c: &'a ConsoleRemote,
+    host: &'a str,
+}
+
+impl Link for ConsoleLink<'_> {
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        send(self.c, parts)
+    }
+    fn failed(&self, f: &Failure, err: &mut dyn Write) {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(err, "nv-stxctl: {}: {what}: {}", self.host, f.msg);
+    }
+    fn identify(&self, err: &mut dyn Write) {
+        let _ = writeln!(
+            err,
+            "console {} (verified: console-tls-v1, anchor {})",
+            self.host,
+            pin_text(&self.c.anchor)
+        );
+    }
+    fn body(&self, body: &[u8], out: &mut dyn Write) {
+        if !body.is_empty() {
+            let _ = out.write_all(body);
+            if self.c.output == Output::Table {
+                let _ = writeln!(out);
+            }
+        }
     }
 }
 
@@ -453,6 +965,52 @@ fn default_actions(requested: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The console's `host:port` as the `Host` header and the messages name it.
+fn host_port(c: &ConsoleRemote) -> String {
+    if c.host.contains(':') {
+        format!("[{}]:{}", c.host, c.port)
+    } else {
+        format!("{}:{}", c.host, c.port)
+    }
+}
+
+/// The console's pinned connection for `login` and `logout` ([`login::Wire`]).
+struct ConsoleWire<'a>(&'a ConsoleRemote);
+
+impl Wire for ConsoleWire<'_> {
+    fn host_header(&self) -> String {
+        host_port(self.0)
+    }
+    fn token_file(&self) -> Option<&Path> {
+        self.0.token_file.as_deref()
+    }
+    fn output(&self) -> Output {
+        self.0.output
+    }
+    fn peer(&self) -> &'static str {
+        "console"
+    }
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        send(self.0, parts)
+    }
+    fn identity(&self, err: &mut dyn Write) {
+        let _ = writeln!(
+            err,
+            "console {} (verified: console-tls-v1, anchor {})",
+            host_port(self.0),
+            pin_text(&self.0.anchor)
+        );
+    }
+    fn failure(&self, f: &Failure, err: &mut dyn Write) {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(err, "nv-stxctl: {}: {what}: {}", host_port(self.0), f.msg);
+    }
+}
+
 /// Runs `c`, the token file's owner checked by `owned`.
 pub(crate) fn run(
     c: &ConsoleRemote,
@@ -460,6 +1018,27 @@ pub(crate) fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
+    match &c.command {
+        ConsoleCommand::Login {
+            username,
+            password_file,
+        } => {
+            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+            let stdin = std::io::stdin();
+            return login::run_login(
+                &ConsoleWire(c),
+                username,
+                password_file.as_deref(),
+                stdin.as_fd(),
+                owned,
+                out,
+                err,
+            );
+        }
+        ConsoleCommand::Logout => return login::run_logout(&ConsoleWire(c), owned, out, err),
+        _ => {}
+    }
     let token = match c
         .token_file
         .as_deref()
@@ -477,10 +1056,65 @@ pub(crate) fn run(
     } else {
         format!("{}:{}", c.host, c.port)
     };
+    // slice 7: an upload is the node's flow (reserve, chunks, complete, poll) over this console's verified connections
+    if let ConsoleCommand::PackagesUpload { file, resume } = &c.command {
+        let client = UploadClient {
+            host_header: &host,
+            bearer: token.as_deref(),
+            user_agent: USER_AGENT,
+        };
+        let link = ConsoleLink { c, host: &host };
+        return run_over(&link, &client, file, resume.as_deref(), out, err);
+    }
+    // slice 5: the device mutations are one request each
+    let mutation = match &c.command {
+        ConsoleCommand::DevicesRevoke { node_id, reason } => Some((
+            "POST",
+            format!("{REGISTERED_DEVICES_PATH}/{node_id}/credentials/revoke"),
+            serde_json::json!({ "reason": reason })
+                .to_string()
+                .into_bytes(),
+        )),
+        ConsoleCommand::DevicesRemove(node_id) => Some((
+            "DELETE",
+            format!("{REGISTERED_DEVICES_PATH}/{node_id}"),
+            Vec::new(),
+        )),
+        ConsoleCommand::PackagesCacheEvict(d) => Some(("DELETE", cache::evict_path(d), Vec::new())),
+        _ => None,
+    };
+    if let Some((method, path, payload)) = mutation {
+        let json_len = (!payload.is_empty()).then_some(payload.len());
+        let Some(head) = head_for(method, &path, &host, token.as_deref(), json_len) else {
+            let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+            return EXIT_USAGE;
+        };
+        return match send(c, &[head.as_bytes(), &payload]) {
+            Ok((status, body)) => answer(c, &host, status, &body, out, err),
+            Err(f) => failed(&host, &f, true, err),
+        };
+    }
     let get = |target: &str| get_request(target, &host, token.as_deref(), USER_AGENT);
     let (target, approve) = match &c.command {
-        ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
+        ConsoleCommand::DevicesList { filters } if filters.is_empty() => {
+            (REGISTERED_DEVICES_PATH.to_owned(), None)
+        }
+        // each item was checked by `filter`, so joining them cannot reshape the query
+        ConsoleCommand::DevicesList { filters } => (
+            format!("{REGISTERED_DEVICES_PATH}?{}", filters.join("&")),
+            None,
+        ),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
+        ConsoleCommand::GrantsList => (ENROLLMENT_GRANTS_PATH.to_owned(), None),
+        ConsoleCommand::GrantsShow(id) => (format!("{ENROLLMENT_GRANTS_PATH}/{id}"), None),
+        ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
+        // answered above
+        ConsoleCommand::DevicesRevoke { .. }
+        | ConsoleCommand::DevicesRemove(_)
+        | ConsoleCommand::PackagesUpload { .. }
+        | ConsoleCommand::PackagesCacheEvict(_) => {
+            return EXIT_INTERNAL;
+        }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
         }
@@ -504,7 +1138,48 @@ pub(crate) fn run(
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Deny { reason }),
         ),
+        ConsoleCommand::DevOsActions(d) => {
+            return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevArtifacts(d) => {
+            return dev_artifacts::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBundles(d) => {
+            return dev_bundles::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevCoreBootstraps(d) => {
+            return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBuilds(d) => {
+            return dev_builds::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevRuns(d) => {
+            return dev_runs::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
+        ConsoleCommand::DevicesSet(s) => {
+            return devices_set::run(c, s, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevicesDesired(d) => {
+            return devices_desired::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevSessions(d) => {
+            return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
+        }
+        // run above, before the token was read
+        ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
+        ConsoleCommand::Administrators(a) => {
+            return admins::run(c, a, &host, token.as_deref(), owned, out, err);
+        }
+        ConsoleCommand::Grants(g) => {
+            return grant_writes::run(c, g, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
+        ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
+        ConsoleCommand::PackagesImport(i) => {
+            return import::run(c, i, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -582,7 +1257,7 @@ pub(crate) fn run(
             )
         }
     };
-    let Some(head) = post_head(&path, &host, token.as_deref(), payload.len()) else {
+    let Some(head) = head_for("POST", &path, &host, token.as_deref(), Some(payload.len())) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
     };
@@ -592,7 +1267,27 @@ pub(crate) fn run(
     }
 }
 
+mod admins;
+mod cache;
+mod dev_artifacts;
+mod dev_builds;
+mod dev_bundles;
+mod dev_core_bootstraps;
+mod dev_os_actions;
+mod dev_runs;
+mod dev_sessions;
+mod devices_desired;
+mod devices_set;
+mod grant_writes;
 mod groups;
+mod import;
+pub(crate) mod jobs;
+mod sources;
+mod trust;
+
+/// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
+/// pair with the next argument.
+pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 
 #[cfg(test)]
 mod tests;

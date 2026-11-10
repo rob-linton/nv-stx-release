@@ -5,6 +5,21 @@
 //! - ALLOW: with the administrator's token, the CLI exits 0 and prints exactly the body the console gives the same
 //!   request over this test's own pinned client (an independent oracle, not the CLI's code).
 //! - DENY: another anchor pin refuses the handshake (13, nothing on stdout); no token is the console's 401 (3).
+//! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
+//!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
+//! - WP-D1-04 `console dev os-actions`: DENY `report` and `list` on a session the console does not hold are its
+//!   concealed 404 (5).
+//! - WP-D1-04 `console dev artifacts`: DENY `record`, `list` and `show` on a session the console does not hold are its
+//!   concealed 404 (5).
+//! - WP-D1-04 `console dev bundles`: DENY `create`, `list` and `show` on a session the console does not hold are its
+//!   concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev core-bootstraps`: DENY `record`, `list` and `show` on a session the console does not hold
+//!   are its concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev builds`: DENY `request`, `list`, `show` and `cancel` on a session the console does not
+//!   hold are its concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev runs`: DENY `submit`, `list`, `show` and `cancel` on a session the console does not hold
+//!   are its concealed 404 (5), each equal to the console's own answer to the same request. There is no real ALLOW: a
+//!   live session needs an enrolled card that delegates `dev`.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -124,13 +139,13 @@ fn listens_on(pid: u32, port: u16) -> bool {
         .any(|t| sockets.iter().any(|s| t.as_os_str() == s.as_str()))
 }
 
-/// A free port, by binding port 0 and closing it (`serve` binds it next; a lost race is retried by the caller).
+/// A port for `serve --listen` on `NAME` (127.0.0.1), claimed and held until this test binary exits
+/// (`nv_stx_testkit::ports`): a `:0` probe's port could be handed to any parallel `:0` bind or connect once the probe
+/// closed. A port something that does not claim has taken is still retried by the caller.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((NAME, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for serve --listen (NO DATA): {e}"))
+        .keep()
 }
 
 /// A running `nv-stx-console serve`, killed and its directory removed on drop.
@@ -151,8 +166,14 @@ impl Drop for RealConsole {
 
 impl RealConsole {
     fn start() -> Self {
+        Self::start_in("list")
+    }
+
+    /// [`RealConsole::start`] in a directory of its own per `tag`, so two tests of this binary never share one.
+    fn start_in(tag: &str) -> Self {
         let bin = build_console();
-        let dir = std::env::temp_dir().join(format!("nvstxctl-console-e2e-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nvstxctl-console-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("state");
@@ -409,4 +430,874 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing denied"), "{stderr}");
+
+    // WP-D1-04, ALLOW: `console dev sessions list` is the real PDK console's own list of this administrator's
+    // sessions, byte for byte
+    let sessions = || {
+        console.ask(&format!(
+            "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let o = auth(&["console", "dev", "sessions", "list"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = sessions();
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+
+    // WP-D1-04, DENY: a session on a card the console has not registered is refused by session admission with the
+    // concealed 404 (exit 5), and the console created nothing
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        "nd_00000000000000000000000001",
+        "--workspace",
+        "ws-e2e",
+        "--operations",
+        "builds",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("HTTP 404"), "{stderr}");
+    let (st, after) = sessions();
+    assert_eq!(
+        (st, after.as_str()),
+        (200, oracle.as_str()),
+        "nothing created"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after).unwrap()["items"],
+        serde_json::json!([])
+    );
+
+    // WP-D1-04, DENY: show and stop of a session that is not the caller's (none here; another administrator's is
+    // answered alike by the router's owner rule) are the concealed 404, exit 5
+    for verb in ["show", "stop"] {
+        let o = auth(&[
+            "console",
+            "dev",
+            "sessions",
+            verb,
+            "ds_00000000000000000000000001",
+        ]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
+
+    // the filters, ALLOW: the real console parses the query `devices list --label … --group …` sends (a malformed one
+    // would be its 400 `ERR_MALFORMED_MESSAGE`), and stdout is its own filtered answer, byte for byte
+    let gp = "gp_00000000000000000000000001";
+    let o = auth(&[
+        "console", "devices", "list", "--label", "env:lab", "--group", gp, "--label", "rack:",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=env:lab&group={gp}&label=rack: HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+    // the oracle discriminates: the same console refuses a key outside its rule
+    let (st, refused) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=Env:lab HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 400, "{refused}");
+    assert!(refused.contains("ERR_MALFORMED_MESSAGE"), "{refused}");
+
+    // slice 5, DENY: revoking or removing a card the console has not registered is its concealed 404 (5)
+    for verb in ["revoke", "remove"] {
+        let o = auth(&["console", "devices", verb, "nd_00000000000000000000000001"]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
+
+    // slice 7, ALLOW: an unsigned dev artifact uploads to this PDK console (the node's upload flow, the console's
+    // routes) and is cached with visibility `development`; steps 5-8 are left to the card, never shown as passed
+    let (nvx, digest) = artifact(MARKER);
+    let good = console.dir.join("good.nvx");
+    std::fs::write(&good, &nvx).unwrap();
+    let o = auth(&["console", "packages", "upload", good.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("verified: console-tls-v1"), "{stderr}");
+    let session: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(session["state"], "verified", "{session}");
+    let cache = || {
+        let o = auth(&["console", "packages", "cache"]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let items = cache();
+    assert_eq!(items.len(), 1, "{items:?}");
+    let e = &items[0];
+    assert_eq!(e["artifact"], digest.to_string());
+    assert_eq!(e["visibility"], "development");
+    assert_eq!(e["size"], nvx.len());
+    for s in e["steps"].as_array().unwrap() {
+        let n = s["step"].as_u64().unwrap();
+        // 5-8 need the card's facts; 12-13 a trust policy the PDK console does not hold: the card decides them
+        if (5..=8).contains(&n) || n == 12 || n == 13 {
+            assert_eq!(
+                (&s["result"], &s["decided_on"]),
+                (&"not_evaluated".into(), &"card".into())
+            );
+        } else {
+            assert_eq!(s["result"], "pass", "{s}");
+        }
+    }
+    // the same artifact again: verified, still one entry (the cached bytes are kept)
+    let o = auth(&["console", "packages", "upload", good.to_str().unwrap()]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(cache().len(), 1);
+
+    // slice 7, DENY: another artifact (its own digest, so its own reservation key: the same digest would replay the
+    // verified session above) with one byte of its packed binary changed fails the precheck at step 4; nothing more
+    // is cached
+    let (mut bad, _) = artifact(b"console e2e entrypoint, the tampered one");
+    let at = bad
+        .windows(MARKER.len())
+        .position(|w| w == MARKER)
+        .expect("the binary is stored as is");
+    bad[at] ^= 1;
+    let tampered = console.dir.join("bad.nvx");
+    std::fs::write(&tampered, &bad).unwrap();
+    let o = auth(&["console", "packages", "upload", tampered.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_ne!(o.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("failed: DEP_ARTIFACT_DIGEST_MISMATCH"),
+        "{stderr}"
+    );
+    assert_eq!(cache().len(), 1);
+
+    // WP-D1-04 `console dev os-actions`, DENY: report and list on a session the console does not hold (another
+    // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
+    // recorded. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000001";
+    let sessions_before = console.ask(&format!(
+        "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(sessions_before.0, 200, "{}", sessions_before.1);
+    for verb in [
+        &[
+            "console",
+            "dev",
+            "os-actions",
+            "report",
+            ds,
+            "--card",
+            "nd_00000000000000000000000001",
+            "--action",
+            "restart",
+            "--unit",
+            "nv-stx-agent.service",
+        ][..],
+        &["console", "dev", "os-actions", "list", ds][..],
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let problem: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(problem["code"], "not_found", "{problem}");
+        assert!(problem.get("detail_code").is_none(), "concealed: {problem}");
+    }
+    // the console's own answer for the same list, over this test's client, is the same concealed 404
+    let (st, oracle) = console.ask(&format!(
+        "GET /dev/v1/sessions/{ds}/os-actions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 404, "{oracle}");
+    let o = auth(&["console", "dev", "os-actions", "list", ds]);
+    let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+    assert_eq!(
+        (&ours["code"], &ours["status"], &ours["detail"]),
+        (&theirs["code"], &theirs["status"], &theirs["detail"])
+    );
+    let sessions_after = console.ask(&format!(
+        "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(sessions_after, sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev artifacts`, DENY: record, list and show on a session the console does not hold (another
+    // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
+    // recorded. The record carries every optional member: the console parses and checks the whole body before it
+    // looks the session up, so its 404 (not a 400 `protocol_violation`, exit 2) also shows the body the CLI built
+    // passes the console's own rules. No ALLOW here: a live session needs a registered card whose binding delegates
+    // `dev`, which this test cannot enroll without a card
+    let ds = "ds_00000000000000000000000002";
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let hex = "fedcba9876543210".repeat(4);
+    let get = |path: &str| {
+        console.ask(&format!(
+            "GET {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let sessions_before = get("/dev/v1/sessions");
+    assert_eq!(sessions_before.0, 200, "{}", sessions_before.1);
+    let record = [
+        "console",
+        "dev",
+        "artifacts",
+        "record",
+        ds,
+        "--artifact-digest",
+        &digest,
+        "--package",
+        "hello-plugin",
+        "--artifact-target",
+        "aarch64-unknown-linux-gnu",
+        "--abi",
+        "nvx-abi-1",
+        "--source-digest",
+        &hex,
+        "--symbol-digest",
+        &hex,
+        "--build-seq",
+        "1",
+    ];
+    let list = ["console", "dev", "artifacts", "list", ds];
+    let show = ["console", "dev", "artifacts", "show", ds, &digest];
+    for (verb, path) in [
+        (&record[..], None),
+        (&list[..], Some(format!("/dev/v1/sessions/{ds}/artifacts"))),
+        (
+            &show[..],
+            Some(format!("/dev/v1/sessions/{ds}/artifacts/{digest}")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        // the console's own answer for the same read, over this test's client, is the same concealed 404
+        if let Some(path) = path {
+            let (st, oracle) = get(&path);
+            assert_eq!(st, 404, "{oracle}");
+            let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+            assert_eq!(
+                (&ours["code"], &ours["status"], &ours["detail"]),
+                (&theirs["code"], &theirs["status"], &theirs["detail"])
+            );
+        }
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev bundles`, DENY: create, list and show on a session the console does not hold (another
+    // administrator's is answered alike) are its concealed 404, exit 5, and nothing is recorded. The router's owner
+    // rule answers before the handler reads the body, so this proves the refusal, not the body's shape (the double
+    // tests pin that). Each verb's answer equals the console's own answer to the same request over this test's
+    // client. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000003";
+    let bundle_body = serde_json::json!({
+        "label": "repro-e2e",
+        "cards": ["nd_00000000000000000000000001"],
+        "artifact_digests": [digest],
+    })
+    .to_string();
+    let create = [
+        "console",
+        "dev",
+        "bundles",
+        "create",
+        ds,
+        "--bundle-label",
+        "repro-e2e",
+        "--bundle-card",
+        "nd_00000000000000000000000001",
+        "--bundle-artifact",
+        &digest,
+    ];
+    let list = ["console", "dev", "bundles", "list", ds];
+    let show = ["console", "dev", "bundles", "show", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &create[..],
+            format!(
+                "POST /dev/v1/sessions/{ds}/bundles HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{bundle_body}",
+                console.port,
+                token.trim_end(),
+                bundle_body.len()
+            ),
+        ),
+        (&list[..], {
+            let p = format!("/dev/v1/sessions/{ds}/bundles");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+        (&show[..], {
+            let p = format!("/dev/v1/sessions/{ds}/bundles/1");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have recorded"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev core-bootstraps`, DENY: record, list and show on a session the console does not hold
+    // (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is written. The router's
+    // owner rule answers before the handler reads the body, so this proves the refusal, not the body's shape (the
+    // double tests pin that). Each verb's answer equals the console's own answer to the same request over this test's
+    // client. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000004";
+    let host_key = format!("SHA256:{}", "AbCdEfGh+/".repeat(4) + "xyz");
+    let bootstrap_body = serde_json::json!({
+        "host_key_fingerprint": host_key,
+        "account": "ubuntu",
+        "artifact_digest": digest,
+        "verification": "verified",
+        "trust_anchors": ["nv-stx-dev-root"],
+    })
+    .to_string();
+    let record = [
+        "console",
+        "dev",
+        "core-bootstraps",
+        "record",
+        ds,
+        "--host-key",
+        &host_key,
+        "--bootstrap-account",
+        "ubuntu",
+        "--bootstrap-artifact",
+        &digest,
+        "--verification",
+        "verified",
+        "--trust-anchor",
+        "nv-stx-dev-root",
+    ];
+    let list = ["console", "dev", "core-bootstraps", "list", ds];
+    let show = ["console", "dev", "core-bootstraps", "show", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &record[..],
+            format!(
+                "POST /dev/v1/sessions/{ds}/core-bootstraps HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{bootstrap_body}",
+                console.port,
+                token.trim_end(),
+                bootstrap_body.len()
+            ),
+        ),
+        (&list[..], {
+            let p = format!("/dev/v1/sessions/{ds}/core-bootstraps");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+        (&show[..], {
+            let p = format!("/dev/v1/sessions/{ds}/core-bootstraps/1");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have written"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev builds`, DENY: request, list, show and cancel on a session the console does not hold
+    // (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is requested or
+    // cancelled. The router's owner rule answers before the handler reads the body, so this proves the refusal, not
+    // the body's shape (the double tests pin that). Each verb's answer equals the console's own answer to the same
+    // request over this test's client. No ALLOW here: a live session needs a registered card whose binding delegates
+    // `dev`, which this test cannot enroll without a card
+    let ds = "ds_00000000000000000000000005";
+    let build_body =
+        serde_json::json!({"package": "nv-stx-plugin-hello", "profile": "dev"}).to_string();
+    let request = [
+        "console",
+        "dev",
+        "builds",
+        "request",
+        ds,
+        "--build-package",
+        "nv-stx-plugin-hello",
+        "--build-profile",
+        "dev",
+    ];
+    let list = ["console", "dev", "builds", "list", ds];
+    let show = ["console", "dev", "builds", "show", ds, "1"];
+    let cancel = ["console", "dev", "builds", "cancel", ds, "1"];
+    let post = |p: &str, body: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            token.trim_end(),
+            body.len()
+        )
+    };
+    let get_req = |p: &str| {
+        format!(
+            "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        )
+    };
+    for (verb, oracle_req) in [
+        (
+            &request[..],
+            post(&format!("/dev/v1/sessions/{ds}/builds"), &build_body),
+        ),
+        (&list[..], get_req(&format!("/dev/v1/sessions/{ds}/builds"))),
+        (
+            &show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/builds/1")),
+        ),
+        (
+            &cancel[..],
+            post(&format!("/dev/v1/sessions/{ds}/builds/1/cancel"), "{}"),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev runs`, DENY: submit (every option given, a card included), list, show and cancel on a
+    // session the console does not hold (another administrator's is answered alike) are its concealed 404, exit 5,
+    // and nothing is submitted or cancelled. The router's owner rule answers before the handler reads the body, so this
+    // proves the refusal, not the body's shape (the double tests pin that byte for byte). Each verb's answer equals the
+    // console's own answer to the same request over this test's client. No ALLOW, and no real `CON_TARGET_MISMATCH`
+    // for an unpinned card: both need a live session, so a registered card whose binding delegates `dev`, which this
+    // test cannot enroll without a card (the double tests pin the 403's exit, 4)
+    let ds = "ds_00000000000000000000000006";
+    let nd = "nd_00000000000000000000000001";
+    let run_body = format!(
+        r#"{{"scenario":"mgt/login","seed":7,"cards":["{nd}"],"heartbeat":{{"source":"session","timeout_s":15}},"run_cap_s":600}}"#
+    );
+    let runs_submit = [
+        "console",
+        "dev",
+        "runs",
+        "submit",
+        ds,
+        "--scenario",
+        "mgt/login",
+        "--seed",
+        "7",
+        "--run-card",
+        nd,
+        "--heartbeat",
+        "session",
+        "--heartbeat-timeout",
+        "15",
+        "--run-cap",
+        "600",
+    ];
+    let runs_list = ["console", "dev", "runs", "list", ds];
+    let runs_show = ["console", "dev", "runs", "show", ds, "1"];
+    let runs_cancel = ["console", "dev", "runs", "cancel", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &runs_submit[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs"), &run_body),
+        ),
+        (
+            &runs_list[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs")),
+        ),
+        (
+            &runs_show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs/1")),
+        ),
+        (
+            &runs_cancel[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs/1/cancel"), "{}"),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+}
+
+/// Standard base64 with padding (the console's `b64(_, false)`), for the card's create and redeem bodies.
+fn b64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= c.len() {
+                out.push(char::from(A[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Registers a card with `console` through its real ceremony (SEAM-23 §3.4): the card's create (its `MK` in a key
+/// store of its own, a CSR over the request digest), `nv-stxctl console authorizations approve` by the administrator,
+/// and the card's MK-signed redeem. Returns the card's node ID.
+fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> String {
+    use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr, redeem_digest};
+    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+    use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
+    use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
+
+    let keys = FileKeyStore::create(console.dir.join("card-keys")).unwrap();
+    let spki = keys.generate(MK_KEY_NAME).unwrap();
+    let node = NodeId::from_bytes([0x31; 16]).unwrap();
+    let nonce = [7u8; 32];
+    let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
+        .unwrap()
+        .display();
+    let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
+    let create = serde_json::json!({
+        "schema": "nv-stx.device-authorization-request.v1",
+        "request_id": "rq-card-1",
+        "node_id": node.to_text(),
+        "key_epoch": 1,
+        "csr_der_b64": b64(&csr),
+        "request_nonce_b64": b64(&nonce),
+        "binding_floor": 0,
+        "fingerprint": fingerprint,
+        "expected_console_identity": NAME,
+        "requested_actions": ["observe"],
+    })
+    .to_string();
+    let post = |path: &str, body: &str| {
+        console.ask(&format!(
+            "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let auths = "/v1/system/device-authorizations";
+    let (st, body) = post(auths, &create);
+    assert_eq!(st, 201, "the card's create: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let dz = created["device_authorization_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let user_code = created["user_code"].as_str().unwrap().to_owned();
+    let device_code = created["device_code"].as_str().unwrap().to_owned();
+    // the administrator approves it with the CLI, by the user code and the fingerprint the card shows
+    let o = auth(&[
+        "console",
+        "authorizations",
+        "approve",
+        &user_code,
+        "--fingerprint",
+        &fingerprint,
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "approve: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let dz_id = DeviceAuthorizationId::parse_text(&dz).unwrap();
+    let sig = keys
+        .sign(MK_KEY_NAME, &redeem_digest(dz_id.as_bytes(), &nonce, 1))
+        .unwrap();
+    let redeem = serde_json::json!({
+        "device_code": device_code,
+        "poll_seq": 1,
+        "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
+    })
+    .to_string();
+    let (st, body) = post(&format!("{auths}/{dz}/redeem"), &redeem);
+    assert_eq!(st, 200, "the card's redeem: {body}");
+    node.to_text()
+}
+
+/// S2.1 task 5, end to end: `console devices desired-state get|put` against the REAL console's §3.15.2 routes, for a
+/// card registered through the real ceremony.
+///
+/// - ALLOW: `get` prints the console's own view (byte for byte the oracle's answer to the same GET over this test's
+///   client) at revision 0 and names its ETag `"r0"`; `put --if-match r0 --file …` exits 0 with revision 1 and ETag
+///   `"r1"`; a second `get` shows the new document and the new ETag.
+/// - DENY: a `put` at the now-stale `"r0"` is the console's 412 `ERR_REVISION_CONFLICT`, exit 6, and a later `get` (and
+///   the oracle) still shows revision 1 with the first document, unchanged.
+#[test]
+fn console_devices_desired_state_get_and_put_with_if_match_on_the_real_console() {
+    const A1: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B2: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let console = RealConsole::start_in("desired");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let nd = register_card(&console, &auth);
+    let item = format!("/v1/system/registered-devices/{nd}/desired-state");
+    // the oracle: the same GET over this test's own pinned client
+    let oracle = || {
+        let (st, body) = console.ask(&format!(
+            "GET {item} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ));
+        assert_eq!(st, 200, "{body}");
+        body
+    };
+    let get = || {
+        let o = auth(&["console", "devices", "desired-state", "get", &nd]);
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(0), "get: {stderr}");
+        let stdout = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(stdout, oracle(), "get prints the console's own view");
+        (
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+            stderr,
+        )
+    };
+    let put = |if_match: &str, doc: &serde_json::Value, name: &str| {
+        let f = console.dir.join(name);
+        std::fs::write(&f, doc.to_string()).unwrap();
+        auth(&[
+            "console",
+            "devices",
+            "desired-state",
+            "put",
+            &nd,
+            "--if-match",
+            if_match,
+            "--file",
+            f.to_str().unwrap(),
+        ])
+    };
+
+    // ALLOW: a card no PUT has written is at revision 0, ETag "r0"
+    let (v, stderr) = get();
+    assert_eq!(v["node_id"], nd.as_str());
+    assert_eq!(v["revision"], 0, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([]), "{v}");
+    assert!(stderr.contains("etag \"r0\""), "{stderr}");
+
+    // ALLOW: the PUT at that ETag replaces the document; the answer is revision 1, ETag "r1"
+    let o = put("r0", &serde_json::json!({ "staged": [A1] }), "first.json");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "put: {stderr}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    let answered: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(answered["revision"], 1, "{answered}");
+    assert_eq!(answered["staged"], serde_json::json!([A1]), "{answered}");
+
+    // ALLOW: a second get shows the new document and the new ETag
+    let (v, stderr) = get();
+    assert_eq!(v["revision"], 1, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([A1]), "{v}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    let after_first = oracle();
+
+    // DENY: the stale ETag "r0" is the console's 412, exit 6 by its problem, no ETag named
+    let o = put("r0", &serde_json::json!({ "staged": [B2] }), "stale.json");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(6), "stale put: {stderr}");
+    assert!(stderr.contains("HTTP 412"), "{stderr}");
+    assert!(!stderr.contains("etag"), "{stderr}");
+    let problem = String::from_utf8(o.stdout).unwrap();
+    assert!(problem.contains("ERR_REVISION_CONFLICT"), "{problem}");
+
+    // DENY: the state is unchanged: still revision 1 with the first document, byte for byte
+    let (v, stderr) = get();
+    assert_eq!(v["revision"], 1, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([A1]), "{v}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    assert_eq!(oracle(), after_first, "the refused PUT changed nothing");
+}
+
+/// The packed binary's tail, to find it in the `.nvx` (the writer stores files uncompressed).
+const MARKER: &[u8] = b"console e2e entrypoint";
+
+/// An unsigned `dev-local` core artifact as `nv-stx-plugin pack` makes one, and its digest.
+fn artifact(marker: &[u8]) -> (Vec<u8>, nv_stx_package::ArtifactDigest) {
+    use nv_stx_package::assemble::{DevPackOptions, DistInputs, dev_package_from_dist};
+    use nv_stx_package::{ArtifactWriter, WriterFile, sha256};
+    let mut bin = vec![0u8; 64];
+    bin[..4].copy_from_slice(b"\x7fELF");
+    bin[4] = 2;
+    bin[5] = 1;
+    bin[6] = 1;
+    bin[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bin[18..20].copy_from_slice(&183u16.to_le_bytes());
+    bin.extend_from_slice(marker);
+    let rec = serde_json::json!({
+        "schema": "nv-stx.workspace.build-record.v1", "artifact": "nv-stxctl", "package": "nv-stxctl",
+        "version": "0.1.0", "artifact_class": "card", "profile": "release", "target": "aarch64-unknown-linux-gnu",
+        "cpu_baseline": "neon", "features": [],
+        "source": {"revision": "0123456789abcdef0123456789abcdef01234567", "dirty": false, "tree_sha256": "11".repeat(32)},
+        "lockfile_sha256": "22".repeat(32), "dependency_closure_sha256": "33".repeat(32),
+        "toolchain": {"rustc": "rustc 1.98.1 (48a229cea 2026-09-01)", "cargo": "cargo 1.98.1",
+                      "host": "aarch64-unknown-linux-gnu", "linker": "cc"},
+        "builder": {"image": "test", "network": "offline", "kind": "native-aarch64"}, "native_sdk": null,
+        "binary": {"sha256": nv_stx_package::digest::hex(&sha256(&bin)), "size_bytes": bin.len(),
+                   "build_id": "44".repeat(20), "elf_machine": "AArch64", "glibc_max": "GLIBC_2.34",
+                   "needed": ["libc.so.6", "libgcc_s.so.1"]},
+        "debug": {"path": format!(".build-id/44/{}.debug", "44".repeat(19)), "sha256": "55".repeat(32)},
+        "sbom": {"sha256": "66".repeat(32)}, "unsafe_inventory": {"sha256": "77".repeat(32)},
+        "checks": {"elf": "pass"}
+    });
+    let rec = serde_json::to_vec(&rec).unwrap();
+    let (sbom, inv) = (
+        b"{\"bomFormat\":\"CycloneDX\"}".to_vec(),
+        b"{\"blocks\":[]}".to_vec(),
+    );
+    let o = DevPackOptions {
+        artifact_kind: "core".into(),
+        execution_class: "core".into(),
+        entry_kind: "tool".into(),
+        kernel_min: "6.8".into(),
+        memory_bytes: 64 << 20,
+        cpu_milli: 100,
+        security_version: 0,
+        license_spdx: "LicenseRef-nv-stx-development".into(),
+        force_development_only: false,
+    };
+    let d = DistInputs {
+        artifact: "nv-stxctl",
+        binary: &bin,
+        build_record: &rec,
+        sbom: &sbom,
+        unsafe_inventory: &inv,
+    };
+    let p = dev_package_from_dist(&d, &o).unwrap();
+    let files: Vec<WriterFile<'_>> = p
+        .files
+        .iter()
+        .map(|(path, mode, b)| WriterFile {
+            path: path.clone(),
+            mode: *mode,
+            source: b,
+        })
+        .collect();
+    let w = ArtifactWriter::new(p.manifest, files).unwrap();
+    let mut out = Vec::new();
+    w.write_to(&mut out, &[]).unwrap();
+    (out, w.artifact_digest())
 }

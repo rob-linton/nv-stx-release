@@ -1,5 +1,10 @@
 //! WP-D0-11 (S1.11) task 4, PR-4a, the bed build: one span per EXEC `Dispatch` to the storage spool.
 //!
+//! P3b-2 S4: the module compiles in every `data-path` build (the exec server's timers name it), but only a
+//! `bed-config-source` build has the spool ([`ExecSpans::attach`]) or reads the wall clock for a span's start
+//! ([`now_unix_ns`]): a product build writes no span and its timers read only the monotonic clock (SEAM-18's sink for
+//! a product is deferred).
+//!
 //! The lb mints the request's `RequestId` and `TraceContext` and carries both on every `Dispatch` envelope (SEAM-08
 //! `RequestIds.request_id`, `Envelope.trace`; SEAM-18 §3.13). Storage writes one `nv-stx.span.v1` line per Dispatch it
 //! answers to `<mount>/nv-stx-spool/storage/span.v1.jsonl`, so the storage half of one S3 request is found by the
@@ -36,8 +41,18 @@
 //! `put.admit` answered by a provider, adds an `ext` object of [`HookSpan`]'s catalogue names, the package's release
 //! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
 //! writes no `ext.hook` line.
+//!
+//! META spans (R4 instrumented cell, lane nv-stx4, XO ruling of 8 November 2026): each C2 META call storage serves for
+//! the lb on a session's concurrent path (`acceptor::MetaInflight`) writes one line in the child form above, `op` its
+//! method (`meta.lookup_credential`, `meta.read_policy_state`, `meta.resolve_read`, `meta.list_*`, the lb's own
+//! child class names, so the two halves join by `request_id` and `op`), `calls` 1, under the lb's root span (the
+//! envelope trace's `parent_span_id`), and `duration_ns` the host's call: from the hand-off to CP-019's `serve_meta`
+//! task to its answer. The lb's class less this line is the C2 round trip outside CP-019 (the session, the frames,
+//! the queueing). Nothing of the body is read. A META call answered on the session thread (no wake pair, or one that
+//! arrives during an EXEC stream) writes none.
 
 use std::cell::RefCell;
+#[cfg(feature = "bed-config-source")]
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -48,6 +63,7 @@ use nv_stx_telemetry::sampling::Sampler;
 use nv_stx_telemetry::trace::{TraceContext, TraceFlags};
 use nv_stx_types::id::RequestId;
 
+#[cfg(feature = "bed-config-source")]
 use crate::pools::spool::{LineWriter, Lines, QUEUE_LINES, SpoolFile, spool_dir};
 
 /// The span file in the storage spool directory.
@@ -67,8 +83,10 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Part(_)) => "upload_part",
         Some(Kind::Upload(_)) => "upload",
         Some(Kind::Complete(_)) => "complete",
+        Some(Kind::Metadata(_)) => "tagging",
         Some(Kind::Bucket(_)) => "bucket",
         Some(Kind::Principal(_)) => "principal",
+        Some(Kind::WriterLock(_)) => "writer_lock",
         None => "unknown",
     }
 }
@@ -183,9 +201,10 @@ pub(crate) fn close() -> Vec<Child> {
     OPEN.with(|o| o.borrow_mut().take().unwrap_or_default())
 }
 
-/// The bed system clock in nanoseconds (this module exists only in a bed build): every span line's `start_unix_ns`, the
+/// The bed system clock in nanoseconds (a bed build only): every span line's `start_unix_ns`, the
 /// Dispatch's and its children's, so the phases of one Dispatch can be ordered and the gaps between them measured (the
 /// XO's order of 7 November 2026; a millisecond start hid 1.7 ms of every 64 KiB c1 PUT).
+#[cfg(feature = "bed-config-source")]
 #[allow(
     clippy::disallowed_methods,
     reason = "the bed span line's start is the producer's wall clock, informational like SEAM-18 §3.4 `ts` (spool.rs); SEAM-06 TrustedTime is not wired to the spans"
@@ -194,6 +213,12 @@ pub(crate) fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// A product build (P3b-2 S2/S4): no span is ever written (no spool), so no wall clock is read: always 0.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn now_unix_ns() -> u64 {
+    0
 }
 
 /// Times one provider call; [`Timer::end`] records it in the open Dispatch's collector, if any.
@@ -368,13 +393,81 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
+/// The `op` of a META call's span: the lb's child class name for its method.
+pub(crate) fn meta_op(method: u32) -> &'static str {
+    use nv_stx_rpc::meta::method;
+    match method {
+        method::RESOLVE_READ => "meta.resolve_read",
+        method::LOOKUP_CREDENTIAL => "meta.lookup_credential",
+        method::READ_POLICY_STATE => "meta.read_policy_state",
+        method::LIST_OBJECTS => "meta.list_objects",
+        method::LIST_BUCKETS => "meta.list_buckets",
+        method::LIST_UPLOADS => "meta.list_uploads",
+        method::LIST_PARTS => "meta.list_parts",
+        _ => "meta.unknown",
+    }
+}
+
+/// One META call's span (module doc), from its hand-off to the host to its answer.
+#[derive(Debug)]
+pub(crate) struct MetaSpan {
+    /// The call's envelope IDs and trace only (never its body).
+    env: proto::Envelope,
+    op: &'static str,
+    timer: Timer,
+}
+
+impl MetaSpan {
+    /// Starts the span of the META call on `env` (taken: its IDs and trace, never its body).
+    pub(crate) fn begin(env: &proto::Envelope) -> Self {
+        Self {
+            env: proto::Envelope {
+                ids: env.ids.clone(),
+                trace: env.trace.clone(),
+                ..proto::Envelope::default()
+            },
+            op: meta_op(env.method),
+            timer: Timer::start(),
+        }
+    }
+
+    /// Ends the span: queues its line on `sink` if the trace is kept (sampled, forced, or a failure within the error
+    /// cap), failed unless `ok`.
+    pub(crate) fn end(self, sink: &ExecSpans, ok: bool) {
+        if !sink.attached() {
+            return;
+        }
+        let trace = TraceContext::decode(&self.env.trace).ok();
+        let flags = trace.map_or_else(TraceFlags::default, |t| t.flags);
+        if !SAMPLER.keep(flags, !ok, now_s()) {
+            return;
+        }
+        let mut c = Child::new(self.op);
+        c.add(self.timer, ok);
+        let parent = trace.map_or([0; 8], |t| t.parent_span_id);
+        sink.record(&child_line(&self.env, parent, &c));
+    }
+}
+
 /// The span sink: unattached until the pool is hosted, then a bounded spool file behind its writer thread (D36: the
 /// serving thread only queues the line; a full queue drops it and counts it, SEAM-18 INV-TEL-36).
 #[derive(Debug, Default)]
 pub(crate) struct ExecSpans {
+    #[cfg(feature = "bed-config-source")]
     writer: OnceLock<LineWriter>,
 }
 
+/// A product build: never attached, so nothing is formatted or written.
+#[cfg(not(feature = "bed-config-source"))]
+impl ExecSpans {
+    pub(crate) fn attached(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn record(&self, _line: &str) {}
+}
+
+#[cfg(feature = "bed-config-source")]
 impl ExecSpans {
     /// Opens the span file in the spool of the pool at `mount`. A failure is logged and spans stay off.
     pub(crate) fn attach(&self, mount: &Path) {
@@ -415,7 +508,8 @@ impl ExecSpans {
     }
 }
 
-#[cfg(test)]
+// the spool and the span clock are the bed's
+#[cfg(all(test, feature = "bed-config-source"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

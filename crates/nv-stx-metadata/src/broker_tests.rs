@@ -25,6 +25,7 @@ fn search(prefix: &[u8], page: u16, cursor: Option<Vec<u8>>) -> BrokerRequest {
             key_prefix: prefix.to_vec(),
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
+            content_type: None,
         }),
     }
 }
@@ -79,6 +80,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             last_modified_ms: 1_700_000_000_000,
         }],
         next: Some(vec![3; 20]),
+        watermark: None,
     });
     assert_eq!(decode_answer(&encode_answer(&page).unwrap()).unwrap(), page);
     let empty = BrokerAnswer::Page(SearchPage::default());

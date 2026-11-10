@@ -69,6 +69,12 @@ pub enum RouteClass {
         /// The stage that ships it, e.g. `"M1"`.
         stage: &'static str,
     },
+    /// Served only on `agent.recovery.local` (§3.19), to a recovery session (the two login routes before one). Never
+    /// on `agent.mgmt` (421 there) and not in the network OpenAPI document.
+    Recovery {
+        /// `None`: served now; `Some(stage)`: reserved, `ERR_FEATURE_PLANNED` after authentication until it ships.
+        stage: Option<&'static str>,
+    },
 }
 
 /// The SEAM-14 permission action(s) a row requires (§3.2).
@@ -160,6 +166,10 @@ pub struct RouteSpec {
     pub class: RouteClass,
     /// The SEAM-14 action it requires.
     pub action: ActionSelector,
+    /// The node roles a caller must hold, any one of them (WP-M0-07 task 7, the action/resource matrix's role column;
+    /// SEAM-14 node roles). Empty: no role beyond the route's own rule (any verified session, the login entry point,
+    /// or the local root peer). The claim's restricted host-maintenance session never satisfies a role.
+    pub roles: &'static [&'static str],
     /// The body it accepts.
     pub body: BodyKind,
     /// The `Idempotency-Key` rule.

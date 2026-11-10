@@ -270,8 +270,17 @@ fn admissible_policy_json(generation: u64) -> Vec<u8> {
 /// built-in anchors at `d/builtin.json` only while `operator` does not exist; returns the host, the operator path and
 /// the built-in path.
 fn trust_host(d: &Path) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
+    trust_host_with(d, BUDGETS, crate::mgmt::idempotency::Retention::unwired())
+}
+
+/// [`trust_host`] over a journal with `budgets`, its packages store on `retention`'s clock.
+fn trust_host_with(
+    d: &Path,
+    budgets: Budgets,
+    retention: crate::mgmt::idempotency::Retention,
+) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
     let store = Arc::new(Mutex::new(
-        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap(),
     ));
     let j: Arc<Mutex<dyn Journal>> = store;
     fs::create_dir_all(d.join("trust")).unwrap();
@@ -286,7 +295,8 @@ fn trust_host(d: &Path) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
         Arc::clone(&j),
     )
     .unwrap()
-    .with_builtin_trust(builtin.clone());
+    .with_builtin_trust(builtin.clone())
+    .with_retention(retention);
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     (
         Arc::new(h.with_packages(Some(Arc::new(p)))),
@@ -349,11 +359,11 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
     assert_eq!(
         v["publishers"][0]["allowed_kinds"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(
         v["publishers"][0]["allowed_classes"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
     assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
@@ -629,6 +639,15 @@ fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
 
+/// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
+mod channel;
+
+/// WP-D1-03 T6a: the core-upgrade plan, start and view, on agent.mgmt and over the console channel.
+mod upgrades;
+
+/// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
+mod installs;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
@@ -749,24 +768,46 @@ fn the_trust_put_journals_one_batch_and_takes_effect() {
         (&v["source"], &v["generation"]),
         (&serde_json::json!("journal"), &serde_json::json!("6"))
     );
-    // exactly one batch: the 0x8011 record, then its audit record
+    // exactly one batch: the 0x8011 record, the answer's 0x0042 idempotency record, then the audit record
     let frames = journal_frames(&h);
     let new = &frames[before..];
-    assert_eq!(new.len(), 2);
+    assert_eq!(new.len(), 3);
     assert_eq!(
-        (new[0].record_type, new[1].record_type),
+        (new[0].record_type, new[1].record_type, new[2].record_type),
         (
             crate::mgmt::trust_record::RECORD_TYPE,
+            nv_stx_mgmt_api::idempotency::RECORD_TYPE,
             crate::journal::store::AUDIT_RECORD
         )
     );
     assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
-    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    assert!(new[1].flags & (FLAG_BATCH_START | FLAG_BATCH_END) == 0);
+    assert!(new[2].flags & FLAG_BATCH_START == 0 && new[2].flags & FLAG_BATCH_END != 0);
     let (json6, _) =
         crate::mgmt::trust_record::decode_trust_record(&new[0].payload, new[0].payload_version)
             .unwrap();
     assert_eq!(json6, gen6, "the exact bytes the PUT sent");
-    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = nv_stx_telemetry::audit::decode(&new[2].payload).unwrap();
+    // the 0x0042 record holds the answer and names this batch's audit event
+    let rec = nv_stx_mgmt_api::idempotency::decode_idempotency_record(
+        &new[1].payload,
+        new[1].payload_version,
+    )
+    .unwrap();
+    assert_eq!(
+        (rec.key.as_str(), rec.operation.as_str(), rec.http_status),
+        (TRUST_KEY, super::TRUST_UPDATE_OPERATION, 200)
+    );
+    assert_eq!(rec.etag.as_deref(), Some("\"6\""));
+    assert_eq!(
+        rec.body,
+        nv_stx_mgmt_api::idempotency::ReplayBody::Inline(body.clone().into_bytes())
+    );
+    assert_eq!(
+        rec.audit_ref.as_bytes().as_slice(),
+        ev.event().event_id.as_slice()
+    );
+    assert!(!rec.time_qualified, "the agent's clock is unqualified");
     let ev = ev.event();
     assert_eq!(
         ev.kind_code,
@@ -828,6 +869,533 @@ fn the_trust_put_journals_one_batch_and_takes_effect() {
     );
 }
 
+/// The `0x0042` idempotency records among `frames`, decoded.
+fn idempotency_records(
+    frames: &[nv_stx_journal::frame::Frame],
+) -> Vec<nv_stx_mgmt_api::idempotency::IdempotencyRecord> {
+    use nv_stx_mgmt_api::idempotency::{RECORD_TYPE, decode_idempotency_record};
+    frames
+        .iter()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .map(|f| decode_idempotency_record(&f.payload, f.payload_version).unwrap())
+        .collect()
+}
+
+/// SEAM-17 INV-MGT-07/-10 (CT-MGT-10), the trust PUT across a restart. DENY: a host rebuilt from the same journal
+/// directory answers the same key and body with the stored 200 (`Idempotent-Replayed`, ETag `"6"`), never a 412
+/// against the generation it now holds, and journals nothing; the same key with another body is 409
+/// `ERR_IDEMPOTENCY_KEY_REUSED` and applies nothing. ALLOW: a new key applies once, and the journal holds exactly one
+/// change batch (`0x8011`, `0x0042`, audit) per applied key.
+#[test]
+fn ct_mgt_10_trust_put_replays_its_stored_answer_after_a_restart() {
+    use crate::mgmt::trust_record::RECORD_TYPE as TRUST_RECORD;
+    let d = tmp("trust-put-restart");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let gen6 = admissible_policy_json(6);
+    let (status, _, first) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{first}");
+    drop(h);
+
+    // the restart: the replay state comes back from the journal alone
+    let (h, _, _) = trust_host(&d.0);
+    let admin = login(&h);
+    let after_restart = journal_frames(&h).len();
+    let (status, head, body) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.contains("idempotent-replayed: true\r\n") && head.contains("etag: \"6\"\r\n"),
+        "{head}"
+    );
+    assert_eq!(body, first, "the stored answer, byte for byte");
+    assert_eq!(
+        journal_frames(&h).len(),
+        after_restart,
+        "a replay journals nothing"
+    );
+    // DENY: the same key with another body (and the current If-Match) is a conflict and runs nothing
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"6\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(
+        (status, detail(&b)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
+    );
+    assert_eq!(journal_frames(&h).len(), after_restart);
+    assert_eq!(trust_in_force(&h, &admin), 6);
+
+    // ALLOW: a new key applies once; its retry replays
+    let key7 = "trust-put-key-0000000007";
+    let gen7 = admissible_policy_json(7);
+    let (status, head, body7) = trust_put(&h, Some(&admin), Some("\"6\""), Some(key7), &gen7);
+    assert_eq!(status, 200, "{body7}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    let (status, head, again) = trust_put(&h, Some(&admin), Some("\"6\""), Some(key7), &gen7);
+    assert_eq!((status, again), (200, body7));
+    assert!(head.contains("idempotent-replayed: true\r\n"), "{head}");
+    assert_eq!(trust_in_force(&h, &admin), 7);
+    // one change batch per applied key: the seed (no key), gen 6 under TRUST_KEY, gen 7 under key7
+    let frames = journal_frames(&h);
+    let trust: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.record_type == TRUST_RECORD)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(trust.len(), 3, "gen 5 seeded, 6 and 7 applied once each");
+    for &i in &trust[1..] {
+        assert_eq!(
+            frames[i + 1].record_type,
+            nv_stx_mgmt_api::idempotency::RECORD_TYPE,
+            "each change carries its idempotency record in its own batch"
+        );
+    }
+    let keys: Vec<String> = idempotency_records(&frames)
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(keys, [TRUST_KEY.to_owned(), key7.to_owned()]);
+}
+
+/// SEAM-20 INV-ERR-24 (CT-MGT-10): the record is keyed by actor and key. DENY: another principal retrying with the
+/// first principal's key and body is a fresh request, so it never receives the first principal's stored 200: after a
+/// restart its stale If-Match is a plain 412 and nothing is journalled. ALLOW: the same key under that principal with
+/// the current If-Match applies, as its own record.
+#[test]
+fn ct_mgt_10_another_principal_never_gets_the_first_principals_answer() {
+    let d = tmp("trust-put-actor");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let gen6 = admissible_policy_json(6);
+    let (status, _, b) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{b}");
+    drop(h);
+    let (h, _, _) = trust_host(&d.0);
+    let p = h.packages.as_ref().unwrap();
+    let before = journal_frames(&h).len();
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    let rq = nv_stx_types::id::RequestId::from_bytes([0x42; 16]).unwrap();
+    match p.update_trust(other, TRUST_KEY, "\"5\"", &gen6, &rq) {
+        Answer::Refused(r) => {
+            assert!(
+                r == Refusal::problem(err::ERR_REVISION_CONFLICT),
+                "a fresh 412"
+            );
+        }
+        Answer::Replayed(..) | Answer::ReplayedTagged(..) => {
+            panic!("another principal got the first principal's stored answer")
+        }
+        _ => panic!("another principal's stale If-Match was applied"),
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    // ALLOW: its own request under the same key applies
+    let gen7 = admissible_policy_json(7);
+    match p.update_trust(other, TRUST_KEY, "\"6\"", &gen7, &rq) {
+        Answer::Tagged(200, _, tag) => assert_eq!(tag, "\"7\""),
+        _ => panic!("the other principal's own request was not applied"),
+    }
+    let recs = idempotency_records(&journal_frames(&h));
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].key, recs[1].key);
+    assert_ne!(recs[0].actor, recs[1].actor, "one record per actor");
+    assert_eq!(recs[1].actor, other);
+}
+
+/// SEAM-19 §3.20 (CT-MGT-10): the `0x0042` records are on disk. `recover::scan` over the journal's `log-*.nvj` files,
+/// read independently of the store, returns the same idempotency records the host answered from.
+#[test]
+fn ct_mgt_10_the_idempotency_records_read_back_from_the_journal_files() {
+    let d = tmp("trust-put-scan");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    for (g, key) in [(6, TRUST_KEY), (7, "trust-put-key-0000000007")] {
+        let (status, _, b) = trust_put(
+            &h,
+            Some(&admin),
+            Some(&format!("\"{}\"", g - 1)),
+            Some(key),
+            &admissible_policy_json(g),
+        );
+        assert_eq!(status, 200, "{b}");
+    }
+    let in_memory = idempotency_records(&journal_frames(&h));
+    drop(h);
+    let dir = d.0.join("journal");
+    let mut logs: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with("log-") && n.ends_with(".nvj")
+        })
+        .collect();
+    logs.sort();
+    assert!(!logs.is_empty(), "no log segment in {}", dir.display());
+    let bytes: Vec<Vec<u8>> = logs.iter().map(|p| fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let scan = nv_stx_journal::recover::scan(&refs);
+    assert!(scan.truncate.is_none(), "a clean tail");
+    let on_disk = idempotency_records(&scan.frames);
+    assert_eq!(on_disk.len(), 2);
+    assert_eq!(on_disk, in_memory);
+    assert_eq!(on_disk[0].key, TRUST_KEY);
+    assert_eq!(on_disk[1].etag.as_deref(), Some("\"7\""));
+}
+
+// ---- Retention on the boot clock (XO ruling, 10 November 2026, under SEAM-20 §3.16) ----
+
+const BOOT_A: [u8; 16] = [0xA1; 16];
+const BOOT_B: [u8; 16] = [0xB2; 16];
+const HOUR_NS: u64 = 3_600_000_000_000;
+
+/// The principal the direct `update_trust` calls act as (the route's authorization is not under test here).
+fn trust_actor() -> PrincipalId {
+    PrincipalId::from_bytes([0x5b; 16]).unwrap()
+}
+
+/// The clock of this test node on `boot`.
+fn retention_on(
+    boot: &Arc<crate::mgmt::idempotency::FakeBoot>,
+) -> crate::mgmt::idempotency::Retention {
+    crate::mgmt::idempotency::Retention::new(boot.clone(), *node().as_bytes())
+}
+
+/// `update_trust` under `key` with If-Match `"<if_match>"` and the admissible policy at `generation`.
+fn put_trust(p: &PackageHost, key: &str, if_match: u64, generation: u64) -> Answer {
+    let rq = nv_stx_types::id::RequestId::from_bytes([0x42; 16]).unwrap();
+    p.update_trust(
+        trust_actor(),
+        key,
+        &format!("\"{if_match}\""),
+        &admissible_policy_json(generation),
+        &rq,
+    )
+}
+
+fn applied(a: Answer, generation: u64, what: &str) {
+    match a {
+        Answer::Tagged(200, _, tag) => assert_eq!(tag, format!("\"{generation}\""), "{what}"),
+        Answer::Refused(r) => panic!("{what}: refused {r:?}"),
+        Answer::ReplayedTagged(..) => panic!("{what}: replayed, not applied"),
+        _ => panic!("{what}: not applied"),
+    }
+}
+
+fn replayed(a: Answer, generation: u64, what: &str) {
+    match a {
+        Answer::ReplayedTagged(200, _, tag) => {
+            assert_eq!(tag, format!("\"{generation}\""), "{what}")
+        }
+        Answer::Refused(r) => panic!("{what}: refused {r:?}"),
+        _ => panic!("{what}: not the stored answer"),
+    }
+}
+
+fn refused(a: Answer, code: ErrorCode, what: &str) {
+    match a {
+        Answer::Refused(r) => assert!(r == Refusal::problem(code), "{what}: {r:?}"),
+        Answer::RefusedWith(c, _) => assert_eq!(c, code, "{what}"),
+        _ => panic!("{what}: not refused"),
+    }
+}
+
+/// The journal's frames as `recover::scan` reads them from the `log-*.nvj` files, independently of the store.
+fn scan_journal(d: &Path) -> Vec<nv_stx_journal::frame::Frame> {
+    let dir = d.join("journal");
+    let mut logs: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with("log-") && n.ends_with(".nvj")
+        })
+        .collect();
+    logs.sort();
+    let bytes: Vec<Vec<u8>> = logs.iter().map(|p| fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let scan = nv_stx_journal::recover::scan(&refs);
+    assert!(scan.truncate.is_none(), "a clean tail");
+    scan.frames
+}
+
+/// `n` `0x0042` records of this node (distinct keys), stamped `boot`, in batches of 64.
+fn idempotency_batches(
+    n: usize,
+    boot: Option<nv_stx_mgmt_api::idempotency::BootStamp>,
+) -> Vec<Vec<(u16, u16, Vec<u8>)>> {
+    use crate::mgmt::idempotency::{Binding, Outcome, record};
+    let recs: Vec<(u16, u16, Vec<u8>)> = (0..n)
+        .map(|i| {
+            let key = format!("ik_seeded_{i:08}_xxxx");
+            let b = Binding::new(
+                *node().as_bytes(),
+                trust_actor(),
+                &key,
+                super::TRUST_UPDATE_OPERATION,
+                nv_stx_mgmt_api::trust::TRUST_PATH,
+                None,
+                [0; 32],
+            )
+            .unwrap();
+            let o = Outcome {
+                status: 200,
+                body: b"{}",
+                link: nv_stx_mgmt_api::trust::TRUST_PATH,
+                etag: None,
+                resource_id: None,
+            };
+            let audit = nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap();
+            record(&b, &o, audit, NOW_MS, boot).unwrap()
+        })
+        .collect();
+    recs.chunks(64).map(<[_]>::to_vec).collect()
+}
+
+/// Brief test 2, same boot. ALLOW: within `R` the retry replays the stored 200. DENY of a replay: once
+/// `now - boottime >= R` the record has expired, so the same retry is a fresh request and its stale If-Match is a
+/// plain 412 with nothing journalled, and the same key with the current If-Match and another body is a new effect
+/// (200), never a 409. The expired row stays in the journal (no delete rows; read back with `recover::scan`) and no longer counts.
+#[test]
+fn ct_mgt_10_trust_put_retry_after_r_is_a_fresh_request() {
+    use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS, live_usage};
+    let d = tmp("trust-retention");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    let boot = FakeBoot::at(BOOT_A, HOUR_NS);
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    let p = h.packages.as_ref().unwrap();
+    applied(put_trust(p, TRUST_KEY, 5, 6), 6, "the first PUT");
+    boot.advance(RETENTION_NS - 1);
+    replayed(put_trust(p, TRUST_KEY, 5, 6), 6, "the retry inside R");
+    boot.advance(1);
+    let before = journal_frames(&h).len();
+    refused(
+        put_trust(p, TRUST_KEY, 5, 6),
+        err::ERR_REVISION_CONFLICT,
+        "the retry at R is fresh: its If-Match is stale",
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    applied(
+        put_trust(p, TRUST_KEY, 6, 7),
+        7,
+        "the same key, current If-Match, another body",
+    );
+    // read back from the files: the expired row is still there, stamped at its outcome; the new one too
+    let frames = scan_journal(&d.0);
+    let recs = idempotency_records(&frames);
+    assert_eq!(recs.len(), 2);
+    assert!(recs.iter().all(|r| r.key == TRUST_KEY));
+    assert_eq!(
+        recs.iter()
+            .map(|r| r.boot.map(|b| (b.boot_id, b.boottime_ns)))
+            .collect::<Vec<_>>(),
+        [
+            Some((BOOT_A, HOUR_NS)),
+            Some((BOOT_A, HOUR_NS + RETENTION_NS))
+        ]
+    );
+    let at = retention_on(&boot).at(Some(*node().as_bytes()));
+    assert_eq!(
+        live_usage(&Default::default(), &frames, &at).0,
+        1,
+        "only the new record counts"
+    );
+}
+
+/// Brief tests 1 and 3, across agent restarts. ALLOW: a host rebuilt over the same journal in the same boot inside
+/// `R` replays; in a new boot it still replays while this boot's clock is under `R`, however late in the earlier boot
+/// the record was written. DENY of a replay: once this boot's clock reaches `R`, the retry is fresh (a plain 412).
+#[test]
+fn ct_mgt_10_trust_put_replay_across_a_reboot_until_this_boot_passes_r() {
+    use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS};
+    let d = tmp("trust-reboot");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    let late_in_a = 30 * 24 * HOUR_NS;
+    let boot = FakeBoot::at(BOOT_A, late_in_a);
+    {
+        let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+        applied(
+            put_trust(h.packages.as_ref().unwrap(), TRUST_KEY, 5, 6),
+            6,
+            "PUT",
+        );
+    }
+    // an agent restart in the same boot, inside R
+    boot.advance(HOUR_NS);
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    replayed(
+        put_trust(h.packages.as_ref().unwrap(), TRUST_KEY, 5, 6),
+        6,
+        "same boot, after a restart",
+    );
+    drop(h);
+    // a reboot: boot B, an hour in
+    boot.set(Some(BOOT_B), Some(HOUR_NS));
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    let p = h.packages.as_ref().unwrap();
+    replayed(put_trust(p, TRUST_KEY, 5, 6), 6, "boot B, under R");
+    boot.set(Some(BOOT_B), Some(RETENTION_NS - 1));
+    replayed(put_trust(p, TRUST_KEY, 5, 6), 6, "boot B, just under R");
+    boot.set(Some(BOOT_B), Some(RETENTION_NS));
+    refused(
+        put_trust(p, TRUST_KEY, 5, 6),
+        err::ERR_REVISION_CONFLICT,
+        "boot B at R: fresh",
+    );
+}
+
+/// Fail to keep (XO and SEAM-20 owner, 10 November 2026), through the trust route. DENY of expiry: a record written
+/// while the boot ID could not be read is unstamped and still replays at any later clock; a stamped record still
+/// replays while the boot ID cannot be read now; a record on a host whose node is not the journal's never expires.
+/// 1,024 legacy unstamped records keep the capacity full at any clock (`MGT_LOCAL_PERSIST_FAILED`).
+#[test]
+fn ct_mgt_10_trust_put_fail_to_keep() {
+    use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS, Retention};
+    let late = 10 * RETENTION_NS;
+    // written with an unreadable boot ID: unstamped, kept
+    let d = tmp("trust-keep-unreadable");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    let boot = FakeBoot::at(BOOT_A, HOUR_NS);
+    boot.set(None, Some(HOUR_NS));
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    let p = h.packages.as_ref().unwrap();
+    applied(put_trust(p, TRUST_KEY, 5, 6), 6, "PUT without a boot ID");
+    assert_eq!(idempotency_records(&journal_frames(&h))[0].boot, None);
+    boot.set(Some(BOOT_A), Some(late));
+    replayed(
+        put_trust(p, TRUST_KEY, 5, 6),
+        6,
+        "unstamped record, late clock",
+    );
+    // a stamped record, read while the boot ID is unreadable
+    let key2 = "trust-put-key-0000000002";
+    applied(put_trust(p, key2, 6, 7), 7, "stamped PUT");
+    boot.set(None, Some(late + late));
+    replayed(put_trust(p, key2, 6, 7), 7, "boot ID unreadable now");
+    boot.set(Some(BOOT_A), None);
+    replayed(put_trust(p, key2, 6, 7), 7, "boot clock unreadable now");
+    drop(h);
+
+    // a host whose node is not the journal's: never expired
+    let d = tmp("trust-keep-foreign");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    let boot = FakeBoot::at(BOOT_A, HOUR_NS);
+    let foreign = Retention::new(
+        boot.clone(),
+        [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f],
+    );
+    assert_ne!(
+        [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f],
+        *node().as_bytes()
+    );
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, foreign);
+    let p = h.packages.as_ref().unwrap();
+    applied(put_trust(p, TRUST_KEY, 5, 6), 6, "PUT");
+    boot.advance(late);
+    replayed(put_trust(p, TRUST_KEY, 5, 6), 6, "foreign node, late clock");
+    drop(h);
+
+    // 1,024 legacy unstamped records fill the capacity at any clock
+    let d = tmp("trust-keep-legacy");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    seed_batches(&d.0, &idempotency_batches(1024, None), BUDGETS);
+    let boot = FakeBoot::at(BOOT_B, late);
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    refused(
+        put_trust(h.packages.as_ref().unwrap(), TRUST_KEY, 5, 6),
+        mgt::MGT_LOCAL_PERSIST_FAILED,
+        "1,024 legacy records",
+    );
+}
+
+/// The review's HIGH, pinned (trust half). DENY: 1,024 records one nanosecond short of `R` fill the capacity, and the
+/// PUT is `MGT_LOCAL_PERSIST_FAILED` with nothing applied. ALLOW: once they have expired the PUT succeeds again.
+#[test]
+fn ct_mgt_10_trust_put_succeeds_after_1024_expired_records() {
+    use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS};
+    let d = tmp("trust-1024-expired");
+    seed_trust(&d.0, &[trust_record_at(5)], BUDGETS);
+    seed_batches(
+        &d.0,
+        &idempotency_batches(
+            1024,
+            Some(nv_stx_mgmt_api::idempotency::BootStamp {
+                boot_id: BOOT_A,
+                boottime_ns: 0,
+            }),
+        ),
+        BUDGETS,
+    );
+    let boot = FakeBoot::at(BOOT_A, RETENTION_NS - 1);
+    let (h, _, _) = trust_host_with(&d.0, BUDGETS, retention_on(&boot));
+    let p = h.packages.as_ref().unwrap();
+    let before = journal_frames(&h).len();
+    refused(
+        put_trust(p, TRUST_KEY, 5, 6),
+        mgt::MGT_LOCAL_PERSIST_FAILED,
+        "1,024 unexpired records",
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    boot.advance(1);
+    applied(
+        put_trust(p, "trust-put-key-0000000002", 5, 6),
+        6,
+        "after the 1,024 expired",
+    );
+}
+
+/// Brief test 4: bounded under a long run. 5,000 successful trust PUTs in ten rounds of 500, the boot clock moving
+/// past `R` between rounds: none is refused (`MGT_LOCAL_PERSIST_FAILED` never), and the unexpired count never passes
+/// one round's 500. Journal bytes are not asserted: expired rows are not deleted (the byte bound is owed to a SEAM-19
+/// fold rule and the compaction caller), so the journal here has room for the run.
+#[test]
+fn ct_mgt_10_five_thousand_trust_puts_never_fill_the_capacity() {
+    use crate::mgmt::idempotency::{FakeBoot, RETENTION_NS, live_usage};
+    const ROUNDS: u64 = 10;
+    const PER_ROUND: u64 = 500;
+    let big = Budgets {
+        journal: 64 << 20,
+        audit: 64 << 20,
+        reserve: 1 << 20,
+    };
+    let d = tmp("trust-5000");
+    seed_trust(&d.0, &[trust_record_at(1)], big);
+    let boot = FakeBoot::at(BOOT_A, HOUR_NS);
+    let (h, _, _) = trust_host_with(&d.0, big, retention_on(&boot));
+    let p = h.packages.as_ref().unwrap();
+    let mut generation = 1u64;
+    let mut max_live = 0usize;
+    for round in 0..ROUNDS {
+        for i in 0..PER_ROUND {
+            let key = format!("trust-load-{round:03}-{i:06}");
+            applied(
+                put_trust(p, &key, generation, generation + 1),
+                generation + 1,
+                &key,
+            );
+            generation += 1;
+        }
+        let at = retention_on(&boot).at(Some(*node().as_bytes()));
+        let (live, _) = live_usage(&p.idem_decoded, &journal_frames(&h), &at);
+        assert_eq!(
+            live as u64, PER_ROUND,
+            "round {round}: only this round's records are unexpired"
+        );
+        max_live = max_live.max(live);
+        boot.advance(RETENTION_NS);
+    }
+    assert_eq!(generation, 1 + ROUNDS * PER_ROUND, "5,000 applied");
+    assert!(max_live <= 500, "{max_live}");
+    assert_eq!(
+        idempotency_records(&journal_frames(&h)).len() as u64,
+        ROUNDS * PER_ROUND,
+        "every record is still in the journal (no delete rows)"
+    );
+}
+
 /// A `0x8011` payload of [`admissible_policy_json`] at `generation`.
 fn trust_record_at(generation: u64) -> Vec<u8> {
     let json = admissible_policy_json(generation);
@@ -838,17 +1406,27 @@ fn trust_record_at(generation: u64) -> Vec<u8> {
 /// [`trust_host`] over a journal seeded first with `records`, one `0x8011` batch each, so the packages host folds
 /// them at start.
 fn trust_host_seeded(d: &Path, records: &[Vec<u8>]) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
-    use crate::mgmt::trust_record::{PAYLOAD_VERSION, RECORD_TYPE};
-    {
-        let mut s =
-            Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap();
-        let j: &mut dyn Journal = &mut s;
-        for r in records {
-            j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, r.clone())])
-                .unwrap();
-        }
-    }
+    seed_trust(d, records, BUDGETS);
     trust_host(d)
+}
+
+/// Appends one `0x8011` batch per record of `records` to the journal in `d`.
+fn seed_trust(d: &Path, records: &[Vec<u8>], budgets: Budgets) {
+    use crate::mgmt::trust_record::{PAYLOAD_VERSION, RECORD_TYPE};
+    let batches: Vec<Vec<(u16, u16, Vec<u8>)>> = records
+        .iter()
+        .map(|r| vec![(RECORD_TYPE, PAYLOAD_VERSION, r.clone())])
+        .collect();
+    seed_batches(d, &batches, budgets);
+}
+
+/// Appends `batches` to the journal in `d`, one batch each.
+fn seed_batches(d: &Path, batches: &[Vec<(u16, u16, Vec<u8>)>], budgets: Budgets) {
+    let mut s = Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap();
+    let j: &mut dyn Journal = &mut s;
+    for b in batches {
+        j.append_batch(b).unwrap();
+    }
 }
 
 /// S6-R23 ALLOW: with two `0x8011` records (gen 5, then gen 6) the latest is the effective policy, `source` journal,
@@ -1105,10 +1683,21 @@ fn upload(
     settled(h, token, &id)
 }
 
+/// The staged trees (and anything else but a kept manifest) in `packages/staged`, sorted.
 fn staged(d: &Path) -> Vec<String> {
+    staged_entries(d, false)
+}
+
+/// The kept manifests (`<digest>.manifest.json`) in `packages/staged`, sorted.
+fn staged_manifests(d: &Path) -> Vec<String> {
+    staged_entries(d, true)
+}
+
+fn staged_entries(d: &Path, manifests: bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(d.join("packages/staged"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(staged_manifest::SUFFIX) == manifests)
         .collect();
     v.sort();
     v
@@ -1698,6 +2287,14 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
     let tree = d.0.join("packages/staged").join(SIGNED_DIGEST);
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // the verified manifest is kept beside the tree, the bytes the digest hashes (SEAM-19 owner ruling Q1)
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{SIGNED_DIGEST}{}", staged_manifest::SUFFIX)]
+    );
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let kept = staged_manifest::read(&d.0.join("packages/staged"), &digest).unwrap();
+    assert_eq!(nv_stx_package::sha256(&kept), digest.0);
     assert_eq!(
         fs::read_dir(d.0.join("packages/uploads")).unwrap().count(),
         0
@@ -1905,6 +2502,10 @@ fn refused_artifacts_stage_nothing() {
     );
     assert_eq!(v["failure"]["code"], "DEP_UPLOAD_UNBOUND", "{v}");
     assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(
+        staged_manifests(&d.0).is_empty(),
+        "a refused artifact keeps no manifest"
+    );
     // ALLOW: the same signed bytes under the right reservation are staged
     let v = upload(
         &h,
@@ -1976,6 +2577,28 @@ fn a_fixture_policy_is_honoured_only_in_a_bed_build() {
     assert_eq!(staged(&d.0).len(), n, "{:?}", staged(&d.0));
 }
 
+/// Operator ruling q78: an older peer's reservation of the retired `debug-tool` kind is 501 `ERR_UNSUPPORTED` (never
+/// the malformed-message answer), opens no session and binds no idempotency key; ALLOW: the same key then reserves a
+/// `core` upload.
+#[test]
+fn a_retired_debug_tool_reservation_is_unsupported() {
+    let d = tmp("retired");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &dbg);
+    assert_eq!((s, detail(&b)), (501, "ERR_UNSUPPORTED".to_owned()), "{b}");
+    // a kind that never existed stays the malformed-message answer
+    let unknown = reservation("firmware", "0.3.0", SIGNED_DIGEST, 10);
+    assert_eq!(
+        detail(&reserve(&h, &admin, "ik_unknown_0123456789", &unknown).1),
+        "ERR_MALFORMED_MESSAGE"
+    );
+    let core = reservation("core", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &core);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn chunks_are_bounded_checked_and_idempotent() {
     let d = tmp("chunks");
@@ -1997,12 +2620,7 @@ fn chunks_are_bounded_checked_and_idempotent() {
         detail(&reserve(&h, &admin, "ik_chunks_0123456789", &other).1),
         "ERR_IDEMPOTENCY_KEY_REUSED"
     );
-    // a debug tool needs development mode; a missing key is refused
-    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
-    assert_eq!(
-        detail(&reserve(&h, &admin, "ik_debug_0123456789", &dbg).1),
-        "MGT_DEV_MODE_REQUIRED"
-    );
+    // a missing key is refused
     let (s, _, b) = ask(&h, request("POST", UPLOADS_PATH, Some(&admin), "", &body));
     assert_eq!(
         (s, detail(&b)),
@@ -2803,12 +3421,23 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
             let tree = d.0.join("packages/staged").join(digest.to_string());
             fs::create_dir_all(tree.join("bin")).unwrap();
             fs::write(tree.join("bin/tool"), b"tool").unwrap();
+            fs::write(
+                staged_manifest::path(&d.0.join("packages/staged"), &digest),
+                b"{}",
+            )
+            .unwrap();
         }
+        fs::write(d.0.join("packages/staged/stray.json"), b"{}").unwrap();
     }
     let h = host(&d.0, card_facts());
     let p = h.packages.as_ref().unwrap();
     // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
     assert_eq!(staged(&d.0), vec![recorded.to_string()]);
+    // a kept manifest lives and dies with its tree's record; a stray file goes too
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{recorded}{}", staged_manifest::SUFFIX)]
+    );
     assert!(matches!(
         p.staged_record(&unrecorded),
         Err(StagedRefusal::NotServed)
@@ -4232,3 +4861,217 @@ fn an_upload_verifies_under_the_builtin_anchors() {
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(v["verification"]["signature_status"], "verified");
 }
+
+/// WP-D1-03 (#1466 review M1; XO ruling (a), 8 November 2026): `start_core_update` gates on the staged record's
+/// eligibility and kind, journals the plan's `0x8041` record, and queues the updater's request only for an all-pass
+/// plan, naming that record's seq. DENY: an unserved digest, a non-core artifact, a development-verified core outside
+/// its epoch and the product's sourceless plan each queue nothing (the plan's refusal is journalled); a second start
+/// while one is in flight is refused. ALLOW: an eligible core with every check passing (a test double) is queued.
+#[test]
+fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
+    use crate::upgrade::start::tests::AllPass;
+    use crate::upgrade::start::{BOOTSTRAP_FROM_DIGEST, NoSources};
+    use nv_stx_config::core_update::CoreUpdateRequest;
+    use nv_stx_config::upgrade_record as urec;
+    const CORE_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p"}"#;
+    const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core-dev"}"#;
+    let core = ArtifactDigest(sha256(CORE_MANIFEST));
+    let plugin = ArtifactDigest(sha256(PLUGIN_MANIFEST));
+    let dev_core = ArtifactDigest(sha256(DEV_MANIFEST));
+    let d = tmp("core-update");
+    {
+        let h = host(&d.0, card_facts());
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        for (digest, kind, mode, epoch) in [
+            (core, ArtifactKind::Core, Mode::Production, None),
+            (plugin, ArtifactKind::Plugin, Mode::Production, None),
+            (dev_core, ArtifactKind::Core, Mode::Development, Some(1)),
+        ] {
+            let rec = StagedArtifactRecord {
+                artifact: digest.0,
+                kind,
+                name: "nv-stx-fixture".to_owned(),
+                version: "0.3.0".to_owned(),
+                mode,
+                development_epoch: epoch,
+                signature_status: SignatureCode::Verified,
+                provenance_status: ProvenanceCode::Verified,
+                signers: Vec::new(),
+                builder: None,
+                trust_generation: 1,
+                trust_timestamp_sequence: None,
+                platform_match: vec![PlatformFact::Triple],
+                verified_at_journal_seq: 1,
+                verifier_version: VERIFIER_VERSION.to_owned(),
+                staged_state: StagedState::Staged,
+                upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+                owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+                release_id: "fixture-0.3.0".to_owned(),
+            };
+            journal
+                .append_batch(&[(
+                    staged_rec::RECORD_TYPE,
+                    staged_rec::PAYLOAD_VERSION,
+                    staged_rec::encode(&rec).unwrap(),
+                )])
+                .unwrap();
+        }
+        drop(journal);
+        for (digest, m) in [
+            (core, CORE_MANIFEST),
+            (plugin, PLUGIN_MANIFEST),
+            (dev_core, DEV_MANIFEST),
+        ] {
+            let staged_dir = d.0.join("packages/staged");
+            fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
+            staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
+        }
+    }
+    let h = host(&d.0, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let queued = || fs::read_dir(&queue).unwrap().count();
+    let upgrades = |p: &PackageHost| -> Vec<urec::CoreUpgradeRecord> {
+        p.journal
+            .lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == urec::RECORD_TYPE)
+            .map(|f| urec::decode(&f.payload, f.payload_version).unwrap())
+            .collect()
+    };
+    // DENY: nothing journalled or queued before a plan exists
+    let unknown = ArtifactDigest([0xdd; 32]);
+    assert_eq!(
+        p.start_core_update(&unknown, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        p.start_core_update(&plugin, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(
+        p.start_core_update(&dev_core, &queue, &AllPass)
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert!(upgrades(p).is_empty());
+    assert_eq!(queued(), 0);
+    // DENY: the product's sources fail the plan closed; the refusal is journalled, nothing is queued
+    let Err(CoreUpdateRefusal::Plan { code, upgrade_id }) =
+        p.start_core_update(&core, &queue, &NoSources)
+    else {
+        panic!("a sourceless plan must be refused");
+    };
+    assert_eq!(code, dep::DEP_NOT_READY);
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].upgrade_id, upgrade_id);
+    assert_eq!(recs[0].state, urec::StateCode::FailedBeforeBoundary);
+    assert_eq!(recs[0].from_digest, BOOTSTRAP_FROM_DIGEST);
+    assert_eq!(queued(), 0);
+    // ALLOW: an eligible core with an all-pass plan is queued, naming its started record's seq and manifest
+    let s = p.start_core_update(&core, &queue, &AllPass).unwrap();
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].state, urec::StateCode::Started);
+    assert_eq!(recs[1].upgrade_id, s.upgrade_id);
+    assert_eq!(queued(), 1);
+    let req = CoreUpdateRequest::parse(&fs::read(s.request.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(req.journal_seq, s.journal_seq);
+    assert_eq!(req.upgrade_id, s.upgrade_id);
+    assert_eq!(req.artifact, core);
+    assert_eq!(req.manifest, CORE_MANIFEST);
+    let started_seq = p
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rfind(|f| f.record_type == urec::RECORD_TYPE)
+        .unwrap()
+        .seq;
+    assert_eq!(started_seq, s.journal_seq);
+    // DENY: one upgrade at a time
+    assert_eq!(
+        p.start_core_update(&core, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(queued(), 1);
+}
+
+/// #1473 review M1 (XO: HIGH, fail closed): a development core is planned, journalled and queued with the mode's read
+/// lock held, so no disable can land between its eligibility check and its queued request. ALLOW: in Development at
+/// its epoch the core is queued, and while the plan runs a transition would have to wait. DENY: once disabled, a
+/// development core queues nothing (a disable racing the start lands before the re-check or after the queue write,
+/// never between them).
+#[test]
+fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
+    use crate::upgrade::start::{Check, PlanInputs, PlanSources};
+    use nv_stx_config::upgrade_record::Drain;
+    use std::cell::Cell;
+    struct Probe<'a> {
+        dev: &'a crate::devmode::DevMode,
+        blocked: Cell<bool>,
+    }
+    impl PlanSources for Probe<'_> {
+        fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
+            Ok((0, 1))
+        }
+        fn resources(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
+            self.blocked.set(self.dev.transition_blocked());
+            Ok(Drain::NotRequired)
+        }
+    }
+    let d = tmp("core-update-race");
+    let digest = ArtifactDigest::from_str(GENERIC_DIGEST).unwrap();
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    dev_enable(&c);
+    let v = upload(&h, &admin, "ik_corerace_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let probe = Probe {
+        dev: &c.dev,
+        blocked: Cell::new(false),
+    };
+    // ALLOW: queued at epoch 2, and a transition was held off while the plan ran
+    let s = p.start_core_update(&digest, &queue, &probe).unwrap();
+    assert!(
+        probe.blocked.get(),
+        "the plan ran without the mode's read lock"
+    );
+    assert!(
+        !c.dev.transition_blocked(),
+        "the lock is released after the queue write"
+    );
+    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(
+        &fs::read(s.request.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(req.expected_development_epoch.get(), 2);
+    // DENY: after the disable the development core is refused before any plan, and nothing more is queued
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    assert_eq!(
+        p.start_core_update(&digest, &queue, &probe).unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
+}
+
+/// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
+mod supplied;

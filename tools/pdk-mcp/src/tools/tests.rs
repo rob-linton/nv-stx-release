@@ -1778,8 +1778,9 @@ fn scenario_paths_follow_the_grammar() {
     }
 }
 
-/// Every value the runs tools pass is one word that cannot start with `-`: after the six fixed words come the
-/// positional words, then options and values alternating, each option the grammar's own and each value not `-`-led.
+/// Every value the runs tools pass is one word, with no whitespace, that cannot start with `-`: after the six fixed
+/// words come the positional words, then options and values alternating, each option the grammar's own and each value
+/// not `-`-led.
 #[test]
 fn no_runs_tool_value_can_be_an_option() {
     let flags = [
@@ -1806,6 +1807,12 @@ fn no_runs_tool_value_can_be_an_option() {
     for (name, args, positional) in &full {
         let (argv, _) = find(name).unwrap().argv(Some(args)).unwrap();
         assert_eq!(argv[4], "runs", "{name}");
+        for w in &argv {
+            assert!(
+                !w.is_empty() && !w.contains(char::is_whitespace),
+                "{name} {w:?}"
+            );
+        }
         let tail = &argv[6..];
         assert_eq!(tail[0], DS, "{name}");
         for w in &tail[..*positional] {

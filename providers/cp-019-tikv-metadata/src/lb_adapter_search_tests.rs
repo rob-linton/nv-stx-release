@@ -19,8 +19,11 @@ use crate::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore};
 use crate::token_seal::RingKeyState;
 use nv_stx_auth::s3cred::date_start_ms;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, NamespaceKey, ObjectHeadKey, PolicyStripeKey, Record, STRIPES, StripeScope,
+    BucketRecordKey, IndexEntryKey, NamespaceKey, ObjectHeadKey, PolicyStripeKey, Record, STRIPES,
+    StripeScope,
 };
+use nv_stx_metadata::key::IndexValue;
+use nv_stx_metadata::records::index::IndexWatermark;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, Versioning,
 };
@@ -31,8 +34,8 @@ use nv_stx_types::generation::{
     BucketGeneration, NamespaceEpoch, PipelineGeneration, ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketEncryptionProfileId, ClusterId, NamespaceId, NamespaceProfileId, SecurityDomainId,
-    TenantId,
+    BucketEncryptionProfileId, ClusterId, InternalGenerationId, NamespaceId, NamespaceProfileId,
+    SecurityDomainId, TenantId,
 };
 use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::PrincipalKind;
@@ -195,6 +198,7 @@ fn object(m: &mut MemPolicyStore, s: &NamespaceScope, id: u8, k: &str, kind: Ent
                 etag: if object { b"\"e1\"".to_vec() } else { vec![] },
                 last_modified_ns: 1_762_000_000_123_456_789,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 1,
             last_commit_id: vec![0x99; 16],
@@ -250,10 +254,14 @@ type Fx<'a> = LbAdapter<
 >;
 
 fn adapter(fx: &LbAdapterFixture) -> Fx<'_> {
+    adapter_on(fx, store())
+}
+
+fn adapter_on(fx: &LbAdapterFixture, store: MemPolicyStore) -> Fx<'_> {
     LbAdapter::new(AdapterPorts {
         endpoints: fx,
         assignments: fx,
-        store: store(),
+        store,
         guards: fx,
         opener: fx,
         clock: fx,
@@ -280,9 +288,162 @@ fn request(
             key_prefix: prefix.as_bytes().to_vec(),
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
+            content_type: None,
         }),
     })
     .unwrap()
+}
+
+/// [`request`] in A's `photos` with the S4.2 (d) `content_type` filter.
+fn indexed(who: u8, prefix: &str, ct: &str, page: u16, cursor: Option<Vec<u8>>) -> Vec<u8> {
+    let mut r = broker::decode_request(&request(who, a(), "photos", prefix, page, cursor)).unwrap();
+    let BrokerOp::Search(s) = &mut r.op;
+    s.content_type = Some(ct.into());
+    broker::encode_request(&r).unwrap()
+}
+
+/// [`store`] with A's `photos` (0x42) built-in content-type definition in `state` (none for `None`) and these
+/// IndexEntry rows of `(content type, key, generation byte)`; every head of the store names generation 0x77.
+fn indexed_store(state: Option<IndexState>, entries: &[(&str, &str, u8)]) -> MemPolicyStore {
+    let mut m = store();
+    let bucket = BucketId::from_bytes([0x42; 16]).unwrap();
+    if let Some(state) = state {
+        let wm = IndexWatermark {
+            snapshot_ts: 9,
+            frontier: vec![3; usize::from(nv_stx_metadata::authority::OUTBOX_PARTITIONS)],
+        };
+        let key = IndexDefinitionKey {
+            bucket,
+            field_id: FIELD_CONTENT_TYPE,
+        }
+        .encode_in(&a())
+        .unwrap();
+        put(
+            &mut m,
+            &a(),
+            key,
+            &IndexDefinition::builtin_content_type([0x42; 16], state, Some(wm)),
+        );
+    }
+    for (ct, k, g) in entries {
+        let key = IndexEntryKey {
+            bucket,
+            field_id: FIELD_CONTENT_TYPE,
+            value: IndexValue::Str((*ct).into()),
+            key: ObjectKey::from_wire_bytes(k.as_bytes()).unwrap(),
+            generation: InternalGenerationId::from_bytes([*g; 16]).unwrap(),
+        }
+        .encode_in(&a())
+        .unwrap();
+        put(&mut m, &a(), key, &IndexEntry {});
+    }
+    m
+}
+
+const ENTRIES: &[(&str, &str, u8)] = &[
+    ("text/plain", "a.txt", 0x77),
+    ("text/plain", "photos/1.jpg", 0x77),
+    // an entry of an overwritten version: its head names 0x77, so it is never a hit
+    ("text/plain", "photos/2.jpg", 0x66),
+    ("text/plain", "zz", 0x77),
+    // the delete marker's head is not listable
+    ("text/plain", "gone", 0x77),
+    ("image/jpeg", "photos/2.jpg", 0x77),
+];
+
+/// S4.2 (d), INV-MD-28: no definition, or one that is `Building`, answers `MD_INDEX_NOT_READY` (never a page); a
+/// `Ready` one answers its current, listable hits with its watermark, narrowed by the prefix, paged by its own cursor.
+#[test]
+fn an_indexed_search_answers_only_through_a_ready_index() {
+    let fx = fixture();
+    for state in [None, Some(IndexState::Building)] {
+        let f = adapter_on(&fx, indexed_store(state, ENTRIES));
+        assert_eq!(
+            refused(&f, &indexed(OWNER, "", "text/plain", 1000, None)).1,
+            md::MD_INDEX_NOT_READY,
+            "{state:?}"
+        );
+    }
+    let f = adapter_on(&fx, indexed_store(Some(IndexState::Ready), ENTRIES));
+    let all = page(&f, &indexed(OWNER, "", "text/plain", 1000, None));
+    assert_eq!(keys(&all), ["a.txt", "photos/1.jpg", "zz"]);
+    assert_eq!(all.next, None);
+    let wm = all.watermark.clone().unwrap();
+    assert_eq!((wm.snapshot_ts, wm.frontier[0]), (9, 3));
+    assert_eq!(all.hits[0].logical_length, 4_000);
+    assert_eq!(
+        keys(&page(
+            &f,
+            &indexed(OWNER, "photos/", "text/plain", 1000, None)
+        )),
+        ["photos/1.jpg"]
+    );
+    assert_eq!(
+        keys(&page(&f, &indexed(OWNER, "", "image/jpeg", 1000, None))),
+        ["photos/2.jpg"]
+    );
+    // a value with no entries is an empty last page, still with its watermark
+    let none = page(&f, &indexed(OWNER, "", "image/png", 1000, None));
+    assert!(none.hits.is_empty() && none.watermark.is_some() && none.next.is_none());
+    // a page of 1 walks every hit once through its cursor
+    let mut got = Vec::new();
+    let mut cursor = None;
+    for _ in 0..10 {
+        let p = page(&f, &indexed(OWNER, "", "text/plain", 1, cursor.take()));
+        got.extend(keys(&p));
+        match p.next {
+            Some(n) => cursor = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(got, ["a.txt", "photos/1.jpg", "zz"]);
+    // the prefix search without the filter is unchanged: no watermark
+    assert!(
+        page(&f, &request(OWNER, a(), "photos", "", 1000, None))
+            .watermark
+            .is_none()
+    );
+}
+
+/// Authz and tenancy, both halves, for the indexed search: the admission runs before the index is read, so a
+/// principal without `s3:ListBucket` (OTHER) and a namespace the principal is not a member of (B) get the one
+/// concealed answer even when A's index is Ready, never A's entries; the owner (ALLOW) is answered. A cursor of
+/// the indexed search never opens the prefix search, or a search for another content type.
+#[test]
+fn an_indexed_search_is_admitted_first_and_its_cursor_binds_the_filter() {
+    let fx = fixture();
+    let f = adapter_on(&fx, indexed_store(Some(IndexState::Ready), ENTRIES));
+    // DENY (authz): OTHER is not allowed s3:ListBucket on A's photos
+    assert_eq!(
+        refused(&f, &indexed(OTHER, "", "text/plain", 1000, None)).1,
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // DENY (tenancy): the same request selecting B is admitted only through the principal's membership there, so it is
+    // the one concealed answer before any index of either namespace is read
+    let mut r = broker::decode_request(&indexed(OWNER, "", "text/plain", 1000, None)).unwrap();
+    r.scope = b();
+    assert_eq!(
+        refused(&f, &broker::encode_request(&r).unwrap()).1,
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // ALLOW: the owner
+    assert_eq!(
+        page(&f, &indexed(OWNER, "", "text/plain", 1000, None))
+            .hits
+            .len(),
+        3
+    );
+    let c = page(&f, &indexed(OWNER, "", "text/plain", 1, None))
+        .next
+        .unwrap();
+    assert_eq!(
+        refused(&f, &request(OWNER, a(), "photos", "", 1, Some(c.clone()))).1,
+        md::MD_TOKEN_INVALID
+    );
+    assert_eq!(
+        refused(&f, &indexed(OWNER, "", "image/jpeg", 1, Some(c))).1,
+        md::MD_TOKEN_INVALID
+    );
 }
 
 fn answer(f: &Fx<'_>, role: ServiceRole, body: &[u8]) -> (Vec<u8>, BrokerAnswer) {
