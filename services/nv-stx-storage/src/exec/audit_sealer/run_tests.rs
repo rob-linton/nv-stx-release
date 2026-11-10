@@ -758,7 +758,7 @@ fn chain(mem: &Mem, c: &RequestContext, p: u16) -> (u64, Vec<(u64, u64, u64, usi
 /// The sealer with every partition of the test namespace already seen once (its first `committed` queues all of them,
 /// the restart resume), and the counters zeroed.
 fn primed(mem: &Mem, c: &RequestContext) -> AuditSealer {
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     sealer.committed(c, bucket(), P);
     let run = block_on(sealer.run_once(mem));
     assert_eq!((run.batches, run.failed), (0, 0));
@@ -795,7 +795,7 @@ fn a_quarantine_audit_with_no_later_put_is_sealed_and_readable() {
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     let (mem, c) = (Mem::default(), ctx());
     // a fresh sealer (a restart): nothing has queued any partition, and no PUT follows
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.events), (0, 0));
     let q = QuarantineAudit {
@@ -837,7 +837,7 @@ fn a_quarantine_audit_with_no_later_put_is_sealed_and_readable() {
 #[test]
 fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
     let (mem, c) = (Mem::default(), ctx());
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     // the first `committed` queues every partition of the namespace (the restart resume); none has an event
     sealer.committed(&c, bucket(), P);
     let run = block_on(sealer.run_once(&mem));

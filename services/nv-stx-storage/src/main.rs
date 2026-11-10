@@ -19,6 +19,15 @@
 mod acceptor;
 // S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
 mod product_start;
+// S1.23 P3b-2 S2: the exec path's informational stamps (the bed's system clock, or the synced kernel clock)
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "the exec server compiles in a product build from P3b-2 S4"
+    )
+)]
+mod stamp;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
@@ -28,17 +37,23 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
-// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
-// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+// S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
+// (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
-#[allow(dead_code, reason = "served by the product acceptor at P8")]
 mod product_meta;
+// S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
+#[cfg(feature = "provider-cp-019")]
+mod product_rings;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
+// shared by the bed's host and the product's
+#[cfg(feature = "provider-cp-019")]
+mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
