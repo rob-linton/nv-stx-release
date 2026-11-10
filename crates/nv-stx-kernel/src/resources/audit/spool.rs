@@ -189,7 +189,10 @@ fn check_segment(
                 let h = header::parse(&f.payload)
                     .map_err(|e| corrupt(format!("{}: header {e:?}", seg.name)))?;
                 if !Reader::Spool.accepts(&h) || h.node_id != *node {
-                    return Err(corrupt(format!("{}: not this node's spool header", seg.name)));
+                    return Err(corrupt(format!(
+                        "{}: not this node's spool header",
+                        seg.name
+                    )));
                 }
                 if h.created_seq != f.seq || f.seq != seg.created_seq {
                     return Err(corrupt(format!("{}: created_seq disagrees", seg.name)));
@@ -205,7 +208,10 @@ fn check_segment(
             }
             Some(prev) => {
                 if f.record_type != AUDIT_RECORD || f.flags != EVENT_FLAGS {
-                    return Err(corrupt(format!("{}: a frame that is not an audit record", seg.name)));
+                    return Err(corrupt(format!(
+                        "{}: a frame that is not an audit record",
+                        seg.name
+                    )));
                 }
                 if Some(f.seq) != prev.checked_add(1) {
                     return Err(corrupt(format!("{}: a missing seq after {prev}", seg.name)));
@@ -213,7 +219,9 @@ fn check_segment(
             }
         }
         last_seq = Some(f.seq);
-        at = at.checked_add(len).ok_or_else(|| corrupt("segment length"))?;
+        at = at
+            .checked_add(len)
+            .ok_or_else(|| corrupt("segment length"))?;
         valid_end = at;
     }
     let Some(last) = last_seq else {
@@ -231,7 +239,10 @@ fn check_segment(
     .map_err(|e| OpenError::Io("open a segment to trim", e.into()))?;
     if valid < size {
         if !last_of_boot {
-            return Err(corrupt(format!("{}: a torn frame before the boot's end", seg.name)));
+            return Err(corrupt(format!(
+                "{}: a torn frame before the boot's end",
+                seg.name
+            )));
         }
         ftruncate(&wfd, valid).map_err(|e| OpenError::Io("truncate a torn frame", e.into()))?;
         fdatasync(&wfd).map_err(|e| OpenError::Io("truncate a torn frame", e.into()))?;
@@ -293,11 +304,16 @@ impl Spool {
     ///
     /// # Errors
     /// [`OpenError`]: the spool stays unopened and audited work is refused.
-    pub fn open(dir: OwnedFd, producers: &OwnedFd, cfg: &SpoolConfig<'_>) -> Result<Self, OpenError> {
+    pub fn open(
+        dir: OwnedFd,
+        producers: &OwnedFd,
+        cfg: &SpoolConfig<'_>,
+    ) -> Result<Self, OpenError> {
         let mut segments: Vec<Listed> = Vec::new();
         let mut removed = false;
         {
-            let mut d = Dir::read_from(&dir).map_err(|e| OpenError::Io("list the spool", e.into()))?;
+            let mut d =
+                Dir::read_from(&dir).map_err(|e| OpenError::Io("list the spool", e.into()))?;
             while let Some(e) = d.read() {
                 let e = e.map_err(|e| OpenError::Io("list the spool", e.into()))?;
                 let raw = e.file_name().to_bytes();
@@ -330,7 +346,11 @@ impl Spool {
         let mut i = 0usize;
         while let Some(first) = segments.get(i) {
             let boot = first.boot;
-            let n = segments.iter().skip(i).take_while(|s| s.boot == boot).count();
+            let n = segments
+                .iter()
+                .skip(i)
+                .take_while(|s| s.boot == boot)
+                .count();
             // §3.8: a boot whose lowest created_seq is above 1 lost its first segment (nothing forwards yet)
             let mut expect = Some(1u64);
             for k in 0..n {
@@ -339,13 +359,16 @@ impl Spool {
                 let last_of_boot = k.checked_add(1) == Some(n);
                 let (last, size) =
                     check_segment(&dir, seg, &cfg.node, expect, last_of_boot, cfg.owner_ok)?;
-                used = used.checked_add(size).ok_or_else(|| corrupt("spool size"))?;
+                used = used
+                    .checked_add(size)
+                    .ok_or_else(|| corrupt("spool size"))?;
                 expect = last.checked_add(1);
             }
             i = i.checked_add(n).ok_or_else(|| corrupt("segment count"))?;
         }
         let highest = segments.last().map(|s| s.boot);
-        let boot = s1::choose_boot(read_boot_seq(producers), highest).ok_or(OpenError::BootOverflow)?;
+        let boot =
+            s1::choose_boot(read_boot_seq(producers), highest).ok_or(OpenError::BootOverflow)?;
         write_boot_seq(producers, boot).map_err(|e| OpenError::Io("write boot-seq back", e))?;
         // the boot's one segment, header frame seq 1
         let header = Frame {
@@ -382,7 +405,9 @@ impl Spool {
             .map_err(|e| OpenError::Io("remove the temporary", e.into()))?;
         fsync(&dir).map_err(|e| OpenError::Io("fsync the spool directory", e.into()))?;
         let header_len = u64::try_from(header.len()).map_err(|_| corrupt("header length"))?;
-        used = used.checked_add(header_len).ok_or_else(|| corrupt("spool size"))?;
+        used = used
+            .checked_add(header_len)
+            .ok_or_else(|| corrupt("spool size"))?;
         // ruling D3: the budget is reserved before the first event; refused means the spool does not open
         let rest = cfg.budget.saturating_sub(used);
         if rest > 0 {

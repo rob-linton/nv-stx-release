@@ -30,7 +30,8 @@ impl Dirs {
     fn new(tag: &str) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("nvstx-st-s1-{tag}-{}-{n}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("nvstx-st-s1-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in ["mount", "producers"] {
             std::fs::DirBuilder::new()
@@ -76,7 +77,11 @@ fn records(d: &Dirs) -> Vec<Vec<u8>> {
         if ty == 0x0100 {
             out.push(payload);
         } else {
-            assert_eq!((ty, at), (0x8001, 0), "only the header frame is not an audit record");
+            assert_eq!(
+                (ty, at),
+                (0x8001, 0),
+                "only the header frame is not an audit record"
+            );
         }
         at += 32 + len;
     }
@@ -100,7 +105,10 @@ fn ct_tel_61_a_real_refusal_is_recorded_after_its_answer_and_names_nothing_of_th
     let refused = concealed_at(fx.admit(&env, fx.at(1)), AdmitCheck::Namespace);
     let answer = refused.to_response();
     assert!(s1.flush());
-    assert!(records(&d).is_empty(), "nothing is written before the answer is handed over");
+    assert!(
+        records(&d).is_empty(),
+        "nothing is written before the answer is handed over"
+    );
 
     audit_answer(&s1, &env, &answer, PEER);
     assert!(s1.flush());
@@ -121,16 +129,26 @@ fn ct_tel_61_a_real_refusal_is_recorded_after_its_answer_and_names_nothing_of_th
         panic!("details")
     };
     assert_eq!(x.reason, RpcRejectReason::NamespaceMismatch as i32);
-    assert_eq!((x.peer_node_id.as_slice(), x.peer_verified), (PEER.as_slice(), true));
+    assert_eq!(
+        (x.peer_node_id.as_slice(), x.peer_verified),
+        (PEER.as_slice(), true)
+    );
     // SEAM-18 INV-TEL-55 DENY: the record's bytes hold none of the request's tenant, namespace or token bytes
     let sc = env.scope.as_ref().unwrap();
-    assert_eq!(sc.namespace.len(), 16, "harness: the request names a namespace");
+    assert_eq!(
+        sc.namespace.len(),
+        16,
+        "harness: the request names a namespace"
+    );
     for (what, b) in [
         ("tenant", sc.tenant.as_slice()),
         ("namespace", sc.namespace.as_slice()),
         ("token", b"token-get-a".as_slice()),
     ] {
-        assert!(!contains(&recs[0], b), "the record names the request's {what}");
+        assert!(
+            !contains(&recs[0], b),
+            "the record names the request's {what}"
+        );
     }
 }
 
@@ -148,7 +166,10 @@ fn an_answer_that_is_not_a_peer_refusal_writes_nothing() {
     assert!(rejection_of(&env, &ok, PEER).is_none());
     audit_answer(&s1, &env, &ok, PEER);
     let stale = stale(AdmitCheck::Epoch).to_response();
-    assert!(rejection_of(&env, &stale, PEER).is_none(), "a stale generation is no peer refusal");
+    assert!(
+        rejection_of(&env, &stale, PEER).is_none(),
+        "a stale generation is no peer refusal"
+    );
     audit_answer(&s1, &env, &stale, PEER);
     assert!(s1.flush());
     assert!(records(&d).is_empty());
@@ -187,7 +208,10 @@ fn ct_tel_62_the_bed_files_are_skipped_only_by_a_bed_build() {
     {
         assert!(crate::exec::audit_s1::skip_names().is_empty());
         let e = d.open().unwrap_err();
-        assert!(e.contains("corrupt"), "a product build refuses a bed file: {e}");
+        assert!(
+            e.contains("corrupt"),
+            "a product build refuses a bed file: {e}"
+        );
     }
 }
 

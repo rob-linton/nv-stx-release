@@ -107,7 +107,8 @@ pub(crate) fn open_spool(
     node: [u8; 16],
     budget: u64,
 ) -> Result<Spool, String> {
-    let root = openat(CWD, mount, DIR_FLAGS, Mode::empty()).map_err(|e| format!("open the pool mount: {e}"))?;
+    let root = openat(CWD, mount, DIR_FLAGS, Mode::empty())
+        .map_err(|e| format!("open the pool mount: {e}"))?;
     let top = component(&root, SPOOL_TOP)?;
     let dir = component(&top, SPOOL_LEAF)?;
     let prod = openat(CWD, producers, DIR_FLAGS, Mode::empty())
@@ -125,18 +126,27 @@ pub(crate) fn open_spool(
 
 /// Starts the S1 writer over the spool on `mount` (`None`: no pool, so the spool is unavailable). A spool that does not
 /// open is one WARN and a writer that counts; a writer thread that cannot start is one ERROR and no writer.
-pub(crate) fn start(mount: Option<&Path>, producers: &Path, node: [u8; 16]) -> Option<Arc<S1Audit>> {
+pub(crate) fn start(
+    mount: Option<&Path>,
+    producers: &Path,
+    node: [u8; 16],
+) -> Option<Arc<S1Audit>> {
     let spool = match mount.map(|m| open_spool(m, producers, node, SPOOL_BUDGET_BYTES)) {
         Some(Ok(s)) => {
             tracing::info!(boot = s.boot(), "audit S1: the node spool is open");
             Some(s)
         }
         Some(Err(why)) => {
-            tracing::warn!(why, "audit S1: the node spool is unavailable; refusal records are counted, not written");
+            tracing::warn!(
+                why,
+                "audit S1: the node spool is unavailable; refusal records are counted, not written"
+            );
             None
         }
         None => {
-            tracing::warn!("audit S1: no pool on this node; refusal records are counted, not written");
+            tracing::warn!(
+                "audit S1: no pool on this node; refusal records are counted, not written"
+            );
             None
         }
     };

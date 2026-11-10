@@ -51,7 +51,8 @@ fn features_enabling(p: &Pkg, dep: &str) -> BTreeSet<String> {
             vals.iter().any(|v| {
                 v.strip_prefix("dep:") == Some(dep)
                     || v == dep
-                    || v.split_once('/').is_some_and(|(d, _)| d.trim_end_matches('?') == dep)
+                    || v.split_once('/')
+                        .is_some_and(|(d, _)| d.trim_end_matches('?') == dep)
             })
         })
         .map(|(k, _)| k.clone())
@@ -79,14 +80,18 @@ fn check_optional_via_grant(ws: &Workspace, rule: &str, v: &OptionalVia, f: &mut
             }
         }
     }
-    for p in ws.pkgs.values().filter(|p| p.name != v.package && !v.grantees.contains(&p.name)) {
+    for p in ws
+        .pkgs
+        .values()
+        .filter(|p| p.name != v.package && !v.grantees.contains(&p.name))
+    {
         let on_edge = p.deps.iter().any(|d| {
             d.kind != DepKind::Dev && d.name == v.package && d.features.contains(&v.feature)
         });
         let in_features = p.features.values().flatten().any(|x| {
-                x.split_once('/')
-                    .is_some_and(|(d, feat)| d.trim_end_matches('?') == v.package && feat == v.feature)
-            });
+            x.split_once('/')
+                .is_some_and(|(d, feat)| d.trim_end_matches('?') == v.package && feat == v.feature)
+        });
         if on_edge || in_features {
             f.err(format!(
                 "{rule}: {} enables {}/{}, which only {:?} may enable",
@@ -10083,8 +10088,16 @@ mod tests {
             .expect("the INV-WS-61 row");
         let v = row.optional_via.as_ref().expect("the row's optional_via");
         assert_eq!(
-            (v.package.as_str(), v.feature.as_str(), v.grantees.as_slice()),
-            ("nv-stx-kernel", "audit-spool", ["nv-stx-storage".to_owned()].as_slice())
+            (
+                v.package.as_str(),
+                v.feature.as_str(),
+                v.grantees.as_slice()
+            ),
+            (
+                "nv-stx-kernel",
+                "audit-spool",
+                ["nv-stx-storage".to_owned()].as_slice()
+            )
         );
         let journal = || test_pkg("nv-stx-journal", meta(None), &[]);
         let kernel = |optional: bool, extra: &[(&str, &[&str])]| {
@@ -10096,8 +10109,10 @@ mod tests {
             );
             k.features.insert("buffers".into(), vec![]);
             for (name, vals) in extra {
-                k.features
-                    .insert((*name).into(), vals.iter().map(|s| (*s).to_owned()).collect());
+                k.features.insert(
+                    (*name).into(),
+                    vals.iter().map(|s| (*s).to_owned()).collect(),
+                );
             }
             k
         };
@@ -10131,7 +10146,10 @@ mod tests {
             "{f:?}"
         );
         // DENY: a kernel feature chains to audit-spool
-        let f = run(vec![kernel(true, &[("default", &["audit-spool"])]), journal()]);
+        let f = run(vec![
+            kernel(true, &[("default", &["audit-spool"])]),
+            journal(),
+        ]);
         assert!(
             f.has("INV-WS-61: nv-stx-kernel's feature default enables audit-spool"),
             "{f:?}"
@@ -10156,7 +10174,11 @@ mod tests {
         );
         // DENY: the grant never admits storage's own direct edge
         let f = run(vec![
-            test_pkg("nv-stx-storage", meta(None), &["nv-stx-journal", "nv-stx-kernel/audit-spool"]),
+            test_pkg(
+                "nv-stx-storage",
+                meta(None),
+                &["nv-stx-journal", "nv-stx-kernel/audit-spool"],
+            ),
             kernel(true, &[]),
             journal(),
         ]);

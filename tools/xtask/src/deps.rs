@@ -767,14 +767,21 @@ pub fn check_optional_via_resolved(
                     b.deployment_profile.as_deref().unwrap_or("default")
                 );
                 match resolve(pkg, b) {
-                    Err(e) => f.err(format!("{}: could not resolve release {what}: {e:#}", rule.rule)),
+                    Err(e) => f.err(format!(
+                        "{}: could not resolve release {what}: {e:#}",
+                        rule.rule
+                    )),
                     Ok(nodes) if !nodes.iter().any(|n| n.name == *pkg) => f.err(format!(
                         "{}: the resolved graph of release {what} lacks the package itself",
                         rule.rule
                     )),
                     Ok(nodes) => {
                         for n in &nodes {
-                            if rule.to.iter().any(|t| crate::layers::glob_match(t, &n.name)) {
+                            if rule
+                                .to
+                                .iter()
+                                .any(|t| crate::layers::glob_match(t, &n.name))
+                            {
                                 f.err(format!("{}: release {what} resolves {}", rule.rule, n.name));
                             }
                             if n.name == v.package && n.features.iter().any(|x| *x == v.feature) {
@@ -2551,15 +2558,24 @@ mod tests {
         let mut clean =
             |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
                 calls.push(pkg.to_owned());
-                Ok(vec![tt_node(pkg, &[]), tt_node("nv-stx-kernel", &["buffers", "keys"])])
+                Ok(vec![
+                    tt_node(pkg, &[]),
+                    tt_node("nv-stx-kernel", &["buffers", "keys"]),
+                ])
             };
         let mut f = Findings::default();
         check_optional_via_resolved(&ws, &layers, &mut clean, &mut f);
         assert!(!f.has("INV-WS-61"), "{f:?}");
         for pkg in ["nv-stx-lb", "nv-stx-kms", "nv-stx-verifier"] {
-            assert!(calls.iter().any(|p| p == pkg), "{pkg} not resolved: {calls:?}");
+            assert!(
+                calls.iter().any(|p| p == pkg),
+                "{pkg} not resolved: {calls:?}"
+            );
         }
-        assert!(!calls.iter().any(|p| p == "nv-stx-storage"), "the grantee: {calls:?}");
+        assert!(
+            !calls.iter().any(|p| p == "nv-stx-storage"),
+            "the grantee: {calls:?}"
+        );
 
         let mut failing =
             |_: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
@@ -2567,7 +2583,10 @@ mod tests {
             };
         let mut f = Findings::default();
         check_optional_via_resolved(&ws, &layers, &mut failing, &mut f);
-        assert!(f.has("INV-WS-61: could not resolve release nv-stx-lb"), "{f:?}");
+        assert!(
+            f.has("INV-WS-61: could not resolve release nv-stx-lb"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-61 resolved half with real Cargo resolution. PRESERVE: today's lb, kms and verifier builds hold neither
@@ -2602,7 +2621,10 @@ mod tests {
                 .any(|n| n.name == "nv-stx-kernel" && n.features.iter().any(|x| x == "audit-spool")),
             "positive control: storage's kernel resolves audit-spool"
         );
-        assert!(g.iter().any(|n| n.name == "nv-stx-journal"), "positive control: storage holds the journal");
+        assert!(
+            g.iter().any(|n| n.name == "nv-stx-journal"),
+            "positive control: storage holds the journal"
+        );
     }
 
     /// CT-WS-59 (SEAM-01 0.33, INV-WS-59) on synthetic graphs over the real workspace metadata. DENY: a release

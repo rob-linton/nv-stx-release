@@ -62,13 +62,17 @@ pub enum SpoolName {
 }
 
 fn lower_hex(s: &str, digits: usize) -> Option<u64> {
-    (s.len() == digits && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        .then(|| u64::from_str_radix(s, 16).ok())
-        .flatten()
+    (s.len() == digits
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| u64::from_str_radix(s, 16).ok())
+    .flatten()
 }
 
 fn parse_segment(s: &str) -> Option<(u32, u64)> {
-    let body = s.strip_prefix(SEGMENT_PREFIX)?.strip_suffix(SEGMENT_SUFFIX)?;
+    let body = s
+        .strip_prefix(SEGMENT_PREFIX)?
+        .strip_suffix(SEGMENT_SUFFIX)?;
     let (boot, seq) = body.split_once('-')?;
     let boot = u32::try_from(lower_hex(boot, 8)?).ok()?;
     Some((boot, lower_hex(seq, 16)?))
@@ -81,12 +85,14 @@ pub fn classify(name: &[u8]) -> SpoolName {
         return SpoolName::Other;
     };
     if let Some(t) = s.strip_prefix(TEMP_PREFIX) {
-        return parse_segment(t).map_or(SpoolName::Other, |(boot, created_seq)| {
-            SpoolName::Temp { boot, created_seq }
+        return parse_segment(t).map_or(SpoolName::Other, |(boot, created_seq)| SpoolName::Temp {
+            boot,
+            created_seq,
         });
     }
-    parse_segment(s).map_or(SpoolName::Other, |(boot, created_seq)| {
-        SpoolName::Segment { boot, created_seq }
+    parse_segment(s).map_or(SpoolName::Other, |(boot, created_seq)| SpoolName::Segment {
+        boot,
+        created_seq,
     })
 }
 
@@ -445,7 +451,11 @@ impl<K: Eq + Hash + Clone> Dedupe<K> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
 
@@ -455,11 +465,17 @@ mod tests {
         assert_eq!(temp_name(3, 1), ".tmp-s1-00000003-0000000000000001.nvj");
         assert_eq!(
             classify(b"s1-0000000a-00000000000000ff.nvj"),
-            SpoolName::Segment { boot: 10, created_seq: 255 }
+            SpoolName::Segment {
+                boot: 10,
+                created_seq: 255
+            }
         );
         assert_eq!(
             classify(b".tmp-s1-00000003-0000000000000001.nvj"),
-            SpoolName::Temp { boot: 3, created_seq: 1 }
+            SpoolName::Temp {
+                boot: 3,
+                created_seq: 1
+            }
         );
         // near misses are corruption, never a segment or a temporary
         for n in [
@@ -498,9 +514,15 @@ mod tests {
         let peer = FoldPeer::Verified(P);
         let first = f.observe(0, 1, 1, peer, Some(P), req(1));
         assert_eq!(first.len(), 1);
-        assert_eq!((first[0].folded, first[0].first, first[0].last), (1, req(1), req(1)));
+        assert_eq!(
+            (first[0].folded, first[0].first, first[0].last),
+            (1, req(1), req(1))
+        );
         for i in 2..=60u8 {
-            assert!(f.observe(u64::from(i), 1, 1, peer, Some(P), req(i)).is_empty());
+            assert!(
+                f.observe(u64::from(i), 1, 1, peer, Some(P), req(i))
+                    .is_empty()
+            );
         }
         assert!(f.tick(59_999).is_empty());
         let s = f.tick(60_000);
@@ -530,16 +552,24 @@ mod tests {
         for i in 0..1_100u32 {
             let mut node = [0u8; 16];
             node[..4].copy_from_slice(&i.to_be_bytes());
-            written += f.observe(0, 9, 2, FoldPeer::Verified(node), Some(node), req(1)).len();
+            written += f
+                .observe(0, 9, 2, FoldPeer::Verified(node), Some(node), req(1))
+                .len();
         }
         // 1,024 own keys, then one overflow key's first record; the other 75 counted
         assert_eq!(written, 1_025);
         assert_eq!(f.entries.len(), 1_025);
-        assert!(f.entries.contains_key(&FoldKey { reason: 2, peer: FoldPeer::Overflow(9) }));
+        assert!(f.entries.contains_key(&FoldKey {
+            reason: 2,
+            peer: FoldPeer::Overflow(9)
+        }));
         // a forged-peer spray on one listener is one key
         let mut g = RejectionFold::new();
         let n: usize = (0..1_000u32)
-            .map(|_| g.observe(0, 3, 5, FoldPeer::Listener(3), None, req(9)).len())
+            .map(|_| {
+                g.observe(0, 3, 5, FoldPeer::Listener(3), None, req(9))
+                    .len()
+            })
             .sum();
         assert_eq!(n, 1);
     }

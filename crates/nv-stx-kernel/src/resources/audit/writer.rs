@@ -195,7 +195,11 @@ impl S1Audit {
                     && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                 {
                     *last = Some(Instant::now());
-                    tracing::error!(kind, queue_full = n.saturating_add(1), "audit S1: an occurrence was not admitted: the queue is full");
+                    tracing::error!(
+                        kind,
+                        queue_full = n.saturating_add(1),
+                        "audit S1: an occurrence was not admitted: the queue is full"
+                    );
                 }
             }
         }
@@ -270,9 +274,20 @@ fn tier_steps(from: ReserveTier, to: ReserveTier) -> Vec<(ReserveTier, ReserveTi
         return vec![(from, to)];
     };
     let path: Vec<ReserveTier> = if a <= b {
-        TIERS.iter().skip(a).take(b.saturating_sub(a).saturating_add(1)).copied().collect()
+        TIERS
+            .iter()
+            .skip(a)
+            .take(b.saturating_sub(a).saturating_add(1))
+            .copied()
+            .collect()
     } else {
-        TIERS.iter().skip(b).take(a.saturating_sub(b).saturating_add(1)).rev().copied().collect()
+        TIERS
+            .iter()
+            .skip(b)
+            .take(a.saturating_sub(b).saturating_add(1))
+            .rev()
+            .copied()
+            .collect()
     };
     path.windows(2)
         .filter_map(|w| match w {
@@ -318,7 +333,9 @@ impl<E: IdEntropy> Writer<E> {
                 match m {
                     Msg::Rejected(r) => drafts.extend(self.observe(now, r)),
                     Msg::Superseded(s) => {
-                        if let DedupeDecision::Admit { unadmitted } = self.dedupe.occur(&s.commit_id) {
+                        if let DedupeDecision::Admit { unadmitted } =
+                            self.dedupe.occur(&s.commit_id)
+                        {
                             drafts.push(Draft::Superseded(s, unadmitted));
                         }
                     }
@@ -368,9 +385,9 @@ impl<E: IdEntropy> Writer<E> {
     /// §3.9: refusal kinds are admitted at `normal`, `warn` and `mutation-floor`, never at `recovery-floor`, and
     /// never on an unavailable or read-only spool.
     fn refusals_admitted(&self) -> bool {
-        self.spool.as_ref().is_some_and(|s| {
-            !s.read_only() && !matches!(s.tier(), ReserveTier::RecoveryFloor)
-        })
+        self.spool
+            .as_ref()
+            .is_some_and(|s| !s.read_only() && !matches!(s.tier(), ReserveTier::RecoveryFloor))
     }
 
     fn base(&mut self, kind: u32, action: u32, actor: &str, reason: String) -> Option<AuditEvent> {
@@ -450,16 +467,23 @@ impl<E: IdEntropy> Writer<E> {
                 )?;
                 ev.request_id = s.request_id.map(|r| r.to_vec()).unwrap_or_default();
                 ev.details = Some(AuditDetails {
-                    details: Some(Details::IoPublicationSuperseded(proto::IoPublicationSuperseded {
-                        commit_id: s.commit_id.to_vec(),
-                        refusal_code: s.refusal_code.into(),
-                        unadmitted: *unadmitted,
-                    })),
+                    details: Some(Details::IoPublicationSuperseded(
+                        proto::IoPublicationSuperseded {
+                            commit_id: s.commit_id.to_vec(),
+                            refusal_code: s.refusal_code.into(),
+                            unadmitted: *unadmitted,
+                        },
+                    )),
                 });
                 Some(ev)
             }
             Draft::Tier(from, to) => {
-                let mut ev = self.base(TEL_AUDIT_RESERVE_TIER_CHANGED, TIER_ACTION, STORAGE_ACTOR, String::new())?;
+                let mut ev = self.base(
+                    TEL_AUDIT_RESERVE_TIER_CHANGED,
+                    TIER_ACTION,
+                    STORAGE_ACTOR,
+                    String::new(),
+                )?;
                 ev.details = Some(AuditDetails {
                     details: Some(Details::TelAuditReserveTierChanged(
                         proto::TelAuditReserveTierChanged {
@@ -480,13 +504,24 @@ impl<E: IdEntropy> Writer<E> {
         let now = self.now_ms();
         match d {
             Draft::Fold(r) => {
-                tracing::error!(why, reason = r.key.reason, folded = r.folded, "audit S1: rpc.request.rejected not admitted; its count stays with its key");
+                tracing::error!(
+                    why,
+                    reason = r.key.reason,
+                    folded = r.folded,
+                    "audit S1: rpc.request.rejected not admitted; its count stays with its key"
+                );
                 self.fold.restore(r, now);
             }
             Draft::Superseded(s, _) => {
-                tracing::error!(why, refusal_code = s.refusal_code, "audit S1: io.publication.superseded not admitted; counted for its commit");
+                tracing::error!(
+                    why,
+                    refusal_code = s.refusal_code,
+                    "audit S1: io.publication.superseded not admitted; counted for its commit"
+                );
                 self.dedupe.not_admitted(&s.commit_id);
-                if self.held.len() < HELD_MAX && !self.held.iter().any(|h| h.commit_id == s.commit_id) {
+                if self.held.len() < HELD_MAX
+                    && !self.held.iter().any(|h| h.commit_id == s.commit_id)
+                {
                     self.held.push(s);
                 }
             }
@@ -518,7 +553,9 @@ impl<E: IdEntropy> Writer<E> {
                 match self.event(&d).and_then(|ev| encode(&ev).ok()) {
                     Some(bytes) => batch.push((d, bytes)),
                     None => {
-                        tracing::error!("audit S1: an event was refused by its codec (a wiring fault)");
+                        tracing::error!(
+                            "audit S1: an event was refused by its codec (a wiring fault)"
+                        );
                         self.not_admitted(d, "codec");
                     }
                 }
@@ -561,7 +598,11 @@ impl<E: IdEntropy> Writer<E> {
                 && from != to
             {
                 self.tier = Some(to);
-                queue.extend(tier_steps(from, to).into_iter().map(|(a, b)| Draft::Tier(a, b)));
+                queue.extend(
+                    tier_steps(from, to)
+                        .into_iter()
+                        .map(|(a, b)| Draft::Tier(a, b)),
+                );
             }
         }
     }

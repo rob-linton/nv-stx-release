@@ -68,16 +68,30 @@ impl Bed {
         self.root.join("spool")
     }
     fn open_dir(p: &Path) -> OwnedFd {
-        openat(CWD, p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap()
+        openat(
+            CWD,
+            p,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
     }
-    fn open_with(&self, skip: &[&str], owner_ok: &dyn Fn(&rustix::fs::Stat) -> bool) -> Result<Spool, OpenError> {
+    fn open_with(
+        &self,
+        skip: &[&str],
+        owner_ok: &dyn Fn(&rustix::fs::Stat) -> bool,
+    ) -> Result<Spool, OpenError> {
         let cfg = SpoolConfig {
             node: NODE,
             budget: BUDGET,
             skip_names: skip,
             owner_ok,
         };
-        Spool::open(Self::open_dir(&self.spool_dir()), &Self::open_dir(&self.root.join("producers")), &cfg)
+        Spool::open(
+            Self::open_dir(&self.spool_dir()),
+            &Self::open_dir(&self.root.join("producers")),
+            &cfg,
+        )
     }
     fn open(&self) -> Result<Spool, OpenError> {
         self.open_with(&[], &|_| true)
@@ -120,14 +134,20 @@ fn events(path: &Path) -> Vec<AuditEvent> {
     assert_eq!(first.record_type, JOURNAL_HEADER);
     assert_eq!(first.seq, 1);
     let h = header::parse(&first.payload).unwrap();
-    assert_eq!((h.format_version, h.kind, h.node_id, h.created_seq), (2, Some(Kind::Spool), NODE, 1));
+    assert_eq!(
+        (h.format_version, h.kind, h.node_id, h.created_seq),
+        (2, Some(Kind::Spool), NODE, 1)
+    );
     fs.iter()
         .skip(1)
         .enumerate()
         .map(|(i, f)| {
             assert_eq!(f.record_type, AUDIT_RECORD);
             assert_eq!(f.seq, i as u64 + 2, "seqs +1 from the header");
-            decode(&f.payload).expect("the envelope codec accepts it").event().clone()
+            decode(&f.payload)
+                .expect("the envelope codec accepts it")
+                .event()
+                .clone()
         })
         .collect()
 }
@@ -162,7 +182,11 @@ fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back(
     let bed = Bed::new("readback");
     let spool = bed.open().unwrap();
     assert_eq!(spool.boot(), 1);
-    assert_eq!(bed.boot_seq(), "1\n", "boot-seq is written back before the first segment");
+    assert_eq!(
+        bed.boot_seq(),
+        "1\n",
+        "boot-seq is written back before the first segment"
+    );
     let w = S1Audit::start(Some(spool), NODE, Counter(0)).unwrap();
     w.rejected(rejection(0x11, 0xa1));
     w.rejected(rejection(0x11, 0xa2));
@@ -173,7 +197,11 @@ fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back(
     assert_eq!(kinds(&evs), [RPC_REQUEST_REJECTED]);
     w.stop();
     let evs = events(&bed.segment(1));
-    assert_eq!(kinds(&evs), [RPC_REQUEST_REJECTED, RPC_REQUEST_REJECTED], "a clean stop writes the summary");
+    assert_eq!(
+        kinds(&evs),
+        [RPC_REQUEST_REJECTED, RPC_REQUEST_REJECTED],
+        "a clean stop writes the summary"
+    );
     let first = &evs[0];
     assert_eq!(first.request_id, vec![0xa1; 16]);
     assert_eq!(first.action, 0x0103);
@@ -185,10 +213,14 @@ fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back(
         Outcome::Denied(d) => assert_eq!(d.reason, "RPC_CAPABILITY_INVALID"),
         o => panic!("{o:?}"),
     }
-    let Some(Details::RpcRequestRejected(d)) = evs[1].details.as_ref().unwrap().details.clone() else {
+    let Some(Details::RpcRequestRejected(d)) = evs[1].details.as_ref().unwrap().details.clone()
+    else {
         panic!("details")
     };
-    assert_eq!((d.folded, d.first_request_id, d.last_request_id), (2, vec![0xa2; 16], vec![0xa3; 16]));
+    assert_eq!(
+        (d.folded, d.first_request_id, d.last_request_id),
+        (2, vec![0xa2; 16], vec![0xa3; 16])
+    );
     assert_eq!(d.peer_node_id, vec![0x11; 16]);
     assert!(d.peer_verified);
 }
@@ -202,11 +234,19 @@ fn superseded_is_deduped_by_commit_id() {
     w.superseded(superseded(2));
     w.stop();
     let evs = events(&bed.segment(1));
-    assert_eq!(kinds(&evs), [IO_PUBLICATION_SUPERSEDED, IO_PUBLICATION_SUPERSEDED]);
-    let Some(Details::IoPublicationSuperseded(d)) = evs[0].details.as_ref().unwrap().details.clone() else {
+    assert_eq!(
+        kinds(&evs),
+        [IO_PUBLICATION_SUPERSEDED, IO_PUBLICATION_SUPERSEDED]
+    );
+    let Some(Details::IoPublicationSuperseded(d)) =
+        evs[0].details.as_ref().unwrap().details.clone()
+    else {
         panic!("details")
     };
-    assert_eq!((d.commit_id, d.refusal_code.as_str(), d.unadmitted), (vec![1; 16], "LK_FENCED", 0));
+    assert_eq!(
+        (d.commit_id, d.refusal_code.as_str(), d.unadmitted),
+        (vec![1; 16], "LK_FENCED", 0)
+    );
     assert_eq!(evs[0].request_id, vec![0x71; 16]);
     assert_eq!(evs[0].action, 0x0103);
 }
@@ -235,7 +275,10 @@ fn ct_tel_63_refusals_stop_at_the_recovery_floor_counted_and_tier_changes_are_wr
     }
     assert!(w.flush());
     let evs = events(&bed.segment(1));
-    let rejected = evs.iter().filter(|e| e.kind_code == RPC_REQUEST_REJECTED).count() as u64;
+    let rejected = evs
+        .iter()
+        .filter(|e| e.kind_code == RPC_REQUEST_REJECTED)
+        .count() as u64;
     let tiers: Vec<(i32, i32)> = evs
         .iter()
         .filter_map(|e| match e.details.as_ref()?.details.as_ref()? {
@@ -248,12 +291,21 @@ fn ct_tel_63_refusals_stop_at_the_recovery_floor_counted_and_tier_changes_are_wr
         [
             (ReserveTier::Normal as i32, ReserveTier::Warn as i32),
             (ReserveTier::Warn as i32, ReserveTier::MutationFloor as i32),
-            (ReserveTier::MutationFloor as i32, ReserveTier::RecoveryFloor as i32),
+            (
+                ReserveTier::MutationFloor as i32,
+                ReserveTier::RecoveryFloor as i32
+            ),
         ]
     );
-    assert!(evs.iter().any(|e| e.kind_code == TEL_AUDIT_RESERVE_TIER_CHANGED));
+    assert!(
+        evs.iter()
+            .any(|e| e.kind_code == TEL_AUDIT_RESERVE_TIER_CHANGED)
+    );
     let not_admitted = w.counters().not_admitted.load(Ordering::Relaxed);
-    assert!(rejected > 0 && not_admitted > 0, "{rejected} written, {not_admitted} counted");
+    assert!(
+        rejected > 0 && not_admitted > 0,
+        "{rejected} written, {not_admitted} counted"
+    );
     // §3.7 "Visible loss": every refusal is either on disk or counted
     assert_eq!(rejected + not_admitted, u64::from(n));
     assert!(std::fs::metadata(bed.segment(1)).unwrap().len() <= BUDGET);
@@ -293,7 +345,11 @@ fn ct_tel_62_a_torn_tail_is_truncated_and_mid_file_damage_is_corrupt() {
     torn.extend_from_slice(&good[good.len() - 40..good.len() - 20]);
     std::fs::write(&path, &torn).unwrap();
     let s = bed.open().unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), good, "the torn tail is truncated");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        good,
+        "the torn tail is truncated"
+    );
     drop(s);
     // a damaged byte inside the first audit frame, with a frame after it: corruption, never truncated
     let hdr_len = match frame::decode(&good) {
@@ -327,14 +383,20 @@ fn ct_tel_62_names_product_refuses_bed_files_bed_skips_exactly_six() {
     assert_eq!(bed.open_with(&BED, &|_| true).unwrap().boot(), 1);
     // and still refuses a seventh name
     std::fs::write(bed.spool_dir().join("stray.txt"), b"x").unwrap();
-    assert!(matches!(bed.open_with(&BED, &|_| true), Err(OpenError::Corrupt(_))));
+    assert!(matches!(
+        bed.open_with(&BED, &|_| true),
+        Err(OpenError::Corrupt(_))
+    ));
 }
 
 #[test]
 fn ct_tel_62_a_segment_the_owner_rule_refuses_is_corrupt() {
     let bed = Bed::new("owner");
     drop(bed.open().unwrap());
-    assert!(matches!(bed.open_with(&[], &|_| false), Err(OpenError::Corrupt(_))));
+    assert!(matches!(
+        bed.open_with(&[], &|_| false),
+        Err(OpenError::Corrupt(_))
+    ));
     assert!(bed.open_with(&[], &|_| true).is_ok());
 }
 

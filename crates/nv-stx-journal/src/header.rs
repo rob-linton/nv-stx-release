@@ -110,8 +110,7 @@ fn read_head(b: &[u8], at: &mut usize) -> Result<(u8, u64), HeaderError> {
         let s = b.get(*at..end).ok_or(HeaderError::Malformed)?;
         *at = end;
         // at most 8 bytes, so no bit is shifted out
-        Ok(s
-            .iter()
+        Ok(s.iter()
             .fold(0u64, |acc, x| acc.wrapping_shl(8) | u64::from(*x)))
     };
     let (v, min) = match info {
@@ -300,7 +299,10 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         let mut headers = std::collections::HashMap::new();
         let (mut read, mut refused) = (0, 0);
-        for line in text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
             let f: Vec<&str> = line.split(' ').collect();
             match f[0] {
                 "header" => {
@@ -311,7 +313,10 @@ mod tests {
                     assert_eq!(h.node_id, core::array::from_fn(|i| i as u8 + 1));
                     assert_eq!(h.created_seq, 1_000_001);
                     if f[1] == "v2-spool" {
-                        assert_eq!(header_payload_v2(&h.node_id, h.created_seq, Kind::Spool), unhex(f[4]));
+                        assert_eq!(
+                            header_payload_v2(&h.node_id, h.created_seq, Kind::Spool),
+                            unhex(f[4])
+                        );
                     }
                     if f[1] == "v1-legacy" {
                         assert_eq!(header_payload(&h.node_id, h.created_seq), unhex(f[4]));
