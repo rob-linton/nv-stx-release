@@ -556,6 +556,8 @@ pub(crate) async fn product_prestart(
         )));
     }
     #[cfg(feature = "provider-cp-019")]
+    let mut start = start;
+    #[cfg(feature = "provider-cp-019")]
     let meta = match &start.meta {
         None => {
             tracing::warn!(
@@ -564,7 +566,13 @@ pub(crate) async fn product_prestart(
             None
         }
         Some(id) => {
-            let adapter = crate::product_meta::build(cfg, id, start.catalog.clone())
+            // P3b-2 S3: the rings P9 installed move into the META host's ports (held once); a ring the ports refuse
+            // is 78, before the dial
+            let rings = crate::product_rings::ProductRings::from_installed(std::mem::take(
+                &mut start.rings,
+            ))
+            .map_err(|e| product_refused(format!("META host refused: {e}")))?;
+            let adapter = crate::product_meta::build(cfg, id, start.catalog.clone(), rings)
                 .await
                 .map_err(|e| match e {
                     crate::product_meta::ProductRefused::Config(s) => {

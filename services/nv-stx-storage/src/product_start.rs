@@ -55,6 +55,17 @@ pub(crate) fn synced(r: &KernelClockReading) -> bool {
     r.synchronised() && (0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us)
 }
 
+/// R-A (XO ruling, P3b-2 S3): the product META adapter's trusted-time reading, the same upper bound as the start's
+/// clock from one reading, in Unix milliseconds; `None` unless synchronised within the bound. Its only reader is
+/// `product_meta::SyncedUpper` (credential validity and plan, list and search token expiry).
+#[cfg_attr(
+    not(feature = "provider-cp-019"),
+    allow(dead_code, reason = "only the product META host reads it")
+)]
+pub(crate) fn upper_bound_ms(r: io::Result<KernelClockReading>) -> Option<u64> {
+    gate(r).map(|(ms, _)| ms)
+}
+
 /// The upper bound, `ms + ceil(maxerror) + 1`, from one reading; `None` unless synchronised within the bound.
 fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
     // SEAM-06 OD-LK-25: unauthenticated time, gated on the kernel's own sync state and bound (widened, storage start)
@@ -79,11 +90,8 @@ pub(crate) struct ProductStart {
         allow(dead_code, reason = "a bed build never starts a product acceptor")
     )]
     pub(crate) identity: Identity,
-    /// The installed rings, `s3-credential-seal` then `cp019-token-root`.
-    #[allow(
-        dead_code,
-        reason = "CP-019's seal and token root take them with the product MetaHost"
-    )]
+    /// The installed rings, `s3-credential-seal` then `cp019-token-root`; moved into the product META host's ports
+    /// (`product_rings`) when it is built, so the key bytes are held once.
     pub(crate) rings: Vec<RingInstall>,
     /// The verified first-tenant statement, for the T1 writer (9b-2+).
     pub(crate) bootstrap: Option<VerifiedBootstrap>,

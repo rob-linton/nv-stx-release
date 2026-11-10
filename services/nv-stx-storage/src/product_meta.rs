@@ -21,15 +21,18 @@
 //! (70 on a failure, as the bed's host). [`serve`] wraps the adapter as the acceptor's META host and starts the MVCC
 //! broker lease keeper beside it (nv-stx6's note on #1845: without it every snapshot stalls once the lease lapses).
 //!
-//! The adapter's other ports are honest absences until their owners deliver them: no `s3-credential-seal` ring
-//! ([`NoCredentialRing`]: `LookupCredential` refuses, ring not held), no SEAM-06 trusted time ([`NoTrustedTime`]), and
-//! no `cp019-token-root` ring (`()`: `ResolveRead` cannot seal).
+//! P3b-2 S3: the adapter's ring and clock ports. The rings are the start's P9 delivery ([`crate::product_rings`]:
+//! `s3-credential-seal` opens credential secrets, `cp019-token-root` seals and opens plan, list and search tokens). The
+//! clock is [`SyncedUpper`] (XO ruling R-A, 10 November 2026): the synchronised kernel clock's upper bound, `None`
+//! (every check refuses `AUZ_TIME_UNTRUSTED`) when unsynchronised or its error is over 5 s. The adapter reads its clock
+//! only for credential validity (`derive`) and token expiry (`ResolveRead`, LIST, search); retention, leases, Object
+//! Lock and writer locks never see it and stay fail-closed in a product build (`crate::stamp`).
 // SEAM-03 INV-MD-61 OD-MD-36: the product host's stand-ins are the signed catalog or none, never a bed source
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use nv_stx_auth::s3cred::{AuthError, Clock, SECRET_LEN, SealedSecret, SecretOpener};
+use nv_stx_auth::s3cred::Clock;
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
@@ -37,12 +40,13 @@ use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter};
 use nv_stx_identity::meta_identity::{self, MetaIdentity, MetaIdentitySource};
 use nv_stx_identity::service_identity::ServiceIdentity;
-use nv_stx_types::id::{ClusterId, CredentialId};
-use nv_stx_types::{NamespaceScope, ServiceRole};
-use zeroize::Zeroizing;
+use nv_stx_types::ServiceRole;
+use nv_stx_types::id::ClusterId;
 
 use crate::config::{MetaStore, StorageConfig};
 use crate::meta_serve::MetaHost;
+use crate::product_rings::{CredentialSealRing, ProductRings, TokenRoot};
+use crate::stamp::ReadKernelClock;
 
 /// The longest the build waits for CP-019's PD connection (the bed host's bound).
 const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,34 +70,33 @@ impl core::fmt::Display for ProductRefused {
     }
 }
 
-/// No `s3-credential-seal` ring is delivered to a product node yet (SEAM-13 §3.19): every `LookupCredential` refuses
-/// as "ring not held", never a key.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoCredentialRing;
+/// R-A (XO ruling, 10 November 2026, under SEAM-14 OD-AUZ-05 and SEAM-06 OD-LK-25 widened): the product adapter's
+/// trusted time, the synchronised kernel clock's upper bound (reading point plus maximum error), `None` when the kernel
+/// calls the clock unsynchronised, its error is over [`crate::product_start::SYNC_MAX_ERROR_US`] or the read fails, so
+/// every check then refuses `AUZ_TIME_UNTRUSTED`. Never the system clock. The upper bound refuses an expiry up to the
+/// error early, never late; a token issued on it lives at most 5 s longer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SyncedUpper {
+    read: ReadKernelClock,
+}
 
-impl SecretOpener for NoCredentialRing {
-    fn holds_ring(&self, _: NamespaceScope) -> bool {
-        false
-    }
+impl SyncedUpper {
+    /// The product's: the real kernel clock.
+    pub(crate) const PRODUCT: Self = Self {
+        read: nv_stx_kernel_clock::read,
+    };
 
-    fn open(
-        &self,
-        _: NamespaceScope,
-        _: CredentialId,
-        _: &SealedSecret,
-    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
-        Err(AuthError::DependencyUnavailable)
+    /// Over `read` (a test injects a reading).
+    #[cfg(test)]
+    pub(crate) const fn new(read: ReadKernelClock) -> Self {
+        Self { read }
     }
 }
 
-/// No SEAM-06 trusted time in a product build yet (OD-LK-25): every expiry check sees "unavailable", never the system
-/// clock.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoTrustedTime;
-
-impl Clock for NoTrustedTime {
+impl Clock for SyncedUpper {
     fn now_ms(&self) -> Option<u64> {
-        None
+        // SEAM-14 OD-AUZ-05: credential validity and token expiry only (R-A); one read, gated as the start is
+        crate::product_start::upper_bound_ms((self.read)())
     }
 }
 
@@ -103,26 +106,29 @@ pub(crate) type ProductAdapter<P> = LbAdapter<
     ProductStandIns,
     P,
     ProductStandIns,
-    NoCredentialRing,
-    NoTrustedTime,
-    (),
+    CredentialSealRing,
+    SyncedUpper,
+    TokenRoot,
     ProductStandIns,
 >;
 
-/// The product adapter of `stand_ins` over `store`, sealing for `cluster`.
+/// The product adapter of `stand_ins` over `store`, sealing for `cluster` with `rings`, on `clock` (R-A: the adapter's
+/// clock reads only credential validity and token expiry).
 pub(crate) fn adapter<P>(
     stand_ins: ProductStandIns,
     store: P,
     cluster: ClusterId,
+    rings: ProductRings,
+    clock: SyncedUpper,
 ) -> ProductAdapter<P> {
     LbAdapter::new(AdapterPorts {
         endpoints: stand_ins.clone(),
         assignments: stand_ins.clone(),
         store,
         guards: stand_ins.clone(),
-        opener: NoCredentialRing,
-        clock: NoTrustedTime,
-        ring: (),
+        opener: rings.seal,
+        clock,
+        ring: rings.token_root,
         holders: stand_ins,
         cluster,
     })
@@ -188,7 +194,8 @@ fn load_meta(
 }
 
 /// The product META host of `cfg` (module docs) for identity `id` over `stand_ins` (step 3, loaded once by the
-/// caller): CP-019's PD connection on the meta plane, then the adapter.
+/// caller) with the start's delivered `rings`: CP-019's PD connection on the meta plane, then the adapter on the
+/// kernel clock's upper bound ([`SyncedUpper::PRODUCT`], R-A).
 ///
 /// # Errors
 /// [`ProductRefused::Internal`] when PD cannot be reached in time or its metadata layout is not the one served.
@@ -196,6 +203,7 @@ pub(crate) async fn build(
     cfg: &StorageConfig,
     id: &ProductIdentity,
     stand_ins: ProductStandIns,
+    rings: ProductRings,
 ) -> Result<ProductAdapter<TikvAuthority>, ProductRefused> {
     // #1845 review MED-3 (option: re-run the check): CP-019 reads the CA, chain and key by path when it dials, so the
     // meta-plane credential is checked again immediately before, at the start's time; a CA file that gained a CA (or
@@ -270,7 +278,14 @@ pub(crate) async fn build(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
         "product C2 META host built over the signed metadata catalog"
     );
-    Ok(adapter(stand_ins, authority, id.cluster))
+    // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only
+    Ok(adapter(
+        stand_ins,
+        authority,
+        id.cluster,
+        rings,
+        SyncedUpper::PRODUCT,
+    ))
 }
 
 /// The product META host the acceptor serves C2 through.
@@ -279,9 +294,9 @@ pub(crate) type ProductMetaHost = MetaHost<
     ProductStandIns,
     TikvAuthority,
     ProductStandIns,
-    NoCredentialRing,
-    NoTrustedTime,
-    (),
+    CredentialSealRing,
+    SyncedUpper,
+    TokenRoot,
     ProductStandIns,
 >;
 

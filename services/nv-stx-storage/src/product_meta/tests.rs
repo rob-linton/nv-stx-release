@@ -4,6 +4,11 @@
 //! (test-doubles, dev edge only) holding namespace A's policy stripe 0, so the adapter's acceptance rule, stand-ins and
 //! snapshot run unchanged and the snapshot count is the independent oracle of "no read". Every DENY departs from the
 //! ALLOW by one input.
+//!
+//! P3b-2 S3: the delivered rings and the R-A clock. `LookupCredential` runs through the same product adapter over the
+//! signed catalog, with a credential record sealed under the `s3-credential-seal` member and an injected kernel clock
+//! reading; its independent oracle is SEAM-14's SigV4 derivation of the secret. The ring tests drive the product
+//! rings directly against nv-stx-auth's seal and CP-019's `TokenSealer`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -47,9 +52,28 @@ use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::{
-    EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+    BucketId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
+    TenantId,
 };
-use nv_stx_types::{CredentialRef, PolicyGuardKey, ServiceInstanceRef};
+use nv_stx_types::{CredentialRef, NamespaceScope, PolicyGuardKey, ServiceInstanceRef};
+
+use nv_stx_auth::AuthError;
+use nv_stx_auth::s3cred::seal::seal_secret;
+use nv_stx_auth::s3cred::{
+    CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, SecretOpener, SecretSealer,
+    date_start_ms, sigv4_signing_key,
+};
+use nv_stx_cp_019_tikv_metadata::record_value::credential_rows;
+use nv_stx_cp_019_tikv_metadata::token_seal::{Expect, TokenRootRing, TokenSealer};
+use nv_stx_identity::secrets::{
+    RingInstall, RingKey as IdRingKey, RingKeyState as IdState, RingPurpose as IdPurpose,
+    RingScope as IdScope, ServiceSecretRing,
+};
+use nv_stx_kernel_clock::KernelClockReading;
+use nv_stx_metadata::lb_adapter::LookupCredential;
+use nv_stx_metadata::lb_adapter::wire::{decode_credential_answer, encode_lookup_credential};
+use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::token::{TokenHeader, TokenKind};
 
 use super::*;
 use crate::acceptor::KEY_NAME;
@@ -294,6 +318,14 @@ fn doc() -> Vec<u8> {
             "tenant": s.tenant.to_text(),
             "namespace": s.namespace.to_text(),
             "tenant_mirror": 2,
+            // P3b-2 S3: the credential's principal, whose facts LookupCredential answers
+            "principal_mirrors": [{
+                "principal": principal().to_text(),
+                "generation": 4,
+                "kind": "local-user",
+                "home": format!("tenant:{}", s.tenant.to_text()),
+                "membership": "active",
+            }],
             "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
             "default_bucket_profile": "none",
             "namespace_authority": {
@@ -403,7 +435,13 @@ fn source(
 
 /// One `ReadPolicyState` through the product adapter of `s` over namespace A's store, and the store's snapshot count.
 fn read_policy_state(s: ProductSource) -> (Result<Vec<u8>, nv_stx_errors::NvStxError>, usize) {
-    let a = adapter(s.stand_ins, store_of_a(), s.cluster);
+    let a = adapter(
+        s.stand_ins,
+        store_of_a(),
+        s.cluster,
+        delivered(),
+        SyncedUpper::new(synced),
+    );
     let bytes = encode_read_policy_state(&request()).unwrap();
     let r = block(a.read_policy_state(&lb(), &bytes));
     (r, a.ports().store.snapshots())
@@ -497,6 +535,347 @@ fn deny_a_wrong_meta_plane() {
     // PRESERVE pair: the same world's own meta plane loads
     assert!(source(&cfg, &w.store("ok", true, &w.meta_ca), NOW_MS).is_ok());
     let _ = fs::remove_dir_all(&w.dir);
+}
+
+// ---- P3b-2 S3: the delivered rings and the R-A clock ------------------------------------------------------------------
+
+const DATE: [u8; 8] = *b"20261103";
+const REGION: &str = "us-east-1";
+const AKID: &str = "NXAAAAAAAAAAAAAAAAAA";
+/// The `s3-credential-seal` member 1's key, the `cp019-token-root` member 1's, and any second member's.
+const SEAL_KEY: [u8; 32] = [0x6B; 32];
+const TOKEN_KEY: [u8; 32] = [0x7C; 32];
+const OTHER_KEY: [u8; 32] = [0x2D; 32];
+
+fn principal() -> PrincipalId {
+    PrincipalId::from_bytes([0x50; 16]).unwrap()
+}
+
+fn credential_id() -> CredentialId {
+    CredentialId::from_bytes([0x43; 16]).unwrap()
+}
+
+fn secret() -> [u8; SECRET_LEN] {
+    [0x5A; SECRET_LEN]
+}
+
+/// One hour into `DATE`, in Unix nanoseconds.
+fn at_date_ns() -> i128 {
+    i128::from(date_start_ms(DATE).unwrap() + 3_600_000) * 1_000_000
+}
+
+/// An injected kernel clock reading at one hour into `DATE`: synchronised with a 2 ms error.
+fn synced() -> std::io::Result<KernelClockReading> {
+    Ok(KernelClockReading {
+        realtime_ns: at_date_ns(),
+        state: 0,
+        status: 0,
+        max_error_us: 2_000,
+        est_error_us: 0,
+    })
+}
+
+/// The same reading with the kernel's unsynchronised flag set.
+fn unsynced() -> std::io::Result<KernelClockReading> {
+    let mut r = synced()?;
+    r.status = nv_stx_kernel_clock::STA_UNSYNC;
+    Ok(r)
+}
+
+/// The same reading with a maximum error just over the 5 s bound.
+fn wide_error() -> std::io::Result<KernelClockReading> {
+    let mut r = synced()?;
+    r.max_error_us = crate::product_start::SYNC_MAX_ERROR_US + 1;
+    Ok(r)
+}
+
+fn member(key_id: u32, state: IdState, key: [u8; 32]) -> IdRingKey {
+    IdRingKey {
+        key_id,
+        state,
+        not_after_ms: u64::MAX,
+        secret: zeroize::Zeroizing::new(key),
+    }
+}
+
+/// The product rings of a P9 delivery whose `s3-credential-seal` holds `seal` and `cp019-token-root` holds `token`.
+fn rings(seal: Vec<IdRingKey>, token: Vec<IdRingKey>) -> ProductRings {
+    let ring = |purpose, keys| {
+        RingInstall::Advanced(ServiceSecretRing {
+            purpose,
+            scope: IdScope::Cluster,
+            generation: 1,
+            keys,
+        })
+    };
+    ProductRings::from_installed(vec![
+        ring(IdPurpose::S3CredentialSeal, seal),
+        ring(IdPurpose::Cp019TokenRoot, token),
+    ])
+    .unwrap()
+}
+
+/// A delivery with one Active member in each ring (key ID 1).
+fn delivered() -> ProductRings {
+    rings(
+        vec![member(1, IdState::Active, SEAL_KEY)],
+        vec![member(1, IdState::Active, TOKEN_KEY)],
+    )
+}
+
+/// Namespace A's store plus the credential's two rows (`0x08` and its `0x45` index), its secret sealed under
+/// `s3-credential-seal` member 1.
+fn store_with_credential() -> MemPolicyStore {
+    let mut m = store_of_a();
+    let rec = S3CredentialRecord {
+        credential_id: credential_id(),
+        access_key_id: AKID.to_owned(),
+        scope: scope(),
+        principal_id: principal(),
+        kind: CredentialKind::Permanent,
+        restriction: None,
+        sealed_secret: seal_secret(
+            &SEAL_KEY,
+            1,
+            scope(),
+            credential_id(),
+            &secret(),
+            &SystemRandom::new(),
+        )
+        .unwrap(),
+        state: CredentialState::Active,
+        credential_generation: CredentialGeneration::new(3).unwrap(),
+        created_at_ms: 1,
+        expires_at_ms: None,
+    };
+    for (k, v) in credential_rows(&rec).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
+/// One `LookupCredential` for `AKID` on endpoint 0x45 at generation 7 through the product adapter over the signed
+/// catalog of world `tag`, with the delivered rings, on the kernel clock reading `read`.
+fn lookup(
+    tag: &str,
+    read: crate::stamp::ReadKernelClock,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, nv_stx_errors::NvStxError> {
+    let w = World::new(tag);
+    let store = w.store(tag, true, &w.meta_ca);
+    let cfg = w.config(tag, Some(w.root.sign_catalog(1, &doc()).unwrap()));
+    let s = source(&cfg, &store, NOW_MS).unwrap();
+    let a = adapter(
+        s.stand_ins,
+        store_with_credential(),
+        s.cluster,
+        delivered(),
+        SyncedUpper::new(read),
+    );
+    let req = encode_lookup_credential(&LookupCredential {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        access_key_id: AKID.as_bytes().to_vec(),
+        date: DATE,
+        region: REGION.to_owned(),
+    })
+    .unwrap();
+    let r = block(a.lookup_credential(&lb(), &req));
+    let _ = fs::remove_dir_all(&w.dir);
+    r
+}
+
+/// A read-plan token header of namespace A, valid 30 s past `now_ms`.
+fn plan_header(now_ms: u64) -> TokenHeader {
+    TokenHeader {
+        kind: TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap()),
+        scope: scope(),
+        bucket: Some(BucketId::from_bytes([0x42; 16]).unwrap()),
+        scope_generation: 7,
+        expires_at_ms: NonZeroU64::new(now_ms + 30_000).unwrap(),
+        sealing_key_id: 0,
+    }
+}
+
+fn plan_expect(now_ms: u64) -> Expect {
+    let h = plan_header(now_ms);
+    Expect {
+        kind: h.kind,
+        authority: h.authority,
+        scope: h.scope,
+        bucket: h.bucket,
+        scope_generation: h.scope_generation,
+        now_ms,
+    }
+}
+
+/// ALLOW (SEAM-14 §3.8, R-A): with the delivered `s3-credential-seal` ring and a synchronised kernel clock, the product
+/// adapter derives the date-scoped key: it equals SEAM-14's SigV4 derivation of the secret, for the catalog's principal.
+#[test]
+fn product_meta_lookup_derives_with_the_delivered_seal_ring() {
+    let bytes = lookup("lookup-allow", synced).expect("derived");
+    let ans = decode_credential_answer(&bytes, &scope().namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(ans.principal, principal());
+    assert_eq!(ans.credential.id, credential_id());
+}
+
+/// DENY (SEAM-14 OD-AUZ-05, R-A): the same lookup on an unsynchronised kernel clock, or one whose maximum error is over
+/// 5 s, has no trusted time: `AUZ_TIME_UNTRUSTED`, no key. Never the system clock.
+#[test]
+fn product_meta_lookup_refuses_time_untrusted_when_unsynced() {
+    for (what, read) in [
+        ("unsynced", unsynced as crate::stamp::ReadKernelClock),
+        ("wide error", wide_error),
+    ] {
+        assert_eq!(SyncedUpper::new(read).now_ms(), None, "{what}");
+        let r = lookup(&format!("lookup-{}", what.replace(' ', "-")), read);
+        assert_eq!(
+            r.expect_err(what).code(),
+            nv_stx_errors::auz::AUZ_TIME_UNTRUSTED,
+            "{what}"
+        );
+    }
+    // the R-A reading is the upper bound: point + ceil(2 ms) + 1 ms
+    assert_eq!(
+        SyncedUpper::new(synced).now_ms(),
+        Some(u64::try_from(at_date_ns() / 1_000_000).unwrap() + 3)
+    );
+}
+
+/// DENY (SEAM-14 INV-AUZ-42, SEAM-03 §3.10): with no Active member, nothing is sealed: the credential sealer refuses
+/// and the token root names no sealing member, so CP-019's `TokenSealer` refuses, though the VerifyOnly members still
+/// open. PRESERVE pair: with member 2 Active beside them, both seal under member 2 and the results open.
+#[test]
+fn product_rings_seal_only_with_the_active_member() {
+    let now = NOW_MS;
+    let tokens = TokenSealer::new();
+    let none = rings(
+        vec![member(1, IdState::VerifyOnly, SEAL_KEY)],
+        vec![member(1, IdState::VerifyOnly, TOKEN_KEY)],
+    );
+    assert!(none.seal.holds_ring(scope()), "VerifyOnly still opens");
+    assert_eq!(
+        none.seal
+            .seal_active(scope(), credential_id(), &secret())
+            .unwrap_err(),
+        AuthError::DependencyUnavailable
+    );
+    assert_eq!(none.token_root.active(), None);
+    assert_eq!(
+        tokens
+            .seal(&none.token_root, &plan_header(now), b"plan", now)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::err::ERR_INTERNAL
+    );
+    // PRESERVE
+    let two = rings(
+        vec![
+            member(1, IdState::VerifyOnly, SEAL_KEY),
+            member(2, IdState::Active, OTHER_KEY),
+        ],
+        vec![
+            member(1, IdState::VerifyOnly, TOKEN_KEY),
+            member(2, IdState::Active, OTHER_KEY),
+        ],
+    );
+    let sealed = two
+        .seal
+        .seal_active(scope(), credential_id(), &secret())
+        .unwrap();
+    assert_eq!(sealed.key_id, 2);
+    assert_eq!(
+        *two.seal.open(scope(), credential_id(), &sealed).unwrap(),
+        secret()
+    );
+    assert_eq!(two.token_root.active(), Some(2));
+    let t = tokens
+        .seal(&two.token_root, &plan_header(now), b"plan", now)
+        .unwrap();
+    assert_eq!(
+        nv_stx_types::token::split(&t)
+            .unwrap()
+            .header
+            .sealing_key_id,
+        2
+    );
+    assert_eq!(
+        tokens
+            .open(&two.token_root, &t, &plan_expect(now))
+            .unwrap()
+            .as_slice(),
+        b"plan"
+    );
+}
+
+/// DENY (SEAM-13 §3.19): a Retired member opens nothing: a credential secret sealed under member 1 is refused once
+/// member 1 is Retired (and a ring of Retired members only holds no ring, so every key answers 503 alike), and a plan
+/// token sealed under member 1 no longer opens (`MD_TOKEN_INVALID`). PRESERVE pair: member 1 VerifyOnly opens both.
+#[test]
+fn a_retired_member_opens_nothing() {
+    let now = NOW_MS;
+    let tokens = TokenSealer::new();
+    let sealed = seal_secret(
+        &SEAL_KEY,
+        1,
+        scope(),
+        credential_id(),
+        &secret(),
+        &SystemRandom::new(),
+    )
+    .unwrap();
+    let t = tokens
+        .seal(&delivered().token_root, &plan_header(now), b"plan", now)
+        .unwrap();
+    let with_1 = |state| {
+        rings(
+            vec![
+                member(1, state, SEAL_KEY),
+                member(2, IdState::Active, OTHER_KEY),
+            ],
+            vec![
+                member(1, state, TOKEN_KEY),
+                member(2, IdState::Active, OTHER_KEY),
+            ],
+        )
+    };
+    let retired = with_1(IdState::Retired);
+    assert!(
+        retired
+            .seal
+            .open(scope(), credential_id(), &sealed)
+            .is_err(),
+        "a Retired member opened a secret"
+    );
+    assert_eq!(
+        tokens
+            .open(&retired.token_root, &t, &plan_expect(now))
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_TOKEN_INVALID
+    );
+    let only_retired = rings(
+        vec![member(1, IdState::Retired, SEAL_KEY)],
+        vec![member(1, IdState::Active, TOKEN_KEY)],
+    );
+    assert!(!only_retired.seal.holds_ring(scope()));
+    // PRESERVE
+    let verify = with_1(IdState::VerifyOnly);
+    assert_eq!(
+        *verify.seal.open(scope(), credential_id(), &sealed).unwrap(),
+        secret()
+    );
+    assert_eq!(
+        tokens
+            .open(&verify.token_root, &t, &plan_expect(now))
+            .unwrap()
+            .as_slice(),
+        b"plan"
+    );
 }
 
 // ---- S1.23 P3b: the product start's order (`serve::product_prestart`) -------------------------------------------------
@@ -676,7 +1055,8 @@ mod start_order {
         let mut pem = fs::read_to_string(&m.ca).unwrap();
         pem.push_str(&pki::cert_pem(extra.cert_der()));
         fs::write(&m.ca, pem).unwrap();
-        let r = block(build(&cfg, &id, p.catalog));
+        let rings = ProductRings::from_installed(p.rings).unwrap();
+        let r = block(build(&cfg, &id, p.catalog, rings));
         match r {
             Err(ProductRefused::Config(why)) => {
                 assert!(why.starts_with("identity.store.metadata"), "{why}");
