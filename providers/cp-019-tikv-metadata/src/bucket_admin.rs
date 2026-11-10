@@ -381,7 +381,13 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateBucketRequest<'_>,
 ) -> Result<PublicationMarker, MdError> {
-    let owner = req.scope.principal().principal;
+    // SEAM-03 INV-MD-02: a BucketAdmin scope comes from a request context, which always names its principal; a scope
+    // with none (an outbox grant's, S6.25 (F)) never creates a bucket
+    let owner = req
+        .scope
+        .principal()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
+        .principal;
     let name_key = BucketNameKey {
         name: req.name.to_vec(),
     };
@@ -712,6 +718,12 @@ async fn stage_create_grant<T: BucketAdminTxn>(
     if current.record.state != BucketState::Active as i32 {
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     }
+    // SEAM-03 INV-MD-02: the grantor is the context's principal; a scope with none never grants (S6.25 (F))
+    let granted_by = req
+        .scope
+        .principal()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
+        .principal;
     let grant = DestinationGrant {
         grant_id: req.grant.as_bytes().to_vec(),
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
@@ -720,7 +732,7 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         binding_id: Vec::new(),
         binding_generation: 0,
         actions: vec![ACTION_DERIVED_CREATE.to_owned()],
-        granted_by: req.scope.principal().principal.as_bytes().to_vec(),
+        granted_by: granted_by.as_bytes().to_vec(),
         created_ms: req.created_ms,
         expires_at_ms: 0,
         generation: 1,
