@@ -1,0 +1,1110 @@
+//! Real-binary layer of WP-D3-14 task 6 slice 3b: `KmsAdmin` over the supervisor channel (SCC) of the real
+//! `nv-stx-kms serve`, every test named `binary_*`. (The in-process layer, kms-core over its test bed's stand-in facts,
+//! is `nv-stx-kms-core`'s `admin::tests`: the `DestroyPending` walk and the persisted-nonce round trip, `inproc_*`.)
+//!
+//! The bed, per test: the development genesis (`src/test_fixtures.rs`, by `#[path]`) with version 1 revoked, so a
+//! destruction request passes guard 1 and reaches guard 2; a real development root issuing the KMS's `kms.local` leaf
+//! and the storage leaf that signs `KmsAdminAssertion`s (`role/storage` on the genesis node, whose development cluster
+//! is the KMS's); a verifier member key that signs SEAM-13 §3.16 feed snapshots into the feed file; and the binary,
+//! unsealed with its share on descriptor 3, its supervisor socket admitting this process's uid, and a fresh
+//! `NVSTX_INSTANCE_TOKEN` per launch. The test is the agent: it speaks SCC packets itself.
+//!
+//! Oracles, each independent of serve's own answer: the agent's own `check_hello_ack` (SEAM-17) against the token the
+//! test generated; the state store opened by the test after serve stopped (kms-core's `open_store` with the genesis
+//! shares): the key version records, and the applied entry index, which moves by one for each request that reached
+//! the handler (its persisted nonce) and by none for a refusal before it; and the raw answer packets compared byte for
+//! byte.
+//!
+//! Guard 2 (the kernel's `KeyRetentionClearance`) has no source in serve yet (owed, SEAM-06/SEAM-22), so a request
+//! that passes verification is refused `KMS_RETENTION_BLOCKED` by the handler: that answer is how these tests see a
+//! request reach the handler.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test code
+
+#[allow(dead_code)]
+#[path = "../src/test_fixtures.rs"]
+mod test_fixtures;
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _,
+};
+use nv_stx_auth::assertion::{self as auz, AssertionScope, KmsAdminAssertion};
+use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
+use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
+use nv_stx_identity::cert::IssueTime;
+use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
+use nv_stx_identity::decision::SelfApprovalGuard;
+use nv_stx_identity::decision::signer::AdmissionSigner;
+use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
+use nv_stx_identity::revocation::RevocationFeed;
+use nv_stx_identity::signing;
+use nv_stx_kms_core::destroy::COOLING_DAYS_DEFAULT;
+use nv_stx_kms_core::policy::{AuditIndex, AuditReserveTier};
+use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
+use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
+use nv_stx_kms_core::state::records::KeyVersionRecord;
+use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
+use nv_stx_kms_proto::admin::{
+    self as wire, Body as _, DestroySubOp, KeyDestructionBody, STATUS_REFUSED,
+};
+use nv_stx_kms_proto::keyref::KeyVersion;
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::SigAlg;
+use nv_stx_mgmt_api::scc::{self, Hello, KmsAdmin, Role, ScBody, SccRefusal};
+use nv_stx_types::ServiceRole;
+use nv_stx_types::id::{
+    ClusterId, CredentialId, KeyAuthorityId, KeyId, KmsMemberId, NodeId, PrincipalId,
+};
+use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::scope::NamespaceScope;
+
+use test_fixtures::{Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file};
+
+/// Genesis with version 1 revoked: a destruction request for it passes guard 1.
+const REVOKED: Genesis = Genesis {
+    k: 1,
+    n: 1,
+    store: true,
+    revoke_v1: true,
+};
+/// The entries that genesis applies (`src/test_fixtures.rs`: 1..=8, then 9 and 10 for `revoke_v1`).
+const GENESIS_ENTRIES: u64 = 10;
+/// Bound on serve's start.
+const READY_WITHIN: Duration = Duration::from_secs(30);
+/// serve's feed staleness bound (`src/admin.rs` `FEED_MAX_STALENESS_MS`, SEAM-13 §3.16 rule 3).
+const FEED_STALE_MS: u64 = 120_000;
+/// The verifier member that signs feed snapshots.
+const VERIFIER: [u8; 16] = [0xa7; 16];
+const VERIFIER_HOST: [u8; 16] = [0x51; 16];
+
+// ---------------------------------------------------------------------------------------------------------------
+// time and hex
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: the assertions and feed snapshots must be current on serve's wall-clock stand-in"
+)]
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the verifier feed signer (the dev-only nv-stx-identity/verifier edge)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ty;
+
+impl IdentityTypes for Ty {
+    type NodeId = [u8; 16];
+    type ChallengeId = u64;
+    type EvidenceId = u64;
+    type VerifierMemberId = [u8; 16];
+    type KeyEpoch = u32;
+    type PolicyGeneration = u64;
+    type HardwareClass = String;
+    type Requester = ([u8; 16], &'static str);
+
+    fn is_verifier_on(requester: &Self::Requester, node: &[u8; 16]) -> bool {
+        requester.0 == *node && requester.1 == "verifier"
+    }
+
+    fn class_profile(_: &String) -> DeploymentProfile {
+        DeploymentProfile::Bluefield
+    }
+}
+
+fn feed_signer() -> (AdmissionSigner<Ty>, Vec<u8>) {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+    let public = key.public_key().as_ref().to_vec();
+    let s = AdmissionSigner::new(
+        SelfApprovalGuard::new(
+            VERIFIER_HOST,
+            (VERIFIER_HOST, "verifier"),
+            (VERIFIER_HOST, "worker"),
+        ),
+        VERIFIER,
+        key,
+    );
+    (s, public)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the serve process
+
+/// The running binary; killed and reaped on drop.
+struct Serve(Child);
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn group_name(gid: u32) -> String {
+    let text = fs::read_to_string("/etc/group").unwrap();
+    text.lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            let _pw = f.next()?;
+            (f.next()?.parse::<u32>().ok()? == gid).then(|| name.to_owned())
+        })
+        .unwrap_or_else(|| panic!("harness: gid {gid} has no /etc/group entry"))
+}
+
+/// One P-256 key as the COSE signer (fixed) and the proof-of-possession signer (ASN.1).
+fn key_pair() -> (EcdsaKeyPair, EcdsaKeyPair) {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    (
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap(),
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap(),
+    )
+}
+
+/// A leaf of `root` for `role` on `node`: its DER and the fixed-width COSE signer of its key (and the PKCS#8).
+fn leaf(root: &DevRoot, node: &NodeId, role: ServiceRole) -> (Vec<u8>, EcdsaKeyPair, Vec<u8>) {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let fixed = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+    let asn1 = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+    let nonce = root.nonce().unwrap();
+    let pop = asn1
+        .sign(&rng, &pop_message(root.trust_domain(), node, role, &nonce))
+        .unwrap();
+    let der = root
+        .issue(
+            fixed.public_key().as_ref(),
+            pop.as_ref(),
+            node,
+            role,
+            &nonce,
+            IssueTime(now_ms() / 1000 - 60),
+        )
+        .unwrap()
+        .cert_der
+        .to_vec();
+    (der, fixed, pkcs8.as_ref().to_vec())
+}
+
+/// What a bed's serve is started with.
+#[derive(Clone, Copy)]
+struct Launch {
+    /// The supervisor socket admits this uid.
+    agent_uid: u32,
+    /// The six signer-check flags are passed.
+    signer_inputs: bool,
+}
+
+struct Bed {
+    scratch: Scratch,
+    fixture: Fixture,
+    state_dir: PathBuf,
+    root: DevRoot,
+    /// The storage leaf that signs assertions, and its COSE key.
+    signer_leaf: Vec<u8>,
+    signer_key: EcdsaKeyPair,
+    feed: AdmissionSigner<Ty>,
+    feed_file: PathBuf,
+    /// The fixed serve flags (state, TLS, sockets).
+    base_args: Vec<OsString>,
+    token: Option<InstanceToken>,
+    serve: Option<Serve>,
+}
+
+fn bed(tag: &str) -> Bed {
+    let scratch = Scratch::new(tag);
+    let dir = scratch.0.clone();
+    let mkdir = |name: &str| {
+        let p = dir.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        p
+    };
+    let state_dir = mkdir("state");
+    let fixture = genesis(&state_dir, REVOKED);
+    assert_eq!(fixture.shares.len(), 1, "harness: a 1-of-1 genesis");
+    // the oracle of "unchanged": the state as genesis left it, before serve ever opens it
+    copy_dir(&state_dir, &dir.join("pristine"));
+    let ausk_public = dir.join("ausk.pub");
+    write_file(&ausk_public, &fixture.ausk_public, 0o644);
+    let share = dir.join("share-0");
+    write_file(&share, &fixture.shares[0], 0o600);
+    let root = DevRoot::create(
+        &dir.join("dev-identity"),
+        IssueTime(now_ms() / 1000 - 3_600),
+    )
+    .unwrap();
+    let node = NodeId::from_bytes(fixture.node).unwrap();
+    let (kms_leaf, _, kms_pkcs8) = leaf(&root, &node, ServiceRole::Kms);
+    let (signer_leaf, signer_key, _) = leaf(&root, &node, ServiceRole::Storage);
+    let cert_chain = dir.join("chain.pem");
+    write_file(&cert_chain, pem("CERTIFICATE", &kms_leaf).as_bytes(), 0o644);
+    let key_file = dir.join("key.pem");
+    write_file(&key_file, pem("PRIVATE KEY", &kms_pkcs8).as_bytes(), 0o600);
+    let ca = dir.join("ca.pem");
+    write_file(
+        &ca,
+        pem("CERTIFICATE", root.certificate().as_ref()).as_bytes(),
+        0o644,
+    );
+    let (feed, feed_public) = feed_signer();
+    let members = dir.join("verifier-members");
+    write_file(
+        &members,
+        format!("{} {}\n", hex(&VERIFIER), hex(&feed_public)).as_bytes(),
+        0o644,
+    );
+    let run = mkdir("run");
+    fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let own = fs::metadata(&dir).unwrap();
+    let cluster = dev_cluster(&node).unwrap();
+    let mut base_args: Vec<OsString> = Vec::new();
+    let mut push = |a: &str, v: &dyn AsRef<std::ffi::OsStr>| {
+        base_args.push(a.into());
+        base_args.push(v.as_ref().to_owned());
+    };
+    push("--state-dir", &state_dir);
+    push("--ausk-public", &ausk_public);
+    push("--share-fd", &"3");
+    push("--separation", &"dpu");
+    push("--cert-chain", &cert_chain);
+    push("--key-file", &key_file);
+    push("--client-ca", &ca);
+    push("--client-uid", &own.uid().to_string());
+    push("--client-group", &group_name(own.gid()));
+    push("--socket", &run.join("kms/local.sock"));
+    push("--agent-group", &group_name(own.gid()));
+    push(
+        "--supervisor-socket",
+        &run.join("supervisor/kms/supervisor.sock"),
+    );
+    push("--svc-ca", &ca);
+    push("--trust-domain", &root.trust_domain());
+    push("--cluster-id", &hex(cluster.as_bytes()));
+    push("--node-id", &hex(&fixture.node));
+    push("--feed-file", &dir.join("feed.v1"));
+    push("--verifier-members", &members);
+    Bed {
+        feed_file: dir.join("feed.v1"),
+        scratch,
+        fixture,
+        state_dir,
+        root,
+        signer_leaf,
+        signer_key,
+        feed,
+        base_args,
+        token: None,
+        serve: None,
+    }
+}
+
+/// The number of arguments in `base_args` that are signer-check flags (the last six pairs).
+const SIGNER_ARGS: usize = 12;
+
+impl Bed {
+    fn node(&self) -> NodeId {
+        NodeId::from_bytes(self.fixture.node).unwrap()
+    }
+    fn cluster(&self) -> ClusterId {
+        dev_cluster(&self.node()).unwrap()
+    }
+    fn authority(&self) -> KeyAuthorityId {
+        KeyAuthorityId::from_bytes(self.fixture.authority).unwrap()
+    }
+    fn member(&self) -> KmsMemberId {
+        KmsMemberId::from_bytes(self.fixture.member).unwrap()
+    }
+    fn supervisor_socket(&self) -> PathBuf {
+        self.scratch.0.join("run/supervisor/kms/supervisor.sock")
+    }
+
+    /// Writes a feed snapshot signed by the verifier member, issued at `issued_at_ms` (rename into place).
+    fn write_feed(&self, generation: u64, issued_at_ms: u64) {
+        let bytes = self
+            .feed
+            .sign_feed(&RevocationFeed {
+                cluster_id: *self.cluster().as_bytes(),
+                trust_domain: self.root.trust_domain().to_owned(),
+                generation,
+                base_generation: 0,
+                issued_at_ms,
+                entries: Vec::new(),
+                trust_bundle_generation: 1,
+                heartbeat: true,
+            })
+            .unwrap();
+        self.replace_feed(&bytes);
+    }
+
+    fn replace_feed(&self, bytes: &[u8]) {
+        let tmp = self.scratch.0.join("feed.tmp");
+        let _ = fs::remove_file(&tmp);
+        write_file(&tmp, bytes, 0o644);
+        fs::rename(&tmp, &self.feed_file).unwrap();
+    }
+
+    /// Starts serve (stopping a running one first) with a fresh instance token and waits for `READY=1`.
+    fn start(&mut self, launch: Launch) {
+        self.stop();
+        let token = InstanceToken::generate().unwrap();
+        let mut args = self.base_args.clone();
+        if !launch.signer_inputs {
+            args.truncate(args.len() - SIGNER_ARGS);
+        }
+        let notify_path = self.scratch.0.join("notify.sock");
+        let _ = fs::remove_file(&notify_path);
+        let notify = UnixDatagram::bind(&notify_path).unwrap();
+        notify
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let share = self.scratch.0.join("share-0");
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+            .arg(env!("CARGO_BIN_EXE_nv-stx-kms"))
+            .arg(&share)
+            .arg("serve")
+            .args(&args)
+            .args(["--agent-uid", &launch.agent_uid.to_string()])
+            .env("NOTIFY_SOCKET", &notify_path)
+            .env(INSTANCE_TOKEN_ENV, token.env_value())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut serve = Serve(child);
+        let started = Instant::now();
+        let mut buf = [0u8; 256];
+        loop {
+            match notify.recv(&mut buf) {
+                Ok(n) if buf[..n].split(|b| *b == b'\n').any(|l| l == b"READY=1") => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("harness: NOTIFY_SOCKET: {e}"),
+            }
+            if let Some(status) = serve.0.try_wait().unwrap() {
+                panic!("nv-stx-kms serve exited before READY=1: {status}");
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "harness: no READY=1 within {READY_WITHIN:?}"
+            );
+        }
+        self.token = Some(token);
+        self.serve = Some(serve);
+    }
+
+    fn stop(&mut self) {
+        self.serve = None;
+    }
+
+    /// Stops serve and opens the state store with the genesis share (the test's own oracle).
+    fn open_state(&mut self) -> UnsealedStore {
+        self.stop();
+        open_state(&self.state_dir, &self.fixture)
+    }
+
+    /// An SCC session: connect, `Hello`, and the agent's own check of the `HelloAck` against this launch's token.
+    fn scc(&self) -> Agent {
+        let a = Agent::connect(&self.supervisor_socket());
+        a.send(&scc::encode_packet(ScBody::Hello(Hello::current())).unwrap());
+        let ack = match scc::decode_packet(&a.recv().expect("a HelloAck")).unwrap() {
+            ScBody::HelloAck(ack) => ack,
+            other => panic!("not a HelloAck: {other:?}"),
+        };
+        let checked = scc::check_hello_ack(self.token.as_ref().unwrap(), Role::Kms, &ack).unwrap();
+        assert!(scc::may_relay_kms_admin(&checked));
+        a
+    }
+
+    /// The assertion the storage node's admin route mints for `op_body` in `scope`, for this bed's member.
+    fn assertion(&self, op_body: &[u8], scope: NamespaceScope) -> KmsAdminAssertion {
+        KmsAdminAssertion {
+            principal_id: PrincipalId::from_bytes([0x3c; 16]).unwrap(),
+            roles: ["namespace.key-admin".to_owned()].into_iter().collect(),
+            session_id: CredentialId::from_bytes([0x22; 16]).unwrap(),
+            authority: AuthorityScope::Cluster(self.cluster()),
+            audience: auz::audience_for(&self.authority()),
+            op: 0x0225,
+            op_digest: auz::op_digest(op_body),
+            scope: AssertionScope::Namespace(scope),
+            approval_id: None,
+            issued_at_ms: now_ms(),
+            ttl_ms: auz::MAX_TTL_MS,
+            nonce: random16(),
+            member: self.member(),
+        }
+    }
+
+    fn sign_with(&self, key: &EcdsaKeyPair, a: &KmsAdminAssertion) -> Vec<u8> {
+        let mut h = Sign1Header::new(CoseAlg::Es256);
+        h.content_type = Some(auz::CONTENT_TYPE.to_owned());
+        h.x5chain = vec![self.signer_leaf.clone(), self.root.certificate().to_vec()];
+        sign1(
+            &h,
+            &auz::payload_value(a).unwrap(),
+            signing::EXTERNAL_AAD,
+            |tbs| {
+                key.sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            },
+        )
+        .unwrap()
+    }
+
+    /// A signed request to destroy `key_id` v`n` in `scope`, with `tweak` applied to the assertion first.
+    fn request_with(
+        &self,
+        key_id: KeyId,
+        n: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = body(key_id, n);
+        let mut a = self.assertion(&op_body, scope);
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        encode_request(signed, op_body, scope)
+    }
+
+    /// The valid request for v1 of the genesis key.
+    fn request(&self) -> Vec<u8> {
+        self.request_with(self.fixture.key_id, 1, self.fixture.scope, |_| {})
+    }
+}
+
+fn open_state(state_dir: &Path, f: &Fixture) -> UnsealedStore {
+    let m =
+        UnsealManifest::from_cbe_bytes(&fs::read(state_dir.join("unseal/manifest.v1")).unwrap())
+            .unwrap();
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .unwrap()
+        .signer_key_id;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: &f.ausk_public,
+    }];
+    let opts = OpenOptions::new(
+        KeyAuthorityId::from_bytes(m.authority_id.0).unwrap(),
+        ReleaseFloor {
+            artifact_name: "nv-stx-kms".to_owned(),
+            security_version: 1,
+        },
+    );
+    open_store(
+        &state_dir.join("state"),
+        &opts,
+        &pinned,
+        &m,
+        &f.all_shares(),
+    )
+    .unwrap()
+}
+
+/// The version records of the genesis key (v1 revoked, v2 active) and the applied entry index.
+fn state_of(opened: &UnsealedStore, f: &Fixture) -> (Vec<KeyVersionRecord>, u64) {
+    let applied = opened.applied.commit_index();
+    let view = opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(applied),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap();
+    let recs = (1..=2)
+        .map(|n| {
+            view.version_record(&f.scope, &f.key_id, KeyVersion::new(n).unwrap())
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    (recs, applied)
+}
+
+/// The op body of a destruction request (reason 2 `KeyCompromised`, the default cooling).
+fn body(key_id: KeyId, n: u64) -> Vec<u8> {
+    KeyDestructionBody {
+        key_id: key_id.as_bytes().to_vec(),
+        version: n,
+        sub_op: DestroySubOp::Request.code(),
+        reason: 2,
+        cooling_days: COOLING_DAYS_DEFAULT,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+/// The request the agent relays; its `principal` is the relay's statement, never an authorization.
+fn request_msg(
+    assertion: Vec<u8>,
+    op_body: Vec<u8>,
+    scope: NamespaceScope,
+) -> wire::KmsAdminRequest {
+    wire::KmsAdminRequest {
+        admin_version: wire::ADMIN_VERSION,
+        request_id: random16().to_vec(),
+        principal: Some(wire::PrincipalContext {
+            principal_id: vec![0xee; 16],
+            roles: vec!["system.kms-admin".to_owned()],
+            session_id: vec![0x22; 16],
+            authority: Some(wire::AuthorityScope {
+                kind: 2,
+                id: random16().to_vec(),
+            }),
+        }),
+        authorization_assertion: assertion,
+        scope: Some(wire::KmsAdminRequest::namespace_scope(&scope)),
+        op: wire::OP_KEY_DESTRUCTION,
+        op_body,
+        approval_id: Vec::new(),
+        trace_context: Vec::new(),
+    }
+}
+
+fn encode_request(assertion: Vec<u8>, op_body: Vec<u8>, scope: NamespaceScope) -> Vec<u8> {
+    request_msg(assertion, op_body, scope)
+        .encode_body()
+        .unwrap()
+        .to_vec()
+}
+
+/// Another tenant's namespace.
+fn scope_b() -> NamespaceScope {
+    NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes(random16()).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(random16()).unwrap(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the agent end
+
+struct Agent(OwnedFd);
+
+impl Agent {
+    fn connect(path: &Path) -> Agent {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+        let fd = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::connect(&fd, &SocketAddrUnix::new(path).unwrap()).unwrap();
+        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(Duration::from_secs(30)))
+            .unwrap();
+        Agent(fd)
+    }
+    /// Sends one packet (an error after the KMS closed is ignored: the next `recv` reports the close).
+    fn send(&self, packet: &[u8]) {
+        let _ = rustix::net::send(&self.0, packet, rustix::net::SendFlags::NOSIGNAL);
+    }
+    /// One packet, or `None` when the KMS closed the connection.
+    fn recv(&self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 64 * 1024];
+        match rustix::net::recv(&self.0, &mut buf[..], rustix::net::RecvFlags::empty()) {
+            Ok((0, _)) | Err(_) => None,
+            Ok((n, _)) => Some(buf[..n].to_vec()),
+        }
+    }
+    /// `KmsAdmin` → the raw answer packet and its decoded `KmsAdminResult`.
+    fn admin(&self, request: &[u8]) -> (Vec<u8>, wire::KmsAdminResult) {
+        self.send(
+            &scc::encode_packet(ScBody::KmsAdmin(KmsAdmin {
+                request: request.to_vec(),
+            }))
+            .unwrap(),
+        );
+        let packet = self.recv().expect("a KmsAdminResult");
+        let ScBody::KmsAdminResult(r) = scc::decode_packet(&packet).unwrap() else {
+            panic!("not a KmsAdminResult");
+        };
+        (
+            packet,
+            wire::KmsAdminResult::decode_body(&r.result).unwrap(),
+        )
+    }
+}
+
+/// A refusal answer: status 1, exactly `code`, nothing else.
+#[track_caller]
+fn refused(r: &wire::KmsAdminResult, code: &str) {
+    assert_eq!(r.status, STATUS_REFUSED, "{r:?}");
+    assert_eq!(r.detail, code, "{r:?}");
+    assert!(
+        r.body.is_empty() && r.approval_id.is_empty() && r.audit_index == 0,
+        "{r:?}"
+    );
+}
+
+fn own_uid() -> u32 {
+    nv_stx_net::proc_ids::current().unwrap().euid
+}
+
+fn launch() -> Launch {
+    Launch {
+        agent_uid: own_uid(),
+        signer_inputs: true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// allow: the launch proof, and a request reaching the handler
+
+/// ALLOW (real binary): the `HelloAck` passes the agent's own check against the token the test launched serve with
+/// and offers `kms-admin.v1`; a verified request reaches the handler (guard 2 refuses it: no clearance source) and
+/// writes only its nonce (one entry). DENY: the same ack fails the check against another token.
+#[test]
+fn binary_hello_ack_carries_the_launch_token_and_a_verified_request_reaches_the_handler() {
+    let mut b = bed("scc-allow");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let (_, r) = a.admin(&b.request());
+    refused(&r, "KMS_RETENTION_BLOCKED");
+
+    // DENY: another launch's token does not pass the agent's check
+    let a2 = Agent::connect(&b.supervisor_socket());
+    a2.send(&scc::encode_packet(ScBody::Hello(Hello::current())).unwrap());
+    let ScBody::HelloAck(ack) = scc::decode_packet(&a2.recv().unwrap()).unwrap() else {
+        panic!("not a HelloAck");
+    };
+    let other = InstanceToken::generate().unwrap();
+    assert_eq!(
+        scc::check_hello_ack(&other, Role::Kms, &ack),
+        Err(SccRefusal::TokenMismatch)
+    );
+    drop((a, a2));
+
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "the handler wrote the nonce, nothing else",
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// deny before the handler
+
+/// DENY (real binary), each before the handler, the store unchanged (no entry applied, the version records as
+/// genesis wrote them): a missing assertion, a forged one (a flipped signature byte; a flipped payload byte), one
+/// signed by a key the leaf does not certify, and an assertion for another member. PRESERVE: the valid request on the
+/// same session still reaches the handler afterwards (counted once).
+#[test]
+fn binary_deny_before_the_handler_missing_forged_wrong_key_and_member_mismatch() {
+    let mut b = bed("scc-deny");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+
+    // missing: the strict encoder refuses an empty assertion, so a marker is encoded and its field cut out
+    let marker = vec![0xa5, 0x5a, 0xa5];
+    let mut raw = encode_request(marker, body(b.fixture.key_id, 1), b.fixture.scope);
+    let field = [0x22, 0x03, 0xa5, 0x5a, 0xa5];
+    let at = raw.windows(field.len()).position(|w| w == field).unwrap();
+    raw.drain(at..at + field.len());
+    refused(&a.admin(&raw).1, "ERR_MALFORMED_MESSAGE");
+
+    // forged: a flipped signature byte, then a flipped nonce byte under the original signature
+    let op_body = body(b.fixture.key_id, 1);
+    let good = b.assertion(&op_body, b.fixture.scope);
+    let signed = b.sign_with(&b.signer_key, &good);
+    let mut sig = signed.clone();
+    *sig.last_mut().unwrap() ^= 0x01;
+    refused(
+        &a.admin(&encode_request(sig, op_body.clone(), b.fixture.scope))
+            .1,
+        "ID_KEY_POSSESSION_FAILED",
+    );
+    let mut payload = signed.clone();
+    let at = payload.windows(16).position(|w| w == good.nonce).unwrap();
+    payload[at] ^= 0x01;
+    refused(
+        &a.admin(&encode_request(payload, op_body.clone(), b.fixture.scope))
+            .1,
+        "ID_KEY_POSSESSION_FAILED",
+    );
+
+    // wrong key: the real chain, signed by a key the leaf does not certify
+    let (wrong, _) = key_pair();
+    let other = b.assertion(&op_body, b.fixture.scope);
+    refused(
+        &a.admin(&encode_request(
+            b.sign_with(&wrong, &other),
+            op_body.clone(),
+            b.fixture.scope,
+        ))
+        .1,
+        "ID_KEY_POSSESSION_FAILED",
+    );
+
+    // member mismatch: a valid assertion naming another KMS member (key 13)
+    let for_other_member = b.request_with(b.fixture.key_id, 1, b.fixture.scope, |a| {
+        a.member = KmsMemberId::from_bytes(random16()).unwrap();
+    });
+    refused(&a.admin(&for_other_member).1, "AUZ_TOKEN_INVALID");
+
+    // PRESERVE: the signed original was never spent, and reaches the handler
+    refused(
+        &a.admin(&encode_request(signed, op_body, b.fixture.scope)).1,
+        "KMS_RETENTION_BLOCKED",
+    );
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the PRESERVE request reached the handler",
+    );
+}
+
+/// DENY (real binary): a supervisor peer whose uid is not the agent's is closed before any byte is read (no HelloAck,
+/// no answer to a `KmsAdmin`), and the store is unchanged.
+#[test]
+fn binary_deny_a_peer_off_the_agent_uid_is_closed_unread() {
+    let mut b = bed("scc-peer");
+    b.write_feed(1, now_ms());
+    let own = own_uid();
+    b.start(Launch {
+        agent_uid: own.wrapping_add(1).max(1),
+        signer_inputs: true,
+    });
+    let a = Agent::connect(&b.supervisor_socket());
+    a.send(&scc::encode_packet(ScBody::Hello(Hello::current())).unwrap());
+    a.send(
+        &scc::encode_packet(ScBody::KmsAdmin(KmsAdmin {
+            request: b.request(),
+        }))
+        .unwrap(),
+    );
+    assert_eq!(a.recv(), None, "the refused peer receives nothing");
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES, "nothing was written");
+}
+
+/// DENY (real binary), each closing the connection unanswered with the store unchanged: a packet over the 20 KiB
+/// receive slot, a `Hello` of another protocol major, a `KmsAdmin` before `Hello`, and a second `Hello`. PRESERVE: a
+/// new session afterwards still gets its `HelloAck` and answers.
+#[test]
+fn binary_deny_oversize_major_mismatch_kms_admin_before_hello_and_a_second_hello() {
+    let mut b = bed("scc-frames");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+
+    let a = Agent::connect(&b.supervisor_socket());
+    a.send(&vec![0x0a; 20 * 1024 + 1]);
+    assert_eq!(a.recv(), None, "an oversize packet closes the connection");
+
+    let a = Agent::connect(&b.supervisor_socket());
+    a.send(
+        &scc::encode_packet(ScBody::Hello(Hello {
+            protocol_major: 2,
+            protocol_minor: 0,
+        }))
+        .unwrap(),
+    );
+    assert_eq!(a.recv(), None, "a Hello of major 2 gets no HelloAck");
+
+    let a = Agent::connect(&b.supervisor_socket());
+    a.send(
+        &scc::encode_packet(ScBody::KmsAdmin(KmsAdmin {
+            request: b.request(),
+        }))
+        .unwrap(),
+    );
+    assert_eq!(a.recv(), None, "a KmsAdmin before Hello is not answered");
+
+    let a = b.scc();
+    a.send(&scc::encode_packet(ScBody::Hello(Hello::current())).unwrap());
+    assert_eq!(a.recv(), None, "a second Hello closes the session");
+
+    // PRESERVE
+    let a = b.scc();
+    refused(&a.admin(&b.request()).1, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the PRESERVE request reached the handler",
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// concealment
+
+/// DENY (real binary): another namespace's key (the genesis key, asked for by a key admin of namespace B) and an
+/// unknown key (a random key ID in the caller's own namespace) answer the same bytes, `AUZ_NOT_FOUND`, and each writes
+/// the same thing: one entry (its nonce), the version records unchanged.
+#[test]
+fn binary_foreign_key_and_unknown_key_answer_identical_bytes() {
+    let mut b = bed("scc-conceal");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let foreign = b.request_with(b.fixture.key_id, 1, scope_b(), |_| {});
+    let unknown = b.request_with(
+        KeyId::from_bytes(random16()).unwrap(),
+        1,
+        b.fixture.scope,
+        |_| {},
+    );
+    let (f_bytes, f) = a.admin(&foreign);
+    refused(&f, "AUZ_NOT_FOUND");
+    let (u_bytes, u) = a.admin(&unknown);
+    assert_eq!(f_bytes, u_bytes, "the same packet bytes");
+    assert_eq!(f, u);
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES + 2, "each wrote its nonce and nothing else");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the feed
+
+/// DENY (real binary): `ID_REVOCATION_FEED_STALE` with no feed file, with a snapshot older than 120 s, and with a
+/// fresh snapshot signed by a key that is no verifier member's; none reaches the handler. PRESERVE: a fresh member
+/// snapshot written into the same file is picked up by the running serve and the request reaches the handler.
+#[test]
+fn binary_feed_missing_stale_or_unsigned_refuses_id_revocation_feed_stale() {
+    let mut b = bed("scc-feed");
+    b.start(launch());
+    let a = b.scc();
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    b.write_feed(1, now_ms() - FEED_STALE_MS - 5_000);
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    let (stranger, _) = feed_signer();
+    let bytes = stranger
+        .sign_feed(&RevocationFeed {
+            cluster_id: *b.cluster().as_bytes(),
+            trust_domain: b.root.trust_domain().to_owned(),
+            generation: 2,
+            base_generation: 0,
+            issued_at_ms: now_ms(),
+            entries: Vec::new(),
+            trust_bundle_generation: 1,
+            heartbeat: true,
+        })
+        .unwrap();
+    b.replace_feed(&bytes);
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    // PRESERVE
+    b.write_feed(3, now_ms());
+    refused(&a.admin(&b.request()).1, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the PRESERVE request reached the handler",
+    );
+}
+
+/// DENY (real binary): started without the signer-check inputs, serve still starts and answers `Hello`, and every
+/// `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE` with the store unchanged, a fresh feed file notwithstanding.
+#[test]
+fn binary_signer_inputs_absent_start_and_refuse_every_kms_admin() {
+    let mut b = bed("scc-noinputs");
+    b.write_feed(1, now_ms());
+    b.start(Launch {
+        agent_uid: own_uid(),
+        signer_inputs: false,
+    });
+    let a = b.scc();
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES, "nothing was written");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the instance token
+
+/// DENY (real binary): with a supervisor socket, a missing, malformed (short, upper-case) or all-zero
+/// `NVSTX_INSTANCE_TOKEN` refuses the start: exit 78, one stderr line naming the kind, never the value, stdout empty.
+#[test]
+fn binary_bad_instance_token_exits_78_with_one_stderr_line() {
+    let b = bed("scc-token");
+    let valid = InstanceToken::generate().unwrap().env_value();
+    let cases: [(Option<String>, &str); 4] = [
+        (None, "is not set"),
+        (Some(valid[..63].to_owned()), "has length 63"),
+        (Some(format!("A{}", &valid[1..])), "is not lowercase hex"),
+        (Some("0".repeat(64)), "is all zero"),
+    ];
+    for (value, why) in cases {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nv-stx-kms"));
+        c.arg("serve")
+            .args(&b.base_args)
+            .args(["--agent-uid", &own_uid().to_string()])
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("RUST_LOG")
+            .env_remove(INSTANCE_TOKEN_ENV);
+        if let Some(v) = &value {
+            c.env(INSTANCE_TOKEN_ENV, v);
+        }
+        let o = c.output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(78), "{why}: {err}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.starts_with("nv-stx-kms serve: config: the instance token is refused: "),
+            "{err}"
+        );
+        assert!(err.contains(why), "{err}");
+        if let Some(v) = &value {
+            assert!(
+                !err.contains(v.as_str()),
+                "the value is never echoed: {err}"
+            );
+        }
+        assert!(
+            !b.supervisor_socket().exists(),
+            "refused before anything was bound"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the XO gate
+
+/// XO GATE (real binary, SEAM-14 owner decision of 9 Nov 2026):
+/// - the same request bytes after a real restart of serve are `AUZ_REPLAY` (the nonce persisted with the first);
+/// - a fresh assertion after the restart passes verification and reaches the handler (`KMS_RETENTION_BLOCKED`), and
+///   the store holds nothing new but the nonces (one entry each, the version records as genesis wrote them);
+/// - a second member (the same state, its applied stamp written by another `KmsMemberId`) refuses an assertion bound
+///   to the first member `AUZ_TOKEN_INVALID`.
+#[test]
+fn binary_xo_gate_replay_after_restart_fresh_after_restart_and_a_second_member() {
+    let mut b = bed("scc-xo");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let first = b.request();
+    let a = b.scc();
+    refused(&a.admin(&first).1, "KMS_RETENTION_BLOCKED");
+    drop(a);
+
+    // a real restart: the process is killed and a new one opens the same state
+    b.start(launch());
+    let a = b.scc();
+    refused(&a.admin(&first).1, "AUZ_REPLAY");
+    refused(&a.admin(&b.request()).1, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 2,
+        "two nonces, nothing else; the replay wrote nothing",
+    );
+
+    // a second member: a copy of the state whose last applied entry another member stamped
+    let second = b.scratch.0.join("second-state");
+    copy_dir(&b.state_dir, &second);
+    let opened = open_state(&second, &b.fixture);
+    let next = opened.applied.commit_index() + 1;
+    let other = KmsMemberId::from_bytes(random16()).unwrap();
+    opened
+        .store
+        .sweep_leases(&EntryContext {
+            stamp: AuthorityStamp::new(opened.applied.term(), next, other),
+            audit: AuditIndex(next),
+            now: test_now(),
+        })
+        .unwrap();
+    drop(opened);
+    let pos = b.base_args.iter().position(|a| a == "--state-dir").unwrap();
+    b.base_args[pos + 1] = second.clone().into_os_string();
+    b.start(launch());
+    let a = b.scc();
+    // a fresh assertion for the first member, never seen by any member
+    refused(&a.admin(&b.request()).1, "AUZ_TOKEN_INVALID");
+    // and the first request's bytes
+    refused(&a.admin(&first).1, "AUZ_TOKEN_INVALID");
+    drop(a);
+    b.stop();
+    let after = open_state(&second, &b.fixture);
+    assert_eq!(after.applied.member_id(), other);
+    assert_eq!(
+        after.applied.commit_index(),
+        next,
+        "the second member wrote nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// helpers
+
+impl Bed {
+    /// Stops serve and asserts the store's applied entry index is `applied` and the genesis key's version records are
+    /// exactly as genesis wrote them (the pristine copy's).
+    #[track_caller]
+    fn assert_state(&mut self, applied: u64, why: &str) {
+        let pristine = self.scratch.0.join("pristine");
+        let (want, genesis_applied) =
+            state_of(&open_state(&pristine, &self.fixture), &self.fixture);
+        assert_eq!(
+            genesis_applied, GENESIS_ENTRIES,
+            "harness: the genesis entry count"
+        );
+        let (recs, got) = state_of(&self.open_state(), &self.fixture);
+        assert_eq!(recs, want, "{why}: the version records are unchanged");
+        assert_eq!(got, applied, "{why}");
+    }
+}
+
+/// A recursive copy of a state directory (directories 0700, files keep their mode).
+fn copy_dir(from: &Path, to: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            write_file(
+                &dst,
+                &fs::read(&src).unwrap(),
+                e.metadata().unwrap().mode() & 0o777,
+            );
+        }
+    }
+}

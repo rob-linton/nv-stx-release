@@ -71,6 +71,7 @@ const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
 const SOURCES_ADMIN: &str = "console:sources.admin";
+const AUDIT_READ: &str = "console:audit.read";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -143,6 +144,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
     row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
+    // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
+    row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -201,6 +204,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         JOBS_READ,
         true,
     ),
+    // §11 `S/audit` (`console:audit.read`), its `request_id` lookup only: a read (IDs, kind names and times, no details)
+    row("GET", "/v1/system/audit", AUDIT_READ, true),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
@@ -426,6 +431,7 @@ mod tests {
             SOURCES_ADMIN,
             false,
         ),
+        ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",
@@ -560,6 +566,8 @@ mod tests {
             PACKAGES_ADMIN,
             false,
         ),
+        ("GET", "/v1/system/audit?request_id=rq_x", AUDIT_READ, true),
+        ("GET", "/v1/system/audit", AUDIT_READ, true),
     ];
 
     #[test]
@@ -583,6 +591,7 @@ mod tests {
             ("GET", "/v1/system/unknown"),
             ("POST", "/v1/system/registered-devices"),
             ("PUT", "/dev/v1/sessions"),
+            ("POST", "/v1/system/audit"),
             ("POST", "/dev/v1/sessions/ds_x/start"),
             ("POST", "/dev/v1/sessions/ds_x/stop"),
             ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
