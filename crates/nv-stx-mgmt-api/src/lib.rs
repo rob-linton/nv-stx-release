@@ -10,6 +10,8 @@
     clippy::arithmetic_side_effects
 )]
 
+/// Node-local accounts a node administrator creates, lists and disables (S0.7 WP-M0-07 task 7).
+pub mod accounts;
 /// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
 pub mod audit;
 pub mod auth;
