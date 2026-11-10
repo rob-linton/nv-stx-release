@@ -89,6 +89,15 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
         S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
+        S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
+        // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
+        S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
+        S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
         _ => None,
     }
 }
@@ -119,6 +128,8 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketPolicy
             | S3OperationId::GetBucketPolicy
             | S3OperationId::DeleteBucketPolicy
+            | S3OperationId::CreateDestinationGrant
+            | S3OperationId::RevokeDestinationGrant
     )
 }
 
@@ -557,7 +568,7 @@ impl PolicyCache {
     }
 
     /// [`PolicyCache::lookup`]'s answer, claiming no refresh.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn get(
         &self,
         k: &SlotKey,
@@ -679,7 +690,7 @@ impl PolicyCache {
     }
 
     /// Every entry's `read_at` moved `by` into the past (a test's stand-in for waiting).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn backdate(&self, by: std::time::Duration) {
         for slot in self.slots().map.values_mut() {
             for e in &mut slot.by_stripe {
@@ -693,7 +704,7 @@ impl PolicyCache {
     }
 
     /// Every entry's (`read_at`, refresh running), expired or not.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn entries(&self) -> Vec<(std::time::Instant, bool)> {
         self.slots()
             .map
@@ -858,8 +869,9 @@ pub(crate) fn evaluator_for(
 #[cfg(feature = "provider-cp-018")]
 static CP018: std::sync::OnceLock<nv_stx_types::profile::ProviderRef> = std::sync::OnceLock::new();
 
-/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced).
-#[cfg(feature = "provider-cp-018")]
+/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced). Bed
+/// builds only: a product build has no `authz` key and admits none (S1.23), so a namespace selecting CP-018 is 503.
+#[cfg(all(feature = "provider-cp-018", feature = "bed-file-identity"))]
 pub(crate) fn admit_cp018(release: nv_stx_types::profile::ProviderRef) -> bool {
     *CP018.get_or_init(|| release) == release
 }

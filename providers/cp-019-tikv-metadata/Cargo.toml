@@ -45,14 +45,14 @@ tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-featur
 tokio         = { workspace = true, features = ["time"] }
 zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break record (no key material)
-# SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling): optional, enabled only by `bed-config-source` below. SEAM-13
-# `names::VerifiedLeaf` is the bed source's trust-domain gate; serde/serde_json parse its one JSON file
-nv-stx-identity = { workspace = true, optional = true }
+# S1.23 P6 (SEAM-03 OD-MD-29): the metadata catalog (`catalog`) is in every build. SEAM-13 `trust::verify_catalog`
+# checks its root signature and `VerifiedTrustBundle` supplies its trust domain and cluster; since S1.23 P11 the v1
+# document's parser is nv-stx-metadata's `catalog` (so serde/serde_json left this list). The bed source's
+# `names::VerifiedLeaf` gate uses the same edge (until P6 optional, bed only)
+nv-stx-identity = { workspace = true }
 # SEAM-13 0.24 (INV-ID-58): the bed source's key-file owner check takes this process's ids only from SEAM-13's one
-# reader `nv_stx_net::proc_ids` (L5 -> L2, downward); optional, enabled only by `bed-config-source` with the rest
+# reader `nv_stx_net::proc_ids` (L5 -> L2, downward); optional, enabled only by `bed-config-source`
 nv-stx-net      = { workspace = true, optional = true }
-serde           = { workspace = true, optional = true }
-serde_json      = { workspace = true, optional = true }
 
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
 # --deployment-profile generic-host, e.g. the `tikv-pd-fit` example for the EC2 beds). CP-019 links no NVIDIA crate in any
@@ -69,7 +69,7 @@ test-doubles = ["tikv-client/nvstx-test-hooks"]
 # and no other feature of this crate enables it (`bed_source_feature_is_bed_only` checks this manifest); storage's
 # own `bed-config-source` feature forwards to it in a bed build only (D9-1b). It refuses to start unless the node's
 # verified trust domain is `dev-*` (C2). Evidence from a build with it never counts for T1-100 or a DoD row (C4)
-bed-config-source = ["dep:nv-stx-identity", "dep:nv-stx-net", "dep:serde", "dep:serde_json"]
+bed-config-source = ["dep:nv-stx-net"]
 
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.
@@ -109,6 +109,13 @@ name = "bed-seed-bucket"
 path = "examples/bed-seed-bucket/main.rs"
 required-features = ["bed-config-source"]
 
+# WP-D1-07 task 3 (2b): the bed binding seed tool (a bucket's first PluginBinding 0x80 and its head row, SEAM-03
+# §3.6.11 R22/R23), test tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-binding"
+path = "examples/bed-seed-binding/main.rs"
+required-features = ["bed-config-source"]
+
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
 # packaged (SEAM-01 INV-WS-50)
 [[example]]
@@ -133,6 +140,18 @@ required-features = ["bed-config-source"]
 [[test]]
 name = "bed_seed_bucket"
 path = "tests/bed_seed_bucket.rs"
+required-features = ["bed-config-source"]
+
+# WP-D1-07 task 3: the bed binding seed and CP-019's PluginBinding write-set rule (SEAM-03 §3.6.11 R22/R23)
+[[test]]
+name = "bed_seed_binding"
+path = "tests/bed_seed_binding.rs"
+required-features = ["bed-config-source"]
+
+# WP-D1-07 task 3 (2b): the bed binding seed tool (`examples/bed-seed-binding`) end to end over the in-memory store
+[[test]]
+name = "bed_seed_binding_tool"
+path = "tests/bed_seed_binding_tool.rs"
 required-features = ["bed-config-source"]
 
 # SEAM-03 OD-MD-29: the real-TiKV scenarios include S9-S11, which stand in guard values through the sealed

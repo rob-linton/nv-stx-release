@@ -71,14 +71,15 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 136);
+    assert_eq!(toml.len(), 139);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
     perturbed[10].1 ^= 0x01;
     assert_ne!(code, perturbed);
     // domains present in the expected proportions (SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById; D37
-    // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease; D37 K2 namespace 0x2B RecordOwner)
+    // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease; D37 K2 namespace 0x2B RecordOwner; WP-D2-04
+    // namespace 0x86 JobIdempotencyIndex; q90 namespace 0x1B NodeWindow; P9 9b-1 administrative 0x2B ClusterBootstrap)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -87,7 +88,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (70, 32, 26, 8)
+        (72, 32, 27, 8)
     );
 }
 
@@ -157,10 +158,11 @@ fn the_generated_registry_agrees_with_the_seam_document() {
     });
     let (ok, out) = check_lead(Some(&renamed));
     assert!(!ok && out.contains("namespace 0x10 differs"), "{out}");
-    // DENY: the committed registry has a row the document lacks
+    // DENY: the committed registry has a row the document lacks (the §3.4.4 family row and its §3.6.11 body row both
+    // go: a body row without its family is refused before the comparison)
     let dropped = doc_with("dropped", |d| {
         d.lines()
-            .filter(|l| !l.starts_with("| `0x1A` | ReadLease |"))
+            .filter(|l| !l.starts_with("| `0x1A` | ReadLease "))
             .map(|l| format!("{l}\n"))
             .collect()
     });
@@ -207,11 +209,13 @@ fn ct_md_04_every_family_key_fixture() {
     }
     // 143 / 132 at SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById and its key fixture; D37 K-6 adds
     // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case; ReadLease 0x1A adds its
-    // family fixture, one more positive and two negatives; D37 K2 adds namespace 0x2B RecordOwner and its key fixture
-    assert_eq!(seen, 152, "fixture set changed or missing");
+    // family fixture, one more positive and two negatives; D37 K2 adds namespace 0x2B RecordOwner and its key fixture;
+    // WP-D2-04 adds namespace 0x86 JobIdempotencyIndex and its key fixture; q90 adds namespace 0x1B NodeWindow and its
+    // key fixture; P9 9b-1 administrative 0x2B ClusterBootstrap and its key fixture
+    assert_eq!(seen, 155, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        136,
+        139,
         "every registered family has a validating key fixture"
     );
 }

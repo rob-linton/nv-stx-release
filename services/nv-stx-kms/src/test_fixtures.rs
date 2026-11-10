@@ -1,32 +1,72 @@
 //! Test fixtures shared by `serve`'s in-crate tests ([`crate::tests`]) and the end-to-end test that runs the real
-//! binary (`tests/client_e2e.rs`, which includes this file and [`crate::dev_state`] by `#[path]`): scratch directories,
-//! the development genesis of the stand-in state (the #1429 genesis, through kms-core's public APIs), and PEM writing.
-//! Test code only: compiled under `#[cfg(test)]` here and in the integration test crate.
+//! binary (`tests/client_e2e.rs`, which includes this file by `#[path]`): scratch directories, the development genesis
+//! of the SEAM-22 state (`kms-feasibility genesis`, through kms-core's public APIs: the manifest codec, Shamir, the
+//! escrow constructions, `Store::genesis` and its write API), and PEM writing. Test code only: compiled under
+//! `#[cfg(test)]` here and in the integration test crate, so it names nothing of `serve` or `session`; the state
+//! layout and release floor it writes are stated here ([`manifest_path`], [`store_dir`], [`STORE_FLOOR`]), not taken
+//! from the code under test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
+use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_kms_core::hierarchy::{
-    ArrCommitContext, EscrowContext, EscrowSecret, Id16, commitment, kwp_ctx_v1_wrap,
+    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_wrap,
 };
+use nv_stx_kms_core::policy::{AuditIndex, DomainState, KeyVersionState};
 use nv_stx_kms_core::seal::manifest::{
-    EscrowRecord, EscrowScope, OfficerEntry, ReleaseFloor, SecretKind, UnsealManifest,
+    EscrowRecord, EscrowScope, OfficerEntry, PinnedKey, ReleaseFloor, SecretKind, UnsealManifest,
 };
-use nv_stx_kms_core::seal::shamir::{self, ShamirParams};
-use nv_stx_kms_proto::keyref::KeyDomain;
-use nv_stx_kms_proto::registry::KeyPurpose;
-use nv_stx_types::id::{NamespaceId, SecurityDomainId, TenantId};
+use nv_stx_kms_core::seal::shamir::{self, ShamirParams, Share};
+use nv_stx_kms_core::seal::unseal::SekKeys;
+use nv_stx_kms_core::secret_memory::SecretArena;
+use nv_stx_kms_core::state::ausk::AUSK_SLOT_LEN;
+use nv_stx_kms_core::state::records::{
+    AdmissionFeedRecord, AssignmentRecord, AuthorityRecord, KeyClass, KeyMaterialRef,
+    KeyPolicyRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
+    RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
+};
+use nv_stx_kms_core::state::{
+    AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOptions, Store,
+    VersionCreate, with_current_sek,
+};
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KmsClientRole, ReleaseMode, SigAlg};
+use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
+use nv_stx_types::generation::{KeyPolicyGeneration, RecoveryGeneration, TimePolicyGeneration};
+use nv_stx_types::id::{
+    CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId, KmsApprovalId,
+    KmsMemberId, NamespaceId, NodeId, SecurityDomainId, TenantId,
+};
+use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceRole;
 use zeroize::Zeroizing;
 
-use crate::dev_state::{KEY_STATE_HEADER, KEY_STATE_IDS, key_state_path, manifest_path};
+// ---- the state layout `serve` reads (serve.rs module docs "The state")
+
+/// The unseal manifest under the state directory.
+fn manifest_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("unseal").join("manifest.v1")
+}
+
+/// The state store's directory under the state directory.
+fn store_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("state")
+}
+
+/// The release floor genesis writes into the store: the `nv-stx-kms` artifact at security version 1.
+const STORE_FLOOR: (&str, u32) = ("nv-stx-kms", 1);
 
 // ---- scratch directories
 
@@ -73,53 +113,100 @@ pub(crate) fn random16() -> [u8; 16] {
     }
 }
 
-pub(crate) fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+fn profile(id: &str) -> ProfileRef {
+    ProfileRef {
+        id: id.parse().unwrap(),
+        version: 1,
+    }
 }
 
-// ---- the persisted state (the #1429 genesis, through kms-core's public APIs)
+/// The wall clock in Unix milliseconds (test code: the entries genesis writes need a time interval).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture: genesis entries are stamped with the wall clock, as serve's development stand-in is"
+)]
+fn wall_ms() -> i64 {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(d.as_millis()).unwrap()
+}
 
-/// The development genesis's facts the client needs.
+/// The wall clock ± 1 s as a qualified time on a random node.
+pub(crate) fn test_now() -> QualifiedNow {
+    let ms = wall_ms();
+    QualifiedNow::new(
+        UnixMillis::from_millis(ms - 1_000),
+        UnixMillis::from_millis(ms + 1_000),
+        TimePolicyGeneration::new(1).unwrap(),
+        TimeEvidenceId::new(1).unwrap(),
+        NodeId::from_bytes(random16()).unwrap(),
+    )
+    .unwrap()
+}
+
+// ---- the persisted state (`kms-feasibility genesis`, through kms-core's public APIs)
+
+/// The development genesis's facts the client and the tests need.
+#[derive(Clone)]
 pub(crate) struct Fixture {
-    pub(crate) ids: [[u8; 16]; KEY_STATE_IDS.len()],
+    pub(crate) authority: [u8; 16],
+    /// The member that applied genesis's entries (the stamp member of every later entry); zero without a store.
+    pub(crate) member: [u8; 16],
+    pub(crate) node: [u8; 16],
+    pub(crate) instance: [u8; 16],
+    pub(crate) scope: NamespaceScope,
+    pub(crate) domain: KeyDomain,
+    pub(crate) key_id: KeyId,
     pub(crate) ausk_public: Vec<u8>,
+    /// The encoded officer shares (`x ‖ y`).
+    pub(crate) shares: Vec<Vec<u8>>,
 }
 
 impl Fixture {
-    pub(crate) fn node(&self) -> [u8; 16] {
-        self.ids[2]
+    pub(crate) fn shares(&self, idx: &[usize]) -> Vec<Share> {
+        idx.iter()
+            .map(|&i| Share::decode(&self.shares[i]).unwrap())
+            .collect()
     }
-    pub(crate) fn instance(&self) -> [u8; 16] {
-        self.ids[3]
-    }
-    pub(crate) fn scope(&self) -> NamespaceScope {
-        NamespaceScope {
-            tenant: TenantId::from_bytes(self.ids[5]).unwrap(),
-            namespace: NamespaceId::from_bytes(self.ids[6]).unwrap(),
-        }
-    }
-    pub(crate) fn domain(&self) -> KeyDomain {
-        KeyDomain::new(
-            self.scope(),
-            Some(SecurityDomainId::from_bytes(self.ids[7]).unwrap()),
-            KeyPurpose::ObjectRecord,
-        )
-        .unwrap()
-    }
-    pub(crate) fn key_id(&self) -> nv_stx_types::id::KeyId {
-        nv_stx_types::id::KeyId::from_bytes(self.ids[8]).unwrap()
+    pub(crate) fn all_shares(&self) -> Vec<Share> {
+        (0..self.shares.len())
+            .map(|i| Share::decode(&self.shares[i]).unwrap())
+            .collect()
     }
 }
 
-/// Writes `unseal/manifest.v1` (AuSK-signed, development 1-of-1 escrow) and `feasibility/keys.v1` with `versions`.
-pub(crate) fn genesis(state_dir: &Path, versions: &[&str], revocation_seq: u64) -> Fixture {
+/// How genesis writes the state.
+#[derive(Clone, Copy)]
+pub(crate) struct Genesis {
+    pub(crate) k: u8,
+    pub(crate) n: u8,
+    /// Create the state store (otherwise only the manifest exists).
+    pub(crate) store: bool,
+    /// Rotate to version 2 and revoke version 1.
+    pub(crate) revoke_v1: bool,
+}
+
+/// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`).
+pub(crate) const DEV: Genesis = Genesis {
+    k: 1,
+    n: 1,
+    store: true,
+    revoke_v1: false,
+};
+
+/// Writes `unseal/manifest.v1` (AuSK-signed, k-of-n escrow) and, with `g.store`, the state store under `state/` with
+/// the development facts (`kms-feasibility genesis_store`).
+pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
     let rng = SystemRandom::new();
     let key = || {
-        let mut k = Zeroizing::new([0u8; 32]);
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
         rng.fill(k.as_mut_slice()).unwrap();
         k
     };
-    let (arr, sek, canary) = (key(), key(), key());
+    let (arr, canary) = (key(), key());
+    // SEAM-22 INV-KMS-31: the SEK is drawn into its locked arena slot, as kms-feasibility genesis does
+    let sek = SekKeys::generate(NonZeroU32::MIN, &rng).unwrap();
     let authority_id = Id16(random16());
     let (epoch, recovery_generation) = (1u32, 1u64);
     let ctx = |secret| EscrowContext {
@@ -136,7 +223,13 @@ pub(crate) fn genesis(state_dir: &Path, versions: &[&str], revocation_seq: u64) 
     let wrap = |c: &EscrowContext, k: &[u8]| -> [u8; 40] {
         kwp_ctx_v1_wrap(&arr, c, k).unwrap().try_into().unwrap()
     };
-    let params = ShamirParams::development();
+    let params = if g.k == 1 && g.n == 1 {
+        ShamirParams::development()
+    } else {
+        ShamirParams::production(g.k, g.n).unwrap()
+    };
+    let (sek_wrapped, sek_commitment) =
+        with_current_sek(&sek, |_, k| (wrap(&sek_ctx, k), commitment(k, &sek_ctx))).unwrap();
     let shares = shamir::split(&arr, params, &rng).unwrap();
     let officers = shares
         .iter()
@@ -166,8 +259,8 @@ pub(crate) fn genesis(state_dir: &Path, versions: &[&str], revocation_seq: u64) 
             secret_kind: SecretKind::Sek,
             recovery_generation,
             secret_generation: Some(sek_generation),
-            wrapped: wrap(&sek_ctx, sek.as_slice()),
-            commitment: commitment(sek.as_slice(), &sek_ctx),
+            wrapped: sek_wrapped,
+            commitment: sek_commitment,
         }],
         canary_escrow: EscrowRecord {
             scope: EscrowScope::Authority,
@@ -184,10 +277,10 @@ pub(crate) fn genesis(state_dir: &Path, versions: &[&str], revocation_seq: u64) 
         store_format: 1,
         signatures: Vec::new(),
     };
-    let ausk = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).unwrap();
-    manifest
-        .sign_ecdsa_p384(&ausk, Id16(random16()), &rng)
-        .unwrap();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
+    let ausk = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+    let ausk_key_id = Id16(random16());
+    manifest.sign_ecdsa_p384(&ausk, ausk_key_id, &rng).unwrap();
     fs::DirBuilder::new()
         .mode(0o700)
         .create(state_dir.join("unseal"))
@@ -197,32 +290,231 @@ pub(crate) fn genesis(state_dir: &Path, versions: &[&str], revocation_seq: u64) 
         &manifest.to_cbe_bytes().unwrap(),
         0o600,
     );
-    let mut ids = [[0u8; 16]; KEY_STATE_IDS.len()];
-    for (i, id) in ids.iter_mut().enumerate() {
-        *id = if i == 0 { authority_id.0 } else { random16() };
-    }
-    let mut text = format!("{KEY_STATE_HEADER}\n");
-    for (name, id) in KEY_STATE_IDS.iter().zip(&ids) {
-        text.push_str(&format!("{name} {}\n", hex(id)));
-    }
-    text.push_str(&format!("revocation_seq {revocation_seq}\n"));
-    for (i, st) in versions.iter().enumerate() {
-        text.push_str(&format!("version {} {st}\n", i + 1));
-    }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(state_dir.join("feasibility"))
-        .unwrap();
-    write_file(&key_state_path(state_dir), text.as_bytes(), 0o600);
-    Fixture {
-        ids,
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(random16()).unwrap(),
+        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+    };
+    let mut f = Fixture {
+        authority: authority_id.0,
+        member: [0u8; 16],
+        node: random16(),
+        instance: random16(),
+        scope,
+        domain: KeyDomain::new(
+            scope,
+            Some(SecurityDomainId::from_bytes(random16()).unwrap()),
+            KeyPurpose::ObjectRecord,
+        )
+        .unwrap(),
+        key_id: KeyId::from_bytes(random16()).unwrap(),
         ausk_public: ausk.public_key().as_ref().to_vec(),
+        shares: shares.iter().map(|s| s.encode().to_vec()).collect(),
+    };
+    if g.store {
+        f.member = random16();
+        let arena = SecretArena::new(4096, AUSK_SLOT_LEN).unwrap();
+        let signer = Arc::new(AuskSigner::from_pkcs8(&arena, ausk_key_id, pkcs8.as_ref()).unwrap());
+        populate_store(
+            state_dir,
+            &f,
+            params,
+            sek,
+            signer,
+            ausk.public_key().as_der().unwrap().as_ref().to_vec(),
+            g.revoke_v1,
+        );
+    }
+    f
+}
+
+fn populate_store(
+    state_dir: &Path,
+    f: &Fixture,
+    params: ShamirParams,
+    sek: SekKeys,
+    signer: Arc<AuskSigner>,
+    ausk_spki: Vec<u8>,
+    revoke_v1: bool,
+) {
+    let dir = store_dir(state_dir);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let authority = KeyAuthorityId::from_bytes(f.authority).unwrap();
+    let member = KmsMemberId::from_bytes(f.member).unwrap();
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer.key_id(),
+        public_key: signer.public_key(),
+    }];
+    let opts = StoreOptions::new(
+        authority,
+        ReleaseFloor {
+            artifact_name: STORE_FLOOR.0.to_owned(),
+            security_version: STORE_FLOOR.1,
+        },
+    );
+    let store = Store::genesis(&dir, &opts, &pinned, Arc::new(sek), signer.clone()).unwrap();
+    let e = |i: u64| EntryContext {
+        stamp: AuthorityStamp::new(1, i, member),
+        audit: AuditIndex(i),
+        now: test_now(),
+    };
+    let hybrid = profile("hybrid-kms");
+    let custody = profile("kms-custody-colocated-dev");
+    let one = RecoveryGeneration::new(1).unwrap();
+    let provider = CustodyProviderId::from_bytes(random16()).unwrap();
+    let reference = || {
+        KeyRef::new(
+            authority,
+            f.domain,
+            KeyId::from_bytes(random16()).unwrap(),
+            KeyVersion::new(1).unwrap(),
+        )
+    };
+    store
+        .init_authority(
+            &e(1),
+            &AuthorityRecord {
+                authority_id: authority,
+                epoch: 1,
+                trust_domain: TrustDomain::new("dev-test").unwrap(),
+                custody: custody.clone(),
+                admitted_transport: [hybrid.clone()].into_iter().collect(),
+                officers: OfficerPolicy {
+                    share_count: params.n(),
+                    threshold: params.k(),
+                    recovery_generation: one,
+                },
+                sek_generation: 1,
+                min_software: opts.software.clone(),
+                ausk_public: vec![ausk_spki],
+                genesis_approval: KmsApprovalId::from_bytes(random16()).unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(store.put_ausk(&e(2), &signer).unwrap());
+    let e3 = e(3);
+    store
+        .ensure_domain(
+            &e3,
+            &NamespaceKeyDomainRecord {
+                scope: f.scope,
+                hierarchy_id: KeyHierarchyId::from_bytes(random16()).unwrap(),
+                state: DomainState::Active,
+                custody,
+                required_transport: hybrid.clone(),
+                revocation_class: RevocationClass::Standard,
+                recovery_generation: one,
+                nrk: reference(),
+                nrsk: reference(),
+                security_domains: f.domain.security_domain().into_iter().collect(),
+                provider,
+                restore: None,
+                created: e3.audit,
+                state_stamp: e3.stamp,
+            },
+        )
+        .unwrap();
+    let e4 = e(4);
+    store
+        .put_policy(
+            &e4,
+            &KeyPolicyRecord {
+                domain: f.domain,
+                policy_generation: KeyPolicyGeneration::new(1).unwrap(),
+                allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+                modes: vec![ReleaseMode::PrewrappedPool],
+                export_permitted: true,
+                all_secrets_in_hsm: false,
+                max_ttl_ms: 900_000,
+                revocation_class: RevocationClass::Standard,
+                confirm_within_ms: 0,
+                rate: PolicyRate {
+                    leases_per_s: 200,
+                    unwraps_per_s: 2000,
+                    burst: 800,
+                },
+                pool: PolicyPool {
+                    target: 64,
+                    refill_at: 16,
+                    max_batch: 256,
+                },
+                required_transport: hybrid,
+                wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
+                destroy_approvals: 2,
+                not_before: e4.now.lower(),
+                not_after: e4.now.upper().checked_add_ms(86_400_000).unwrap(),
+                signatures: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .put_assignment(
+            &e(5),
+            &f.scope,
+            &NodeId::from_bytes(f.node).unwrap(),
+            &InstanceId::from_bytes(f.instance).unwrap(),
+            &AssignmentRecord {
+                admitted_role: ServiceRole::Storage,
+                lb_purposes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    let e6 = e(6);
+    store
+        .ingest_admission_feed(
+            &e6,
+            &AdmissionFeedRecord {
+                feed_generation: 1,
+                valid_until: e6.now.upper().checked_add_ms(86_400_000).unwrap(),
+            },
+            &[],
+        )
+        .unwrap();
+    store
+        .create_lineage(
+            &e(7),
+            &LineageCreate {
+                key_id: f.key_id,
+                domain: f.domain,
+                class: KeyClass::Kek,
+                parent: None,
+                provider,
+                rotation: None,
+            },
+        )
+        .unwrap();
+    let version = VersionCreate {
+        material: KeyMaterialRef::Provider {
+            provider,
+            handle: b"nv-stx-dev:decision-only".to_vec(),
+        },
+        wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+        wrapped_under: None,
+        export_permitted: true,
+    };
+    store
+        .add_version(&e(8), &f.scope, &f.key_id, &version)
+        .unwrap();
+    if revoke_v1 {
+        store
+            .add_version(&e(9), &f.scope, &f.key_id, &version)
+            .unwrap();
+        store
+            .transition_version(
+                &e(10),
+                &f.scope,
+                &f.key_id,
+                KeyVersion::new(1).unwrap(),
+                KeyVersionState::Revoked,
+                Some(RevocationReason::OperatorRequest),
+            )
+            .unwrap();
     }
 }
 
 // ---- PEM
 
-fn base64(input: &[u8]) -> String {
+pub(crate) fn base64(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in input.chunks(3) {

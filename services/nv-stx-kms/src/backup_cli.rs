@@ -262,7 +262,7 @@ fn export(a: &ExportArgs) -> u8 {
     };
     let software = ReleaseFloor {
         artifact_name: ARTIFACT.to_owned(),
-        security_version: crate::dev_state::SECURITY_VERSION,
+        security_version: crate::serve::SECURITY_VERSION,
     };
     let req = ExportRequest {
         state_dir: &a.state,

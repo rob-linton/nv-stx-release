@@ -258,10 +258,28 @@ fn argv_is_exactly_one_of_the_three_forms() {
         &["--version", "x"],
         &["pin"],
         &["pin", "--state-dir", "/s", "--name", "c.lab"],
+        &["keys"],
+        &["keys", "show"],
+        &["keys", "--state-dir", "/s"],
+        &["keys", "list", "--state-dir", "/s"],
+        &["keys", "show", "--state-dir"],
+        &["keys", "show", "--state-dir", "/s", "--state-dir", "/t"],
+        &["keys", "show", "--state-dir", "/s", "--output", "json"],
+        &["show", "--state-dir", "/s"],
         &[],
     ] {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
     }
+    assert_eq!(
+        parse(&a(&["keys", "show", "--state-dir", "/s"])),
+        Some(Command::KeysShow {
+            state_dir: "/s".into()
+        })
+    );
+    assert!(
+        super::USAGE.contains("nv-stx-console keys show --state-dir <dir>\n"),
+        "the usage names keys show"
+    );
     assert_eq!(
         parse(&a(&[
             "serve",
@@ -276,8 +294,112 @@ fn argv_is_exactly_one_of_the_three_forms() {
             state_dir: "/s".into(),
             listen: "127.0.0.1:1".parse().unwrap(),
             name: Some("c.lab".into()),
+            reconnect_timeout_s: 600,
         })
     );
+}
+
+/// SEAM-19 §3.5 (CT-DEP-28): the console's usage and store-damaged exits are the shared runtime codes the shipped
+/// unit's `RestartPreventExitStatus=` lists, so neither loops.
+#[test]
+fn the_never_restarted_exits_are_the_runtime_codes() {
+    assert_eq!(super::EX_USAGE, nv_stx_runtime::exit::USAGE);
+    assert_eq!(super::EX_CONFIG, nv_stx_runtime::exit::CONFIG);
+}
+
+/// The shipped unit's `ExecStart` (packaging/console, WP-D3-29 task 8) is accepted by this binary's own parser as
+/// `serve` on the unit's state directory; the oracle is `parse`, not a copy of its grammar.
+#[test]
+fn the_shipped_unit_exec_start_parses_as_serve() {
+    let unit = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/console/systemd/nv-stx-console.service"),
+    )
+    .unwrap_or_else(|e| panic!("harness: the console unit is not readable (NO DATA): {e}"));
+    let value = |key: &str| {
+        unit.lines()
+            .find_map(|l| l.trim().strip_prefix(key))
+            .unwrap_or_else(|| panic!("harness: no {key} in the unit (NO DATA)"))
+    };
+    let argv: Vec<String> = value("ExecStart=")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(argv[0], "/usr/lib/nv-stx/console/bin/nv-stx-console");
+    let state = format!("/var/lib/{}", value("StateDirectory="));
+    match parse(&argv[1..]) {
+        Some(Command::Serve {
+            state_dir, listen, ..
+        }) => {
+            assert_eq!(state_dir, std::path::PathBuf::from(state));
+            assert_eq!(listen.port(), 443, "SEAM-12 0x0050");
+        }
+        other => panic!("ExecStart is not a serve command: {other:?}"),
+    }
+}
+
+/// SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (WP-D1-02 task 6). DENY: below 60, above 3 600, a non-canonical
+/// or non-numeric value, and a repeated flag are refused (usage), never clamped. ALLOW: 60, 3 600 and a value between
+/// are taken as given; no flag is the 600 s default.
+#[test]
+fn serve_takes_a_reconnect_timeout_in_range_and_refuses_one_outside() {
+    let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let serve = |t: &str| {
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--core-upgrade-reconnect-timeout-s",
+            t,
+        ]))
+    };
+    for bad in [
+        "0",
+        "59",
+        "3601",
+        "060",
+        "+90",
+        "ten",
+        "",
+        "18446744073709551616",
+    ] {
+        assert_eq!(serve(bad), None, "{bad:?}");
+    }
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--core-upgrade-reconnect-timeout-s",
+            "90",
+            "--core-upgrade-reconnect-timeout-s",
+            "90",
+        ])),
+        None
+    );
+    for (good, want) in [("60", 60), ("3600", 3600), ("900", 900)] {
+        assert!(
+            matches!(serve(good), Some(Command::Serve { reconnect_timeout_s, .. }) if reconnect_timeout_s == want),
+            "{good}"
+        );
+    }
+    assert!(matches!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1"
+        ])),
+        Some(Command::Serve {
+            reconnect_timeout_s: 600,
+            ..
+        })
+    ));
 }
 
 /// SEAM-23 §3.1: `--name` is the console's identity (the cards' `console_url` host) and the origin of its
@@ -310,17 +432,25 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 }
 
 mod admins;
+mod cache_evict;
 mod channel;
+mod custody;
 mod desired;
 mod dev;
+mod dev_openapi;
 mod enroll;
 mod grants;
 mod groups;
 mod keys;
 mod local;
+mod outcome;
 mod password;
 mod registry;
+mod release_keys;
 mod restart;
+mod role;
 mod roles;
 mod signin;
 mod signout;
+mod sources;
+mod trust;
