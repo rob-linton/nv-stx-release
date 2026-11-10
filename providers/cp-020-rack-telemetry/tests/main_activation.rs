@@ -9,6 +9,8 @@
 //! - ALLOW: the binary adopts both. The agent's account completes the exclusive management handshake on `mgmt`
 //!   (only `nv-stx.mgmt-handler.v1`) and gets `ERR_FEATURE_PLANNED` for a dispatch; the hosting service's account
 //!   completes the `nv-stx.telemetry.v1` HELLO on `nvpv`. The passed order of the names does not matter.
+//! - Slice 2, S1: through the hosting service's session on `nvpv`, a resume of a ring larger than the host's
+//!   `max_body` answers `""` one page at a time, `more` walking the rest.
 //! - DENY: the agent's account is refused on `nvpv` (the agent is never the nvpv host, CT-EXT-80); without
 //!   activation, or with only the `nvpv` listener, the binary serves nothing and exits 69 with
 //!   `EXT_PROVIDER_UNAVAILABLE`; a malformed host uid, and an agent uid equal to the host uid, exit 78 naming the
@@ -22,9 +24,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::{C1, scope_a, wide};
 use nv_stx_extension_api::provider_channel::host::{
     DispatchIds, FamilyRef, HostSession, ProviderExpectation, ReconcileRef, Timeouts,
 };
+use nv_stx_types::id::{NamespaceId, TenantId};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nv-stx-cp-020-rack-telemetry");
 const DIGEST_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -270,6 +276,106 @@ fn without_the_mgmt_listener_the_binary_exits_69_provider_unavailable() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(69), "{stderr}");
     assert!(stderr.contains("EXT_PROVIDER_UNAVAILABLE"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Slice 2, ruling S1, end to end: the real binary under the real host. Three 1024-edge views (about 120 KiB each)
+/// are more than the host's `max_body` (`DEFAULT_MAX_BODY`, 256 KiB) in one reply, and the provider SDK answers a
+/// reply over it with `ERR_LIMIT_EXCEEDED`. Every resume of a valid cursor must still answer `""`, one page at a time.
+/// Activated with both listeners, as main's activation requires: this test's account is the `nvpv` host (the hosting
+/// service), and the agent is another account on `mgmt`.
+#[test]
+fn the_activated_binary_pages_a_resume_within_the_hosts_max_body() {
+    let d = tmp("paging");
+    let uid = std::fs::metadata(&d).unwrap().uid();
+    let (path, mgmt) = (d.join("nvpv.sock"), d.join("mgmt.sock"));
+    let mut child = start_two(
+        UnixListener::bind(&path).expect("bind nvpv"),
+        UnixListener::bind(&mgmt).expect("bind mgmt"),
+        "nvpv:mgmt",
+        &uid.to_string(),
+        &uid.wrapping_add(1).to_string(),
+    );
+    let expect = ProviderExpectation {
+        admitted_digest: DIGEST,
+        families: vec![FamilyRef {
+            id: "nv-stx.telemetry.v1".to_owned(),
+            major: 1,
+        }],
+        peer_uid: Some(uid),
+    };
+    let mut session = match HostSession::connect(&path, &expect, Timeouts::default()) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = child.kill();
+            let out = child.wait_with_output().expect("wait");
+            panic!(
+                "handshake: {e:?}\nprovider stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+    let mut op = 0u128;
+    let mut call = |session: &mut HostSession, method: u16, body: &[u8]| {
+        op += 1;
+        let ids = DispatchIds::new(ReconcileRef::Operation { operation_id: op }, [0x3c; 32])
+            .expect("ids");
+        session
+            .dispatch(0, method, body, Duration::from_secs(10), &ids)
+            .expect("dispatch")
+    };
+    let a = scope_a();
+    // the first checkpoint anchors interval 1 at its arrival; 2 and 3 arrive early, which is on time
+    for k in 1..=3u64 {
+        let r = call(&mut session, 1, &wide(C1, k, &a, 1024));
+        assert_eq!((r.status.as_str(), r.body.len()), ("", 0), "checkpoint {k}");
+    }
+    // interval 3 closes 2.4 s after the anchor
+    std::thread::sleep(Duration::from_millis(3_000));
+    let text = |id: [u8; 16], tenant: bool| {
+        if tenant {
+            TenantId::from_bytes(id).unwrap().to_text()
+        } else {
+            NamespaceId::from_bytes(id).unwrap().to_text()
+        }
+    };
+    let mut cursor: Option<String> = None;
+    let mut got: Vec<String> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "tenant": text(a.tenant, true),
+            "namespace": text(a.namespace, false),
+            "cursor": cursor,
+        }))
+        .unwrap();
+        let r = call(&mut session, 2, &body);
+        pages += 1;
+        assert_eq!(
+            r.status, "",
+            "page {pages}: a valid cursor never gets a limit status"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["outcome"], "resumed", "page {pages}");
+        got.extend(
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["seq"].as_str().unwrap().to_owned()),
+        );
+        if v["more"] == serde_json::Value::Bool(false) {
+            break;
+        }
+        assert_eq!(v["more"], serde_json::Value::Bool(true), "page {pages}");
+        cursor = Some(v["next_cursor"].as_str().unwrap().to_owned());
+        assert!(pages < 10, "paging must end");
+    }
+    assert!(pages >= 2, "three 1024-edge views span pages ({pages})");
+    assert_eq!(got, ["1", "2", "3"]);
+    session.shutdown(Duration::from_secs(5)).expect("shutdown");
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);
 }
 

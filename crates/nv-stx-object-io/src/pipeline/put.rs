@@ -826,6 +826,17 @@ impl<St: EncodedStore> core::fmt::Debug for DeferredRecord<'_, St> {
     }
 }
 
+/// BENCH ARM (A) 1-sync ONLY: a failed [`DeferredRecord::write`].
+#[cfg(feature = "object-meta")]
+#[derive(Debug)]
+pub struct DeferredWriteFailed {
+    /// The error.
+    pub error: NvStxError,
+    /// The store answered the write as done, but its receipts do not name exactly this record: the record, and an
+    /// OBJECT_META mark it carries, may be durable.
+    pub written: bool,
+}
+
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
     /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
@@ -834,12 +845,14 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
     /// comes after the `fdatasync` (INV-PF-11); [`PutReady::push_deferred_receipt`] adds it to the body.
     ///
     /// # Errors
-    /// The store's; `ERR_INTERNAL` for anything but exactly one receipt.
+    /// The store's (`written` false); `ERR_INTERNAL` for anything but exactly one receipt naming the record (`written`
+    /// true: the store reported it written).
     pub async fn write(
         &self,
         record_id: RecordId,
         meta: Option<Vec<u8>>,
-    ) -> Result<DurabilityReceipt, NvStxError> {
+    ) -> Result<DurabilityReceipt, DeferredWriteFailed> {
+        let failed = |error, written| DeferredWriteFailed { error, written };
         let mut tlvs = vec![self.lane.profile_context.clone()];
         if let Some(value) = meta {
             tlvs.push(Tlv {
@@ -854,7 +867,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
             security_domain: self.lane.security_domain,
             representation: RAW,
             logical_length: u64::try_from(self.payload.len())
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                .map_err(|_| failed(refuse(err::ERR_INTERNAL), false))?,
             payload: &self.payload,
             tlvs: &tlvs,
             staging_lease: self.lane.staging_lease,
@@ -871,11 +884,12 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     stream: None,
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| failed(e, false))?;
         // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync
         match (receipts.pop(), receipts.is_empty()) {
             (Some(r), true) if r.record_id == record_id => Ok(r),
-            _ => Err(refuse(err::ERR_INTERNAL)),
+            _ => Err(failed(refuse(err::ERR_INTERNAL), true)),
         }
     }
 }

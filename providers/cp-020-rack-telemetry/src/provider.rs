@@ -21,16 +21,20 @@
 //! - [`METHOD_CHECKPOINT`] (1): the body is one NVTC frame (layout SEAM-18 §3.20), taken through
 //!   [`Baseline::ingest`]. Accepted: status `""`, empty body. Bytes that are not NVTC (NVTB and NVTF included):
 //!   [`INVALID_STATUS`], no state change. This method is the host-local intake. Collectors' network intake is the
-//!   `cp020.telemetry.checkpoint` listener (SEAM-12 0x0004, mTLS ALPN `nvtel-ckpt/1`; SEAM-18 §3.20, §3.21), a later
-//!   slice; both feed the same baseline intake.
+//!   `cp020.telemetry.checkpoint` listener (SEAM-12 0x0004, mTLS ALPN `nvtel-ckpt/1`; SEAM-18 §3.20, §3.21), the
+//!   `intake` module under the `baseline` feature, which calls this method through [`SharedState`]; both feed the
+//!   same baseline intake.
 //! - [`METHOD_RESUME`] (2): the body is `{"tenant":"tn_…","namespace":"ns_…","cursor":"c1.…"|null}`, no other key.
 //!   The host supplies the scope from its caller's authorization; the cursor never does. The reply is a resumed or
-//!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`].
+//!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`]. A resumed reply is one page
+//!   (slice 2, ruling S1): oldest entries first while the body stays within [`crate::baseline::REPLY_BUDGET`];
+//!   `"more": true` means `next_cursor` names the first entry not returned, `"more": false` that the ring is done.
 //! - Every other method: [`NO_METHOD_STATUS`].
 
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, ProviderHello, ServeEnd};
@@ -227,6 +231,10 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+/// The process's one state shared between intakes: every checkpoint, from `nvpv/1` or from the
+/// `cp020.telemetry.checkpoint` listener, goes through [`ProviderState::handle`] under this one lock.
+pub type SharedState = Arc<Mutex<ProviderState>>;
+
 /// The process's state: one in-memory baseline (ruling R9).
 #[derive(Debug)]
 pub struct ProviderState {
@@ -299,16 +307,20 @@ impl ProviderState {
         };
         // SEAM-18 INV-TEL-27: the scope is the host's (its caller's authorization), never the cursor's
         let out = match self.baseline.resume(&req.scope, req.cursor.as_deref()) {
+            // S1: the baseline pages the entries within PAGE_BYTES, and the rest of this object stays within
+            // REPLY_ENVELOPE, so the body never exceeds REPLY_BUDGET
             Resume::Resumed {
                 retained,
                 entries,
                 next_cursor,
+                more,
             } => json!({
                 "outcome": "resumed",
                 "from_seq": retained.map(|(f, _)| f.to_string()),
                 "to_seq": retained.map(|(_, t)| t.to_string()),
                 "entries": entries.iter().map(|v| v.to_json()).collect::<Vec<_>>(),
                 "next_cursor": next_cursor,
+                "more": more,
             }),
             // SEAM-18 INV-TEL-26: a reset is an explicit, typed outcome (ruling R5), never an error status
             Resume::Reset(reason) => json!({"outcome": "reset", "reason": reason.as_str()}),

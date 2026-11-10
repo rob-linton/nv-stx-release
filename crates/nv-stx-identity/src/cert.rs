@@ -248,8 +248,42 @@ impl From<KeyStoreError> for CertError {
     }
 }
 
+/// The content octets of a DER certificate's `serialNumber` (RFC 5280 §4.1.2.2): the INTEGER after the optional `[0]`
+/// version of the TBSCertificate, 1 to 20 octets. `None` for anything else. It is what a ring envelope names as its
+/// recipient leaf (§3.19 rule 2) and a service decision's key 34 `cert_serial`.
+pub fn leaf_serial(cert_der: &[u8]) -> Option<Vec<u8>> {
+    /// One DER TLV: (tag, content, rest), definite lengths of at most 4 octets.
+    fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, b) = b.split_first()?;
+        let (&l0, b) = b.split_first()?;
+        let (len, b) = if l0 < 0x80 {
+            (usize::from(l0), b)
+        } else {
+            let n = usize::from(l0 & 0x7f);
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let (lb, b) = b.split_at_checked(n)?;
+            (lb.iter().fold(0usize, |a, x| (a << 8) | usize::from(*x)), b)
+        };
+        let (content, rest) = b.split_at_checked(len)?;
+        Some((tag, content, rest))
+    }
+    let (0x30, cert, _) = tlv(cert_der)? else {
+        return None;
+    };
+    let (0x30, tbs, _) = tlv(cert)? else {
+        return None;
+    };
+    let (mut tag, mut content, rest) = tlv(tbs)?;
+    if tag == 0xA0 {
+        (tag, content, _) = tlv(rest)?;
+    }
+    (tag == 0x02 && (1..=20).contains(&content.len())).then(|| content.to_vec())
+}
+
 /// The 65-byte uncompressed point of a P-256 SubjectPublicKeyInfo, or `BadSpki`.
-fn p256_point(spki: &[u8]) -> Result<&[u8], CertError> {
+pub(crate) fn p256_point(spki: &[u8]) -> Result<&[u8], CertError> {
     if spki.len() != P256_SPKI_LEN || spki[..P256_SPKI_PREFIX.len()] != P256_SPKI_PREFIX {
         return Err(CertError::BadSpki);
     }

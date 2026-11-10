@@ -13,7 +13,11 @@
 //! - the payload rides inline in `WindowPosted.window` (at most [`MAX_WINDOW`] bytes), not on a SEAM-09 payload
 //!   channel;
 //! - the loop passes `AuditEvidence { required: false }`; a PUT publication replaces it with the T1 `AuditRef` of the
-//!   `audit.required` outbox event its own transaction wrote (WP-D0-11 (e) slice 1); an UploadPart keeps it;
+//!   `audit.required` outbox event its own transaction wrote (WP-D0-11 (e) slice 1); a one-sync PUT answered before
+//!   its publication (option (A), OBJECT_META on) replaces it with a T1 *carried* `AuditRef` (commit, event, partition;
+//!   S6.20 E3b-2), built only after the fdatasync of the carrier record that holds the event's `MetaAudit` and resolved
+//!   at read time through the commit's PublicationMarker; the bench ceiling (no carrier record) keeps it; an
+//!   UploadPart keeps it;
 //! - [`MdPublisher::reconcile`] settles an ambiguous publication by its `CommitId` within the request deadline (D9
 //!   S1.13, object-io `reconcile`); only a store that stays unavailable to the deadline leaves `IO_COMMIT_AMBIGUOUS`.
 //!
@@ -196,8 +200,13 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a IndexFeed>,
 );
 
-impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
-    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
+    /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
+    async fn publish_within(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: Option<nv_stx_errors::Deadline>,
+    ) -> Result<PublishOutcome, NvStxError> {
         let fp = self.2.and_then(|f| f.at(&req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
@@ -224,7 +233,14 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             None => req,
         };
         let t = super::spans::Timer::start();
-        let out = publication::publish(self.0, req).await;
+        let out = match deadline {
+            None => publication::publish(self.0, req).await,
+            // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed (option (A): it has answered)
+            Some(d) => {
+                let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(req.ctx, d);
+                publication::publish_in(self.0, &scope, req).await
+            }
+        };
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -256,6 +272,12 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             reclaimer.note(req.ctx, cap);
         }
         Ok(out)
+    }
+}
+
+impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, None).await
     }
 
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
@@ -374,7 +396,6 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             },
         )
     }
-    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -388,14 +409,38 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         };
         reconcile::marker_state(self.0, ctx, commit_id, &target).await
     }
+    #[cfg(feature = "data-path")]
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, Some(deadline)).await
+    }
+    #[cfg(feature = "data-path")]
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed
+        let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(ctx, deadline);
+        reconcile::marker_state_in(self.0, &scope, commit_id, &target).await
+    }
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
-#[cfg(feature = "bed-config-source")]
 pub(crate) struct MdBackground {
-    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) reclaim: Arc<Reclaimer>,
     pub(crate) cap: [u8; 16],
     pub(crate) sealer: Arc<AuditSealer>,
@@ -405,7 +450,6 @@ pub(crate) struct MdBackground {
     pub(crate) index: Option<Arc<IndexFeed>>,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl MdBackground {
     fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
         MdPublisher(
@@ -419,7 +463,6 @@ impl MdBackground {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
 impl Publish for MdBackground {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
@@ -447,7 +490,6 @@ impl Publish for MdBackground {
     ) -> Result<Reconciled, NvStxError> {
         self.port().reconcile(ctx, put, commit_id).await
     }
-    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -455,6 +497,24 @@ impl Publish for MdBackground {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         self.port().marker(ctx, put, commit_id).await
+    }
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish_until(req, deadline).await
+    }
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        self.port()
+            .marker_until(ctx, put, commit_id, deadline)
+            .await
     }
 }
 
@@ -493,8 +553,10 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) limits: EngineLimits,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
-    #[cfg(feature = "bed-config-source")]
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
+    /// (P3b-2 S2) The clock of a two-sync PUT's `Last-Modified` with option (A) off: the bed's, or the synced kernel
+    /// clock (none: the PUT is refused retryable before its publication).
+    pub(crate) stamp: crate::stamp::StampClock,
     /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
     /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
     pub(crate) early_windows: u32,
@@ -561,7 +623,6 @@ where
     )?;
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
-    #[cfg(feature = "bed-config-source")]
     if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
         put.defer_for_bench();
     }
@@ -575,8 +636,8 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
-        #[cfg(feature = "bed-config-source")]
         bench: a.bench.as_ref(),
+        stamp: a.stamp,
         early: a.early_windows,
     };
     let out = serve_put(&mut put, &drive, io);
@@ -641,16 +702,16 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
-    #[cfg(feature = "bed-config-source")]
     bench: Option<&'a super::bench_ack::BenchPut>,
+    stamp: crate::stamp::StampClock,
     early: u32,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
-#[cfg(feature = "bed-config-source")]
 enum BenchStep {
-    /// Not eligible (or no room): the normal path serves it.
-    Normal,
+    /// Not eligible (or no early place): the normal path serves it, holding the key writer's fence (E3b-2 HIGH fix)
+    /// until its commit ends.
+    Normal(Option<super::bench_ack::KeyWriterFence>),
     /// The permit arrived after the outcome resolved: nothing to send.
     Ignored,
     /// The PUT's answer.
@@ -658,16 +719,20 @@ enum BenchStep {
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
-/// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
-/// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
-/// waits for the key's earlier answered publications, then takes the normal path.
-#[cfg(feature = "bed-config-source")]
+/// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
+/// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
+/// (E3b-2 HIGH-2 fix: place, view, issue), runs steps 1-4 ([`PutExec::permit_early_with`]) and is answered before its
+/// publication commits. Any other PUT, and an
+/// eligible one with no early place, is a key writer on the normal path: it fences the key
+/// ([`super::bench_ack::fence_key_writer`]: no new early place, the key's earlier answered publications settled, at
+/// most `min(READ_BARRIER, its deadline)`) and holds the fence until its commit ends.
 fn bench_permit<St, S, G, Pb, E>(
     put: &mut PutExec<'_, St, E>,
     a: &Drive<'_, S, G, Pb>,
     bench: &super::bench_ack::BenchPut,
     p: &px::FinalValidationPermit,
     audit: px::AuditEvidence,
+    io: &mut dyn StreamIo,
 ) -> BenchStep
 where
     St: EncodedStore,
@@ -676,84 +741,136 @@ where
     Pb: Publish,
     E: IdEntropy + Send,
 {
-    use super::bench_ack::READ_BARRIER;
     use super::put::Early;
-    let (_, bucket) = put.read_scope();
-    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
-    #[cfg(feature = "bed-config-source")]
-    put.set_object_meta(bench.ack.object_meta());
-    let eligible = put.early_eligible();
-    let slot = if eligible {
-        bench.start(bucket, put.key_bytes(), put.staging_lease())
+    let (scope, bucket) = put.read_scope();
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
+    // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
+    put.set_object_meta(bench.ack.settles());
+    // E3b-2 HIGH-2 fix: the early place is taken BEFORE the permit view is read (as #1660's `BenchPut::start` was), so a
+    // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
+    // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
+    // view for the early path: the PUT goes straight to the normal path
+    let slot = if put.early_eligible() {
+        let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
+        if slot.is_none() {
+            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+            bench.ack.fell_back();
+        }
+        slot
     } else {
         None
     };
-    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-    if eligible && slot.is_none() {
-        bench.ack.fell_back();
-    }
-    let Some(slot) = slot else {
-        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
-        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
-            return BenchStep::Normal;
-        }
-        return BenchStep::Done(Err(failure(
-            RpcStatus::AuthorityUnavailable,
-            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-        )));
-    };
-    // S6.22 slice A: the PUT registered its place above (`bench.start`) before its permit view's TSO, which is its
-    // order stamp: every guard is decided at that timestamp, and its commit time is that TSO's
-    match a.rt.block_on(put.permit_early(
-        a.session,
-        a.reads,
-        a.lb_admission,
-        p,
-        audit,
-        Instant::now(),
-    )) {
-        Early::Acked(c, job) => {
-            // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
-            #[cfg(feature = "dev-failpoints")]
-            let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
+    if let Some(slot) = slot {
+        // S6.22 slice A: the permit view's TSO is the PUT's order stamp (every guard is decided at that timestamp).
+        // E3b-2 HIGH-2 fix: the order is place (above), then the view (its TSO, read with no lock held), then the
+        // commit time issued from that TSO under the BenchAck lock (`Slot::issue`); every exit without an answer drops
+        // the slot, which releases the place
+        // D36 (q66): the permit's re-run is this write's metadata wait on the early-ack path too (option (A) 1-sync is
+        // on by default in every bed-config-source build, q76), as `permit_over_reads` is on the normal path; the
+        // background publication runs on its own unarmed thread and is never counted
+        let waiting = super::warm::awaiting();
+        let early = a.rt.block_on(put.permit_early_with(
+            a.session,
+            a.reads,
+            a.lb_admission,
+            p,
+            audit,
+            Instant::now(),
+            |order_ts| slot.issue(order_ts),
+        ));
+        drop(waiting);
+        match early {
+            Early::Acked(c, job) => {
+                // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
+                #[cfg(feature = "dev-failpoints")]
+                let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
+                    return BenchStep::Done(Ok(*c));
+                };
+                let commit_id = job.commit_id;
+                if let Err(unsent) = slot.send(job) {
+                    // the thread is gone (a panic): publish here, before the answer, which then stays truthful
+                    tracing::error!(
+                        "BENCH CEILING: the background publication thread is gone; publishing inline"
+                    );
+                    // C1: the thread's own arm, so an answer carrying a T1 carried ref is never withdrawn here
+                    // either; E3b-2: the place is held until it returns (no key writer takes a time meanwhile), and
+                    // the session is served meanwhile (PINGs answered), as a Complete's commit is
+                    let publisher = &*bench.publisher;
+                    let rt = a.rt;
+                    let published =
+                        super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
+                        return BenchStep::Done(Err(super::put::inline_publication_failed(
+                            put.mark_written(),
+                            commit_id,
+                            e,
+                        )));
+                    }
+                }
                 return BenchStep::Done(Ok(*c));
-            };
-            if let Err(job) = slot.send(job) {
-                // the thread is gone (a panic): publish here, before the answer, which then stays truthful
-                tracing::error!(
-                    "BENCH CEILING: the background publication thread is gone; publishing inline"
-                );
-                if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
-                    return BenchStep::Done(Err(PutFailure {
-                        status: super::put::engine_status(&e),
-                        error: e,
-                    }));
+            }
+            // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
+            // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
+            // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
+            Early::Normal => {
+                drop(slot);
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
                 }
             }
-            BenchStep::Done(Ok(*c))
-        }
-        // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
-        // its place), then the PUT orders after the key's earlier answered publications and takes two-sync once
-        // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its two-sync
-        // commit refuses it as before (not a pre-TSO head, so not counted as one)
-        Early::Normal => {
-            drop(slot);
-            if !put.is_part() {
-                bench.ack.pre_tso_two_sync();
+            // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
+            // its place released), then the PUT is a key writer on the normal path below, whose publication guard
+            // answers it (SEAM-06 §3.9) before any answer is sent
+            Early::Locked(code) => {
+                drop(slot);
+                bench.ack.locked_two_sync(code);
             }
-            if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
-                BenchStep::Normal
-            } else {
-                BenchStep::Done(Err(failure(
-                    RpcStatus::AuthorityUnavailable,
-                    nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-                )))
+            // dropping the slot ends its thread with nothing published
+            Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
+            // a refusal after the mark became durable: its commit is withdrawn while `slot` still holds the key's
+            // place, so no DELETE of the key is answered before it (its read barrier waits for the place); the replay
+            // would otherwise publish the mark after that DELETE (a deleted object back at restart)
+            #[cfg(feature = "data-path")]
+            Early::Answer(PutAnswer::Refused(_)) if put.mark_durable() => {
+                let r = a.rt.block_on(put.withdraw_durable_mark(a.publisher));
+                drop(slot);
+                return BenchStep::Done(Err(r.into()));
             }
+            Early::Answer(PutAnswer::Refused(r)) => return BenchStep::Done(Err(r.into())),
+            Early::Answer(PutAnswer::Ignored) => return BenchStep::Ignored,
         }
-        // dropping the slot ends its thread with nothing published
-        Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
-        Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
-        Early::Answer(PutAnswer::Ignored) => BenchStep::Ignored,
+    }
+    // SEAM-05 INV-IO-45: a PUT on the normal path is a key writer: it takes its commit time only after every earlier
+    // answered PUT of its key settled, and no PUT of the key is answered early until its commit ended
+    let fence = match super::bench_ack::fence_key_writer(
+        Some(&bench.ack),
+        bucket,
+        put.key_bytes(),
+        put.deadline(),
+    ) {
+        Ok(fence) => fence,
+        Err(e) => {
+            return BenchStep::Done(Err(PutFailure {
+                status: RpcStatus::AuthorityUnavailable,
+                error: e,
+            }));
+        }
+    };
+    // q90 Q3 review HIGH (#1830): and after the other nodes' answered PUTs of its bucket, so a conditional PUT decides
+    // on their heads (If-None-Match / If-Match on another node), never on a view missing them; the key's fence (above)
+    // is released if that barrier does not clear
+    if super::bench_ack::cross_node_barrier(&bench.ack, &scope, bucket) {
+        BenchStep::Normal(fence)
+    } else {
+        drop(fence);
+        BenchStep::Done(Err(failure(
+            RpcStatus::AuthorityUnavailable,
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        )))
     }
 }
 
@@ -853,16 +970,20 @@ where
                 if let Some(t) = permit_wait.take() {
                     t.end("exec.permit_wait", true);
                 }
+                // the caller's evidence (module doc): a publication answers with its T1 outbox ref instead, a one-sync
+                // early answer with its T1 carried ref (`put::carried_evidence`); the ceiling and a part keep this one
                 let audit = px::AuditEvidence {
                     required: false,
                     persisted: Vec::new(),
                 };
                 let permit_at = Instant::now();
+                // E3b-2 HIGH fix: a normal-path PUT under an active bench start holds its key writer's fence from here
+                // until this permit's commit ended (dropped at the end of this arm, whatever its outcome)
+                let mut fence = None;
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
-                #[cfg(feature = "bed-config-source")]
                 if let Some(bench) = a.bench {
-                    match bench_permit(put, a, bench, &p, audit.clone()) {
-                        BenchStep::Normal => {}
+                    match bench_permit(put, a, bench, &p, audit.clone(), io) {
+                        BenchStep::Normal(f) => fence = f,
                         BenchStep::Ignored => continue,
                         BenchStep::Done(r) => {
                             if r.is_ok() {
@@ -874,17 +995,25 @@ where
                 }
                 // S6.22 slice A: with option (A) configured a two-sync PUT is ordered by a TSO taken after its permit,
                 // as a one-sync PUT is by its view's, so the two paths' commit times share one clock (PD's)
-                #[cfg(feature = "bed-config-source")]
                 let ordered = a.bench.is_some_and(|b| b.ack.object_meta());
-                #[cfg(not(feature = "bed-config-source"))]
-                let ordered = false;
-                let Some(at_ns) = commit_time(a.reads, a.rt, &put.read_scope().0, ordered) else {
-                    return Err(failure(
-                        RpcStatus::AuthorityUnavailable,
-                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-                    ));
+                // P3b-2 S2: no TSO, or no synced stamp, refuses retryable here, before any metadata write
+                let at_ns = match commit_time_under(
+                    a.reads,
+                    a.rt,
+                    &put.read_scope().0,
+                    ordered,
+                    a.stamp,
+                    fence.as_ref(),
+                ) {
+                    Ok(at) => at,
+                    Err(refused) => {
+                        let (status, error) = refused.into_failure();
+                        return Err(PutFailure { status, error });
+                    }
                 };
-                match a.rt.block_on(put.permit_over_reads(
+                // D36 (q66): the permit's re-run and the publication are the write's other metadata wait
+                let waiting = super::warm::awaiting();
+                let answer = a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
@@ -893,7 +1022,9 @@ where
                     at_ns,
                     a.publisher,
                     Instant::now(),
-                )) {
+                ));
+                drop(waiting);
+                match answer {
                     PutAnswer::Completed(c) => {
                         a.meters.publish.record(body_bytes, permit_at.elapsed());
                         return Ok(*c);
@@ -1056,13 +1187,13 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: the bed's system clock (this
-/// module exists only in a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: `wall_ns`, an informational
+/// stamp read from the host's `StampClock` (the bed's system clock, or in a product the synced kernel clock, P3b-2 S2;
+/// a write with no stamp is refused before this, never stamped from another clock), through the process's
 /// [`COMMIT_CLOCK`], so it never goes backwards. With option (A) configured every commit time is [`ordered_at_ns`]
-/// instead ([`commit_time`]).
-pub(crate) fn committed_at_ns() -> i64 {
-    let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+/// instead ([`commit_time_under`]).
+pub(crate) fn committed_at_ns(wall_ns: i64) -> i64 {
+    COMMIT_CLOCK.issue(wall_ns)
 }
 
 /// S6.22 slice A: PD TSO `ts` as a commit time in ns: its physical milliseconds × 10⁶ plus its logical count (18 bits,
@@ -1089,33 +1220,115 @@ pub(crate) fn tso_ns(ts: u64) -> i64 {
 pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
     let at = tso_ns(ts);
     COMMIT_CLOCK.observe(at);
+    // q90 Q2: every order stamp raises the floor of the places taken after it
+    #[cfg(feature = "bed-config-source")]
+    super::node_window::saw_tso(ts);
     at
 }
 
 /// The commit time of a write with no view TSO of its own (a two-sync PUT, whose view is folded into its publication):
 /// with option (A) configured (`ordered`), one fresh TSO from `reads` ([`ordered_at_ns`]); otherwise
-/// [`committed_at_ns`]. `None` when option (A) is configured and no TSO was read: the write is refused retryable (no
-/// TSO means no publication either), never stamped from the wall clock.
+/// [`committed_at_ns`] from `stamp`. The error is the code the write is refused with, retryable
+/// (`AuthorityUnavailable`), before its publication: `MD_AUTHORITY_UNAVAILABLE` when option (A) is configured and no TSO
+/// was read (no TSO means no publication either), `AUZ_TIME_UNTRUSTED` when `stamp` gives none. Never stamped from
+/// another clock. (E3b-2: every key writer takes [`commit_time_under`] with its fence; this is its unfenced form.)
+#[cfg(test)]
 pub(crate) fn commit_time<S, G>(
     reads: &ExecReads<S, G>,
     rt: &tokio::runtime::Handle,
     scope: &nv_stx_types::scope::NamespaceScope,
     ordered: bool,
-) -> Option<i64>
+    stamp: crate::stamp::StampClock,
+) -> Result<i64, nv_stx_errors::ErrorCode>
 where
     S: PolicyStateStore,
     G: GuardStandIns,
 {
+    commit_time_under(reads, rt, scope, ordered, stamp, None).map_err(|refused| match refused {
+        CommitTimeRefused::NoTso => nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        CommitTimeRefused::NoStamp => nv_stx_errors::auz::AUZ_TIME_UNTRUSTED,
+        CommitTimeRefused::Fence(r) => r.into_error().code(),
+    })
+}
+
+/// Why [`commit_time_under`] gave no commit time.
+#[derive(Debug)]
+pub(crate) enum CommitTimeRefused {
+    /// Option (A) configured and no TSO was read: refused retryable (`MD_AUTHORITY_UNAVAILABLE`), nothing written.
+    NoTso,
+    /// P3b-2 S2: option (A) off and the host's `StampClock` gave no stamp: refused retryable (`AUZ_TIME_UNTRUSTED`),
+    /// nothing written.
+    NoStamp,
+    /// The writer's fence refused its time (SEAM-05 owner ruling (b), item 3; bug-only): an internal error.
+    Fence(super::bench_ack::KeyWriterTimeRefused),
+}
+
+impl CommitTimeRefused {
+    /// The refusal as the writer's status and error.
+    pub(crate) fn into_failure(self) -> (RpcStatus, NvStxError) {
+        match self {
+            Self::NoTso => (
+                RpcStatus::AuthorityUnavailable,
+                NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+            ),
+            Self::NoStamp => (
+                RpcStatus::AuthorityUnavailable,
+                NvStxError::builder(nv_stx_errors::auz::AUZ_TIME_UNTRUSTED).build(),
+            ),
+            Self::Fence(r) => (RpcStatus::Internal, r.into_error()),
+        }
+    }
+}
+
+/// The commit time of a key writer (a two-sync PUT, a Complete), as [`commit_time`] takes it, issued through the
+/// writer's `fence` when it holds one (`bench_ack::fence_key_writer`, E3b-2 HIGH fix): the TSO (an RPC) is read here
+/// first, with no lock held, and only the fence's check runs under the BenchAck lock
+/// ([`super::bench_ack::KeyWriterFence::issue`]). With option (A) configured (`ordered`) the time is the raw TSO stamp
+/// ([`ordered_at_ns`], SEAM-05 owner ruling (b)), fenced or not; only option (A) off takes an informational stamp from
+/// `stamp` (P3b-2 S2: the bed's system clock or the product's synced kernel clock) through `COMMIT_CLOCK.issue`.
+///
+/// # Errors
+/// [`CommitTimeRefused::NoTso`] when option (A) is configured and no TSO was read; [`CommitTimeRefused::NoStamp`] when
+/// option (A) is off and `stamp` gives none; [`CommitTimeRefused::Fence`] when the fence refused the time.
+pub(crate) fn commit_time_under<S, G>(
+    reads: &ExecReads<S, G>,
+    rt: &tokio::runtime::Handle,
+    scope: &nv_stx_types::scope::NamespaceScope,
+    ordered: bool,
+    stamp: crate::stamp::StampClock,
+    fence: Option<&super::bench_ack::KeyWriterFence>,
+) -> Result<i64, CommitTimeRefused>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    use super::bench_ack::CommitAt;
+    // SEAM-05 INV-IO-45: a fenced writer's time is decided under the lock that issues the key's answered PUTs' stamps
+    let issue = |at: CommitAt| match fence {
+        Some(f) => f.issue(at).map_err(CommitTimeRefused::Fence),
+        None => Ok(match at {
+            CommitAt::Tso(ts) => ordered_at_ns(ts),
+            // option (A) off only: the one path that still lifts, `COMMIT_CLOCK.issue` over the stamp
+            CommitAt::Wall(wall) => committed_at_ns(wall),
+        }),
+    };
     if !ordered {
-        return Some(committed_at_ns());
+        // P3b-2 S2: the informational stamp from `stamp` only, never another clock
+        let Some(wall) = stamp.unix_ns() else {
+            tracing::warn!(
+                "no synchronised clock for a write's commit time; the write is refused (retryable)"
+            );
+            return Err(CommitTimeRefused::NoStamp);
+        };
+        return issue(CommitAt::Wall(wall));
     }
     match rt.block_on(reads.fresh_ts(scope)) {
-        Ok(Some(ts)) => Some(ordered_at_ns(ts)),
+        Ok(Some(ts)) => issue(CommitAt::Tso(ts)),
         Ok(None) | Err(_) => {
             tracing::warn!(
                 "OPTION (A): no TSO for a write's commit time; the write is refused (retryable)"
             );
-            None
+            Err(CommitTimeRefused::NoTso)
         }
     }
 }

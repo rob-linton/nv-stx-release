@@ -12,8 +12,11 @@
 //! - The document (`deny_unknown_fields`): `kind`, an `https://` `base_url` (no userinfo, query or fragment, at most
 //!   512 bytes, its host one of `allowed_hosts`), 1..=16 exact lowercase DNS `allowed_hosts` (no wildcard, no IP
 //!   literal, each at most 253 bytes), `max_redirects` 0..=5 (3), `max_artifact_bytes` 1..=2 GiB (2 GiB),
-//!   `max_concurrent_downloads` 1..=4 (4), an optional `bandwidth_limit_bytes_per_s` ≥ 1, `tls_trust` `"system"` only,
-//!   and an optional `credential_ref` `{"file": "<name>"}`. Every refusal is `ERR_MALFORMED_MESSAGE` (400), the
+//!   `max_concurrent_downloads` 1..=4 (4), an optional `bandwidth_limit_bytes_per_s` ≥ 1, `tls_trust` (`"system"`,
+//!   the default, or since slice 2 `{"ca_file": "<name>"}`, a CA file the operator placed in `<state>/sources/trust/`,
+//!   checked with the credential walk below except that 0644 is fine: a CA is not secret), and an optional
+//!   `credential_ref` `{"file": "<name>"}`. `"system"` is still accepted so existing sources keep decoding, but an
+//!   import from a `"system"` source is `ERR_FEATURE_DISABLED`: no OS trust store is ever used (SEAM-01 INV-WS-53). Every refusal is `ERR_MALFORMED_MESSAGE` (400), the
 //!   console's one field problem, with nothing written (the console's problem renderer carries no `field_errors` yet).
 //! - R3, write-only credentials: the value never enters the API. `credential_ref` names a file the operator placed in
 //!   `<state>/sources/credentials/`; at create and at a PATCH that sets it the console checks, opening each directory
@@ -36,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use super::enroll::{Items, json, now_ms, parse, store_answer};
 use super::grants::admit;
 use super::{Answer, Console, audit, entropy};
-use crate::store::sources::{CredentialRef, PackageSource, SourceKind};
+use crate::store::sources::{CA_FILE_PREFIX, CredentialRef, PackageSource, SourceKind, ca_file};
 use crate::store::{Enrollment, Rec, TxnError};
 
 /// The collection.
@@ -51,6 +54,8 @@ pub(crate) const MAX_PACKAGE_SOURCES: usize = 32;
 pub(crate) const SOURCES_DIR: &str = "sources";
 /// `<state>/sources/credentials`, where the operator places credential files.
 pub(crate) const CREDENTIALS_DIR: &str = "credentials";
+/// `<state>/sources/trust`, where the operator places a source's CA file (slice 2, R3).
+pub(crate) const TRUST_DIR: &str = "trust";
 
 const MAX_BASE_URL: usize = 512;
 const MAX_HOSTS: usize = 16;
@@ -85,14 +90,61 @@ struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bandwidth_limit_bytes_per_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tls_trust: Option<String>,
+    tls_trust: Option<TrustDoc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_ref: Option<CredentialRef>,
 }
 
+/// `tls_trust` in a document or a view: `"system"` or `{"ca_file": "<name>"}` (slice 2, R3).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TrustDoc {
+    Named(String),
+    CaFile(CaFileDoc),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaFileDoc {
+    ca_file: String,
+}
+
+impl TrustDoc {
+    /// The stored form ([`PackageSource::tls_trust`]), `None` for anything but `system` or a well-named CA file.
+    fn stored(&self) -> Option<String> {
+        match self {
+            TrustDoc::Named(n) if n == TLS_SYSTEM => Some(TLS_SYSTEM.to_owned()),
+            TrustDoc::CaFile(c) if credential_name_ok(&c.ca_file) => {
+                Some(format!("{CA_FILE_PREFIX}{}", c.ca_file))
+            }
+            _ => None,
+        }
+    }
+
+    fn of(stored: &str) -> Self {
+        match ca_file(stored) {
+            Some(n) => TrustDoc::CaFile(CaFileDoc {
+                ca_file: n.to_owned(),
+            }),
+            None => TrustDoc::Named(stored.to_owned()),
+        }
+    }
+}
+
+/// Whether a host's last label makes it an IPv4 address to a URL parser or a resolver: the WHATWG "ends in a number"
+/// rule, a label of decimal digits only (`127.0.0.1`, `127.1`, `0177.0.0.1`, `2130706433`) or `0x` followed by hex
+/// digits only (`0x7f000001`, `a.0x1`, `0x`). glibc `inet_aton` reads every such form, so each is an IP literal.
+fn ends_in_a_number(h: &str) -> bool {
+    let last = h.rsplit('.').next().unwrap_or(h);
+    last.bytes().all(|c| c.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// A lowercase DNS name: labels of 1-63 `[a-z0-9-]` not starting or ending with `-`, at most 253 bytes, and not an IPv4
-/// literal (a last label of digits only). `:`, `[`, `*` and uppercase are outside the alphabet, so IPv6 literals and
-/// wildcards are refused too.
+/// literal in any numeric form ([`ends_in_a_number`]). `:`, `[`, `*` and uppercase are outside the alphabet, so IPv6
+/// literals and wildcards are refused too.
 fn dns_name_ok(h: &str) -> bool {
     (1..=MAX_HOST_LEN).contains(&h.len())
         && h.split('.').all(|l| {
@@ -103,14 +155,12 @@ fn dns_name_ok(h: &str) -> bool {
                 && b.first() != Some(&b'-')
                 && b.last() != Some(&b'-')
         })
-        && h.rsplit('.')
-            .next()
-            .is_some_and(|l| !l.bytes().all(|c| c.is_ascii_digit()))
+        && !ends_in_a_number(h)
 }
 
 /// The host of an acceptable `base_url`: `https://`, printable ASCII, no userinfo, query, fragment or backslash, an
 /// optional port 1-65535, at most 512 bytes; `None` otherwise.
-fn base_url_host(url: &str) -> Option<&str> {
+pub(crate) fn base_url_host(url: &str) -> Option<&str> {
     if url.len() > MAX_BASE_URL
         || !url.bytes().all(|c| c.is_ascii_graphic())
         || url.contains(['?', '#', '\\'])
@@ -145,51 +195,105 @@ pub(crate) fn credential_name_ok(n: &str) -> bool {
         })
 }
 
-/// R3: whether `<state_dir>/sources/credentials/<name>` is a regular file owned by this process's effective uid with
-/// mode 0600. `sources` and `credentials` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a
-/// symlink anywhere below the state directory refuses, and the file with `O_PATH|O_NOFOLLOW`, so its contents are never
-/// read and a symlink is seen as one (`fstat` on that fd).
+/// Slice 1b (#1423 review LOW-1): a directory on the credential walk is the console's own and writable by no one
+/// else, so no other local account can rename one credential file onto another source's name.
 #[cfg(target_os = "linux")]
-fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
+fn walked_dir_ok(st_uid: u32, st_mode: u32, uid: u32) -> bool {
+    st_uid == uid && st_mode & 0o022 == 0
+}
+
+/// The walk of R3 (slice 1) and R3/R4 (slice 2), one function for the check and the use: `<state_dir>/sources/<sub>/
+/// <name>` is opened and returned when it is a regular file with one link, owned by this process's effective uid, with
+/// permission bits passing `mode_ok`, beneath state, sources and `<sub>` directories that each pass `walked_dir_ok`.
+/// `sources` and `<sub>` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a symlink anywhere
+/// below the state directory refuses. The file is opened with `O_NOFOLLOW` (a symlink is seen as one) and, when `read`
+/// is false, `O_PATH`, so its contents are never readable through the fd; when `read` is true, `O_RDONLY|O_NONBLOCK`
+/// (a FIFO never blocks the open, and is refused by the `fstat` that follows). The caller reads through the returned fd
+/// and never opens the path a second time.
+#[cfg(target_os = "linux")]
+fn walk_open(
+    state_dir: &Path,
+    sub: &str,
+    name: &str,
+    read: bool,
+    mode_ok: fn(u32) -> bool,
+) -> Option<rustix::fd::OwnedFd> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
     if !credential_name_ok(name) {
-        return false;
+        return None;
     }
+    let uid = rustix::process::geteuid().as_raw();
+    let owned_dir = |fd: &rustix::fd::OwnedFd| {
+        fstat(fd).is_ok_and(|st| walked_dir_ok(st.st_uid, st.st_mode, uid))
+    };
     let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(state) = open(
+    let state = open(
         state_dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return false;
+    )
+    .ok()?;
+    let sources = openat(&state, SOURCES_DIR, dir, Mode::empty()).ok()?;
+    let subdir = openat(&sources, sub, dir, Mode::empty()).ok()?;
+    if ![&state, &sources, &subdir].into_iter().all(owned_dir) {
+        return None;
+    }
+    // SEAM-17 INV-MGT-13: O_PATH for a check: the console checks the file and never reads the secret it holds
+    let flags = if read {
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC
     };
-    let Ok(sources) = openat(&state, SOURCES_DIR, dir, Mode::empty()) else {
-        return false;
-    };
-    let Ok(credentials) = openat(&sources, CREDENTIALS_DIR, dir, Mode::empty()) else {
-        return false;
-    };
-    // SEAM-17 INV-MGT-13: O_PATH: the console checks the file and never reads the secret it holds
-    let Ok(file) = openat(
-        &credentials,
-        name,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
-    };
-    let Ok(st) = fstat(&file) else {
-        return false;
-    };
-    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
-        && st.st_uid == rustix::process::geteuid().as_raw()
-        && st.st_mode & 0o7777 == 0o600
+    let file = openat(&subdir, name, flags, Mode::empty()).ok()?;
+    let st = fstat(&file).ok()?;
+    // one link only: a hard link to another console-owned file (a key) is never a reference
+    (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        && st.st_uid == uid
+        && mode_ok(st.st_mode & 0o7777)
+        && st.st_nlink == 1)
+        .then_some(file)
 }
 
-/// Off Linux there is no `O_PATH`: every credential reference is refused (fail closed).
+/// Off Linux there is no `O_PATH`: every reference is refused (fail closed).
 #[cfg(not(target_os = "linux"))]
-fn credential_file_ok(_state_dir: &Path, _name: &str) -> bool {
-    false
+fn walk_open(
+    _state_dir: &Path,
+    _sub: &str,
+    _name: &str,
+    _read: bool,
+    _mode_ok: fn(u32) -> bool,
+) -> Option<std::fs::File> {
+    None
+}
+
+/// A credential file is exactly 0600.
+fn credential_mode(m: u32) -> bool {
+    m == 0o600
+}
+
+/// A CA file is writable by no one but its owner (0644 or 0600; it is not secret) and has no special bits.
+fn trust_mode(m: u32) -> bool {
+    m & 0o7022 == 0
+}
+
+/// R3 at create and PATCH: whether `<state_dir>/sources/credentials/<name>` passes the walk, never reading it.
+fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
+    walk_open(state_dir, CREDENTIALS_DIR, name, false, credential_mode).is_some()
+}
+
+/// R3 (slice 2) at create and PATCH: whether `<state_dir>/sources/trust/<name>` passes the walk.
+fn trust_file_ok(state_dir: &Path, name: &str) -> bool {
+    walk_open(state_dir, TRUST_DIR, name, false, trust_mode).is_some()
+}
+
+/// R4 at fetch time: the credential file through the same walk, opened for reading; `None` when the walk refuses.
+pub(crate) fn open_credential(state_dir: &Path, name: &str) -> Option<std::fs::File> {
+    walk_open(state_dir, CREDENTIALS_DIR, name, true, credential_mode).map(std::fs::File::from)
+}
+
+/// R3 at fetch time: the CA file through the same walk, opened for reading.
+pub(crate) fn open_trust(state_dir: &Path, name: &str) -> Option<std::fs::File> {
+    walk_open(state_dir, TRUST_DIR, name, true, trust_mode).map(std::fs::File::from)
 }
 
 /// The stored source for a valid document, or `None` (any rule of R2 broken).
@@ -217,11 +321,13 @@ fn build(d: Document, id: String, revision: u64, created_unix_ms: u64) -> Option
     {
         return None;
     }
-    let tls_trust = d.tls_trust.unwrap_or_else(|| TLS_SYSTEM.to_owned());
-    if tls_trust != TLS_SYSTEM
-        || d.credential_ref
-            .as_ref()
-            .is_some_and(|c| !credential_name_ok(&c.file))
+    let tls_trust = match d.tls_trust {
+        None => TLS_SYSTEM.to_owned(),
+        Some(t) => t.stored()?,
+    };
+    if d.credential_ref
+        .as_ref()
+        .is_some_and(|c| !credential_name_ok(&c.file))
     {
         return None;
     }
@@ -252,7 +358,7 @@ fn document_of(s: &PackageSource) -> Document {
         max_artifact_bytes: Some(s.max_artifact_bytes),
         max_concurrent_downloads: Some(u64::from(s.max_concurrent_downloads)),
         bandwidth_limit_bytes_per_s: s.bandwidth_limit_bytes_per_s,
-        tls_trust: Some(s.tls_trust.clone()),
+        tls_trust: Some(TrustDoc::of(&s.tls_trust)),
         credential_ref: s.credential_ref.clone(),
     }
 }
@@ -268,7 +374,8 @@ struct SourceView {
     max_artifact_bytes: u64,
     max_concurrent_downloads: u8,
     bandwidth_limit_bytes_per_s: Option<u64>,
-    tls_trust: String,
+    /// `"system"` (which an import refuses: no OS trust store) or `{"ca_file": "<name>"}`.
+    tls_trust: TrustDoc,
     credential_set: bool,
     revision: u64,
     /// `"r<revision>"`, the value `If-Match` takes.
@@ -292,7 +399,7 @@ fn view(s: &PackageSource) -> SourceView {
         max_artifact_bytes: s.max_artifact_bytes,
         max_concurrent_downloads: s.max_concurrent_downloads,
         bandwidth_limit_bytes_per_s: s.bandwidth_limit_bytes_per_s,
-        tls_trust: s.tls_trust.clone(),
+        tls_trust: TrustDoc::of(&s.tls_trust),
         // SEAM-17 INV-MGT-13: write-only; the view says whether a reference is set, never which
         credential_set: s.credential_ref.is_some(),
         revision: s.revision,
@@ -391,6 +498,7 @@ pub(crate) async fn create(
         .credential_ref
         .as_ref()
         .is_some_and(|c| !credential_file_ok(&console.state_dir, &c.file))
+        || ca_file(&source.tls_trust).is_some_and(|n| !trust_file_ok(&console.state_dir, n))
     {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
@@ -473,6 +581,14 @@ pub(crate) async fn update(
     if let Some(v) = members.get("credential_ref").filter(|v| !v.is_null()) {
         let checked = serde_json::from_value::<CredentialRef>(v.clone())
             .is_ok_and(|r| credential_file_ok(&console.state_dir, &r.file));
+        if !checked {
+            return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+        }
+    }
+    // slice 2 R3: a PATCH that names a CA file has it checked the same way
+    if let Some(v) = members.get("tls_trust").filter(|v| v.is_object()) {
+        let checked = serde_json::from_value::<CaFileDoc>(v.clone())
+            .is_ok_and(|c| trust_file_ok(&console.state_dir, &c.ca_file));
         if !checked {
             return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
         }
@@ -582,6 +698,29 @@ pub(crate) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::{base_url_host, credential_name_ok, dns_name_ok};
+
+    /// The ownership half of the walk rule, which a test cannot stage without root (a directory owned by another
+    /// uid): DENY another owner, at any mode, and group or other write; ALLOW the console's own 0700 and 0750.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walked_directory_must_be_the_consoles_and_writable_by_no_one_else() {
+        use super::walked_dir_ok;
+        const DIR: u32 = 0o040_000;
+        let uid = 1000;
+        for (owner, mode) in [
+            (uid + 1, 0o700),
+            (uid + 1, 0o755),
+            (0, 0o700),
+            (uid, 0o720),
+            (uid, 0o702),
+            (uid, 0o777),
+        ] {
+            assert!(!walked_dir_ok(owner, DIR | mode, uid), "{owner} {mode:o}");
+        }
+        for mode in [0o700, 0o750, 0o755, 0o500] {
+            assert!(walked_dir_ok(uid, DIR | mode, uid), "{mode:o}");
+        }
+    }
 
     #[test]
     fn base_urls_and_hosts_follow_r2() {

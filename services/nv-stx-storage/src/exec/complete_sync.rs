@@ -1,5 +1,5 @@
 //! q87 MP2b: the one-sync CompleteMultipartUpload on one node (design v2 §3.3; plan
-//! `/var/tmp/nvstx-nv-stx5/plan-mp2b.md`). Option (A) only (`bed-config-source`).
+//! `/var/tmp/nvstx-nv-stx5/plan-mp2b.md`). Option (A) only (`data-path`, as the rest of option (A) since P3b-2 S4).
 //!
 //! The Complete takes its key's next place (`bench_ack::BenchPut::start`) before its order stamp `T_c` (a fresh TSO);
 //! the read barrier already waited for the key's answered parts (`bench_ack::read_barrier`, `Kind::Complete`), so on
