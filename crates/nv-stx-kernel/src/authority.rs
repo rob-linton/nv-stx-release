@@ -1035,9 +1035,12 @@ pub fn mint_recovery_context(
 }
 
 /// The storage-instance checks every outbox-scan step starts with: `local` is a storage instance whose admission
-/// names it, admitted now at that admission.
-#[cfg(feature = "outbox-scan-mint")]
-fn storage_admitted_now(live: &dyn LiveAuthority, local: &LocalService) -> Result<(), DomainError> {
+/// names it, admitted now at that admission (also the first-tenant bootstrap grant's check, P9 9b-2).
+#[cfg(any(feature = "outbox-scan-mint", feature = "bootstrap-mint"))]
+pub(crate) fn storage_admitted_now(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+) -> Result<(), DomainError> {
     if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
         return Err(DomainError::ScopeMismatch);
     }

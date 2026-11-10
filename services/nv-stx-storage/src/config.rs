@@ -359,6 +359,15 @@ struct StoreValues {
     metadata_cert_chain: Option<String>,
     #[serde(default)]
     metadata_key: Option<String>,
+    /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
+    #[serde(default)]
+    secret_rings: Option<SecretRingValues>,
+    /// P9: the ring-recipient key's name in `key_store` (never the service key).
+    #[serde(default)]
+    ring_key: Option<String>,
+    /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
+    #[serde(default)]
+    bootstrap_statement: Option<String>,
 }
 
 /// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
@@ -374,6 +383,30 @@ pub(crate) struct MetaStore {
     /// `identity.store.metadata_key`.
     pub(crate) key: PathBuf,
 }
+
+/// `[identity.store.secret_rings]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRingValues {
+    s3_credential_seal: String,
+    cp019_token_root: String,
+}
+
+/// P9 ring delivery (S1.23): the cluster-scope ring envelopes storage installs at start, one per purpose.
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecretRings {
+    /// `identity.store.secret_rings.s3_credential_seal`: the `s3-credential-seal` ring envelope.
+    pub(crate) s3_credential_seal: PathBuf,
+    /// `identity.store.secret_rings.cp019_token_root`: the `cp019-token-root` ring envelope.
+    pub(crate) cp019_token_root: PathBuf,
+}
+
+/// The ring-recipient key's default name, as `provision-identity` creates it.
+pub(crate) const DEFAULT_RING_KEY: &str = "ring-recipient";
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
 /// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
@@ -397,6 +430,12 @@ pub(crate) struct IdentityStore {
     pub(crate) admission_result: PathBuf,
     /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
     pub(crate) meta: Option<MetaStore>,
+    /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
+    pub(crate) secret_rings: Option<SecretRings>,
+    /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
+    pub(crate) ring_key: String,
+    /// `identity.store.bootstrap_statement` (P9): verified at start when present, held for the T1 writer.
+    pub(crate) bootstrap_statement: Option<PathBuf>,
 }
 
 #[cfg_attr(
@@ -448,6 +487,31 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
                 ));
             }
         },
+        secret_rings: match &v.secret_rings {
+            None => None,
+            Some(r) => Some(SecretRings {
+                s3_credential_seal: normalized_absolute(
+                    &r.s3_credential_seal,
+                    "identity.store.secret_rings.s3_credential_seal",
+                )?,
+                cp019_token_root: normalized_absolute(
+                    &r.cp019_token_root,
+                    "identity.store.secret_rings.cp019_token_root",
+                )?,
+            }),
+        },
+        ring_key: match &v.ring_key {
+            None => DEFAULT_RING_KEY.to_owned(),
+            Some(k) if k.is_empty() => {
+                return Err(field("identity.store.ring_key", "must not be empty"));
+            }
+            Some(k) => k.clone(),
+        },
+        bootstrap_statement: v
+            .bootstrap_statement
+            .as_deref()
+            .map(|p| normalized_absolute(p, "identity.store.bootstrap_statement"))
+            .transpose()?,
     })
 }
 

@@ -13,6 +13,10 @@
 //!   [--key-name service] [--ttl-s 86400]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- sign-catalog \
 //!   --pki <dir> --catalog <catalog.json> --generation <n> --out <new file>
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
+//!   --pki <dir> --identity <issue's --out> --key-store <dir> --purpose <s3-credential-seal|cp019-token-root> \
+//!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name service] \
+//!   [--ring-key-name ring-recipient] [--key-id 1] [--ttl-s 604800]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- endpoint-ca \
 //!   --ca <new dir> --now-ms "$(date +%s%3N)"
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- endpoint \
@@ -37,6 +41,17 @@
 //! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
 //!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
 //!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
+//! - `ring` (P9r 9r-2, SEAM-13 §3.19) makes the storage role's cluster ring of `--purpose` at `--generation`: one
+//!   fresh `Active` AES-256-GCM key `--key-id`, valid for `--ttl-s` (7 days by default, the §3.19 rotation). It
+//!   generates the ring-recipient key `--ring-key-name` in the role's key store when absent; that key is never the
+//!   service key `--key-name` (INV-ID-50). It seals the ring to that key and the leaf serial of `--identity`'s
+//!   `chain.pem`, signs the envelope with the member key, and writes it to `--out-file`. Before it returns, it loads
+//!   the identity and opens the envelope as storage does (without moving the store's generation floor).
+//! - `init --tenant-bootstrap-member` (S1.23 P9) also makes a second member key, `bootstrap.p8`/`bootstrap.der`,
+//!   whose only capability is `tenant-bootstrap`. `bootstrap` signs the first-tenant statement (tenant, namespace,
+//!   root principal and bucket names; the bundle's trust domain and cluster; a fresh nonce; `--ttl-s`, at most one
+//!   hour) with it, checks it with `verify_bootstrap` under the bundle, and writes it to `--out-file`: storage's
+//!   `identity.store.bootstrap_statement`.
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -61,9 +76,13 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use nv_stx_identity::decision::codec::{NamespaceScope, Separation, ServiceScope, ServiceTerms};
 use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode, sign_decision};
 use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
-use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::secrets::{
+    RingKey, RingKeyState, RingPurpose, RingRecipient, RingScope, ServiceSecretRing, open_ring,
+    seal_ring,
+};
 use nv_stx_identity::service_identity::{ServiceIdentitySource, load};
 use nv_stx_identity::trust::{
     BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256, verify_trust_bundle,
@@ -82,9 +101,14 @@ fn usage(msg: &str) -> ExitCode {
          provision-identity issue --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <dir> \
          --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
          provision-identity sign-catalog --pki <dir> --catalog <json file> --generation <n> --out <new file>\n       \
+         provision-identity ring --pki <dir> --identity <dir> --key-store <dir> --purpose <p> --generation <n> \
+         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]\n       \
+         provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
+         --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
          provision-identity endpoint-ca --ca <dir> --now-ms <ms>\n       \
          provision-identity endpoint --ca <dir> --alias <dns> --key-store <dir> --out <dir> --now-ms <ms> \
-         [--key-name <name>] [--ttl-s <n>]"
+         [--key-name <name>] [--ttl-s <n>]\n       \
+         (init also takes --tenant-bootstrap-member, with no value)"
     );
     ExitCode::from(2)
 }
@@ -126,6 +150,11 @@ fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(k) = it.next() {
+        // the one switch (init): it takes no value
+        if k == "--tenant-bootstrap-member" {
+            out.push((k.clone(), String::new()));
+            continue;
+        }
         let v = it.next().ok_or_else(|| format!("{k} needs a value"))?;
         if !k.starts_with("--") {
             return Err(format!("unexpected {k}"));
@@ -173,18 +202,45 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     rng.fill(&mut member_id)
         .map_err(|_| "randomness".to_owned())?;
     member_id[0] |= 1;
+    let mut members = vec![BundleMember {
+        id: member_id,
+        node: member_id,
+        cert: member_cert.clone(),
+        capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+    }];
+    // S1.23 P9: a separate key for the first-tenant statement, never the admission member's (SEAM-13 one key per use)
+    let boot = if get(f, "--tenant-bootstrap-member").is_ok() {
+        let p8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| "tenant-bootstrap key".to_owned())?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, p8.as_ref())
+            .map_err(|_| "tenant-bootstrap key".to_owned())?;
+        let cert = root.issue_leaf(
+            key.public_key().as_ref(),
+            "nv-stx tenant-bootstrap member",
+            None,
+            now - SKEW_S,
+            now + CA_LIFETIME_S,
+        )?;
+        let mut id = [0u8; 16];
+        rng.fill(&mut id).map_err(|_| "randomness".to_owned())?;
+        id[0] |= 1;
+        members.push(BundleMember {
+            id,
+            node: id,
+            cert: cert.clone(),
+            capabilities: vec![Capability::TenantBootstrap],
+        });
+        Some((p8, cert))
+    } else {
+        None
+    };
     let content = TrustBundleContent {
         trust_domain: td.to_owned(),
         cluster_id: cluster,
         generation: 1,
         issued_at_ms: now_ms,
         planes: vec![(Plane::Svc, vec![svc_ca.cert_der().to_vec()])],
-        members: vec![BundleMember {
-            id: member_id,
-            node: member_id,
-            cert: member_cert.clone(),
-            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
-        }],
+        members,
         feed_signers: vec![member_spki],
         retired: Vec::new(),
         min_peer_bundle: 1,
@@ -200,6 +256,10 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     write_new(&pki.join("svc-ca.der"), svc_ca.cert_der())?;
     write_new(&pki.join("member.p8"), member_p8.as_ref())?;
     write_new(&pki.join("member.der"), &member_cert)?;
+    if let Some((p8, cert)) = &boot {
+        write_new(&pki.join("bootstrap.p8"), p8.as_ref())?;
+        write_new(&pki.join("bootstrap.der"), cert)?;
+    }
     write_new(&pki.join("trust-bundle.cbor"), &bundle)?;
     write_new(
         &pki.join("root-pin.hex"),
@@ -374,6 +434,160 @@ fn sign_catalog(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+fn ring(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let ident = PathBuf::from(get(f, "--identity")?);
+    let store_dir = PathBuf::from(get(f, "--key-store")?);
+    let out_file = PathBuf::from(get(f, "--out-file")?);
+    let purpose = match get(f, "--purpose")? {
+        "s3-credential-seal" => RingPurpose::S3CredentialSeal,
+        "cp019-token-root" => RingPurpose::Cp019TokenRoot,
+        p => {
+            return Err(format!(
+                "--purpose {p}: s3-credential-seal or cp019-token-root"
+            ));
+        }
+    };
+    let num = |k: &str, default: Option<u64>| -> Result<u64, String> {
+        match (get(f, k), default) {
+            (Ok(v), _) => v.parse().map_err(|_| format!("{k}: a number")),
+            (Err(_), Some(d)) => Ok(d),
+            (Err(e), None) => Err(e),
+        }
+    };
+    let generation = num("--generation", None)?;
+    let now_ms = num("--now-ms", None)?;
+    let key_id =
+        u32::try_from(num("--key-id", Some(1))?).map_err(|_| "--key-id: a u32".to_owned())?;
+    let ttl_s = num("--ttl-s", Some(7 * 86_400))?;
+    let key_name = get(f, "--key-name").unwrap_or("service").to_owned();
+    let ring_key_name = get(f, "--ring-key-name")
+        .unwrap_or("ring-recipient")
+        .to_owned();
+    // SEAM-13 INV-ID-50: the ring-recipient key is its own key, never the service key
+    if ring_key_name == key_name {
+        return Err("--ring-key-name: must differ from the service key name".to_owned());
+    }
+    let root_der = read(&pki.join("root.der"))?;
+    let src = ServiceIdentitySource {
+        root_spki_sha256: cert_spki_sha256(&root_der).ok_or("root.der")?,
+        trust_bundle: ident.join("trust-bundle.cbor"),
+        service_cert_chain: ident.join("chain.pem"),
+        key_store: store_dir.clone(),
+        key_name,
+        admission_result: ident.join("admission.cbor"),
+        min_bundle_generation: 0,
+    };
+    let id = load(&src, ServiceRole::Storage, now_ms).map_err(|e| format!("identity: {e}"))?;
+    let store =
+        FileKeyStore::open(&store_dir).map_err(|e| format!("{}: {e}", store_dir.display()))?;
+    let spki = match store.generate(&ring_key_name) {
+        Ok(spki) => spki,
+        Err(KeyStoreError::Exists) => store
+            .public_key_spki(&ring_key_name)
+            .map_err(|e| format!("key {ring_key_name}: {e}"))?,
+        Err(e) => return Err(format!("key {ring_key_name}: {e}")),
+    };
+    let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+    let rng = SystemRandom::new();
+    rng.fill(&mut secret[..])
+        .map_err(|_| "randomness".to_owned())?;
+    let r = ServiceSecretRing {
+        purpose,
+        scope: RingScope::Cluster,
+        generation,
+        keys: vec![RingKey {
+            key_id,
+            state: RingKeyState::Active,
+            not_after_ms: now_ms.saturating_add(ttl_s.saturating_mul(1000)),
+            secret,
+        }],
+    };
+    let member_p8 = zeroize::Zeroizing::new(read(&pki.join("member.p8"))?);
+    let member = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &member_p8)
+        .map_err(|_| "member.p8: not a P-256 key".to_owned())?;
+    let envelope = seal_ring(&r, &spki, id.leaf_serial(), |tbs| {
+        member.sign(&rng, tbs).ok().map(|s| s.as_ref().to_vec())
+    })
+    .map_err(|e| format!("ring: {e}"))?;
+    // the same open storage runs, without the floor: the store's floor moves only when storage installs it
+    let recipient = RingRecipient {
+        store: id.keystore(),
+        key_name: &ring_key_name,
+        leaf_serial: id.leaf_serial(),
+    };
+    open_ring(
+        &envelope,
+        id.bundle(),
+        &recipient,
+        purpose,
+        RingScope::Cluster,
+        now_ms,
+        None,
+    )
+    .map_err(|e| format!("self-check refused: {e}"))?;
+    write_new(&out_file, &envelope)?;
+    println!(
+        "{} ring generation {generation} (key {key_id}) for the storage leaf of node {}",
+        purpose.name(),
+        id.node_id().to_text()
+    );
+    Ok(())
+}
+
+/// S1.23 P9: signs the first-tenant statement with `bootstrap.p8` (the bundle's tenant-bootstrap member, `init
+/// --tenant-bootstrap-member`) for the bundle's trust domain and cluster, valid from `--now-ms` for `--ttl-s` (at most
+/// the statement's one hour), and checks it with `verify_bootstrap` under the verified bundle before writing it.
+fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let out_file = PathBuf::from(get(f, "--out-file")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let ttl_ms = match get(f, "--ttl-s") {
+        Ok(v) => v
+            .parse::<u64>()
+            .map_err(|_| "--ttl-s: a number")?
+            .saturating_mul(1000),
+        Err(_) => nv_stx_identity::bootstrap::MAX_LIFETIME_MS,
+    };
+    let bundle_bytes = read(&pki.join("trust-bundle.cbor"))?;
+    let root_der = read(&pki.join("root.der"))?;
+    let pin = cert_spki_sha256(&root_der).ok_or("root.der")?;
+    let bundle =
+        verify_trust_bundle(&bundle_bytes, &pin).map_err(|e| format!("trust-bundle.cbor: {e}"))?;
+    let p8 = zeroize::Zeroizing::new(read(&pki.join("bootstrap.p8"))?);
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &p8)
+        .map_err(|_| "bootstrap.p8: not a P-256 key".to_owned())?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "randomness".to_owned())?;
+    let s = nv_stx_identity::bootstrap::TenantBootstrap {
+        trust_domain: bundle.trust_domain().to_owned(),
+        cluster_id: bundle.cluster_id(),
+        tenant_name: get(f, "--tenant")?.to_owned(),
+        namespace_name: get(f, "--namespace")?.to_owned(),
+        principal_name: get(f, "--principal")?.to_owned(),
+        bucket_name: get(f, "--bucket")?.to_owned(),
+        nonce,
+        issued_at_ms: now_ms,
+        not_after_ms: now_ms.saturating_add(ttl_ms),
+    };
+    let bytes = nv_stx_identity::bootstrap::sign_bootstrap(&s, |tbs| {
+        key.sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|sig| sig.as_ref().to_vec())
+    })
+    .map_err(|e| format!("statement: {e}"))?;
+    // never leave a statement storage would refuse
+    nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, now_ms)
+        .map_err(|e| format!("statement does not verify under trust-bundle.cbor: {e}"))?;
+    write_new(&out_file, &bytes)?;
+    println!("bootstrap statement {} bytes", bytes.len());
+    Ok(())
+}
+
 /// `endpoint-ca`: a new interim endpoint CA in `--ca` (the customer-PKI stand-in, outside the cluster root).
 fn endpoint_ca(f: &[(String, String)]) -> Result<(), String> {
     let dir = PathBuf::from(get(f, "--ca")?);
@@ -456,6 +670,8 @@ fn main() -> ExitCode {
         "init" => init(&f),
         "issue" => issue(&f),
         "sign-catalog" => sign_catalog(&f),
+        "ring" => ring(&f),
+        "bootstrap" => bootstrap(&f),
         "endpoint-ca" => endpoint_ca(&f),
         "endpoint" => endpoint(&f),
         c => return usage(&format!("unknown command {c}")),
@@ -474,9 +690,91 @@ fn main() -> ExitCode {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use nv_stx_identity::evidence::IdCode;
+    use nv_stx_identity::secrets::RingInstall;
+    use nv_stx_identity::service_identity::install_ring_file;
 
     fn s(v: &[&str]) -> Vec<(String, String)> {
         flags(&v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// S1.23 P9. ALLOW: `init --tenant-bootstrap-member` then `bootstrap` writes a statement that verifies under the
+    /// bundle, signed by the tenant-bootstrap member (never the admission member). DENY: without the switch there is no
+    /// `bootstrap.p8` and `bootstrap` refuses; a statement checked at a time past its window is refused.
+    #[test]
+    fn init_with_a_bootstrap_member_then_bootstrap_verifies() {
+        let dir = std::env::temp_dir().join(format!("nvstx-provision-boot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = "1800000000000";
+        let init_args = |pki: &Path, boot: bool| {
+            let mut v = vec![
+                "--pki".to_owned(),
+                pki.to_str().unwrap().to_owned(),
+                "--trust-domain".to_owned(),
+                "prod".to_owned(),
+                "--cluster-id".to_owned(),
+                "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c".to_owned(),
+                "--now-ms".to_owned(),
+                now.to_owned(),
+            ];
+            if boot {
+                v.push("--tenant-bootstrap-member".to_owned());
+            }
+            flags(&v).unwrap()
+        };
+        let boot_args = |pki: &Path, out: &Path| {
+            s(&[
+                "--pki",
+                pki.to_str().unwrap(),
+                "--tenant",
+                "acme",
+                "--namespace",
+                "acme-ns",
+                "--principal",
+                "acme-root",
+                "--bucket",
+                "acme-data",
+                "--out-file",
+                out.to_str().unwrap(),
+                "--now-ms",
+                now,
+            ])
+        };
+        let pki = dir.join("pki");
+        init(&init_args(&pki, true)).unwrap();
+        let out = dir.join("statement");
+        bootstrap(&boot_args(&pki, &out)).unwrap();
+        let bundle = verify_trust_bundle(
+            &read(&pki.join("trust-bundle.cbor")).unwrap(),
+            &cert_spki_sha256(&read(&pki.join("root.der")).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let bytes = read(&out).unwrap();
+        let v = nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, 1_800_000_000_000)
+            .unwrap();
+        assert_eq!(v.statement().bucket_name, "acme-data");
+        let boot_member = bundle
+            .content()
+            .members
+            .iter()
+            .find(|m| m.capabilities == vec![Capability::TenantBootstrap])
+            .unwrap();
+        assert_eq!(v.signer(), boot_member.id);
+        assert!(
+            nv_stx_identity::bootstrap::verify_bootstrap(
+                &bytes,
+                &bundle,
+                1_800_000_000_000 + 3_600_000
+            )
+            .is_err(),
+            "past its window"
+        );
+
+        let plain = dir.join("pki-plain");
+        init(&init_args(&plain, false)).unwrap();
+        assert!(!plain.join("bootstrap.p8").exists());
+        assert!(bootstrap(&boot_args(&plain, &dir.join("statement-2"))).is_err());
     }
 
     /// ALLOW: init then issue for storage and lb yields identities `service_identity::load` accepts (the tool's own
@@ -561,6 +859,86 @@ mod tests {
         a0.push(("--out".to_owned(), zero.to_str().unwrap().to_owned()));
         assert!(sign_catalog(&a0).is_err());
         assert!(!zero.exists());
+
+        // P9r 9r-2: a ring for the storage identity, then storage's install path
+        let ring_args = |generation: &str, file: &str, ring_key: &str| {
+            s(&[
+                "--pki",
+                pki.to_str().unwrap(),
+                "--identity",
+                dir.join("out-storage").to_str().unwrap(),
+                "--key-store",
+                dir.join("keys-storage").to_str().unwrap(),
+                "--purpose",
+                "s3-credential-seal",
+                "--generation",
+                generation,
+                "--out-file",
+                dir.join(file).to_str().unwrap(),
+                "--now-ms",
+                now,
+                "--ring-key-name",
+                ring_key,
+            ])
+        };
+        // DENY: the ring key is never the service key
+        assert!(ring(&ring_args("1", "ring-svc.cose", "service")).is_err());
+        assert!(!dir.join("ring-svc.cose").exists());
+        ring(&ring_args("2", "ring-2.cose", "ring-recipient")).unwrap();
+        assert!(
+            ring(&ring_args("2", "ring-2.cose", "ring-recipient")).is_err(),
+            "never overwrites"
+        );
+        ring(&ring_args("1", "ring-1.cose", "ring-recipient")).unwrap();
+        let id = load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
+        let install = |file: &str, key: &str| {
+            install_ring_file(
+                &id,
+                &dir.join(file),
+                key,
+                RingPurpose::S3CredentialSeal,
+                RingScope::Cluster,
+                1_800_000_000_000,
+            )
+        };
+        // ALLOW: generation 2 installs, the same file again is unchanged
+        let r = install("ring-2.cose", "ring-recipient").unwrap();
+        assert!(matches!(r, RingInstall::Advanced(_)));
+        assert_eq!(r.ring().keys.len(), 1);
+        assert!(matches!(
+            install("ring-2.cose", "ring-recipient").unwrap(),
+            RingInstall::Unchanged(_)
+        ));
+        // DENY: the older generation, the service key as the ring key, a missing file, a symlink
+        assert_eq!(
+            install("ring-1.cose", "ring-recipient").unwrap_err().code(),
+            IdCode::FloorRollback
+        );
+        assert!(install("ring-2.cose", "service").is_err());
+        assert!(install("absent.cose", "ring-recipient").is_err());
+        std::os::unix::fs::symlink(dir.join("ring-2.cose"), dir.join("link.cose")).unwrap();
+        assert!(install("link.cose", "ring-recipient").is_err());
+        // DENY: the lb identity's leaf is not the recipient (another serial and another store)
+        let lb_src = ServiceIdentitySource {
+            trust_bundle: dir.join("out-lb/trust-bundle.cbor"),
+            service_cert_chain: dir.join("out-lb/chain.pem"),
+            key_store: dir.join("keys-lb"),
+            admission_result: dir.join("out-lb/admission.cbor"),
+            ..src.clone()
+        };
+        let lb = load(&lb_src, ServiceRole::Lb, 1_800_000_000_000).unwrap();
+        assert_ne!(lb.leaf_serial(), id.leaf_serial());
+        assert!(
+            install_ring_file(
+                &lb,
+                &dir.join("ring-2.cose"),
+                "ring-recipient",
+                RingPurpose::S3CredentialSeal,
+                RingScope::Cluster,
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

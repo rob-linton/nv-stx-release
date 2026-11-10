@@ -464,6 +464,80 @@ fn s625f_j_feed_delivery_reads_no_other_namespaces_bucket_or_version() {
     scope_violation(gs.get::<ObjectVersion>(&vk), "0x11 under OutboxScan");
 }
 
+/// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) The ClusterBootstrap gate, against a hand-written oracle: get and put of
+/// the system-scope administrative ClusterBootstrap `0x2B` latch only. DENY: every other family, domain and op; a
+/// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header. ALLOW: get and
+/// put of `01 20 00 2B`.
+#[test]
+fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
+    use crate::authority::ClusterBootstrapKey;
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::cluster_bootstrap::ClusterBootstrap;
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::id::{ClusterId, CommitId, CredentialId, PrincipalId};
+    use nv_stx_types::principal::{
+        AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+    };
+
+    let mut admitted = 0usize;
+    for domain in DOMAINS {
+        for family in 0..=u8::MAX {
+            for op in OPS {
+                let want = domain == DomainClass::Administrative
+                    && family == 0x2B
+                    && matches!(op, Get | Put);
+                assert_eq!(
+                    family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
+                    want,
+                    "{domain:?} family {family:#04x} {op:?}"
+                );
+                admitted += usize::from(want);
+            }
+        }
+    }
+    assert_eq!(admitted, 2);
+
+    let principal = PrincipalContext {
+        principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(tenant()),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([7; 16]).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+    };
+    let s = MetadataScope::for_test_cluster_bootstrap(
+        principal,
+        deadline(),
+        CommitId::from_bytes([0xC1; 16]).unwrap(),
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    let latch = ClusterBootstrapKey.encode(&s).unwrap();
+    assert_eq!(latch, vec![0x01, 0x20, 0x00, 0x2B]);
+    let row = ClusterBootstrap {
+        statement_digest: vec![0xD5; 32],
+        tenant_id: vec![0x0A; 16],
+        namespace_id: vec![0x0B; 16],
+        commit_id: vec![0xC1; 16],
+    };
+    g.get::<ClusterBootstrap>(&latch).unwrap();
+    g.put(&latch, &row, Some(None)).unwrap();
+    scope_violation(g.delete::<ClusterBootstrap>(&latch), "a latch delete");
+    scope_violation(g.scan(0x2B), "a scan");
+    scope_violation(g.marker(&standalone()), "a marker row");
+    scope_violation(g.unchecked(), "an unchecked op");
+    let tenant_form = KeyBuf::administrative(AdminScope::Tenant([1; 16]), 0x2B)
+        .unwrap()
+        .finish()
+        .unwrap();
+    scope_violation(
+        g.get::<ClusterBootstrap>(&tenant_form),
+        "the latch family under a tenant header",
+    );
+    scope_violation(refuse_grant_scope(&s), "a restricted purpose");
+}
+
 /// DENY (k): the typed range read (`GuardedTxn::scan`) asks the gate by the record's own family, as the named range
 /// reads do: under either grant purpose ObjectHead 0x10 and PluginBinding 0x80 (the two `ScanKey` families), and
 /// ObjectVersion 0x11 and Job 0x82 (point reads only), are `MD_SCOPE_VIOLATION`. PRESERVE: OutboxEvent 0x70 under both,
