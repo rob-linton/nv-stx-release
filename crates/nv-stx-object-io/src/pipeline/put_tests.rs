@@ -2141,7 +2141,14 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
     let live = LiveLeases::default();
     let consume = |md: &Mem| {
         block_on(consume_handoffs(
-            md, &maint, p, put.bucket, &live, 7_000, mint,
+            md,
+            &maint,
+            p,
+            put.bucket,
+            &live,
+            u64::MAX,
+            7_000,
+            mint,
         ))
         .unwrap()
     };
@@ -2276,6 +2283,7 @@ fn an_overwrite_frees_the_old_inline_value() {
         p,
         first.bucket,
         &live,
+        u64::MAX,
         1_000,
         &mut mint,
     ))
@@ -2293,6 +2301,7 @@ fn an_overwrite_frees_the_old_inline_value() {
         p,
         first.bucket,
         &live,
+        u64::MAX,
         1_000,
         &mut mint,
     ))
@@ -2348,6 +2357,7 @@ fn a_complete_over_an_inline_object_frees_its_value() {
         partition(put.bucket, &put.key),
         put.bucket,
         &LiveLeases::default(),
+        u64::MAX,
         1_000,
         {
             let mut n = 0u8;
