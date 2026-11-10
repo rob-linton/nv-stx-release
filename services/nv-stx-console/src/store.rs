@@ -52,6 +52,8 @@
 //!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
 //! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
 //!   ([`sources`]).
+//! - `0xC015` `import_operation` (upsert by `op`, tombstone when the 64-record bound removes it; WP-D3-29 task 2 slice
+//!   3a): a package import operation, JSON ([`import_op`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -81,6 +83,7 @@ mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
 pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
+pub(crate) mod import_op;
 pub(crate) mod sources;
 pub(crate) mod trust;
 pub(crate) use enrollment::{
@@ -135,6 +138,8 @@ pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
 pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 /// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
 pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
+/// A package import operation (SEAM-23 §3.16.2, upsert by `op`; JSON payload, WP-D3-29 task 2 slice 3a).
+pub(crate) const REC_IMPORT_OPERATION: u16 = 0xC015;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -820,7 +825,8 @@ impl ConsoleStore {
                             | REC_DEPLOYMENT_JOB
                             | REC_DEVICE_ROLLOUT
                             | REC_CACHE_EVICTED
-                            | REC_PACKAGE_SOURCE,
+                            | REC_PACKAGE_SOURCE
+                            | REC_IMPORT_OPERATION,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)
