@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 137);
+    assert_eq!(toml.len(), 138);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -79,7 +79,7 @@ fn code_table_equals_toml_registry() {
     assert_ne!(code, perturbed);
     // domains present in the expected proportions (SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById; D37
     // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease; D37 K2 namespace 0x2B RecordOwner; WP-D2-04
-    // namespace 0x86 JobIdempotencyIndex)
+    // namespace 0x86 JobIdempotencyIndex; P9 9b-1 administrative 0x2B ClusterBootstrap)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -88,7 +88,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (71, 32, 26, 8)
+        (71, 32, 27, 8)
     );
 }
 
@@ -209,11 +209,12 @@ fn ct_md_04_every_family_key_fixture() {
     // 143 / 132 at SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById and its key fixture; D37 K-6 adds
     // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case; ReadLease 0x1A adds its
     // family fixture, one more positive and two negatives; D37 K2 adds namespace 0x2B RecordOwner and its key fixture;
-    // WP-D2-04 adds namespace 0x86 JobIdempotencyIndex and its key fixture
-    assert_eq!(seen, 153, "fixture set changed or missing");
+    // WP-D2-04 adds namespace 0x86 JobIdempotencyIndex and its key fixture; P9 9b-1 administrative 0x2B
+    // ClusterBootstrap and its key fixture
+    assert_eq!(seen, 154, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        137,
+        138,
         "every registered family has a validating key fixture"
     );
 }
