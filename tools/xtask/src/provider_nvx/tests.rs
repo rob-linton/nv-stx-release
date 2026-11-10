@@ -698,6 +698,33 @@ fn the_instances_resolve_to_their_provider_crates() {
     assert!(resolve(&ws2, instance("cp-023").unwrap()).is_err());
 }
 
+/// The stamp gate is `xtask dist`'s (SEAM-01 §3.21, plan-check A5): a tree with a pending changelog fragment passes it
+/// (the run goes on and fails reading the missing dist output), as a stamped tree does; owner ruling R3's strict form
+/// is `package-core`'s alone (its CT-WS-69 test refuses the same pending tree).
+#[test]
+fn package_provider_takes_dist_s_stamp_gate() {
+    use crate::seam_stamp::fragment_path;
+    use crate::seam_stamp::testutil::{row, synth};
+    let s = synth("package-provider-stamps");
+    let o = Opts {
+        instance: "no-such-instance".into(),
+        dist: s.0.join("no-dist"),
+        out: s.0.join("out"),
+        deployment_profile: None,
+        nvx: opts(),
+    };
+    let past_gate = |o: &Opts| {
+        let e = run(&s.0, o).expect_err("the run goes past the stamp gate");
+        assert!(format!("{e:#}").contains("unknown instance"), "{e:#}");
+    };
+    past_gate(&o);
+    s.w(
+        &fragment_path("SEAM-07", "0.11", "01-next"),
+        &format!("{}\n", row("0.11", "Next")),
+    );
+    past_gate(&o);
+}
+
 /// `verify-nvx`'s platform reader accepts the committed platform fixtures and refuses an unknown key.
 #[test]
 fn the_platform_reader_takes_the_fixture_format() {

@@ -423,10 +423,15 @@ pub struct Opts {
 
 /// Entry point of `package-provider`.
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
-    // the seam stamps of a release may neither lag nor drift (as package-core, SEAM-01 0.57)
-    if let Err(e) = crate::seam_stamp::strict_check(root) {
-        eprintln!("package-provider: {e}");
-        return Ok(false);
+    // SEAM-01 §3.21 (plan-check A5): drift is refused and pending fragments are noted, as `xtask dist` does for the
+    // build it packages. Owner ruling R3's strict form (pending refused too) is `package-core`'s alone
+    match crate::seam_stamp::dist_gate(root) {
+        Ok(None) => {}
+        Ok(Some(note)) => println!("package-provider: {note}"),
+        Err(e) => {
+            eprintln!("package-provider: {e}");
+            return Ok(false);
+        }
     }
     let Some(inst) = instance(&o.instance) else {
         bail!(
