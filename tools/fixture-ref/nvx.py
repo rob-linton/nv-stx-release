@@ -13,13 +13,15 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "12"
+REFERENCE_VERSION = "13"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
 # SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
 # reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
 # reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
 # run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
 # (abis-platform-release.json, a run's "abi_basis": "platform_release").
+# reference v13 (PR/agent-supplied-deps, append-only): step 7 with a non-empty dependency set. A plugin, a profile pinning
+# that plugin's digest, and the card fixture with that digest installed (platform-fixture-dependency.json).
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -2194,7 +2196,41 @@ def cases():
               dict(dev, expect="DEP_ABI_INCOMPATIBLE", step=6),
               dict(PASS8[0], platform=WORKER_HOST_PLATFORM_FILE)])):
         add(name, desc, assemble(a[0]), runs, a[1])
+    # v13 (append-only): SEAM-19 §3.15 step 7 with a non-empty set. The plugin differs from plugin-v10-v12-pass in its
+    # release_id alone; the profile pins its digest. DENY: the card fixture lists nothing installed, so the profile is
+    # DEP_DEPENDENCY_MISSING at step 7. ALLOW: the same bytes on the card fixture with the plugin's digest installed
+    a = plugin(release_id=DEP_PLUGIN_RELEASE)
+    add(DEP_PLUGIN_CASE, "a bucket plugin, the dependency dependency-supplied-profile pins (v13): admitted with or "
+        "without itself installed", assemble(a[0]), PASS8 + [dict(PASS8[0], platform=DEP_PLATFORM_FILE)], a[1])
+    a = Art(manifest_patch={"artifact_kind": "profile", "execution_class": "profile", "release_id": DEP_PROFILE_RELEASE,
+                            "dependencies": [{"name": "nv-stx-fixture", "artifact_kind": "plugin",
+                                              "artifact_digest": dependency_digest(a[1])}]}).build()
+    add("dependency-supplied-profile", "a profile pinning dependency-supplied-plugin's digest (v13): refused at step 7 "
+        "on a node without it, admitted on one that has it", assemble(a[0]),
+        [dict(dev, expect="DEP_DEPENDENCY_MISSING", step=7),
+         dict(dev, platform=DEP_PLATFORM_FILE, expect="ok", signature_status="not_required_development",
+              provenance_status="unverified")], a[1])
     return out
+
+
+# v13: the dependency pair's release IDs, case name and platform file (the card fixture with the plugin installed)
+DEP_PLUGIN_RELEASE, DEP_PROFILE_RELEASE = "fixture-dep-plugin-0.3.0", "fixture-dep-profile-0.3.0"
+DEP_PLUGIN_CASE, DEP_PLATFORM_FILE = "dependency-supplied-plugin", "platform-fixture-dependency.json"
+_DEP_DIGEST = []
+
+
+def dependency_digest(digest):
+    """v13: records the dependency plugin's digest as cases() builds it, for the platform file."""
+    _DEP_DIGEST[:] = [digest]
+    return digest
+
+
+def dependency_files():
+    """v13: the card fixture with dependency-supplied-plugin installed; every other fact is the card fixture's."""
+    if not _DEP_DIGEST: cases()
+    return {DEP_PLATFORM_FILE: dict(PLATFORM, note="the card fixture with dependency-supplied-plugin installed "
+                                    "(installed_dependencies lists its digest); not a measurement",
+                                    installed_dependencies=list(_DEP_DIGEST))}
 
 
 def ceilings_files():
@@ -2263,6 +2299,8 @@ def generate(d):
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     for name, c in abi_files().items():  # v12
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
+    for name, c in dependency_files().items():  # v13
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
     for name, desc, blob, runs in cases():
@@ -2314,6 +2352,9 @@ def check(d):
     for name, c in abi_files().items():  # v12: so are the ABI-basis files
         with open(os.path.join(d, name), "rb") as f:
             if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ABI facts (regenerate)")
+    for name, c in dependency_files().items():  # v13: and the dependency platform file
+        with open(os.path.join(d, name), "rb") as f:
+            if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's dependency facts (regenerate)")
     names = sorted(n[:-len(".expect.json")] for n in os.listdir(d) if n.endswith(".expect.json") and n != "policies.expect.json")
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()
