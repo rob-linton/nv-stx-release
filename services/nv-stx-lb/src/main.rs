@@ -859,6 +859,7 @@ struct FrontInputs {
     stage_spool: Option<std::path::PathBuf>,
     /// WP-D3-20 task 1: the admitted producer assignment (dev trust domain only) and the directory of its epoch
     /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
+    #[cfg(feature = "bed-file-identity")]
     metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
@@ -910,6 +911,7 @@ impl FrontInputs {
         });
         // WP-D3-20 task 1: the producer, only with an installed ProducerId (SEAM-25 owner ruling B2); metering is
         // disabled, so a producer that cannot start is a warning and the lb serves (and counts) without it
+        #[cfg(feature = "bed-file-identity")]
         let metering = self.metering.as_ref().and_then(|(m, dir)| {
             match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
                 Ok(lm) => {
@@ -952,13 +954,27 @@ impl FrontInputs {
                 #[cfg(feature = "bed-file-identity")]
                 _spool: spool,
             },
+            #[cfg(feature = "bed-file-identity")]
             metering,
+            // a product build has no producer assignment input (SEAM-25 owner ruling B2)
+            #[cfg(not(feature = "bed-file-identity"))]
+            metering: None,
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
     }
 }
+
+/// What [`bed_front`] admits: the clock, the endpoint directory, the stage spool and the producer assignment with its
+/// state directory.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+type BedFront = (
+    pipeline::HeadClock,
+    pipeline::EndpointDirectory,
+    Option<std::path::PathBuf>,
+    Option<(config::MeteringConfig, std::path::PathBuf)>,
+);
 
 /// The bed's head-time inputs: the bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint
 /// directory file (SEAM-03 OD-MD-29) and the stage spool, each on a dev trust domain only.
@@ -967,14 +983,7 @@ fn bed_front(
     cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
-) -> Result<
-    (
-        pipeline::HeadClock,
-        pipeline::EndpointDirectory,
-        Option<std::path::PathBuf>,
-    ),
-    config::LbConfigError,
-> {
+) -> Result<BedFront, config::LbConfigError> {
     let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
@@ -1003,7 +1012,12 @@ fn bed_front(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
     );
-    Ok((pipeline::HeadClock::Bed(clock), endpoints, stage_spool))
+    Ok((
+        pipeline::HeadClock::Bed(clock),
+        endpoints,
+        stage_spool,
+        metering,
+    ))
 }
 
 /// A product build's head-time inputs (S1.23): the synchronised kernel clock (`SyncedClock`, SEAM-06 OD-LK-25
@@ -1041,7 +1055,7 @@ fn front_end_inputs(
     #[cfg(not(feature = "bed-file-identity"))] door: ProductDoor<'_>,
 ) -> Result<FrontInputs, config::LbConfigError> {
     #[cfg(feature = "bed-file-identity")]
-    let (clock, endpoints, stage_spool) = bed_front(cfg, id, start)?;
+    let (clock, endpoints, stage_spool, metering) = bed_front(cfg, id, start)?;
     #[cfg(not(feature = "bed-file-identity"))]
     let (clock, endpoints) = product_front(cfg, id, start, door);
     let config_generation =
@@ -1077,6 +1091,7 @@ fn front_end_inputs(
         endpoints,
         #[cfg(feature = "bed-file-identity")]
         stage_spool,
+        #[cfg(feature = "bed-file-identity")]
         metering,
         clock,
         config_generation,

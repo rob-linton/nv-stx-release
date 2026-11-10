@@ -1,3 +1,6 @@
+// A product build has no way to start the producer (the `metering` table is the bed's only input), so most of this
+// module is unreachable there; it is the same code, counted nowhere.
+#![cfg_attr(not(feature = "bed-file-identity"), allow(dead_code, unused_imports))]
 //! WP-D3-20 (S4.20) task 1: the lb's `LbRelay` producer checkpoints, sealed and inspected, never appended (SEAM-25
 //! §3.9, §9 DEV-2 "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). Bed build only.
 //!
@@ -36,6 +39,7 @@ use nv_stx_billing::producer::{
     ProducerEpoch, ProducerKind, SealedCheckpoint, SeriesKey,
 };
 use nv_stx_billing::request_class::class_of;
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_locks::time::TimeQuality;
 use nv_stx_s3::op::S3OperationId;
@@ -43,10 +47,12 @@ use nv_stx_telemetry::producer::next_boot_seq;
 use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId};
 
 use super::Stage;
-use super::clock::BedClock;
+use super::clock::HeadClock;
+#[cfg(feature = "bed-file-identity")]
 use crate::config::{LbConfigError, MeteringConfig, field};
 
 /// The config key.
+#[cfg(feature = "bed-file-identity")]
 const KEY: &str = "metering";
 /// SEAM-19 §3.9: the lb's producer account directory under `producers/`.
 pub(crate) const ACCOUNT: &str = "nvstx-lb";
@@ -63,6 +69,7 @@ const BOOT_SEQ_MAX: u64 = 64;
 ///
 /// # Errors
 /// A field refusal outside a dev trust domain.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn admit(
     m: MeteringConfig,
     trust_domain: &str,
@@ -75,6 +82,7 @@ pub(crate) fn admit(
 }
 
 /// The bed's producer state directory: `<runtime_dir>/producers/nvstx-lb`.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn bed_state_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("producers").join(ACCOUNT)
 }
@@ -173,7 +181,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct LbMetering {
     set: MeterCounterSet,
     reset_seen: bool,
-    clock: Option<BedClock>,
+    clock: Option<HeadClock>,
     origin: Instant,
     cut: Mutex<Cut>,
     /// A forced seal already ran in this period (B3).
@@ -192,10 +200,11 @@ impl LbMetering {
     ///
     /// # Errors
     /// The counter cannot be read and written durably, the nonce cannot be drawn, or the producer is refused.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn open(
         m: MeteringConfig,
         state_dir: &Path,
-        clock: Option<BedClock>,
+        clock: Option<HeadClock>,
     ) -> io::Result<Self> {
         let (boot_seq, reset_seen) = next_boot(state_dir)?;
         let mut nonce = [0u8; 4];
@@ -256,7 +265,7 @@ impl LbMetering {
 
     /// Now, and its SEAM-06 `TimeQuality` code: the bed's qualified time, else monotonic milliseconds (B5).
     fn now(&self) -> (i64, u32) {
-        match self.clock.as_ref().and_then(BedClock::now) {
+        match self.clock.as_ref().and_then(HeadClock::now) {
             Some(q) => (
                 q.lower().as_millis(),
                 u32::from(TimeQuality::Qualified.code()),
@@ -467,5 +476,7 @@ impl Drop for LbMetering {
     }
 }
 
+// the tests build the bed's `MeteringConfig`, which a product build does not have
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod tests;
