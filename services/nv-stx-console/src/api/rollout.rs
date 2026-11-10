@@ -22,8 +22,15 @@
 //! - **Job** (§3.18.4): `created` becomes `running` at the first move; `completed` when every card is `staged`,
 //!   `failed` once every card is terminal and one failed (`failure_threshold` 1, §3.18.1's default).
 //!
+//! - **Core upgrade** (WP-D1-02 task 6; SEAM-23 §3.19 `JobAction::CoreUpgrade`, INV-CON-31): a `core_upgrade` job
+//!   stages the core exactly as above (`artifact_kind = core`, group `core_upgrade`), then goes on `staged` →
+//!   `installing` → `active`, `failed` or `waiting`, through the card's `S/upgrades` routes ([`upgrade`]). Its job is
+//!   `completed` only when the card is `active`, which only the reconnected card's loaded digest gives.
+//!
 //! Owed (later slices): install and activation (task 5), retry with a new `attempt`, pause, resume, cancel, several
-//! cards per job, core upgrade jobs, the `con.*` audit records of each move (the console's SEAM-18 C1 path).
+//! cards per job, the `con.*` audit records of each move (the console's SEAM-18 C1 path).
+
+pub(crate) mod upgrade;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -39,7 +46,7 @@ use nv_stx_types::id::PackageUploadId;
 use tokio::sync::oneshot;
 
 use super::Console;
-use super::channel::{Channels, HTTP_TTL_MS, HttpOp};
+use super::channel::{Channels, HTTP_TTL_MS, HttpOp, Observed};
 use super::enroll::now_ms;
 use super::jobs::{artifact_refusal, target_refusal};
 use crate::store::{CacheEntry, DeploymentJob, DeviceRollout, Enrollment, Rec};
@@ -103,6 +110,25 @@ impl RolloutState {
     /// Terminal for a `stage` job.
     pub(crate) const fn is_done(self) -> bool {
         matches!(self, Self::Staged | Self::Failed | Self::Cancelled)
+    }
+
+    /// Terminal for a job of `action`: a `core_upgrade` card is done only at `active`, `failed` or `cancelled`
+    /// (`staged` is a step on its way, SEAM-23 §3.18.2).
+    pub(crate) fn is_done_for(self, action: &str) -> bool {
+        if action == upgrade::ACTION {
+            matches!(self, Self::Active | Self::Failed | Self::Cancelled)
+        } else {
+            self.is_done()
+        }
+    }
+
+    /// The terminal success of a job of `action` (§3.18.1): `staged` for `stage`, `active` for `core_upgrade`.
+    pub(crate) fn success_for(action: &str) -> Self {
+        if action == upgrade::ACTION {
+            Self::Active
+        } else {
+            Self::Staged
+        }
     }
 }
 
@@ -177,6 +203,29 @@ pub(crate) fn is_edge(from: RolloutState, to: RolloutState) -> bool {
     EDGES.contains(&(from, to)) || (from, to) == (RolloutState::Verifying, RolloutState::Failed)
 }
 
+/// The §3.18.2 edges a `core_upgrade` job adds after `staged` (WP-D1-02 task 6): the card's upgrade operation starts
+/// (`staged` → `installing`), the channel drops during it (`installing` → `waiting`, reconciled by the operation),
+/// a reconnect resumes it (`waiting` → `installing`, "reason cleared (post-staging)"), and only the card's own record
+/// ends it (`installing` → `active` or `failed`). `installing` → `cancelled` is never one. `staged` → `failed` is the
+/// revalidation's refusal before the card's operation is planned (the rule `downloading` → `failed` follows; the docs
+/// PR owes its row).
+const CORE_EDGES: [(RolloutState, RolloutState); 6] = {
+    use RolloutState::{Active, Failed, Installing, Staged, Waiting};
+    [
+        (Staged, Installing),
+        (Staged, Failed),
+        (Installing, Waiting),
+        (Waiting, Installing),
+        (Installing, Active),
+        (Installing, Failed),
+    ]
+};
+
+/// Whether a rollout of a job of `action` may move `from` → `to`: [`is_edge`], plus [`CORE_EDGES`] for `core_upgrade`.
+pub(crate) fn is_edge_for(action: &str, from: RolloutState, to: RolloutState) -> bool {
+    is_edge(from, to) || (action == upgrade::ACTION && CORE_EDGES.contains(&(from, to)))
+}
+
 /// The channel group of an artifact kind's uploads (SEAM-17 §3.14 `ByArtifactKind`, as the card checks it): `core` is
 /// `core_upgrade`, every other kind `packages`.
 pub(crate) fn group_of(kind: &str) -> ActionGroup {
@@ -191,6 +240,9 @@ pub(crate) fn group_of(kind: &str) -> ActionGroup {
 /// command). Tests use a scripted card.
 pub(crate) trait CardLink: Send + Sync {
     fn is_live(&self, node: &str) -> bool;
+    /// What `node`'s current live session's HELLO said (its mode, epoch, loaded core and pending operations), or
+    /// `None` without one.
+    fn observed(&self, node: &str) -> Option<Observed>;
     /// # Errors
     /// `CON_CHANNEL_DISCONNECTED` (no live session) or `CON_CHANNEL_BUSY` (it holds a command): nothing was sent.
     fn call(&self, node: &str, op: HttpOp)
@@ -200,6 +252,10 @@ pub(crate) trait CardLink: Send + Sync {
 impl CardLink for Channels {
     fn is_live(&self, node: &str) -> bool {
         Channels::is_live(self, node)
+    }
+
+    fn observed(&self, node: &str) -> Option<Observed> {
+        Channels::observed(self, node)
     }
 
     fn call(
@@ -220,32 +276,22 @@ pub(crate) async fn run(console: Arc<Console>) {
     }
 }
 
-/// One pass: every rollout of a `stage` job that is not terminal, one card after another.
+/// One pass: every rollout of a `stage` or `core_upgrade` job that is not terminal, one card after another.
 pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
     let work = c
         .store
         .read(|e: &Enrollment| {
             e.rollouts
                 .iter()
-                .filter(|r| {
-                    RolloutState::from_name(&r.state).is_some_and(|s| {
-                        matches!(
-                            s,
-                            RolloutState::Desired
-                                | RolloutState::Waiting
-                                | RolloutState::Downloading
-                                | RolloutState::Verifying
-                        )
-                    })
-                })
-                .filter(|r| {
-                    e.jobs.iter().any(|j| {
+                .filter_map(|r| {
+                    let job = e.jobs.iter().find(|j| {
                         j.id == r.job
-                            && j.action == "stage"
+                            && (j.action == "stage" || j.action == upgrade::ACTION)
                             && matches!(j.state.as_str(), "created" | "running")
-                    })
+                    })?;
+                    let s = RolloutState::from_name(&r.state)?;
+                    (!s.is_done_for(&job.action)).then(|| (r.job.clone(), r.node_id.clone()))
                 })
-                .map(|r| (r.job.clone(), r.node_id.clone()))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -353,7 +399,7 @@ fn snapshot(c: &Console, dj: &str, node: &str) -> Option<Snapshot> {
         .flatten()
 }
 
-/// A move along an edge, with what it records.
+/// A move along an edge, with what it records. The upgrade fields are kept from the record unless set here.
 #[derive(Default)]
 struct Move {
     wait: Option<WaitReason>,
@@ -361,13 +407,23 @@ struct Move {
     /// The card's upload session.
     upload_id: Option<String>,
     verified_bytes: Option<u64>,
+    /// The card's `CoreUpgrade` operation (`op_…`).
+    upgrade_id: Option<String>,
+    /// The start was sent.
+    upgrade_started: Option<bool>,
+    /// The loaded core the card reported after its restart.
+    loaded_digest: Option<String>,
+    /// `Some(t)` records the disconnect at `t`, `Some(None)` clears it.
+    disconnected: Option<Option<u64>>,
 }
 
-/// The job state its rollouts give (§3.18.4): `completed` when every card is `staged`, `failed` when every card is
-/// terminal and one is not `staged`, else `running`.
-pub(crate) fn job_state(states: &[RolloutState]) -> &'static str {
-    if states.iter().all(|s| s.is_done()) {
-        if states.iter().all(|s| *s == RolloutState::Staged) {
+/// The job state its rollouts give (§3.18.4): `completed` when every card reached the action's terminal success
+/// (`staged` for `stage`, `active` for `core_upgrade`), `failed` when every card is terminal and one did not, else
+/// `running`.
+pub(crate) fn job_state(action: &str, states: &[RolloutState]) -> &'static str {
+    if states.iter().all(|s| s.is_done_for(action)) {
+        let success = RolloutState::success_for(action);
+        if states.iter().all(|s| *s == success) {
             "completed"
         } else {
             "failed"
@@ -377,8 +433,9 @@ pub(crate) fn job_state(states: &[RolloutState]) -> &'static str {
     }
 }
 
-/// Moves `node`'s rollout in `dj` to `to`, or records progress when `to` is its state (`downloading` only). One batch:
-/// the rollout and the job when its state changes. A move that is not an edge writes nothing.
+/// Moves `node`'s rollout in `dj` to `to`, or records progress when `to` is its state (`downloading`, and for a
+/// `core_upgrade` job `installing` and `waiting`). One batch: the rollout and the job when its state changes. A move
+/// that is not an edge writes nothing.
 fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> bool {
     let now = now_ms();
     let done = c.store.transact(|e: &Enrollment| {
@@ -389,8 +446,11 @@ fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> 
             .find(|r| r.job == dj && r.node_id == node)
             .ok_or(())?;
         let from = RolloutState::from_name(&r.state).ok_or(())?;
-        let progress = from == to && to == RolloutState::Downloading;
-        if !progress && !is_edge(from, to) {
+        let core = job.action == upgrade::ACTION;
+        let progress = from == to
+            && (to == RolloutState::Downloading
+                || (core && matches!(to, RolloutState::Installing | RolloutState::Waiting)));
+        if !progress && !is_edge_for(&job.action, from, to) {
             return Err(());
         }
         let next = DeviceRollout {
@@ -403,6 +463,15 @@ fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> 
             attempt: r.attempt.max(1),
             verified_bytes: mv.verified_bytes.unwrap_or(r.verified_bytes),
             updated_unix_ms: now,
+            staged_unix_ms: if to == RolloutState::Staged && r.staged_unix_ms.is_none() {
+                Some(now)
+            } else {
+                r.staged_unix_ms
+            },
+            upgrade_id: mv.upgrade_id.clone().or_else(|| r.upgrade_id.clone()),
+            upgrade_started: mv.upgrade_started.unwrap_or(r.upgrade_started),
+            loaded_digest: mv.loaded_digest.clone().or_else(|| r.loaded_digest.clone()),
+            disconnected_unix_ms: mv.disconnected.unwrap_or(r.disconnected_unix_ms),
         };
         let mut recs = vec![Rec::Rollout(next)];
         let states = e
@@ -417,7 +486,7 @@ fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> 
                 }
             })
             .collect::<Vec<_>>();
-        let state = job_state(&states);
+        let state = job_state(&job.action, &states);
         if job.state != state {
             let mut j = job.clone();
             state.clone_into(&mut j.state);
@@ -467,6 +536,12 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
     let Some(state) = RolloutState::from_name(&s.rollout.state) else {
         return;
     };
+    if s.job.action == upgrade::ACTION {
+        // after the card staged the core, the job's work is the card's upgrade operation (SEAM-23 §3.19)
+        if s.rollout.staged_unix_ms.is_some() || state == RolloutState::Staged {
+            return upgrade::drive(c, link, &s, node, state).await;
+        }
+    }
     match state {
         RolloutState::Desired | RolloutState::Waiting => {
             let reason = s
@@ -503,6 +578,13 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
             }
         }
         _ => {}
+    }
+    // a core the card staged in this pass goes on to its upgrade in the same pass
+    if s.job.action == upgrade::ACTION
+        && let Some(after) = snapshot(c, dj, node)
+        && after.rollout.state == RolloutState::Staged.name()
+    {
+        upgrade::drive(c, link, &after, node, RolloutState::Staged).await;
     }
 }
 

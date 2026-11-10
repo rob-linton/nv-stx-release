@@ -9,3 +9,4 @@
 
 pub mod access;
 pub mod bucket_policy;
+pub mod compose;

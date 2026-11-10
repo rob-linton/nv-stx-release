@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -570,6 +570,15 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00080004 `ext.installation.activating` (SEAM-16).
+        #[prost(message, tag = "524292")]
+        ExtInstallationActivating(super::ExtInstallationChange),
+        /// 0x00080005 `ext.installation.activated` (SEAM-16).
+        #[prost(message, tag = "524293")]
+        ExtInstallationActivated(super::ExtInstallationChange),
+        /// 0x00080006 `ext.installation.failed` (SEAM-16).
+        #[prost(message, tag = "524294")]
+        ExtInstallationFailed(super::ExtInstallationChange),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -588,6 +597,12 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458765")]
+        MgtAccountCreated(super::MgtAccountChanged),
+        /// 0x0007000E `mgt.account.disabled` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458766")]
+        MgtAccountDisabled(super::MgtAccountChanged),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -609,6 +624,9 @@ pub mod audit_details {
         /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
         #[prost(message, tag = "720914")]
         ConDeviceGroupChanged(super::ConDeviceGroupChanged),
+        /// 0x000B0013 `con.source.changed` (SEAM-23; WP-D3-29 task 2).
+        #[prost(message, tag = "720915")]
+        ConSourceChanged(super::ConSourceChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -713,6 +731,21 @@ pub struct MgtTrustReprovisioned {
     /// The `0x8011` records whose generation could not be read.
     #[prost(uint32, tag = "6")]
     pub unreadable_skipped: u32,
+}
+
+/// `MgtAccountChanged` (S0.7 WP-M0-07 task 7), the details of `mgt.account.created` and `mgt.account.disabled`: never
+/// the login, the password or its verifier.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtAccountChanged {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the account's `PrincipalId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
+    #[prost(uint32, tag = "3")]
+    pub role_set: u32,
 }
 
 /// `LocalOnlyTransport`.
@@ -933,6 +966,18 @@ pub struct ConDeviceGroupChanged {
     pub change: u32,
 }
 
+/// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
+/// allowed hosts or the credential reference.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConSourceChanged {
+    /// 16 bytes, the `PackageSourceId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub source_id: Vec<u8>,
+    /// 1-3: 1 created, 2 updated, 3 deleted.
+    #[prost(uint32, tag = "2")]
+    pub change: u32,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -987,6 +1032,24 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
+/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationChange {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` (SHA-256 of the canonical manifest).
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation being activated.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
+    #[prost(string, tag = "4")]
+    pub code: String,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).
