@@ -521,8 +521,10 @@ def validate_member(name, m):
     elif name == "io_object_withdrawn":
         need(id16(m.get("commit_id", b"")), "details.commit_id")
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        # the SEAM-18 owner's rule (10 November 2026): withdrawn_by is absent iff a blind withdraw-only DELETE (S6.23
+        # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
-        need(id16(by) and by != m.get("commit_id", b""), "details.withdrawn_by")
+        need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
     elif name == "con_binding_requested":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -820,6 +822,12 @@ def goldens():
               details={"io_object_withdrawn": {"commit_id": COMMIT, "internal_generation": GENERATION,
                                                "withdrawn_by": DELETE_COMMIT}})
     g["kind-io-object-withdrawn"] = ev
+    # S6.23 D2-3: the same withdrawal made by a blind withdraw-only DELETE, which publishes nothing and has no commit of
+    # its own: no withdrawn_by; the request_id ties the record to that DELETE (the SEAM-18 owner's rule, 10 Nov 2026)
+    ev = _copy(ev)
+    ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
+    ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
+    g["kind-io-object-withdrawn-blind"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1388,6 +1396,9 @@ def refusals(g):
            lambda e: e.pop("details"))
     mutate("refuse-withdrawn-by-itself", "kind-io-object-withdrawn", "Invalid(details.withdrawn_by)",
            lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=COMMIT))
+    # absent is the blind DELETE's form, so a present withdrawn_by is still exactly 16 bytes (the owner's rule)
+    mutate("refuse-withdrawn-by-short", "kind-io-object-withdrawn-blind", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
     mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
            lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])

@@ -921,7 +921,8 @@ fn ct_auz_68_b3_an_unresolved_current_get_binds_no_generation() {
         .is_err(),
         "another operation"
     );
-    // (2): no other kind or operation is issued without a generation
+    // (2): no other kind or operation is issued without a generation (S6.23 D2-3's withdraw-only DELETE excepted:
+    // ct_auz_68_d23_a_blind_current_delete_binds_no_generation_and_never_a_version)
     let head = Spec::head().unresolved();
     refused(
         &read_request(&head, &g, CapKind::ObjectRead, CapOps::READ, None),
@@ -929,8 +930,8 @@ fn ct_auz_68_b3_an_unresolved_current_get_binds_no_generation() {
     );
     let delete = Spec::delete().unresolved();
     refused(
-        &read_request(&delete, &g, CapKind::ObjectDelete, CapOps::DELETE, None),
-        "a DELETE without a generation",
+        &read_request(&delete, &g, CapKind::ObjectRead, CapOps::READ, None),
+        "an unbound ObjectRead for a DELETE context",
     );
     // (2): a resolved token never admits an unresolved request
     let bound = issued(&read_request(
@@ -1179,7 +1180,8 @@ fn ct_auz_68_a_resolved_current_delete_issues_for_the_resolved_version() {
 }
 
 /// OD-AUZ-34 DENY: an `ObjectDelete` from an unresolved context (selector `Current`, as the lb holds a DELETE before
-/// resolving it; on a versioned bucket that is the marker-creating DELETE) is refused, nothing minted. PRESERVE: a
+/// resolving it; on a versioned bucket that is the marker-creating DELETE) carrying a write generation is refused,
+/// nothing minted (S6.23 D2-3: with no generation at all it is the withdraw-only blind DELETE, below). PRESERVE: a
 /// version DELETE (`versionId` = the version's token, and `versionId=null`) resolved to that version issues a token
 /// that verifies at the holder and binds exactly that version.
 #[test]
@@ -1193,19 +1195,17 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
             ..
         })
     ));
-    for wg in [None, Some(tid(5))] {
-        refused(
-            &request(
-                &unresolved,
-                &g,
-                CapKind::ObjectDelete,
-                CapOps::DELETE,
-                range(0, 0),
-                wg,
-            ),
-            "an unresolved DELETE",
-        );
-    }
+    refused(
+        &request(
+            &unresolved,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            Some(tid(5)),
+        ),
+        "an unresolved DELETE with a write generation",
+    );
     for (spec, public) in [
         (
             Spec::delete_version(),
@@ -1252,6 +1252,101 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
         // the request's selector is kept on the resolved target (SEAM-02 0.33)
         assert_eq!(resolved.selector(), Some(spec.selector));
     }
+}
+
+/// S6.23 D2-3 (shape A; XO GO and the SEAM-14 owner's OK with conditions, 10 November 2026). ALLOW: a `Current` DELETE
+/// from an unresolved context with no generation (the lb resolved the key as absent or as a delete marker) issues an
+/// `ObjectDelete` that binds the context's object and `UnresolvedCurrent`, and the holder admits it for an unresolved
+/// request of that object; storage admits it only to withdraw the key's given-up records. DENY: the same token presented
+/// for a named generation (it never removes a version), for another key, or for a GET; and (condition 3) a DELETE
+/// naming a `versionId` with no generation is refused by the issuer, nothing minted.
+#[test]
+fn ct_auz_68_d23_a_blind_current_delete_binds_no_generation_and_never_a_version() {
+    let g = guards();
+    let blind = Spec::delete().unresolved();
+    let c = issued(&request(
+        &blind,
+        &g,
+        CapKind::ObjectDelete,
+        CapOps::DELETE,
+        range(0, 0),
+        None,
+    ));
+    let at = |obj: &ObjectIdentity, named: BoundGeneration, operation, ops| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            obj,
+            named,
+            range(0, 0),
+            operation,
+            ops,
+        )
+    };
+    let v = at(
+        &object(NS),
+        BoundGeneration::UnresolvedCurrent,
+        op::DELETE_OBJECT,
+        CapOps::DELETE,
+    )
+    .unwrap();
+    assert_eq!(v.header().kind, CapKind::ObjectDelete);
+    assert_eq!(v.body().binding.object, object(NS));
+    assert_eq!(
+        v.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+    assert_eq!(
+        at(
+            &object(NS),
+            generation().into(),
+            op::DELETE_OBJECT,
+            CapOps::DELETE
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "the unbound DELETE presented for a named generation"
+    );
+    let mut other = object(NS);
+    other.key = ObjectKey::from_wire_bytes(b"another-key").unwrap();
+    assert!(
+        at(
+            &other,
+            BoundGeneration::UnresolvedCurrent,
+            op::DELETE_OBJECT,
+            CapOps::DELETE
+        )
+        .is_err(),
+        "another key"
+    );
+    assert!(
+        at(
+            &object(NS),
+            BoundGeneration::UnresolvedCurrent,
+            op::GET_OBJECT,
+            CapOps::READ
+        )
+        .is_err(),
+        "a GET"
+    );
+    let named = Spec {
+        selector: version_selector(),
+        ..Spec::delete()
+    }
+    .unresolved();
+    refused(
+        &request(
+            &named,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        ),
+        "an unresolved DELETE naming a versionId",
+    );
 }
 
 /// XO ruling R2 PRESERVE: a `Current` DELETE from an unresolved context, with the generation the lb resolved through C2

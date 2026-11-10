@@ -38,7 +38,9 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, Withdrawal, delete_current};
+use nv_stx_object_io::pipeline::delete::{
+    DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
+};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
@@ -400,6 +402,8 @@ pub(crate) struct ExecHost {
     executions: Arc<Executions>,
     rt: Handle,
     service: LocalService,
+    /// SEAM-13: storage's own admission, re-verified each time a crash replay builds its recovery view.
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
@@ -486,11 +490,13 @@ impl ExecHost {
         Arc::clone(&self.replayed)
     }
 
-    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
+    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest;
+    /// `admitted` answers whether `service`'s admission verifies now (the crash replay mints only while it does).
     pub(crate) fn new(
         meta: SharedAuthority,
         source: SharedBedSource,
         service: LocalService,
+        admitted: Arc<dyn super::bench_replay::AdmittedNow>,
         device_context_digest: [u8; 16],
         rt: Handle,
         seal_key: Option<SealSigner>,
@@ -528,6 +534,7 @@ impl ExecHost {
             executions: Arc::new(Executions::new()),
             rt,
             service,
+            admitted,
             device_context_digest,
             pool_root,
             pool_ref,
@@ -702,7 +709,10 @@ impl ExecHost {
             buckets.dedup();
             let live = self
                 .rt
-                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .block_on(
+                    self.reads
+                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
+                )
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
             let port = MdReplay {
                 meta: self.meta.clone(),
@@ -1102,6 +1112,21 @@ fn replay_read_scope(a: &Allocation, cap: [u8; 16]) -> Result<StoreScope, NvStxE
         ops: StoreOps::READ,
         writer_epoch: None,
     })
+}
+
+/// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
+/// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
+/// ID (SEAM-02 INV-DM-24).
+fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
+    (0..n)
+        .map(|_| {
+            Some(WithdrawalIds {
+                audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
+                outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .ok()?,
+            })
+        })
+        .collect()
 }
 
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
@@ -2834,23 +2859,9 @@ impl SessionExec {
         let withdraw = self.host.given_up.of(bucket, &key);
         #[cfg(not(feature = "bed-config-source"))]
         let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
-        // S6.23 D2-2: each withdrawal's `io.object.withdrawn` audit event and its outbox event, kernel-minted here
-        // (SEAM-02 INV-DM-24: an entropy failure refuses the DELETE, never a substitute ID)
-        let mut withdrawals = Vec::with_capacity(withdraw.len());
-        for &(commit, generation) in &withdraw {
-            let (Ok(audit_event_id), Ok(outbox_event_id)) = (
-                ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()),
-                ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()),
-            ) else {
-                return code(RpcStatus::Internal, err::ERR_INTERNAL);
-            };
-            withdrawals.push(Withdrawal {
-                commit,
-                generation,
-                audit_event_id,
-                outbox_event_id,
-            });
-        }
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -2859,7 +2870,8 @@ impl SessionExec {
             commit_id,
             handoff_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
-            withdraw: &withdrawals,
+            withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -2951,6 +2963,77 @@ impl SessionExec {
                     engine_status(&e)
                 };
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records (object-io's
+    /// `withdraw_given_up_only`: no head, version or versioning read, so it never removes a version and works on any
+    /// bucket) and nothing else. Whether there was anything to withdraw or not, a success answers `IO_NOT_FOUND`, which
+    /// the lb renders as the 204 of a key with no current version, so the answer says nothing about given-up state. A
+    /// failed withdrawal is an error (the client retries), never a 204: the given-up record could still be published.
+    fn withdraw_only(&mut self, a: &Admitted, t: &px::DeleteTarget) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // nothing given up: no transaction at all
+        if withdraw.is_empty() {
+            return failure(engine_status(&gone), &gone);
+        }
+        // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // the records' scope, principal and request ID come from this DELETE's kernel-minted context (`a.ctx`), never
+        // from the records (D2-3's owner ruling); the principal goes only into the audit record, never into a log line
+        let req = WithdrawRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
+            now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+        };
+        let meta = self.host.meta.authority();
+        let done = self.host.rt.block_on(async {
+            match withdraw_given_up_only(meta, &req).await {
+                // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
+                // its marker read skips what landed, and a late landing writes the same Abandoned bytes
+                Err(e) if e.effect() == Effect::Unknown => {
+                    tracing::info!("exec: blind DELETE withdrawal undetermined; settling by re-reading its markers");
+                    withdraw_given_up_only(meta, &req).await
+                }
+                done => done,
+            }
+        });
+        match done {
+            Ok(w) => {
+                for c in &w.withdrawn {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                // every listed commit is settled now (withdrawn here or before), so none is offered again
+                #[cfg(feature = "bed-config-source")]
+                self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                failure(engine_status(&gone), &gone)
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: blind DELETE withdrawal refused");
                 failure(status, &e)
             }
         }
@@ -3624,6 +3707,10 @@ impl SessionExec {
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
+            }
+            // S6.23 D2-3: the blind DELETE reaches only the withdrawal, never `delete` (the head-removing path)
+            (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Withdraw) => {
+                self.withdraw_only(&admitted, t)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),

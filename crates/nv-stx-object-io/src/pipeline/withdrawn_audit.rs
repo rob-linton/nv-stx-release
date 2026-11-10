@@ -1,14 +1,18 @@
 //! The T1 audit record of a one-sync withdrawal (S6.23 D2-2; SEAM-05 E11, SEAM-18 §3.7 T1): one SEAM-18
-//! `io.object.withdrawn` event (0x00020002) per given-up answered PUT a committed DELETE withdraws (its `Abandoned`
-//! marker, S6.23 D2-1), written as an `audit.required` outbox event of the DELETE's own transaction, so the withdrawal
-//! and its audit record commit together or not at all.
+//! `io.object.withdrawn` event (0x00020002) per given-up answered PUT a DELETE withdraws (its `Abandoned` marker, S6.23
+//! D2-1 and D2-3), written as an `audit.required` outbox event of the transaction that writes the marker, so the
+//! withdrawal and its audit record commit together or not at all.
 //!
 //! - Stream: `Namespace(<tenant, namespace>)`, T1, partition = the object's outbox partition (the DELETE's
 //!   `gc.handoff` partition, [`gc_handoff::partition`]).
 //! - Source: live, `storage` on the context issuer's node; actor: the DELETE's principal; target: the bucket; action:
-//!   the DELETE's operation code; request and trace ID: the DELETE's request ID.
-//! - Details: the withdrawn PUT's commit ID and internal generation, and the DELETE's commit ID (`withdrawn_by`).
-//! - The two IDs are kernel-minted by the caller ([`Withdrawal`]): object-io mints nothing.
+//!   the DELETE's operation code; request and trace ID: the DELETE's request ID. All of them come from the DELETE's
+//!   kernel-minted context, never from the records.
+//! - Details: the withdrawn PUT's commit ID and internal generation, and `withdrawn_by`: the DELETE's own commit ID on
+//!   `delete_current`'s path, absent for a blind withdraw-only DELETE (D2-3 shape A), which publishes nothing and has no
+//!   commit of its own; the request ID then ties the record to that DELETE (the SEAM-18 owner's rule, 10 November 2026).
+//! - The two IDs are kernel-minted by the caller ([`WithdrawalIds`](super::delete::WithdrawalIds)): object-io mints
+//!   nothing.
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_metadata::authority::OutboxEventDraft;
@@ -19,16 +23,35 @@ use nv_stx_telemetry::audit::proto::{
     self, AuditDetails, AuditEvent, TelemetryScope, actor::Actor as ActorForm,
     audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitId};
+use nv_stx_types::name::ObjectKey;
 
-use super::delete::{DeleteRequest, Withdrawal};
+use super::delete::Pending;
 use super::gc_handoff;
 
 /// The source's `service`, storage's `svc`.
 const SOURCE_SERVICE: &str = "storage";
 
-/// The `io.object.withdrawn` event of `w`, withdrawn by the DELETE `req`, in outbox `partition`, unencoded.
-pub(crate) fn event(req: &DeleteRequest<'_>, w: &Withdrawal, partition: u16) -> AuditEvent {
-    let ctx = req.ctx;
+/// The DELETE that withdraws, as its records name it.
+pub(crate) struct Withdrawer<'a> {
+    /// The DELETE's kernel-minted context: scope, principal, operation, request ID, issuer.
+    pub(crate) ctx: &'a RequestContext,
+    /// The bucket.
+    pub(crate) bucket: BucketId,
+    /// The key.
+    pub(crate) key: &'a ObjectKey,
+    /// When the DELETE runs (advisory).
+    pub(crate) now_ns: i64,
+    /// The commit the carrying transaction commits under (its own marker): each outbox row's `commit_id`.
+    pub(crate) txn_commit: CommitId,
+    /// `withdrawn_by`: the DELETE's own commit, or `None` for a blind withdraw-only DELETE (D2-3).
+    pub(crate) withdrawn_by: Option<CommitId>,
+}
+
+/// The `io.object.withdrawn` event of `p`, withdrawn by `by`, in outbox `partition`, unencoded.
+pub(crate) fn event(by: &Withdrawer<'_>, p: &Pending, partition: u16) -> AuditEvent {
+    let ctx = by.ctx;
     let ns = ctx.scope();
     let scope = TelemetryScope {
         kind: proto::ScopeKind::Namespace as i32,
@@ -39,14 +62,14 @@ pub(crate) fn event(req: &DeleteRequest<'_>, w: &Withdrawal, partition: u16) -> 
     let request = ctx.request_id().as_bytes().to_vec();
     AuditEvent {
         schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
-        event_id: w.audit_event_id.as_bytes().to_vec(),
+        event_id: p.ids.audit_event_id.as_bytes().to_vec(),
         kind_code: IO_OBJECT_WITHDRAWN,
         stream: Some(proto::AuditStreamRef {
             scope: Some(scope.clone()),
             stream_kind: proto::StreamKind::T1 as i32,
             partition: partition.to_be_bytes().to_vec(),
         }),
-        occurred_unix_ns: req.now_ns,
+        occurred_unix_ns: by.now_ns,
         clock: Some(proto::ClockQualityStamp {
             state: proto::ClockState::Unqualified as i32,
             uncertainty_ns: None,
@@ -69,7 +92,7 @@ pub(crate) fn event(req: &DeleteRequest<'_>, w: &Withdrawal, partition: u16) -> 
         target: Some(proto::AuditTarget {
             scope: Some(scope),
             resource_kind: "bucket".into(),
-            resource_id: req.bucket.as_bytes().to_vec(),
+            resource_id: by.bucket.as_bytes().to_vec(),
         }),
         action: u32::from(ctx.operation().0),
         outcome: Some(proto::AuditOutcome {
@@ -82,42 +105,43 @@ pub(crate) fn event(req: &DeleteRequest<'_>, w: &Withdrawal, partition: u16) -> 
         }),
         details: Some(AuditDetails {
             details: Some(Details::IoObjectWithdrawn(proto::IoObjectWithdrawn {
-                commit_id: w.commit.as_bytes().to_vec(),
-                internal_generation: w.generation.as_bytes().to_vec(),
-                withdrawn_by: req.commit_id.as_bytes().to_vec(),
+                commit_id: p.commit.as_bytes().to_vec(),
+                internal_generation: p.generation.as_bytes().to_vec(),
+                // absent (empty) exactly for a blind withdraw-only DELETE (D2-3)
+                withdrawn_by: by
+                    .withdrawn_by
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_default(),
             })),
         }),
         ..Default::default()
     }
 }
 
-/// The `audit.required` outbox draft carrying the encoded `io.object.withdrawn` event of `w`.
+/// The `audit.required` outbox draft carrying the encoded `io.object.withdrawn` event of `p`.
 ///
 /// # Errors
 /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault: every field comes from the admitted
-/// DELETE and the given-up commit, or a `Withdrawal` naming the DELETE's own commit), so nothing is withdrawn without
-/// its audit record.
-pub(crate) fn draft(
-    req: &DeleteRequest<'_>,
-    w: &Withdrawal,
-) -> Result<OutboxEventDraft, NvStxError> {
-    let partition = gc_handoff::partition(req.bucket, req.key);
-    let data = encode(&event(req, w, partition)).map_err(|e| {
+/// DELETE and the given-up commit, or a `withdrawn_by` naming the withdrawn commit itself), so nothing is withdrawn
+/// without its audit record.
+pub(crate) fn draft(by: &Withdrawer<'_>, p: &Pending) -> Result<OutboxEventDraft, NvStxError> {
+    let partition = gc_handoff::partition(by.bucket, by.key);
+    let data = encode(&event(by, p, partition)).map_err(|e| {
         tracing::error!(
-            request_id = %req.ctx.request_id(),
+            request_id = %by.ctx.request_id(),
             err.reason = e.reason(),
             "io.delete: the io.object.withdrawn audit event was refused by its codec; nothing is withdrawn"
         );
         NvStxError::builder(err::ERR_INTERNAL).build()
     })?;
     Ok(OutboxEventDraft {
-        event_id: w.outbox_event_id,
+        event_id: p.ids.outbox_event_id,
         class: EventClass::AuditRequired,
         partition,
-        time_ns: req.now_ns,
-        commit_id: Some(req.commit_id),
-        policy_generation: req.ctx.policy_generation().get(),
-        trace_id: Some(*req.ctx.request_id().as_bytes()),
+        time_ns: by.now_ns,
+        commit_id: Some(by.txn_commit),
+        policy_generation: by.ctx.policy_generation().get(),
+        trace_id: Some(*by.ctx.request_id().as_bytes()),
         data,
     })
 }

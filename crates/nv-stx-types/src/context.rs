@@ -418,8 +418,9 @@ impl CapabilityBinding {
 
     /// The kernel's constructor for a read of the object's current version that the lb has not resolved (SEAM-02
     /// §3.13, B3): the generation is [`BoundGeneration::UnresolvedCurrent`] and the holder pins the one it resolves.
-    /// The caller (the kernel issuer) restricts it to an `ObjectRead` GET of the current version; a holder accepts the
-    /// unresolved form only in an `ObjectRead` body ([`CapabilityBindingClaim::decode_object_read`]).
+    /// The caller (the kernel issuer) restricts it to an `ObjectRead` GET of the current version or (S6.23 D2-3) a
+    /// withdraw-only `ObjectDelete` DELETE of it; a holder accepts the unresolved form only in those two bodies
+    /// ([`CapabilityBindingClaim::decode_object_read`]).
     // SEAM-02 INV-DM-32: only the kernel builds a capability binding; the token is the seal
     #[cfg(feature = "mint-ids")]
     #[allow(
@@ -618,7 +619,8 @@ impl Cbe for CapabilityBindingClaim {
 impl CapabilityBindingClaim {
     /// Decodes the claim of an `ObjectRead` capability body (SEAM-14 §3.15, B3): as [`Cbe::decode`], except that the
     /// all-zero generation decodes to [`BoundGeneration::UnresolvedCurrent`] before any [`InternalGenerationId`] is
-    /// built. Only the holder's `ObjectRead` body decoder calls it.
+    /// built. Only the holder's `ObjectRead` body decoder calls it, and (S6.23 D2-3) its `ObjectDelete` body decoder,
+    /// whose unresolved form storage admits only to withdraw a key's given-up records, never to remove a head.
     pub fn decode_object_read(r: &mut Reader<'_>) -> Result<Self, DomainError> {
         Self::decode_with(r, true)
     }

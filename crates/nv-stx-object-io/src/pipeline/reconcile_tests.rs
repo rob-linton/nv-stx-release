@@ -98,6 +98,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .map(|_| ())

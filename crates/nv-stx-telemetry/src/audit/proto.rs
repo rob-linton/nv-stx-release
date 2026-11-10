@@ -1007,7 +1007,7 @@ pub struct IoObjectPublished {
     pub version_seq: u64,
 }
 
-/// `IoObjectWithdrawn` (S6.23 D2-2): a given-up one-sync PUT withdrawn by a committed DELETE of its key. No object key.
+/// `IoObjectWithdrawn` (S6.23 D2-2): a given-up one-sync PUT withdrawn by a DELETE of its key. No object key.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IoObjectWithdrawn {
     /// 16 bytes, the withdrawn PUT's `CommitId`; required.
@@ -1016,7 +1016,8 @@ pub struct IoObjectWithdrawn {
     /// 16 bytes, the withdrawn PUT's `InternalGenerationId`; required.
     #[prost(bytes = "vec", tag = "2")]
     pub internal_generation: Vec<u8>,
-    /// 16 bytes, the DELETE's `CommitId`; required and never `commit_id`.
+    /// Empty (absent) iff a blind withdraw-only DELETE (S6.23 D2-3) made the withdrawal, its request ID tying the record
+    /// to that DELETE; otherwise 16 bytes, the DELETE's own `CommitId`, never `commit_id`.
     #[prost(bytes = "vec", tag = "3")]
     pub withdrawn_by: Vec<u8>,
 }

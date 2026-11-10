@@ -515,12 +515,14 @@ message IoObjectPublished {
   uint64 version_seq = 4;                       // >= 1, SEAM-03 VersionSeq
 }
 
-// io.object.withdrawn (S6.23 D2-2): a given-up one-sync PUT withdrawn by a committed DELETE of its key (its `Abandoned`
-// marker, written in that DELETE's transaction). No object key, as IoObjectPublished.
+// io.object.withdrawn (S6.23 D2-2): a given-up one-sync PUT withdrawn by a DELETE of its key (its `Abandoned` marker,
+// written in the transaction that carries this record). No object key, as IoObjectPublished.
 message IoObjectWithdrawn {
   bytes commit_id = 1;                          // 16 B, the withdrawn PUT's CommitId; required
   bytes internal_generation = 2;                // 16 B, the withdrawn PUT's InternalGenerationId; required
-  bytes withdrawn_by = 3;                       // 16 B, the DELETE's CommitId; required, never commit_id
+  bytes withdrawn_by = 3;                       // optional: absent iff a blind withdraw-only DELETE (S6.23 D2-3) made
+                                                // the withdrawal (request_id ties it to that DELETE); present, 16 B,
+                                                // the DELETE's own CommitId, never commit_id
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

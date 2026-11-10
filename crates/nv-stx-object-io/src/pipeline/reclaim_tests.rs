@@ -319,6 +319,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
@@ -1121,6 +1122,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
@@ -1402,6 +1404,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
@@ -1532,6 +1535,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
@@ -1583,6 +1587,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
@@ -1737,6 +1742,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
             now_ns: T0 + 300,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();

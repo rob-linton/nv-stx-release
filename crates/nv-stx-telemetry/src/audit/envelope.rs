@@ -912,9 +912,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::IoObjectWithdrawn(w) => {
             ensure(id16(&w.commit_id), "details.commit_id")?;
             ensure(id16(&w.internal_generation), "details.internal_generation")?;
-            // the DELETE that withdrew it: another commit, never the withdrawn PUT's own
+            // SEAM-18 INV-TEL-54: `withdrawn_by` is absent iff a blind withdraw-only DELETE (S6.23 D2-3) withdrew it (the
+            // request ID ties the record to that DELETE); present, it is the DELETE's own commit, never the withdrawn
+            // PUT's (the SEAM-18 owner's rule, 10 November 2026)
             ensure(
-                id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id,
+                w.withdrawn_by.is_empty()
+                    || (id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id),
                 "details.withdrawn_by",
             )
         }
