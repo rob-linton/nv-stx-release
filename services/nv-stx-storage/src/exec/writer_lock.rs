@@ -377,7 +377,7 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
         LockOp::Heartbeat { .. } => None,
         LockOp::Acquire { .. } | LockOp::Release { .. } => match own {
             Some(own) => super::bench_ack::lock_window(own, holders),
-            // SEAM-06 INV-LK-04 (fail closed): with more than one holder a node that cannot name itself cannot tell the
+            // SEAM-06 INV-LK-04: fail closed; with more than one holder a node that cannot name itself cannot tell the
             // others apart, so it never changes a lock over their unseen pendings
             None if holders.len() > 1 => {
                 tracing::error!(
