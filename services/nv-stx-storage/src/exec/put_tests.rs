@@ -125,6 +125,9 @@ struct MemStore {
     /// E3a: every TLV of each record that carries an OBJECT_META, in `metas` order (a test rewrites the carrier into a
     /// real CP-014 store with the product's own PROFILE_CONTEXT).
     meta_tlvs: Mutex<Vec<Vec<nv_stx_format::record::Tlv>>>,
+    /// S6.20 E3b-2: when set, a batch holding a record that carries an OBJECT_META fails as its fdatasync would
+    /// (`PF_FLUSH_FAILED`), before anything of it is recorded (the carrier never became durable).
+    fail_marked: std::sync::atomic::AtomicBool,
 }
 
 impl EncodedStore for MemStore {
@@ -133,6 +136,14 @@ impl EncodedStore for MemStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        if self.fail_marked.load(std::sync::atomic::Ordering::SeqCst)
+            && batch
+                .records
+                .iter()
+                .any(|r| r.tlvs.iter().any(|t| t.typ == 0x0008))
+        {
+            return Err(NvStxError::builder(nv_stx_errors::pf::PF_FLUSH_FAILED).build());
+        }
         let mut w = self.written.lock().unwrap();
         let mut out = Vec::new();
         for r in batch.records {
@@ -2837,6 +2848,14 @@ mod bed_rerun {
                     job.etag.clone(),
                 );
                 let ctx = Arc::clone(&job.ctx);
+                // E3b-2: the resolver's marker read names the job's context and request (read only)
+                let (rctx, rput) = ((*job.ctx).clone(), job.put.clone());
+                // E3b-2: the acked Completed carries the T1 carried ref of the held job's event and commit
+                let acked_ref = c.audit.clone().expect("audit evidence").persisted;
+                let (ref_partition, ref_event, ref_commit) = carried_parts(&acked_ref);
+                assert_eq!(ref_event, original.0.as_bytes().to_vec(), "the job's event");
+                assert_eq!(ref_commit, original.2, "the job's commit");
+                assert_eq!(ref_partition, key_partition());
                 // the crash: the process state is gone; its thread ends with nothing published
                 drop((slot, job, fp, ack));
                 assert!(held.seen().is_empty() && held.events.lock().unwrap().is_empty());
@@ -2912,12 +2931,27 @@ mod bed_rerun {
                     )
                     .unwrap()
                 };
+                // E3b-2: before the replay the acked ref resolves to Pending (no marker: the carrier holds the event)
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    Resolved::Pending,
+                    "before the replay"
+                );
                 let first = replay(&md);
                 assert_eq!((first.published, first.v1_audit_ids_reminted), (1, 0));
                 assert_eq!(
                     md.counts(),
                     (1, 1, 1),
                     "after the first replay: one version, one marker, one E11 row"
+                );
+                // E3b-2: after it, to the same event exactly once, at the E11 row the replay wrote
+                let e11 = md.e11_rows().pop().unwrap();
+                let resolved_once = Resolved::Committed(vec![(ref_partition, e11.commit_order)]);
+                assert_eq!(e11.partition, u32::from(ref_partition));
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    resolved_once,
+                    "after the replay"
                 );
 
                 // what the real publication committed, read back from the store
@@ -3017,6 +3051,12 @@ mod bed_rerun {
                     md.outcomes.lock().unwrap().len(),
                     1,
                     "no second publication"
+                );
+                // E3b-2: replays two and three add no second event with the ref's ID
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    resolved_once,
+                    "after the third replay"
                 );
             }
 
@@ -3523,7 +3563,7 @@ mod bed_rerun {
                 read: &StoreScope,
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
-                quarantine: &std::collections::BTreeSet<crate::exec::bench_replay::RecordAt>,
+                quarantine: &crate::exec::bench_replay::Quarantine,
             ) -> Result<StartAttempt, crate::exec::bench_replay::ReplayFailure> {
                 let scan = crate::exec::serve::scan_replay(st, read, &live.scope, quarantine)?;
                 let listed = scan
@@ -3549,6 +3589,7 @@ mod bed_rerun {
                     },
                     &mut |_| false,
                     quarantine,
+                    &[],
                 )?;
                 Ok(StartAttempt {
                     replayed,
@@ -4433,14 +4474,16 @@ mod bed_rerun {
             /// committed row, its record type and each commit's marker. The port records each committed outcome
             /// (version, generation, CommitId); the version rows, markers and `audit.required` outbox rows are read back
             /// from what the store committed. Test-only, never integration evidence (the real-TiKV half is the bed).
-            #[cfg(feature = "dev-failpoints")]
+            /// Since S6.20 E3b-2 also the background publisher of the carried-ref ALLOW (bed-config-source), so it
+            /// records each publication's context and request, for the test resolver's marker read.
             #[derive(Default)]
             struct Outbox {
                 mem: crate::exec::audit_sealer::run_tests::Mem,
                 outcomes: Mutex<Vec<PublishOutcome>>,
+                /// E3b-2: each publication's (context, request), in publication order.
+                requests: Mutex<Vec<(RequestContext, PutRequest)>>,
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl Outbox {
                 /// The committed `audit.required` outbox rows (each an E11 event's envelope).
                 fn e11_rows(&self) -> Vec<nv_stx_metadata::records::outbox::OutboxEvent> {
@@ -4451,27 +4494,52 @@ mod bed_rerun {
                         .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
                         .into_iter()
                         .filter(|e| e.r#type == class)
+                        // an E11 row is a publication's audit; a start replay's quarantine audit (same class) is not
+                        .filter(|e| {
+                            nv_stx_telemetry::audit::decode(&e.data)
+                                .map(|d| {
+                                    d.event().kind_code
+                                        != nv_stx_telemetry::audit::kinds::IO_REPLAY_RECORD_QUARANTINED
+                                })
+                                .unwrap_or(true)
+                        })
                         .collect()
                 }
 
                 /// (version rows, markers, E11 rows) the store holds
+                #[cfg(feature = "dev-failpoints")]
                 fn counts(&self) -> (usize, usize, usize) {
                     (
                         self.mem
                             .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
                             .len(),
-                        self.mem.markers.lock().unwrap().len(),
+                        // a publication's markers: the start replay's quarantine audit commits a standalone one of its own
+                        self.mem
+                            .markers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|m| {
+                                matches!(
+                                    m.key(),
+                                    nv_stx_metadata::authority::PublicationMarkerKey::Object { .. }
+                                )
+                            })
+                            .count(),
                         self.e11_rows().len(),
                     )
                 }
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl Publish for Outbox {
                 async fn publish(
                     &self,
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
+                    self.requests
+                        .lock()
+                        .unwrap()
+                        .push((req.ctx.clone(), req.put.clone()));
                     let out = crate::exec::route_put::MdPublisher(
                         &self.mem, None, None, None, None, None,
                     )
@@ -4570,6 +4638,1457 @@ mod bed_rerun {
                         job.commit_id,
                     ))
                 }
+
+                /// The product's own quarantine-audit commit (`commit_quarantine_audit`) over the in-memory store: the
+                /// event lands as an `audit.required` outbox row, which [`Outbox::e11_rows`] leaves out (not a
+                /// publication's).
+                fn audit_quarantine(
+                    &self,
+                    scope_ctx: &RequestContext,
+                    draft: nv_stx_metadata::authority::OutboxEventDraft,
+                ) -> Result<(), NvStxError> {
+                    let sealer = crate::exec::audit_sealer::AuditSealer::new([1; 16], None, None);
+                    block_on(crate::exec::bench_replay::commit_quarantine_audit(
+                        &self.mem, &sealer, scope_ctx, draft,
+                    ))
+                }
+            }
+
+            /// S6.20 E3b-2: what a T1 carried `AuditRef` resolves to at read time (owner ruling B2), as
+            /// [`resolve_carried`] reads it.
+            #[derive(Debug, PartialEq, Eq)]
+            enum Resolved {
+                /// No marker: the carrier holds the event, and the start's replay publishes it under the same ID.
+                Pending,
+                /// The marker is Abandoned: an integrity alarm (unreachable under C1).
+                Lost,
+                /// The marker is Committed: `(partition, commit_order)` of every committed `audit.required` row of the
+                /// ref's partition whose event is the ref's event.
+                Committed(Vec<(u16, u64)>),
+            }
+
+            /// A carried `AuditRef`'s parts, decoded by the SEAM-18 codec and checked to be the T1 carried form:
+            /// (stream partition, event ID, commit).
+            fn carried_parts(persisted: &[u8]) -> (u16, Vec<u8>, CommitId) {
+                use nv_stx_telemetry::audit::proto;
+                let r = nv_stx_telemetry::audit::decode_audit_ref(persisted)
+                    .unwrap_or_else(|e| panic!("a canonical AuditRef: {e:?}"));
+                let stream = r.stream.expect("a stream");
+                assert_eq!(
+                    stream.stream_kind,
+                    proto::StreamKind::T1 as i32,
+                    "stream T1"
+                );
+                let Some(proto::audit_ref::Position::Carried(c)) = r.position else {
+                    panic!("a carried position, got {:?}", r.position);
+                };
+                let partition = u16::from_be_bytes(
+                    <[u8; 2]>::try_from(stream.partition.as_slice()).expect("a 2-byte partition"),
+                );
+                let commit =
+                    CommitId::from_bytes(<[u8; 16]>::try_from(c.commit_id.as_slice()).unwrap())
+                        .unwrap();
+                (partition, r.event_id, commit)
+            }
+
+            /// The test resolver of owner ruling B2 over `md` (never product code; B3: the SEAM-18 audit reader owns
+            /// resolution): the ref's commit's marker, read only (`BgPublish::marker_on`); for a Committed one, the
+            /// ref's event looked up among the committed `audit.required` rows of the ref's partition, each decoded.
+            fn resolve_carried(
+                md: &Outbox,
+                rt: &tokio::runtime::Handle,
+                ctx: &RequestContext,
+                put: &PutRequest,
+                persisted: &[u8],
+            ) -> Resolved {
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let (partition, event_id, commit) = carried_parts(persisted);
+                match md.marker_on(rt, ctx, put, commit).expect("a marker read") {
+                    MarkerState::Absent => Resolved::Pending,
+                    MarkerState::Abandoned => Resolved::Lost,
+                    MarkerState::Committed => Resolved::Committed(
+                        md.e11_rows()
+                            .into_iter()
+                            .filter(|row| row.partition == u32::from(partition))
+                            .filter(|row| {
+                                nv_stx_telemetry::audit::decode(&row.data)
+                                    .unwrap()
+                                    .event()
+                                    .event_id
+                                    == event_id
+                            })
+                            .map(|row| (partition, row.commit_order))
+                            .collect(),
+                    ),
+                }
+            }
+
+            /// The partition the PUT's E11 row lands in, from object-io's own stripe function (`partition_of`).
+            fn key_partition() -> u16 {
+                nv_stx_object_io::pipeline::committed_event::partition_of(
+                    tid(BUCKET),
+                    &nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                )
+            }
+
+            /// S6.20 E3b-2, ALLOW (SEAM-18 INV-TEL-02; SEAM-05 INV-IO-48 as its owner accepted it, 9 November 2026): a
+            /// one-sync PUT's `Completed`, answered before its publication, carries `required: true` with a T1 carried
+            /// `AuditRef` whose partition is `partition_of(bucket, key)`, whose event is the one the durable
+            /// OBJECT_META carries, and whose commit is the stream's. Once the background publication (the REAL one,
+            /// `MdPublisher` over the in-memory store, on the `publish_settled` arm) lands, the ref resolves: the
+            /// marker is Committed, exactly one `audit.required` event with that ID sits in that partition, and its
+            /// (partition, commit_order) is the E11 row's and the position the publication itself returned.
+            #[test]
+            fn e3b_one_sync_completed_carries_the_resolvable_ref() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                let audit = c.audit.clone().expect("audit evidence");
+                assert!(audit.required, "required:true");
+                let (partition, event_id, commit) = carried_parts(&audit.persisted);
+                assert_eq!(
+                    partition,
+                    key_partition(),
+                    "partition = partition_of(bucket, key)"
+                );
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "one carrier record");
+                let meta = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                let carried = meta.audit.expect("a v2 value with its MetaAudit");
+                assert_eq!(
+                    event_id,
+                    carried.audit_event_id.to_vec(),
+                    "the OBJECT_META's audit_event_id"
+                );
+                assert_eq!(commit.as_bytes().as_slice(), answered.commit_id.as_slice());
+                assert_eq!(*commit.as_bytes(), meta.commit_id, "the stream's commit");
+                let r = nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted).unwrap();
+                let scope = r.stream.unwrap().scope.unwrap();
+
+                // let the publication land
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let requests = md.requests.lock().unwrap().clone();
+                assert_eq!(requests.len(), 1, "one publication");
+                let (ctx, put) = requests[0].clone();
+                assert_eq!(
+                    scope.namespace_id,
+                    ctx.scope().namespace.as_bytes().to_vec()
+                );
+                assert_eq!(scope.tenant_id, ctx.scope().tenant.as_bytes().to_vec());
+                assert_eq!(sync.count(), 0, "the normal port published nothing");
+                assert_eq!(ack.counts(), (1, 0));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &ctx, &put, commit).unwrap(),
+                    MarkerState::Committed,
+                    "marker_on reads Committed"
+                );
+                // the E11 row, read independently of the resolver
+                let rows = md.e11_rows();
+                assert_eq!(rows.len(), 1, "one audit.required row");
+                let row = &rows[0];
+                assert_eq!(
+                    nv_stx_telemetry::audit::decode(&row.data)
+                        .unwrap()
+                        .event()
+                        .event_id,
+                    event_id,
+                    "the E11 row is the carried event"
+                );
+                assert_eq!(row.partition, u32::from(partition), "in partition p");
+                assert_eq!(row.commit_id, commit.as_bytes().to_vec());
+                // the publication's own return (what the two-sync answer's t1_evidence names)
+                let at = md.outcomes.lock().unwrap()[0]
+                    .audit
+                    .expect("the publication's outbox position");
+                assert_eq!(
+                    (at.partition, at.commit_order),
+                    (partition, row.commit_order)
+                );
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &ctx, &put, &audit.persisted),
+                    Resolved::Committed(vec![(partition, row.commit_order)]),
+                    "exactly one event with that ID in partition p, at the E11 row"
+                );
+            }
+
+            /// E3b-2 HIGH fix: what a background publication was asked to publish, recorded on entry (before any hold):
+            /// the answered PUT's own job, rebuilt, and the template a test's key writer builds its version of the same
+            /// key from.
+            #[derive(Clone)]
+            struct Entered {
+                ctx: RequestContext,
+                put: PutRequest,
+                receipt: DurabilityReceipt,
+                len: u64,
+                sha256: [u8; 32],
+                etag: Vec<u8>,
+                placement: u64,
+                commit_id: CommitId,
+                manifest_id: nv_stx_types::id::ManifestId,
+                committed_at_ns: i64,
+                audit_event_id: AuditEventId,
+                outbox_event_id: nv_stx_types::id::OutboxEventId,
+                handoff_event_id: nv_stx_types::id::OutboxEventId,
+            }
+
+            impl Entered {
+                fn of(req: &PublishRequest<'_>) -> Self {
+                    Self {
+                        ctx: req.ctx.clone(),
+                        put: req.put.clone(),
+                        receipt: req.receipts[0].clone(),
+                        len: req.verdict.actual_len(),
+                        sha256: *req.verdict.digest(),
+                        etag: req.etag.clone(),
+                        placement: req.placement_generation,
+                        commit_id: req.commit_id,
+                        manifest_id: req.manifest_id,
+                        committed_at_ns: req.committed_at_ns,
+                        audit_event_id: req.audit_event_id,
+                        outbox_event_id: req.outbox_event_id,
+                        handoff_event_id: req.handoff_event_id,
+                    }
+                }
+
+                /// The answered PUT's own background job, as `PutExec::permit_early` built it.
+                fn own_job(&self) -> crate::exec::bench_ack::Job {
+                    let (ready, verdict) = nv_stx_object_io::pipeline::put::PutReady::recovered(
+                        self.commit_id,
+                        self.len,
+                        self.sha256,
+                        self.receipt.clone(),
+                    )
+                    .unwrap();
+                    crate::exec::bench_ack::Job {
+                        ctx: Arc::new(self.ctx.clone()),
+                        put: self.put.clone(),
+                        verdict,
+                        ready,
+                        commit_id: self.commit_id,
+                        manifest_id: self.manifest_id,
+                        etag: self.etag.clone(),
+                        committed_at_ns: self.committed_at_ns,
+                        // S6.23 A2: a live early answer's stamp is a raw TSO of this process
+                        tso_ordered: true,
+                        placement_generation: self.placement,
+                        audit_event_id: self.audit_event_id,
+                        outbox_event_id: self.outbox_event_id,
+                        handoff_event_id: self.handoff_event_id,
+                    }
+                }
+
+                /// Another version of the same key: generation, commit, record and event IDs from `g`, committed at
+                /// `at_ns`, unconditional (a key writer's commit: a normal-path PUT's or a Complete's).
+                fn writer_job(&self, g: u8, at_ns: i64) -> crate::exec::bench_ack::Job {
+                    let commit_id: CommitId = tid(g);
+                    let mut receipt = self.receipt.clone();
+                    receipt.record_id = tid(g);
+                    let (ready, verdict) = nv_stx_object_io::pipeline::put::PutReady::recovered(
+                        commit_id,
+                        self.len,
+                        self.sha256,
+                        receipt,
+                    )
+                    .unwrap();
+                    crate::exec::bench_ack::Job {
+                        ctx: Arc::new(self.ctx.clone()),
+                        put: PutRequest {
+                            generation: InternalGenerationId::from_bytes(raw(g)).unwrap(),
+                            conditional: PutCondition::None,
+                            ..self.put.clone()
+                        },
+                        verdict,
+                        ready,
+                        commit_id,
+                        manifest_id: tid(g),
+                        etag: self.etag.clone(),
+                        committed_at_ns: at_ns,
+                        // S6.23 A2: the key writer's commit time is a raw TSO of this process
+                        tso_ordered: true,
+                        placement_generation: self.placement,
+                        audit_event_id: tid(g),
+                        outbox_event_id: tid(g),
+                        handoff_event_id: tid(g.wrapping_add(1)),
+                    }
+                }
+            }
+
+            /// E3b-2 HIGH fix: the background port of an answered PUT over the REAL publication ([`Outbox`]): it records
+            /// each request on entry ([`Entered`]), holds it until [`Gate::release`] (the harness's hold, as [`Held`]),
+            /// then publishes it over `md` and records when that returned.
+            struct Gate {
+                md: Arc<Outbox>,
+                open: Mutex<bool>,
+                cv: Condvar,
+                entered: Mutex<Vec<Entered>>,
+                landed: Mutex<Option<std::time::Instant>>,
+            }
+
+            impl Gate {
+                fn new(md: &Arc<Outbox>) -> Self {
+                    Self {
+                        md: Arc::clone(md),
+                        open: Mutex::new(false),
+                        cv: Condvar::new(),
+                        entered: Mutex::new(Vec::new()),
+                        landed: Mutex::new(None),
+                    }
+                }
+
+                fn release(&self) {
+                    *self.open.lock().unwrap() = true;
+                    self.cv.notify_all();
+                }
+
+                /// Blocks until [`Self::release`].
+                fn wait_open(&self) {
+                    let mut open = self.open.lock().unwrap();
+                    while !*open {
+                        open = self.cv.wait(open).unwrap();
+                    }
+                }
+
+                /// The first request the port entered, waited for (the answered PUT's thread reaches it after its turn).
+                fn first_entered(&self) -> Entered {
+                    let until = std::time::Instant::now() + READ_BARRIER;
+                    loop {
+                        if let Some(e) = self.entered.lock().unwrap().first() {
+                            return e.clone();
+                        }
+                        assert!(
+                            std::time::Instant::now() < until,
+                            "harness: the publication never began"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+
+            impl Publish for Gate {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    self.entered.lock().unwrap().push(Entered::of(req));
+                    self.wait_open();
+                    let out = self.md.publish(req).await;
+                    *self.landed.lock().unwrap() = Some(std::time::Instant::now());
+                    out
+                }
+
+                async fn reconcile(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.md.reconcile(ctx, put, commit_id).await
+                }
+
+                async fn marker(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    self.md.marker(ctx, put, commit_id).await
+                }
+            }
+
+            /// One-sync PUT A over `gate` under `ack`: answered with its carried ref while its publication is held.
+            /// Answers A's `Completed` and what its publication was asked to publish.
+            fn answered_and_held(
+                ack: &Arc<BenchAck>,
+                gate: &Arc<Gate>,
+                rt: &tokio::runtime::Runtime,
+            ) -> (px::Completed, Entered) {
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::clone(gate) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(b),
+                    rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                )
+                .unwrap();
+                assert!(
+                    c.audit.as_ref().is_some_and(|a| a.required),
+                    "a carried ref"
+                );
+                assert_eq!(sync.count(), 0, "harness: answered early");
+                let a = gate.first_entered();
+                assert_eq!(
+                    a.commit_id.as_bytes().as_slice(),
+                    committed_put(&c).commit_id.as_slice()
+                );
+                (c, a)
+            }
+
+            /// A runtime with a timer (the real publication's conflict backoff sleeps on it, SEAM-05 INV-IO-52).
+            fn timed_runtime() -> tokio::runtime::Runtime {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap()
+            }
+
+            /// The committed `audit.required` rows of `md` whose event is `event_id`.
+            fn e11_rows_of(md: &Outbox, event_id: &[u8]) -> usize {
+                md.e11_rows()
+                    .into_iter()
+                    .filter(|row| {
+                        nv_stx_telemetry::audit::decode(&row.data)
+                            .unwrap()
+                            .event()
+                            .event_id
+                            == event_id
+                    })
+                    .count()
+            }
+
+            /// `f`'s result and every line it logged on this thread at WARN or above, as plain text.
+            fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+                #[derive(Clone, Default)]
+                struct Log(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for Log {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().unwrap().extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let log = Log::default();
+                let w = log.clone();
+                let sub = tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish();
+                let out = tracing::subscriber::with_default(sub, f);
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                (out, text)
+            }
+
+            /// E3b-2 HIGH fix, test 1 (DENY; SEAM-18 INV-TEL-02, SEAM-05 INV-IO-45 and INV-IO-48): a one-sync PUT A is
+            /// answered with T_A and its carried ref while its background publication is held. A key writer C of the
+            /// same key (a normal-path PUT or a CompleteMultipartUpload: `bench_ack::fence_key_writer`, then its commit
+            /// time through `route_put::commit_time_under` from a fresh TSO, then its unconditional commit, exactly as
+            /// both product paths take them) starts, and does not take T_C while A is unpublished. Once A's publication
+            /// is released, A commits first: its marker is Committed, exactly one E11 row carries A's event, and its
+            /// carried ref resolves; then C commits with T_C > T_A (the publication order is A, C), and no
+            /// superseded alarm was raised. Both publications are the REAL one over the in-memory store.
+            /// Falsification: a fence that does not mark or wait lets C take T_C and commit first, and A's late
+            /// publication is superseded: "A never audited / ref Pending".
+            #[test]
+            fn e3b2_a_key_writer_never_supersedes_an_answered_put_before_its_publication() {
+                use crate::exec::bench_ack::{fence_key_writer, publish_job};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (c, a) = answered_and_held(&ack, &gate, &rt);
+                let audit = c.audit.clone().unwrap();
+                let (_, a_event, a_commit) = carried_parts(&audit.persisted);
+                assert_eq!(ack.pending(tid(BUCKET)), 1, "A answered, unpublished");
+                let c_committed = AtomicBool::new(false);
+                let ((t_c, c_commit), c_waited) = std::thread::scope(|sc| {
+                    let writer = sc.spawn(|| {
+                        let stand_ins = bed_view::fixture();
+                        let reads =
+                            ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                        let crt = timed_runtime();
+                        let fence = fence_key_writer(
+                            Some(&ack),
+                            tid(BUCKET),
+                            KEY,
+                            nv_stx_errors::Deadline::after(
+                                std::time::Instant::now(),
+                                Duration::from_secs(30),
+                            ),
+                        )
+                        .expect("granted once A settled");
+                        let t_c = crate::exec::route_put::commit_time_under(
+                            &reads,
+                            crt.handle(),
+                            a.ctx.scope(),
+                            true,
+                            fence.as_ref(),
+                        )
+                        .expect("a TSO");
+                        let job = a.writer_job(0x61, t_c);
+                        publish_job(&*md, crt.handle(), &job).expect("C commits");
+                        c_committed.store(true, AtomicOrdering::SeqCst);
+                        drop(fence);
+                        (t_c, job.commit_id)
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    let waited = !c_committed.load(AtomicOrdering::SeqCst);
+                    gate.release();
+                    (writer.join().unwrap(), waited)
+                });
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let resolved = resolve_carried(&md, rt.handle(), &a.ctx, &a.put, &audit.persisted);
+                let a_rows = e11_rows_of(&md, &a_event);
+                assert!(
+                    matches!(&resolved, Resolved::Committed(at) if at.len() == 1) && a_rows == 1,
+                    "A never audited / ref Pending: resolved {resolved:?}, {a_rows} E11 row(s) of A's event, \
+                     superseded alarms {}",
+                    ack.answered_publications_superseded()
+                );
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a_commit).unwrap(),
+                    MarkerState::Committed
+                );
+                assert!(c_waited, "C committed before A's publication was released");
+                assert!(t_c > a.committed_at_ns, "T_C > T_A");
+                let order: Vec<CommitId> = md
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.commit_id)
+                    .collect();
+                assert_eq!(order, vec![a_commit, c_commit], "A commits, then C");
+                assert_eq!(
+                    ack.answered_publications_superseded(),
+                    0,
+                    "no superseded alarm"
+                );
+                assert_eq!(ack.counts(), (1, 0));
+            }
+
+            /// The Dispatch edit that makes a PUT of the same key ineligible for an early answer (its OBJECT_META past
+            /// the v2 bound, as `e3_metadata_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds`), so it is a
+            /// normal-path PUT: a key writer.
+            fn past_the_v2_bound(p: &mut px::PutTarget) {
+                use nv_stx_format::object_meta::{FIXED, MAX_OBJECT_META_LEN, MAX_PRINCIPAL};
+                let content_type = vec![b'x'; 1024];
+                let max = MAX_OBJECT_META_LEN
+                    - FIXED
+                    - MAX_PRINCIPAL
+                    - 64
+                    - KEY.len()
+                    - content_type.len();
+                p.content_type = content_type;
+                p.user_metadata = metadata_of_fit_term(max + 1);
+            }
+
+            /// E3b-2 HIGH fix, test 1 through the PUT arm (the wiring of `route_put::bench_permit`): with A answered and
+            /// its publication held, a normal-path PUT C of the same key (ineligible: its OBJECT_META does not fit) does
+            /// not publish while A is unpublished; once A's publication is released and lands, C publishes, with
+            /// `committed_at_ns` later than T_A, and both are answered. PRESERVE: A's ref resolves, no alarm.
+            #[test]
+            fn e3b2_a_normal_path_put_of_the_key_waits_for_the_answered_put_through_the_put_arm() {
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (c, a) = answered_and_held(&ack, &gate, &rt);
+                let audit = c.audit.clone().unwrap();
+                let c_done = AtomicBool::new(false);
+                let (c_result, c_times, c_waited) = std::thread::scope(|sc| {
+                    let writer = sc.spawn(|| {
+                        let crt = runtime();
+                        let sync = Pub::new(Then::Commit);
+                        let mut s = Script::default();
+                        three_byte_put(&mut s);
+                        let b = BenchPut {
+                            ack: Arc::clone(&ack),
+                            publisher: Arc::clone(&gate) as Arc<dyn BgPublish>,
+                            live: None,
+                            rt: crt.handle().clone(),
+                            #[cfg(feature = "dev-failpoints")]
+                            failpoints: Arc::default(),
+                        };
+                        let r = serve_bench_target(
+                            &mut s,
+                            &sync,
+                            Some(b),
+                            &crt,
+                            RECORD_PATH,
+                            &MemStore::default(),
+                            past_the_v2_bound,
+                        );
+                        let published_at = std::time::Instant::now();
+                        c_done.store(true, AtomicOrdering::SeqCst);
+                        let times: Vec<i64> = sync
+                            .seen
+                            .borrow()
+                            .iter()
+                            .map(|s| s.committed_at_ns)
+                            .collect();
+                        (r.map(|c| c.audit.is_some()), (times, published_at))
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    let waited = !c_done.load(AtomicOrdering::SeqCst);
+                    gate.release();
+                    let (r, t) = writer.join().unwrap();
+                    (r, t, waited)
+                });
+                assert!(
+                    c_waited,
+                    "the normal-path PUT published before the answered PUT's publication"
+                );
+                assert!(c_result.is_ok(), "C answered: {c_result:?}");
+                let (times, published_at) = c_times;
+                assert_eq!(times.len(), 1, "C published once, on the normal port");
+                assert!(times[0] > a.committed_at_ns, "T_C > T_A");
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                assert!(landed <= published_at, "A landed before C returned");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert!(matches!(
+                    resolve_carried(&md, rt.handle(), &a.ctx, &a.put, &audit.persisted),
+                    Resolved::Committed(at) if at.len() == 1
+                ));
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            /// E3b-2 HIGH fix, item 6 (nv-stx5's question). Once a key writer C has fenced the key (and taken T_C), a
+            /// later eligible one-sync PUT A' of the key gets no early place: it takes the normal path (a key writer
+            /// itself, granted at once since the key holds no answered place) and is answered after its own
+            /// synchronous publication with the two-sync answer (its T1 outbox ref), never a new error: the same answer
+            /// two normal-path writers of one key get today. PRESERVE: with C's fence gone, the same PUT is answered
+            /// early again.
+            #[test]
+            fn e3b2_a_one_sync_put_while_a_key_writer_is_pending_takes_the_normal_path() {
+                use crate::exec::bench_ack::fence_key_writer;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let c_fence = fence_key_writer(
+                    Some(&ack),
+                    tid(BUCKET),
+                    KEY,
+                    nv_stx_errors::Deadline::after(
+                        std::time::Instant::now(),
+                        Duration::from_secs(5),
+                    ),
+                )
+                .unwrap()
+                .expect("C's fence");
+                // the SEAM-05 owner's ruling (b): C's raw stamp (the earliest TSO); no answered PUT of the key, so it
+                // is granted
+                let t_c = c_fence
+                    .issue(crate::exec::bench_ack::CommitAt::Tso(0))
+                    .expect("no answered stamp of the key");
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .expect("A' answered, as two normal-path writers are today");
+                assert_eq!(
+                    sync.count(),
+                    1,
+                    "A' published on the normal path before its answer"
+                );
+                assert!(held.seen().is_empty(), "no early answer while C is pending");
+                assert_eq!(ack.counts(), (0, 0));
+                assert!(
+                    sync.seen.borrow()[0].committed_at_ns > t_c,
+                    "A' took its time after C's"
+                );
+                let audit = c.audit.expect("the two-sync answer's evidence");
+                assert!(audit.required);
+                assert!(matches!(
+                    nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted)
+                        .unwrap()
+                        .position,
+                    Some(nv_stx_telemetry::audit::proto::audit_ref::Position::Outbox(
+                        _
+                    ))
+                ));
+                drop(c_fence);
+                // PRESERVE: C's commit ended; the key's PUTs are answered early again
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                assert_eq!(sync.count(), 0, "answered early");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1);
+            }
+
+            /// E3b-2 HIGH fix, test 4 (the safety net; owner condition 3), live path only. A one-sync PUT whose
+            /// background publication is superseded (its port answers G3's `IO_PRECONDITION_FAILED`) still ends `Ok` on
+            /// its thread (counted published, not lost; the process does not stop) and raises the integrity alarm (its
+            /// counter). Over the REAL publication, with a newer version of the key committed first without the fence
+            /// (the HIGH's shape), the live arm (`publish_answered`) answers `Ok`, logs one ERROR naming
+            /// `IO_INTEGRITY_FAILURE`, counts it, and publishes nothing (no marker: terminal, no retry, no withdraw).
+            /// DENY of a false alarm: the crash replay's entry (`publish_settled`) over the same superseded job answers
+            /// `Ok` with no alarm and no count, and a live publication that commits raises none.
+            #[test]
+            fn e3b2_a_superseded_answered_publication_raises_the_integrity_alarm_and_stays_ok() {
+                use crate::exec::bench_ack::{publish_answered, publish_job, publish_settled};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                /// A background port that records the request and answers what G3 answers over a newer head.
+                #[derive(Default)]
+                struct Superseding(Mutex<Vec<Entered>>);
+                impl Publish for Superseding {
+                    async fn publish(
+                        &self,
+                        req: &PublishRequest<'_>,
+                    ) -> Result<PublishOutcome, NvStxError> {
+                        self.0.lock().unwrap().push(Entered::of(req));
+                        Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build())
+                    }
+                    async fn reconcile(
+                        &self,
+                        _: &RequestContext,
+                        _: &PutRequest,
+                        _: CommitId,
+                    ) -> Result<Reconciled, NvStxError> {
+                        panic!("the settling arm never reconciles");
+                    }
+                    async fn marker(
+                        &self,
+                        _: &RequestContext,
+                        _: &PutRequest,
+                        _: CommitId,
+                    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                    {
+                        panic!("a superseded publication reads no marker");
+                    }
+                }
+                let rt = runtime();
+                let port = Arc::new(Superseding::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered early");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    ack.answered_publications_superseded(),
+                    1,
+                    "the background thread's alarm counted"
+                );
+                assert_eq!(ack.counts(), (1, 0), "Ok on its thread: not lost, no stop");
+                // over the REAL publication, on this thread (a log subscriber is per thread)
+                let a = port.0.lock().unwrap()[0].clone();
+                let mrt = timed_runtime();
+                let md = Outbox::default();
+                let newer = crate::exec::route_put::COMMIT_CLOCK.issue(a.committed_at_ns);
+                publish_job(&md, mrt.handle(), &a.writer_job(0x62, newer))
+                    .expect("C commits first");
+                let job = a.own_job();
+                let (out, log) = captured_log(|| publish_answered(&md, mrt.handle(), &job, &ack));
+                out.expect("Ok: the client already has its answer");
+                assert_eq!(
+                    ack.answered_publications_superseded(),
+                    2,
+                    "the alarm counted"
+                );
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("IO_INTEGRITY_FAILURE")
+                        && log.contains("INTEGRITY ALARM"),
+                    "the integrity alarm: {log}"
+                );
+                assert_eq!(
+                    md.marker_on(mrt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Absent,
+                    "terminal: nothing published, nothing withdrawn"
+                );
+                assert_eq!(e11_rows_of(&md, a.audit_event_id.as_bytes()), 0);
+                // DENY of a false alarm: the crash replay's entry over the same superseded job
+                let (out, log) = captured_log(|| publish_settled(&md, mrt.handle(), &job));
+                out.unwrap();
+                assert_eq!(
+                    ack.answered_publications_superseded(),
+                    2,
+                    "the replay's Superseded is never an alarm"
+                );
+                assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+                // PRESERVE: a live publication that commits raises none
+                let fresh = Outbox::default();
+                let (out, log) =
+                    captured_log(|| publish_answered(&fresh, mrt.handle(), &job, &ack));
+                out.unwrap();
+                assert_eq!(ack.answered_publications_superseded(), 2);
+                assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+                assert_eq!(
+                    fresh
+                        .marker_on(mrt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+            }
+
+            /// E3b-2 HIGH fix, the Complete race pinned (SEAM-05 owner: "pin with a test at least the Complete race"):
+            /// the exec Complete arm's key writer step (`serve::complete_commit_time`, the fence and commit time
+            /// `SessionExec::complete` takes just before `complete_upload`; the arm itself is concrete over the TiKV
+            /// authority, so the step is driven over the in-memory reads). A one-sync PUT A of the key is answered and
+            /// its publication held.
+            /// - DENY (timeout half): a Complete of the same key with a 150 ms deadline is refused with
+            ///   `MD_AUTHORITY_UNAVAILABLE`, retry backoff, effect none, before any commit: the store holds no version and
+            ///   no marker, A's place is intact (the bucket's one pending publication), and the key's mark is cleared
+            ///   (a place of the key can be taken again).
+            /// - Wait half: a Complete with a 30 s deadline started while A is held does not take its commit time until
+            ///   A's publication has landed; then it is granted with T_C > T_A, and A's marker is Committed with its one
+            ///   E11 row and a resolving carried ref.
+            ///
+            /// Falsification: without the fence call in `complete_commit_time` the Complete takes its time at once.
+            #[test]
+            fn e3b2_a_complete_of_the_key_is_fenced_behind_an_answered_put() {
+                use crate::exec::serve::complete_commit_time;
+                use nv_stx_errors::{Deadline, Effect, RetryClass};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (c, a) = answered_and_held(&ack, &gate, &rt);
+                let audit = c.audit.clone().unwrap();
+                let (_, a_event, a_commit) = carried_parts(&audit.persisted);
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let crt = timed_runtime();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let in_ = |d: Duration| Deadline::after(std::time::Instant::now(), d);
+                // DENY: the timeout half
+                let t0 = std::time::Instant::now();
+                let e = complete_commit_time(
+                    Some(&ack),
+                    &reads,
+                    crt.handle(),
+                    a.ctx.scope(),
+                    tid(BUCKET),
+                    &key,
+                    in_(Duration::from_millis(150)),
+                )
+                .expect_err("the Complete took its commit time while A was unpublished");
+                let waited = t0.elapsed();
+                assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                assert_eq!(e.retry(), RetryClass::Backoff, "retryable");
+                assert_eq!(e.effect(), Effect::None, "nothing written");
+                assert!(
+                    waited >= Duration::from_millis(140) && waited < READ_BARRIER,
+                    "bounded by its deadline ({waited:?})"
+                );
+                assert!(md.outcomes.lock().unwrap().is_empty(), "no publication");
+                assert!(md.mem.markers.lock().unwrap().is_empty(), "no marker");
+                assert!(
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                        .is_empty(),
+                    "no version"
+                );
+                assert_eq!(ack.pending(tid(BUCKET)), 1, "A's place is intact");
+                let t = ack
+                    .admit(tid(BUCKET), KEY)
+                    .expect("the Complete's mark is cleared");
+                ack.finish(&t);
+                assert_eq!(ack.pending(tid(BUCKET)), 1);
+                // the wait half: a Complete with time to spare waits for A, then is granted after it
+                let granted = AtomicBool::new(false);
+                let (fence, t_c, granted_at) = std::thread::scope(|sc| {
+                    let complete = sc.spawn(|| {
+                        let out = complete_commit_time(
+                            Some(&ack),
+                            &reads,
+                            crt.handle(),
+                            a.ctx.scope(),
+                            tid(BUCKET),
+                            &key,
+                            in_(Duration::from_secs(30)),
+                        );
+                        let at = std::time::Instant::now();
+                        granted.store(true, AtomicOrdering::SeqCst);
+                        let (fence, t_c) = out.expect("granted once A settled");
+                        (fence, t_c, at)
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(
+                        !granted.load(AtomicOrdering::SeqCst),
+                        "the Complete took its commit time while A was unpublished"
+                    );
+                    gate.release();
+                    complete.join().unwrap()
+                });
+                assert!(
+                    fence.is_some(),
+                    "the Complete holds its fence to its commit"
+                );
+                assert!(t_c > a.committed_at_ns, "T_C > T_A");
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                assert!(
+                    landed <= granted_at,
+                    "granted only after A's publication landed"
+                );
+                drop(fence);
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a_commit).unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(e11_rows_of(&md, &a_event), 1);
+                assert!(matches!(
+                    resolve_carried(&md, rt.handle(), &a.ctx, &a.put, &audit.persisted),
+                    Resolved::Committed(at) if at.len() == 1
+                ));
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            /// One-sync PUT A over `gate` under `ack` ([`answered_and_held`]) on a thread of its own, held by the
+            /// TEST-ONLY hook `bench_ack::AFTER_PERMIT_VIEW` right after its permit view was read and before its commit
+            /// time is issued. `during` runs on this thread while A is held there; A is then let go, and its answer is
+            /// returned with `during`'s result.
+            fn held_between_view_and_issue<T>(
+                ack: &Arc<BenchAck>,
+                gate: &Arc<Gate>,
+                rt: &tokio::runtime::Runtime,
+                during: impl FnOnce() -> T,
+            ) -> ((px::Completed, Entered), T) {
+                use std::sync::mpsc;
+                std::thread::scope(|sc| {
+                    let (at_view, at_view_rx) = mpsc::channel::<()>();
+                    let (go, go_rx) = mpsc::channel::<()>();
+                    let put = sc.spawn(move || {
+                        crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                            *h.borrow_mut() = Some(Box::new(move || {
+                                let _ = at_view.send(());
+                                let _ = go_rx.recv();
+                            }));
+                        });
+                        answered_and_held(ack, gate, rt)
+                    });
+                    at_view_rx
+                        .recv_timeout(READ_BARRIER)
+                        .expect("harness: the PUT never read its permit view");
+                    let out = during();
+                    drop(go);
+                    (put.join().unwrap(), out)
+                })
+            }
+
+            /// E3b-2 HIGH-2 fix, test 1 (DENY; E1, SEAM-05 INV-IO-01): a one-sync PUT A is held between its permit view
+            /// read (the bucket Active at T) and its commit-time issue. A DeleteBucket of the bucket then runs its gate
+            /// (`bench_ack::delete_bucket_gate`, the exec arm's first step; CP-019's emptiness probe sees no published
+            /// head, so a gate that passes means the DeleteBucket commits and drops its fence). A is then let go.
+            /// Outcome the code gives: A's place was taken BEFORE its view, so the gate sees it pending and refuses the
+            /// DeleteBucket `MD_BUCKET_NOT_EMPTY` (409, nothing committed); A is answered 200 and its publication commits
+            /// (marker Committed). Never both a committed DeleteBucket and an answered A (the acked write lost).
+            /// Falsification: the place taken after the view (the first HIGH fix's order) lets the gate pass with 0
+            /// pending, and A is answered after the DeleteBucket committed.
+            #[test]
+            fn e3b2_high2_a_delete_bucket_while_a_put_is_between_its_view_and_its_issue_never_loses_it()
+             {
+                use crate::exec::bench_ack::delete_bucket_gate;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let ((c, a), (pending_at_gate, deleted)) =
+                    held_between_view_and_issue(&ack, &gate, &rt, || {
+                        let pending = ack.pending(tid(BUCKET));
+                        // the DeleteBucket: its gate; passed, CP-019 commits it and the fence is dropped at its end
+                        let deleted = delete_bucket_gate(Some(&ack), true, tid(BUCKET)).map(drop);
+                        (pending, deleted)
+                    });
+                let answered = committed_put(&c).commit_id == a.commit_id.as_bytes().to_vec();
+                assert!(
+                    !(deleted.is_ok() && answered),
+                    "an acked write lost: the DeleteBucket committed (its gate saw {pending_at_gate} pending place(s)) \
+                     and the PUT was then answered 200"
+                );
+                assert_eq!(pending_at_gate, 1, "A's place was taken before its view");
+                assert_eq!(
+                    deleted.unwrap_err().code(),
+                    nv_stx_errors::md::MD_BUCKET_NOT_EMPTY,
+                    "the gate refuses while A is pending"
+                );
+                // PRESERVE: A answered and published
+                assert!(answered, "A answered");
+                gate.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.pending(tid(BUCKET)), 0);
+                // PRESERVE: with A published and nothing pending, a DeleteBucket passes the gate (CP-019 then judges)
+                assert!(delete_bucket_gate(Some(&ack), true, tid(BUCKET)).is_ok());
+                assert_eq!(ack.counts(), (1, 0));
+            }
+
+            /// E3b-2 HIGH-2 fix, test 2 (DENY; G2, SEAM-05 OD-IO-05): the same shape with a bucket policy change in place
+            /// of the DeleteBucket. A one-sync PUT A is held between its permit view read (decided under the old policy
+            /// at T) and its issue; the policy change commits at C > T, then drains this process's places of the bucket
+            /// (`BenchAck::wait_bucket`, the drain an answered one-sync PUT needs: its publication runs with no gate,
+            /// `publish_request`'s `gate: None`). Outcome: A's place was taken BEFORE its view, so the drain waits
+            /// while A is held and unpublished, and finishes only after A's publication landed, so A is never decided
+            /// under the old policy and published after the change was answered.
+            ///
+            /// SCOPE: #1631's own drain (`TikvAuthority::drain_writers_before`, PR/g2-writer-drain, not on this branch)
+            /// waits for TiKV guarded transactions started before C; it does not read BenchAck places, and A's
+            /// publication starts its transaction after its answer. This test proves the order the drain needs, not
+            /// that #1631 calls it. Falsification: the place taken after the view lets the drain finish at once.
+            #[test]
+            fn e3b2_high2_a_bucket_drain_after_a_policy_change_waits_for_a_put_between_its_view_and_its_issue()
+             {
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let drained = Arc::new(Mutex::new(None::<std::time::Instant>));
+                let ((c, a), finished_while_held) = std::thread::scope(|sc| {
+                    let mut drain = None;
+                    let out = held_between_view_and_issue(&ack, &gate, &rt, || {
+                        // the policy change has committed (at C, after A's view at T): its drain starts
+                        let (d_ack, d_drained) = (Arc::clone(&ack), Arc::clone(&drained));
+                        drain = Some(sc.spawn(move || {
+                            let done = d_ack.wait_bucket(tid(BUCKET), READ_BARRIER);
+                            *d_drained.lock().unwrap() = Some(std::time::Instant::now());
+                            done
+                        }));
+                        std::thread::sleep(Duration::from_millis(200));
+                        drained.lock().unwrap().is_some()
+                    });
+                    // A is let go: answered, its publication held at the gate; the drain still waits
+                    std::thread::sleep(Duration::from_millis(100));
+                    let still = drained.lock().unwrap().is_none();
+                    gate.release();
+                    let done = drain.unwrap().join().unwrap();
+                    assert!(done, "the drain finished within its bound");
+                    (out.0, (out.1, still))
+                });
+                let (while_held, while_unpublished) = finished_while_held;
+                assert!(
+                    !while_held,
+                    "the drain finished while A (decided under the old policy) was between its view and its issue"
+                );
+                assert!(
+                    while_unpublished,
+                    "the drain finished while A was answered and unpublished"
+                );
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                let drained_at = drained.lock().unwrap().expect("the drain finished");
+                assert!(
+                    landed <= drained_at,
+                    "the drain ended after A's publication"
+                );
+                // PRESERVE: A answered 200 and published
+                assert_eq!(committed_put(&c).commit_id, a.commit_id.as_bytes().to_vec());
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            /// E3b-2 owner condition 2, pinning (SEAM-18 INV-TEL-02): a DELETE takes no commit time today, so it is out
+            /// of the race the key fence closes. With a one-sync PUT A answered and unpublished, a DELETE of the key's
+            /// current version (object-io's `delete_current`, the exec DELETE arm's commit) commits first; A's
+            /// publication then still lands: its marker is Committed, exactly one E11 row carries A's event, its carried
+            /// ref resolves, A is the key's current version, and no superseded alarm is raised. If this ever fails (a
+            /// DELETE that takes a commit time, S6.23), the DELETE must call `bench_ack::fence_key_writer` first.
+            #[test]
+            fn e3b_a_delete_before_the_publication_keeps_its_audit() {
+                use crate::exec::bench_ack::publish_job;
+                use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (c, a) = answered_and_held(&ack, &gate, &rt);
+                let audit = c.audit.clone().unwrap();
+                let (_, a_event, a_commit) = carried_parts(&audit.persisted);
+                let mrt = timed_runtime();
+                // harness: the store holds the bucket's record (an unversioned, Active bucket), as CreateBucket writes
+                // it; the PUT publication reads it fenced and tolerates its absence, a key DELETE refuses without it
+                {
+                    use nv_stx_metadata::authority::{
+                        BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                        ScopePurpose, TxnOptions, commit_placed,
+                    };
+                    use nv_stx_metadata::records::policy_state::{
+                        BucketState as RecordState, Versioning,
+                    };
+                    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                    let sc = MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let b: BucketId = tid(BUCKET);
+                    // the exec tests' own bucket record (bed_view), unversioned: R2's key DELETE
+                    let mut record =
+                        crate::exec::tests::bed_view::bucket_record(RecordState::Active);
+                    record.versioning = Versioning::Unversioned as i32;
+                    t.put(&BucketRecordKey { bucket: b }, &record).unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                // P: the key's current version, older than A
+                let p = a.writer_job(0x63, a.committed_at_ns - 1);
+                publish_job(&*md, mrt.handle(), &p).expect("P commits");
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let deleted = mrt
+                    .block_on(delete_current(
+                        &md.mem,
+                        &DeleteRequest {
+                            ctx: &a.ctx,
+                            bucket: tid(BUCKET),
+                            key: &key,
+                            generation: p.put.generation,
+                            commit_id: tid(0x65),
+                            handoff_event_id: tid(0x66),
+                            now_ns: 0,
+                        },
+                    ))
+                    .expect("the DELETE commits while A is unpublished");
+                assert_eq!(deleted.generation, p.put.generation);
+                gate.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a_commit).unwrap(),
+                    MarkerState::Committed,
+                    "A published after the DELETE"
+                );
+                assert_eq!(
+                    e11_rows_of(&md, &a_event),
+                    1,
+                    "exactly one E11 row of A's event"
+                );
+                assert!(matches!(
+                    resolve_carried(&md, rt.handle(), &a.ctx, &a.put, &audit.persisted),
+                    Resolved::Committed(at) if at.len() == 1
+                ));
+                assert_eq!(ack.answered_publications_superseded(), 0);
+                assert_eq!(ack.counts(), (1, 0));
+            }
+
+            /// S6.20 E3b-2, DENY (false-safe, owner ruling B4): with OBJECT_META off (the bench ceiling: no carrier
+            /// record is written) an early answer claims no reference: `required: false`, `persisted` empty. PRESERVE
+            /// (the paired positive): the same PUT with OBJECT_META on writes its carrier and claims the carried ref.
+            #[test]
+            fn e3b_no_carrier_record_never_claims_a_ref() {
+                for object_meta in [false, true] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = if object_meta {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    } else {
+                        Arc::new(BenchAck::default())
+                    };
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .unwrap();
+                    let audit = c.audit.clone().unwrap_or_default();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(
+                        held.seen().len(),
+                        1,
+                        "{object_meta}: published in the background"
+                    );
+                    assert_eq!(sync.count(), 0, "{object_meta}: answered early");
+                    let metas = store.metas.lock().unwrap().len();
+                    if object_meta {
+                        assert_eq!(metas, 1, "the carrier record");
+                        assert!(audit.required, "PRESERVE: the carried ref is claimed");
+                        assert_eq!(carried_parts(&audit.persisted).0, key_partition());
+                    } else {
+                        assert_eq!(metas, 0, "no carrier record");
+                        assert!(!audit.required, "DENY: required:false");
+                        assert!(audit.persisted.is_empty(), "DENY: no reference");
+                    }
+                }
+            }
+
+            /// S6.20 E3b-2, DENY (owner ruling B4): a store error when the carrier record is flushed (its fdatasync
+            /// fails) refuses the PUT: no `Completed`, so no reference, and nothing is published. PRESERVE: the same
+            /// store without the fault answers with the carried ref.
+            #[test]
+            fn e3b_flush_failure_refuses() {
+                for fail in [true, false] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    store
+                        .fail_marked
+                        .store(fail, std::sync::atomic::Ordering::SeqCst);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let r = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    );
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    if fail {
+                        let f =
+                            r.expect_err("DENY: a failed carrier flush is refused, never answered");
+                        assert_eq!(f.error.code(), nv_stx_errors::pf::PF_FLUSH_FAILED);
+                        assert!(store.metas.lock().unwrap().is_empty(), "no carrier record");
+                        assert!(held.seen().is_empty(), "nothing published");
+                        assert_eq!(sync.count(), 0, "nothing published");
+                    } else {
+                        let c = r.expect("PRESERVE: answered");
+                        let audit = c.audit.clone().unwrap();
+                        assert!(audit.required);
+                        assert_eq!(carried_parts(&audit.persisted).0, key_partition());
+                        assert_eq!(held.seen().len(), 1);
+                    }
+                }
+            }
+
+            /// E3b-2 (C1): a background port whose first publication is ambiguous (the commit did not land) and whose
+            /// later ones commit. It counts reconciles (the withdrawing arm's CAS: it answers `Withdrawn`, as the real
+            /// reconcile does over an absent marker) and read-only marker reads (the settling arm's).
+            #[derive(Default)]
+            struct Flaky {
+                publishes: std::sync::atomic::AtomicUsize,
+                reconciles: std::sync::atomic::AtomicUsize,
+                markers: std::sync::atomic::AtomicUsize,
+                committed: Mutex<Vec<CommitId>>,
+            }
+
+            impl Publish for Flaky {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    if self.publishes.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        return Err(ambiguous(req.commit_id));
+                    }
+                    self.committed.lock().unwrap().push(req.commit_id);
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Reconciled::Withdrawn)
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    self.markers.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(if self.committed.lock().unwrap().contains(&commit_id) {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            /// S6.20 E3b-2, DENY (SEAM-05 owner condition C1): on the `publish_job` arm (OBJECT_META off), whose
+            /// reconcile withdraws an ambiguous commit, the answer is `required: false` with no carried ref, and the
+            /// arm is shown to be that one (the ambiguity was reconciled, the marker never read). PRESERVE: on the
+            /// `publish_settled` arm the same ambiguity is never reconciled (the marker is only read, the retry
+            /// commits) and the answer carries the ref of the commit that landed.
+            #[test]
+            fn e3b_c1_the_publish_job_arm_never_mints_a_carried_ref() {
+                for settles in [false, true] {
+                    let rt = runtime();
+                    let flaky = Arc::new(Flaky::default());
+                    let ack = if settles {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    } else {
+                        Arc::new(BenchAck::default())
+                    };
+                    assert_eq!(ack.settles().is_some(), settles, "harness: the arm");
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&flaky) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let c = serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).unwrap();
+                    let audit = c.audit.clone().unwrap_or_default();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let reconciles = flaky.reconciles.load(AtomicOrdering::SeqCst);
+                    let markers = flaky.markers.load(AtomicOrdering::SeqCst);
+                    if settles {
+                        assert_eq!(reconciles, 0, "PRESERVE: the settling arm never withdraws");
+                        assert!(markers >= 1, "PRESERVE: the marker was read");
+                        assert_eq!(flaky.publishes.load(AtomicOrdering::SeqCst), 2);
+                        assert!(audit.required, "PRESERVE: the carried ref");
+                        let (_, _, commit) = carried_parts(&audit.persisted);
+                        assert_eq!(*flaky.committed.lock().unwrap(), vec![commit]);
+                        assert_eq!(ack.counts(), (1, 0));
+                    } else {
+                        assert_eq!(reconciles, 1, "harness: the publish_job arm reconciled");
+                        assert_eq!(markers, 0);
+                        assert!(!audit.required, "DENY: required:false");
+                        assert!(audit.persisted.is_empty(), "DENY: no carried ref");
+                        assert_eq!(ack.counts(), (0, 1), "the ceiling's named loss");
+                    }
+                }
+            }
+
+            /// D36 (q66) with option (A) 1-sync on (the default of every bed-config-source build, q76): an armed
+            /// eligible PUT answered early counts its permit re-run as one awaited metadata reply, as the normal path
+            /// does, and its background publication (on its own unarmed thread) counts nothing.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_the_early_ack_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                drop(armed);
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let at_answer = w.begun();
+                assert!(at_answer >= 1, "the early-ack permit wait was not counted");
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    w.begun(),
+                    at_answer,
+                    "the background publication counted a wait"
+                );
+            }
+
+            /// The same count on the normal path (no early place: `bench` absent), so both PUT paths keep the worker
+            /// awake through their permit wait.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn the_normal_path_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(&mut s, &sync, None, &rt, RECORD_PATH).unwrap();
+                drop(armed);
+                assert_eq!(sync.count(), 1, "published on the normal path");
+                assert!(
+                    w.begun() >= 1,
+                    "the normal path's permit wait was not counted"
+                );
             }
 
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
@@ -4859,6 +6378,798 @@ mod bed_rerun {
                 assert_eq!(held.seen().len(), 1, "the next PUT is one-sync");
                 assert_eq!(sync.count(), 1);
                 assert_eq!(ack.pre_tso_count(), 1, "two-sync once");
+            }
+
+            /// S6.25: the WriterLock `0x12` key of (`BUCKET`, `KEY`) in namespace `A`.
+            fn s625_lock_key() -> Vec<u8> {
+                use nv_stx_metadata::authority::{NamespaceKey as _, WriterLockKey};
+                WriterLockKey {
+                    bucket: tid(BUCKET),
+                    key: nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                }
+                .encode_in(&ns(A))
+                .unwrap()
+            }
+
+            /// S6.25: a decodable lock record in SEAM-06 §3.6 `state` (1 active, 2 orphaned, 3 recovery-blocked,
+            /// 4 released, another a newer format), encoded at [`s625_lock_key`] as CP-019 stores it.
+            fn s625_lock_row(state: u32) -> Vec<u8> {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::records::writer_lock::WriterLock;
+                let lock = WriterLock {
+                    format_version: 1,
+                    kind: 1,
+                    state,
+                    owner_principal: vec![8; 16],
+                    owner_session: vec![9; 16],
+                    fencing_counter: 1,
+                    acquired_epoch: 1,
+                    lock_policy_generation: 1,
+                    token_key_generation: 1,
+                    heartbeat_interval_ms: 10_000,
+                    orphan_after_ms: 60_000,
+                    ..Default::default()
+                };
+                encode_owned(&ns(A), &s625_lock_key(), &lock).unwrap()
+            }
+
+            /// S6.25: one eligible 3-byte PUT whose permit view holds `row` at the key's lock key (none: no row), with
+            /// the normal path's port answering `then`. Answers the PUT's result, the background publications, the
+            /// normal-path publications and the start's locked count.
+            fn s625_put_over(
+                row: Option<Vec<u8>>,
+                then: Then,
+            ) -> (Result<px::Completed, PutFailure>, usize, usize, u64) {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(then);
+                let mut policy = bed_view::store(BucketState::Active);
+                if let Some(v) = row {
+                    policy.insert(s625_lock_key(), v);
+                }
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let r = serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    policy,
+                    |_| {},
+                );
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                (r, held.seen().len(), sync.count(), ack.locked_count())
+            }
+
+            /// S6.25 slice 1 item 1, H1 (SEAM-06 §3.9 rows 9-13, INV-LK-04, INV-LK-47). DENY: a one-sync-eligible PUT
+            /// of a key whose permit view (at its `T`) holds an `active`, `orphaned`, `recovery-blocked` or newer-format
+            /// writer lock, or a lock row that does not decode, is never answered before its publication: it takes
+            /// the two-sync path once (counted), the normal port's refusal is its answer (here the code CP-019's
+            /// `Guard::NoWriterLock` answers for that row: `LK_LOCK_HELD`, `LK_LOCK_ORPHANED`,
+            /// `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`, and the row's own MD class), and nothing is
+            /// published in the background. Before item 1 every case was answered `Completed` early and its background
+            /// publication then met the lock: an acked write lost (H1). PRESERVE: no lock row and a `released` one stay
+            /// one-sync: answered early, published in the background, the normal port untouched, nothing counted.
+            #[test]
+            fn s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync() {
+                use nv_stx_errors::{lk, md};
+                for (row, code, what) in [
+                    (s625_lock_row(1), lk::LK_LOCK_HELD, "active"),
+                    (s625_lock_row(2), lk::LK_LOCK_ORPHANED, "orphaned"),
+                    (
+                        s625_lock_row(3),
+                        lk::LK_LOCK_RECOVERY_BLOCKED,
+                        "recovery-blocked",
+                    ),
+                    (
+                        s625_lock_row(9),
+                        lk::LK_UNSUPPORTED_RECORD,
+                        "a newer format",
+                    ),
+                    (
+                        vec![0xFF; 9],
+                        md::MD_VALUE_MALFORMED,
+                        "a row that does not decode",
+                    ),
+                ] {
+                    let (r, background, normal, locked) =
+                        s625_put_over(Some(row), Then::Fail(code));
+                    let f = r.expect_err(what);
+                    assert_eq!(
+                        f.error.code(),
+                        code,
+                        "{what}: the publication guard's answer"
+                    );
+                    assert_eq!(
+                        background, 0,
+                        "{what}: never answered before its publication"
+                    );
+                    assert_eq!(normal, 1, "{what}: published two-sync, once");
+                    assert_eq!(locked, 1, "{what}: counted");
+                }
+                // PRESERVE: lock-free and released keys stay one-sync (eligibility unchanged)
+                for (row, what) in [
+                    (None, "no lock row"),
+                    (Some(s625_lock_row(4)), "a released lock"),
+                ] {
+                    let (r, background, normal, locked) = s625_put_over(row, Then::Commit);
+                    r.expect(what);
+                    assert_eq!(
+                        background, 1,
+                        "{what}: answered early, published in the background"
+                    );
+                    assert_eq!(normal, 0, "{what}: the normal port untouched");
+                    assert_eq!(locked, 0, "{what}: not counted");
+                }
+            }
+
+            /// S6.25: the BucketRecord the lock transaction reads (fenced), written to `mem` under `ctx`'s scope as a
+            /// bucket create commits it (with its own marker).
+            fn s625_seed_bucket(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                rt: &tokio::runtime::Runtime,
+            ) {
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn as _, MarkerPut, MetadataAuthority as _,
+                    MetadataScope, ScopePurpose, TxnOptions,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+                rt.block_on(async {
+                    let mut txn = mem
+                        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+                        .await
+                        .unwrap();
+                    txn.put(
+                        &BucketRecordKey {
+                            bucket: tid(BUCKET),
+                        },
+                        &bed_view::bucket_record(BucketState::Active),
+                    )
+                    .unwrap();
+                    let marker = MarkerPut::standalone(PublicationMarker {
+                        commit_id: vec![0x5E; 16],
+                        outcome: MarkerOutcome::Committed as i32,
+                        bucket_id: raw(BUCKET).to_vec(),
+                        key: Vec::new(),
+                        generation: vec![0x5F; 16],
+                        expires_after_ns: 0,
+                    })
+                    .unwrap();
+                    txn.commit(Some(marker)).await.unwrap();
+                });
+            }
+
+            /// S6.25: the REAL object-io acquire (`pipeline::writer_lock`) of (`BUCKET`, `KEY`) over `mem`, under
+            /// `ctx` (the PUT's: its bucket and key), its BucketRecord seeded first.
+            fn s625_acquire(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+            ) -> Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>
+            {
+                use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+                let rt = timed_runtime();
+                s625_seed_bucket(mem, ctx, &rt);
+                let req = LockRequest {
+                    ctx,
+                    bucket: tid(BUCKET),
+                    key,
+                    caller: ctx.principal().principal,
+                    now: nv_stx_locks::time::UnixMillis::from_millis(0),
+                    commit_id: tid(0x5A),
+                    marker_generation: tid(0x5B),
+                };
+                let op = LockOp::Acquire {
+                    session: tid(0x5C),
+                    idempotency_key_digest: [0x5D; 32],
+                    token_key_generation: nv_stx_types::generation::LockTokenKeyGeneration::new(1)
+                        .unwrap(),
+                };
+                rt.block_on(writer_lock(mem, &req, &op))
+            }
+
+            /// S6.25 slice 1 item 2, H2 (plan DENY: "an acquire with a pending ticket on the key returns only after
+            /// that publication landed, and the lock's record shows it"; SEAM-06 INV-LK-04). A one-sync PUT A of the
+            /// key is answered and its background publication (the REAL one over the in-memory store) is held. An
+            /// acquire of the same key, through the storage handler's step (`serve::fenced_lock_txn`, then the REAL
+            /// object-io acquire transaction over the same store), does not run its transaction while A is unpublished;
+            /// once A is released, A lands first, then the transaction runs, and the lock record's `base_generation`
+            /// (read from the head inside the lock transaction, an oracle independent of the fence) is A's generation.
+            /// No post-ack lock refusal was raised, and A's marker is Committed. Falsification: without the fence the
+            /// transaction runs at once and its `base_generation` is `None` (A not yet published under the lock).
+            #[test]
+            fn s625_h2_an_acquire_waits_for_the_keys_answered_put_and_its_record_shows_it() {
+                use crate::exec::serve::fenced_lock_txn;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_, a) = answered_and_held(&ack, &gate, &rt);
+                let done = AtomicBool::new(false);
+                let (out, began, waited) = std::thread::scope(|sc| {
+                    let acquire = sc.spawn(|| {
+                        let began = Mutex::new(None);
+                        let out = fenced_lock_txn(
+                            Some(&ack),
+                            tid(BUCKET),
+                            &a.put.key,
+                            nv_stx_errors::Deadline::after(
+                                std::time::Instant::now(),
+                                Duration::from_secs(30),
+                            ),
+                            || {
+                                *began.lock().unwrap() = Some(std::time::Instant::now());
+                                s625_acquire(&md.mem, &a.ctx, &a.put.key)
+                            },
+                        );
+                        done.store(true, AtomicOrdering::SeqCst);
+                        (out, began.into_inner().unwrap())
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    let waited = !done.load(AtomicOrdering::SeqCst);
+                    gate.release();
+                    let (out, began) = acquire.join().unwrap();
+                    (out, began, waited)
+                });
+                assert!(
+                    waited,
+                    "the acquire ran while the answered PUT was unpublished"
+                );
+                let lock = out.expect("the fence granted").expect("acquired");
+                assert_eq!(
+                    lock.record.base_generation,
+                    Some(a.put.generation),
+                    "the lock was taken over the answered PUT's published version"
+                );
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                assert!(
+                    landed <= began.expect("the lock transaction ran"),
+                    "A landed before the lock transaction began"
+                );
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), 0);
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            /// S6.25 slice 1 (plan DENY: "io.w7.after_ack failpoint plus an acquire: the acked PUT is visible, never
+            /// refused"). With `io.w7.after_ack` armed the one-sync PUT is answered and its publication held, as if the
+            /// process died right after the answer. An acquire of the key in that process is refused
+            /// `MD_AUTHORITY_UNAVAILABLE` (the answered PUT never settles; a short deadline bounds the wait) and its
+            /// transaction never runs: no lock is taken over an unpublished acknowledged write. After the crash the
+            /// start's replay publishes the acked PUT (the REAL publication over the in-memory store; acquires answer
+            /// 503 until it has, `serve::writer_lock_switch`), and the acquire that follows is granted at once and
+            /// its record's `base_generation` is the acked generation: the acked PUT is visible, never refused.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn s625_an_acquire_over_an_after_ack_hold_is_refused_and_the_acked_put_stays_visible() {
+                use crate::exec::bench_replay::{RecoveryLive, replay_namespace};
+                use crate::exec::failpoint::Failpoints;
+                use crate::exec::serve::fenced_lock_txn;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse(&format!(
+                    "io.w7.after_ack={}",
+                    String::from_utf8(KEY.to_vec()).unwrap()
+                )));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                let mut kept = fp.take_held();
+                let (slot, job) = kept.pop().expect("the publication is held");
+                let ctx = Arc::clone(&job.ctx);
+                let key = job.put.key.clone();
+                let ran = AtomicBool::new(false);
+                let refused = fenced_lock_txn(
+                    Some(&ack),
+                    tid(BUCKET),
+                    &key,
+                    nv_stx_errors::Deadline::after(
+                        std::time::Instant::now(),
+                        Duration::from_millis(300),
+                    ),
+                    || {
+                        ran.store(true, AtomicOrdering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .expect_err("refused while the acked PUT is unpublished");
+                assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                assert!(!ran.load(AtomicOrdering::SeqCst), "no lock transaction ran");
+                // the crash: the process state is gone; only the record and its OBJECT_META survive
+                drop((slot, job, fp, ack, kept));
+                assert!(held.seen().is_empty());
+                let metas: Vec<_> = store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| (ObjectMetaV1::decode(v).unwrap(), r.clone()))
+                    .collect();
+                assert_eq!(metas.len(), 1);
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
+                    },
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let live = RecoveryLive {
+                    local,
+                    admission: Some(local.admission),
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                };
+                let md = Outbox::default();
+                let mut n = 0u8;
+                let replayed = replay_namespace(
+                    &md,
+                    &live,
+                    metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n += 1;
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xF0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xD0 + n; 16]).unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                )
+                .unwrap();
+                assert_eq!(
+                    replayed.published, 1,
+                    "the acked PUT is published by the replay"
+                );
+                // the restarted process: no answered PUT pending, so the acquire is granted at once
+                let fresh = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let lock = fenced_lock_txn(
+                    Some(&fresh),
+                    tid(BUCKET),
+                    &key,
+                    nv_stx_errors::Deadline::after(
+                        std::time::Instant::now(),
+                        Duration::from_secs(30),
+                    ),
+                    || s625_acquire(&md.mem, &ctx, &key),
+                )
+                .expect("granted")
+                .expect("acquired");
+                assert_eq!(
+                    lock.record.base_generation.map(|g| g.as_bytes().to_vec()),
+                    Some(answered.internal_generation.clone()),
+                    "the lock was taken over the acked PUT's version: visible, never refused"
+                );
+            }
+
+            /// S6.25 note 1 (nv-stx5 and the XO; S6.22 v5 §8): a background port over the REAL marker path of
+            /// `md` whose publication is FORCED to meet a writer lock: every publication answers `code` (what CP-019's
+            /// `Guard::NoWriterLock` answers from inside the transaction) and writes nothing; reconcile and marker
+            /// reads are the real ones (`MdPublisher` over `md`'s in-memory store), and `reconciles` counts the
+            /// reconcile calls (the CAS path, which the lock arm must never take). A marker the read should find is
+            /// seeded as a row ([`Self::seed_marker`]).
+            struct LockRefusing {
+                md: Outbox,
+                code: ErrorCode,
+                entered: Mutex<Vec<Entered>>,
+                reconciles: std::sync::atomic::AtomicUsize,
+                /// When set, every marker read fails transiently (`MD_AUTHORITY_UNAVAILABLE`).
+                marker_fails: std::sync::atomic::AtomicBool,
+                marker_reads: std::sync::atomic::AtomicUsize,
+            }
+
+            impl LockRefusing {
+                fn new(code: ErrorCode) -> Self {
+                    Self {
+                        md: Outbox::default(),
+                        code,
+                        entered: Mutex::new(Vec::new()),
+                        reconciles: std::sync::atomic::AtomicUsize::new(0),
+                        marker_fails: std::sync::atomic::AtomicBool::new(false),
+                        marker_reads: std::sync::atomic::AtomicUsize::new(0),
+                    }
+                }
+
+                /// Writes `job`'s own marker row (`0x16` under its bucket, key and CommitId) with `outcome`, as an
+                /// earlier commit or abandonment would have, then zeroes the store's transaction counters, so a later
+                /// [`Self::store_commits`] counts only what the settle wrote.
+                fn seed_marker(
+                    &self,
+                    job: &crate::exec::bench_ack::Job,
+                    outcome: nv_stx_metadata::records::publication::MarkerOutcome,
+                    rt: &tokio::runtime::Runtime,
+                ) {
+                    use nv_stx_metadata::authority::{
+                        GuardedTxn as _, MarkerPut, MetadataAuthority as _, MetadataScope,
+                        PublicationMarkerKey, ScopePurpose, TxnOptions,
+                    };
+                    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                    let scope =
+                        MetadataScope::from_verified(&job.ctx, ScopePurpose::ObjectIo).unwrap();
+                    rt.block_on(async {
+                        let mut txn = self
+                            .md
+                            .mem
+                            .begin(&scope, TxnOptions::publication(job.ctx.deadline()))
+                            .await
+                            .unwrap();
+                        txn.put(
+                            &PublicationMarkerKey::Object {
+                                bucket: job.put.bucket,
+                                key: job.put.key.clone(),
+                                commit: job.commit_id,
+                            },
+                            &PublicationMarker {
+                                commit_id: job.commit_id.as_bytes().to_vec(),
+                                outcome: outcome as i32,
+                                bucket_id: job.put.bucket.as_bytes().to_vec(),
+                                key: job.put.key.as_bytes().to_vec(),
+                                generation: job.put.generation.as_bytes().to_vec(),
+                                expires_after_ns: 0,
+                            },
+                        )
+                        .unwrap();
+                        // the double's commit carries a marker of its own (another CommitId)
+                        let own = MarkerPut::standalone(PublicationMarker {
+                            commit_id: vec![0x5D; 16],
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: job.put.bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: vec![0x5C; 16],
+                            expires_after_ns: 0,
+                        })
+                        .unwrap();
+                        txn.commit(Some(own)).await.unwrap();
+                    });
+                    let _ = self.md.mem.counts();
+                }
+
+                /// The transactions the store committed since the last count (each marker write or CAS commits one;
+                /// a marker read rolls back), zeroing the counters.
+                fn store_commits(&self) -> usize {
+                    self.md.mem.counts().1
+                }
+
+                /// The `outcome` codes of the markers the store holds for `commit_id`.
+                fn markers_of(&self, commit_id: CommitId) -> Vec<i32> {
+                    self.md
+                        .mem
+                        .markers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|m| m.key().commit() == commit_id)
+                        .map(|m| m.body().outcome)
+                        .collect()
+                }
+
+                /// (version rows, head rows, E11 rows) the store holds: nothing a publication writes.
+                fn published_rows(&self) -> (usize, usize, usize) {
+                    use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                    (
+                        self.md.mem.rows_of::<ObjectVersion>().len(),
+                        self.md.mem.rows_of::<ObjectHead>().len(),
+                        self.md.e11_rows().len(),
+                    )
+                }
+            }
+
+            impl Publish for LockRefusing {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    self.entered.lock().unwrap().push(Entered::of(req));
+                    Err(NvStxError::builder(self.code).build())
+                }
+
+                async fn reconcile(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
+                        .reconcile(ctx, put, commit_id)
+                        .await
+                }
+
+                async fn marker(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    self.marker_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                    if self.marker_fails.load(AtomicOrdering::SeqCst) {
+                        return Err(NvStxError::builder(
+                            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                        )
+                        .build());
+                    }
+                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
+                        .marker(ctx, put, commit_id)
+                        .await
+                }
+            }
+
+            /// S6.25 note 1: a one-sync PUT answered early over a [`LockRefusing`] port whose background publication
+            /// meets the lock (FORCED: items 1 and 2 make it unreachable in the product). Answers the port, the gate
+            /// and the answered job, once that publication settled and released its place (and the runtime it ran on).
+            fn s625_lock_refused_answer() -> (
+                Arc<LockRefusing>,
+                Arc<crate::exec::bench_ack::BenchAck>,
+                crate::exec::bench_ack::Job,
+                tokio::runtime::Runtime,
+            ) {
+                let rt = runtime();
+                let port = Arc::new(LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered early");
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "settled, its place released"
+                );
+                let job = port.entered.lock().unwrap()[0].own_job();
+                (port, ack, job, rt)
+            }
+
+            /// DENY (S6.25 note 1; SEAM-05 owner ruling (c), C1: an answered PUT's marker is never written): a
+            /// post-ack `Guard::NoWriterLock` refusal reads the marker and never writes it. On the publication's own
+            /// thread and again on this one (whose log is captured), each settle:
+            /// - publishes exactly once: never retried, never re-queued (before note 1 `LK_LOCK_HELD`, a `backoff`
+            ///   code, was retried without end);
+            /// - leaves the marker Absent with ZERO marker writes or CAS calls: no committed transaction in the store,
+            ///   no marker under its CommitId, and no reconcile call (the CAS path);
+            /// - leaves the head untouched: no version, head or E11 row in the store;
+            /// - logs one ERROR `INTEGRITY ALARM` with the commit_id, the code and `audit_kind` `0x00020003`, and adds
+            ///   one to the counter; it still ends `Ok` (the client has its answer; the process does not stop).
+            ///
+            /// Each of the four guard codes settles the same way, on the live arm and the crash replay's entry
+            /// (`publish_settled`, which does not count).
+            #[test]
+            fn s625_a_post_ack_lock_refusal_alarms_and_never_writes_the_marker() {
+                use crate::exec::bench_ack::{publish_answered, publish_settled};
+                use nv_stx_errors::lk;
+                let (port, ack, job, _rt) = s625_lock_refused_answer();
+                assert_eq!(
+                    port.entered.lock().unwrap().len(),
+                    1,
+                    "published once, never retried"
+                );
+                assert_eq!(
+                    port.reconciles.load(AtomicOrdering::SeqCst),
+                    0,
+                    "no reconcile CAS"
+                );
+                assert_eq!(port.store_commits(), 0, "no marker write or CAS committed");
+                assert_eq!(ack.answered_publications_lock_refused(), 1, "counted once");
+                assert_eq!(ack.counts(), (1, 0), "Ok on its thread: not lost, no stop");
+                assert!(
+                    port.markers_of(job.commit_id).is_empty(),
+                    "the marker Absent"
+                );
+                assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
+                // the same job settled again on this thread: the alarm's line, once, still no retry or write
+                let mrt = timed_runtime();
+                let (out, log) =
+                    captured_log(|| publish_answered(&*port, mrt.handle(), &job, &ack));
+                out.expect("Ok: the client already has its answer");
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("LK_LOCK_HELD")
+                        && log.contains("commit_id")
+                        && log.contains("0x00020003"),
+                    "the alarm: {log}"
+                );
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert_eq!(
+                    ack.answered_publications_lock_refused(),
+                    2,
+                    "one more count"
+                );
+                assert_eq!(
+                    port.entered.lock().unwrap().len(),
+                    2,
+                    "one more publication, not a loop"
+                );
+                assert_eq!(port.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(port.store_commits(), 0, "no marker write or CAS committed");
+                assert!(
+                    port.markers_of(job.commit_id).is_empty(),
+                    "the marker Absent"
+                );
+                assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
+                // every guard code settles the same way, on the live arm and the replay's entry
+                for code in [
+                    lk::LK_LOCK_HELD,
+                    lk::LK_LOCK_ORPHANED,
+                    lk::LK_LOCK_RECOVERY_BLOCKED,
+                    lk::LK_UNSUPPORTED_RECORD,
+                ] {
+                    for replay in [false, true] {
+                        let p = LockRefusing::new(code);
+                        let before = ack.answered_publications_lock_refused();
+                        if replay {
+                            publish_settled(&p, mrt.handle(), &job).expect("settled");
+                        } else {
+                            publish_answered(&p, mrt.handle(), &job, &ack).expect("settled");
+                        }
+                        assert_eq!(p.entered.lock().unwrap().len(), 1, "{code}: never retried");
+                        assert_eq!(p.reconciles.load(AtomicOrdering::SeqCst), 0, "{code}");
+                        assert_eq!(p.store_commits(), 0, "{code}: no marker write or CAS");
+                        assert!(p.markers_of(job.commit_id).is_empty(), "{code}: Absent");
+                        assert_eq!(p.published_rows(), (0, 0, 0), "{code}: the head untouched");
+                        assert_eq!(
+                            ack.answered_publications_lock_refused(),
+                            before + u64::from(!replay),
+                            "{code}: counted on the live arm only"
+                        );
+                    }
+                }
+            }
+
+            /// PRESERVE (S6.25 note 1, ruling (c)): when the marker read finds this job's own `Committed` marker (an
+            /// earlier attempt landed), a post-ack lock refusal settles it as done: `Ok`, no alarm, no count, one
+            /// publication, and nothing written (the marker is the seeded one, read back by the REAL marker read).
+            #[test]
+            fn s625_a_post_ack_lock_refusal_over_a_committed_marker_settles_with_no_alarm() {
+                use crate::exec::bench_ack::publish_answered;
+                use nv_stx_metadata::records::publication::MarkerOutcome;
+                let (_, ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let landed = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                landed.seed_marker(&job, MarkerOutcome::Committed, &mrt);
+                let before = ack.answered_publications_lock_refused();
+                let (out, log) =
+                    captured_log(|| publish_answered(&landed, mrt.handle(), &job, &ack));
+                out.expect("Committed");
+                assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+                assert_eq!(ack.answered_publications_lock_refused(), before, "no count");
+                assert_eq!(landed.entered.lock().unwrap().len(), 1, "never retried");
+                assert_eq!(landed.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(landed.store_commits(), 0, "nothing written");
+            }
+
+            /// S6.25 note 1, ruling (c): a post-ack lock refusal whose marker read finds this job's marker `Abandoned`
+            /// (withdrawn elsewhere) is an integrity breach: one ERROR `INTEGRITY ALARM` with the commit_id, the code and
+            /// `audit_kind` `0x00020003`, the job ends `IO_INTEGRITY_FAILURE` (as an Abandoned marker always has here),
+            /// and nothing is written: no store commit, no reconcile, no publication rows.
+            #[test]
+            fn s625_a_post_ack_lock_refusal_over_an_abandoned_marker_alarms_and_writes_nothing() {
+                use crate::exec::bench_ack::publish_answered;
+                use nv_stx_metadata::records::publication::MarkerOutcome;
+                let (_, ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let withdrawn = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                withdrawn.seed_marker(&job, MarkerOutcome::Abandoned, &mrt);
+                let before = ack.answered_publications_lock_refused();
+                let (out, log) =
+                    captured_log(|| publish_answered(&withdrawn, mrt.handle(), &job, &ack));
+                assert_eq!(
+                    out.expect_err("an integrity breach").code(),
+                    io::IO_INTEGRITY_FAILURE
+                );
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("LK_LOCK_HELD")
+                        && log.contains("commit_id")
+                        && log.contains("0x00020003"),
+                    "the alarm: {log}"
+                );
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), before, "no count");
+                assert_eq!(withdrawn.entered.lock().unwrap().len(), 1, "never retried");
+                assert_eq!(withdrawn.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(withdrawn.store_commits(), 0, "nothing written");
+                assert!(withdrawn.markers_of(job.commit_id).is_empty());
+                assert_eq!(withdrawn.published_rows(), (0, 0, 0), "the head untouched");
+            }
+
+            /// DENY (SEAM-05 owner condition on ruling (c)): after a post-ack lock refusal, a marker read that keeps
+            /// failing (transiently) is only re-read, never re-published, reconciled or written, and only within the
+            /// settle budget; once that is spent the job ends as an absent marker does: one alarm naming the read
+            /// failure, `Ok`, nothing written, the head untouched.
+            #[test]
+            fn s625_a_post_ack_lock_refusal_whose_marker_read_keeps_failing_ends_as_absent_within_the_budget()
+             {
+                use crate::exec::bench_ack::publish_settled_with;
+                let (_, _ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let refusing = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                refusing.marker_fails.store(true, AtomicOrdering::SeqCst);
+                let started = std::time::Instant::now();
+                let (out, log) = captured_log(|| {
+                    publish_settled_with(
+                        &refusing,
+                        mrt.handle(),
+                        &job,
+                        std::time::Duration::from_millis(60),
+                        |_| std::time::Duration::from_millis(5),
+                    )
+                });
+                assert!(out.is_ok(), "ends as an absent marker does: {out:?}");
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "bounded by the budget, never an endless hold"
+                );
+                assert!(
+                    refusing.marker_reads.load(AtomicOrdering::SeqCst) > 1,
+                    "a failed read is re-read"
+                );
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert!(
+                    log.contains("MD_AUTHORITY_UNAVAILABLE") && log.contains("0x00020003"),
+                    "the alarm names the read failure and the audit kind: {log}"
+                );
+                assert_eq!(
+                    refusing.entered.lock().unwrap().len(),
+                    1,
+                    "never re-published"
+                );
+                assert_eq!(refusing.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(refusing.store_commits(), 0, "nothing written");
+                assert!(refusing.markers_of(job.commit_id).is_empty());
+                assert_eq!(refusing.published_rows(), (0, 0, 0), "the head untouched");
             }
 
             /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is

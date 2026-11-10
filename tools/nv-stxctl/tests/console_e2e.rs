@@ -128,13 +128,13 @@ fn listens_on(pid: u32, port: u16) -> bool {
         .any(|t| sockets.iter().any(|s| t.as_os_str() == s.as_str()))
 }
 
-/// A free port, by binding port 0 and closing it (`serve` binds it next; a lost race is retried by the caller).
+/// A port for `serve --listen` on `NAME` (127.0.0.1), claimed and held until this test binary exits
+/// (`nv_stx_testkit::ports`): a `:0` probe's port could be handed to any parallel `:0` bind or connect once the probe
+/// closed. A port something that does not claim has taken is still retried by the caller.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((NAME, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for serve --listen (NO DATA): {e}"))
+        .keep()
 }
 
 /// A running `nv-stx-console serve`, killed and its directory removed on drop.

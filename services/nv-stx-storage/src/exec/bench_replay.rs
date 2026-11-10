@@ -21,12 +21,14 @@
 //! single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process and seeded at start from the newest
 //! `committed_at_ns` the scan found and the floor's bound for the segments it skipped (E3, E5), never raw wall time.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_errors::{Deadline, NvStxError, err, io, md};
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io, md};
 use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_metadata::authority::OutboxEventDraft;
+use nv_stx_metadata::outbox::EventClass;
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::put::PutReady;
 use nv_stx_object_io::pipeline::reconcile::MarkerState;
@@ -169,6 +171,209 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// Commits `draft` (one `io.replay.record_quarantined` audit event, [`quarantine_draft`]) in a transaction of its
+    /// own under the scope of `scope_ctx`, which lends the namespace only, never an actor. A port without one answers
+    /// an error, and the start attempt fails (fail closed: a quarantine is never silent).
+    ///
+    /// # Errors
+    /// The transaction's.
+    fn audit_quarantine(
+        &self,
+        _scope_ctx: &RequestContext,
+        _draft: OutboxEventDraft,
+    ) -> Result<(), NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// The records quarantined in one start, each with the code that refused it on its consecutive attempts
+/// ([`super::bench_ack::replay_until_done`]).
+pub(crate) type Quarantine = BTreeMap<RecordAt, ErrorCode>;
+
+/// One quarantine's audit facts (SEAM-18 `io.replay.record_quarantined`, 0x00020002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuarantineAudit {
+    pub(crate) at: RecordAt,
+    /// The quarantined span; 0 = to the segment's end.
+    pub(crate) len: u64,
+    pub(crate) reason: ErrorCode,
+    /// The record's bucket, `CommitId` and generation when its OBJECT_META decodes (the event's target is then the
+    /// bucket); `None` targets the namespace (a scan-level quarantine).
+    pub(crate) named: Option<(BucketId, CommitId, InternalGenerationId)>,
+}
+
+/// The storage replay as an audit actor: a system actor, never the principal of a context the replay borrowed.
+const REPLAY_SERVICE: &str = "storage";
+
+/// The `audit.required` outbox draft of `q` (outbox partition 0, the namespace level), from `scope_ctx`'s namespace,
+/// issuer node, operation and policy generation only (XO ruling on the audit slice: the borrowed context gives scope,
+/// never identity). The actor is the storage replay; no key bytes; no request or trace ID.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault).
+pub(crate) fn quarantine_draft(
+    scope_ctx: &RequestContext,
+    q: &QuarantineAudit,
+    ids: (AuditEventId, OutboxEventId),
+    now_ns: i64,
+) -> Result<OutboxEventDraft, NvStxError> {
+    use nv_stx_telemetry::audit::kinds::IO_REPLAY_RECORD_QUARANTINED;
+    use nv_stx_telemetry::audit::proto::{
+        self, AuditDetails, AuditEvent, TelemetryScope, actor::Actor as ActorForm,
+        audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
+    };
+    let ns = scope_ctx.scope();
+    let scope = TelemetryScope {
+        kind: proto::ScopeKind::Namespace as i32,
+        tenant_id: ns.tenant.as_bytes().to_vec(),
+        namespace_id: ns.namespace.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let (target, commit_id, generation) = match q.named {
+        Some((bucket, commit, generation)) => (
+            proto::AuditTarget {
+                scope: Some(scope.clone()),
+                resource_kind: "bucket".into(),
+                resource_id: bucket.as_bytes().to_vec(),
+            },
+            commit.as_bytes().to_vec(),
+            generation.as_bytes().to_vec(),
+        ),
+        None => (
+            proto::AuditTarget {
+                scope: Some(scope.clone()),
+                ..Default::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let ev = AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: ids.0.as_bytes().to_vec(),
+        kind_code: IO_REPLAY_RECORD_QUARANTINED,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope),
+            stream_kind: proto::StreamKind::T1 as i32,
+            partition: 0u16.to_be_bytes().to_vec(),
+        }),
+        occurred_unix_ns: now_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: scope_ctx.issuer().node.as_bytes().to_vec(),
+                service: REPLAY_SERVICE.into(),
+                boot_epoch: 0,
+                console_id: Vec::new(),
+            })),
+        }),
+        // XO condition: the replay itself, never the principal of the context lent for scope
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::System(proto::SystemActor {
+                service: REPLAY_SERVICE.into(),
+            })),
+        }),
+        target: Some(target),
+        action: u32::from(scope_ctx.operation().0),
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: Some(AuditDetails {
+            details: Some(Details::IoReplayRecordQuarantined(
+                proto::IoReplayRecordQuarantined {
+                    segment_id: q.at.0.to_vec(),
+                    offset: q.at.1,
+                    len: q.len,
+                    reason_code: q.reason.get(),
+                    commit_id,
+                    internal_generation: generation,
+                },
+            )),
+        }),
+        ..Default::default()
+    };
+    let data = nv_stx_telemetry::audit::encode(&ev).map_err(|e| {
+        tracing::error!(
+            err.reason = e.reason(),
+            "BENCH REPLAY: the io.replay.record_quarantined audit event was refused by its codec"
+        );
+        NvStxError::builder(err::ERR_INTERNAL).build()
+    })?;
+    Ok(OutboxEventDraft {
+        event_id: ids.1,
+        class: EventClass::AuditRequired,
+        partition: 0,
+        time_ns: now_ns,
+        commit_id: None,
+        policy_generation: scope_ctx.policy_generation().get(),
+        trace_id: None,
+        data,
+    })
+}
+
+/// Writes one audit event per quarantine of this namespace's start attempt, each in its own transaction, under the
+/// scope of `scope_ctx`. With no context to lend (no meta of the namespace mints one), each is logged at ERROR instead
+/// (the interim the XO accepted; the node spool, (b), follows when that writer exists).
+///
+/// # Errors
+/// An ID draw's or a write's: the start attempt fails, naming no record (retried with the backoff, writes at 503).
+fn audit_quarantines(
+    port: &dyn ReplayPort,
+    scope: &NamespaceScope,
+    scope_ctx: Option<&RequestContext>,
+    quarantined: &[QuarantineAudit],
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+) -> Result<(), NvStxError> {
+    for q in quarantined {
+        let Some(ctx) = scope_ctx else {
+            tracing::error!(
+                namespace = %scope.namespace,
+                segment = %hex16(&q.at.0),
+                offset = q.at.1,
+                len = q.len,
+                reason = %q.reason,
+                "BENCH REPLAY: no audit event for this quarantine: no meta of the namespace lends a scope (interim: \
+                 this ERROR is its only report)"
+            );
+            continue;
+        };
+        let (audit_id, outbox_id, _) = ids()?;
+        // the process's commit clock (seeded from the PD TSO before the replay), never raw wall time; never 0
+        let now_ns = super::route_put::COMMIT_CLOCK.latest().max(1);
+        let draft = quarantine_draft(ctx, q, (audit_id, outbox_id), now_ns)?;
+        port.audit_quarantine(ctx, draft)
+            .map_err(|e| step_failed("audit_quarantine", e))?;
+    }
+    Ok(())
+}
+
+/// The context a namespace's quarantine audit borrows for its scope: the first meta's that mints one under `live`.
+fn scope_context(
+    live: &RecoveryLive,
+    metas: &[(ObjectMetaV1, DurabilityReceipt)],
+    deadline: &dyn Fn() -> Deadline,
+) -> Option<std::sync::Arc<RequestContext>> {
+    metas.iter().find_map(|(m, _)| {
+        let n = named(m).ok()?;
+        mint_recovery_context(
+            live,
+            &live.local,
+            live.scope,
+            n.bucket,
+            n.key,
+            n.principal,
+            RequestId::from_bytes(m.commit_id).ok()?,
+            deadline(),
+        )
+        .ok()
+    })
 }
 
 /// What [`settle_until_clear`] did: its sweeps, the locks the first one found and the locks the last one left.
@@ -287,8 +492,17 @@ pub(crate) fn replay_namespace(
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     wait: &mut dyn FnMut(u32) -> bool,
 ) -> Result<Replayed, NvStxError> {
-    replay_namespace_quarantining(port, live, metas, deadline, ids, wait, &BTreeSet::new())
-        .map_err(|f| f.error)
+    replay_namespace_quarantining(
+        port,
+        live,
+        metas,
+        deadline,
+        ids,
+        wait,
+        &Quarantine::new(),
+        &[],
+    )
+    .map_err(|f| f.error)
 }
 
 /// Whether a scan stop's `code` refuses the record's own bytes (the record-intrinsic allow-list): a field rule the
@@ -330,11 +544,17 @@ fn record_at(receipt: &DurabilityReceipt) -> RecordAt {
 
 /// [`replay_namespace`], except that a meta whose carrier is in `quarantine` (refused permanently on consecutive start
 /// attempts, [`super::bench_ack::replay_until_done`]) is never replayed: it is counted in [`Replayed::quarantined`]
-/// and logged at ERROR, its bytes stay on the pool, and the replay goes on with the next meta.
+/// and logged at ERROR, its bytes stay on the pool, and the replay goes on with the next meta. Once the metas are
+/// settled, every such quarantine and every one of `scan_quarantined` (the scan's) is audited
+/// (`io.replay.record_quarantined`, one event each per attempt; readers dedup on segment and offset).
 ///
 /// # Errors
 /// As [`replay_namespace`]; [`ReplayFailure::record`] names the meta's carrier when the failure is its own and
-/// permanent.
+/// permanent. A failed audit write fails the attempt, naming no record.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the replay's inputs, one each, and the two quarantine sets"
+)]
 pub(crate) fn replay_namespace_quarantining(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
@@ -342,13 +562,16 @@ pub(crate) fn replay_namespace_quarantining(
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     wait: &mut dyn FnMut(u32) -> bool,
-    quarantine: &BTreeSet<RecordAt>,
+    quarantine: &Quarantine,
+    scan_quarantined: &[QuarantineAudit],
 ) -> Result<Replayed, ReplayFailure> {
     // R2: per key in answer order, so the newest answered write ends current whatever the scan order
     metas.sort_by(|(a, _), (b, _)| {
         (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
     });
     let mut out = Replayed::default();
+    let scope_ctx = scope_context(live, &metas, deadline);
+    let mut audits: Vec<QuarantineAudit> = scan_quarantined.to_vec();
     // the crashed process's locks are settled first (XO, 9 November 2026, after the #94 lockwait run): a read or a
     // publication that meets one afterwards still waits it out or takes the per-object step (fail closed unchanged)
     let settle_started = std::time::Instant::now();
@@ -380,7 +603,7 @@ pub(crate) fn replay_namespace_quarantining(
         }
         slow = slow.saturating_add(1);
         let at = record_at(&receipt);
-        if quarantine.contains(&at) {
+        if let Some(reason) = quarantine.get(&at) {
             // XO follow-up to review M3: refused permanently on consecutive start attempts; never published, bytes kept
             tracing::error!(
                 namespace = %live.scope.namespace,
@@ -393,6 +616,14 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            audits.push(QuarantineAudit {
+                at,
+                len: u64::from(receipt.locator.span_len),
+                reason: *reason,
+                named: named(&m)
+                    .ok()
+                    .map(|n| (n.bucket, n.commit_id, n.generation)),
+            });
             continue;
         }
         // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
@@ -437,6 +668,7 @@ pub(crate) fn replay_namespace_quarantining(
         slow_ms = slow_started.elapsed().as_millis(),
         "BENCH REPLAY: replay timings"
     );
+    audit_quarantines(port, &live.scope, scope_ctx.as_deref(), &audits, ids)?;
     Ok(out)
 }
 
@@ -754,6 +986,80 @@ impl ReplayPort for MdReplay {
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
         self.rt
             .block_on(self.meta.authority().bed_head_generations(scope, keys))
+    }
+
+    fn audit_quarantine(
+        &self,
+        scope_ctx: &RequestContext,
+        draft: OutboxEventDraft,
+    ) -> Result<(), NvStxError> {
+        self.rt.block_on(commit_quarantine_audit(
+            self.meta.authority(),
+            &self.publisher.sealer,
+            scope_ctx,
+            draft,
+        ))
+    }
+}
+
+/// The marker key of a quarantine audit's own transaction (it publishes no object).
+const QUARANTINE_MARKER_KEY: &[u8] = b"replay-quarantine-audit";
+
+/// Commits `draft` in a transaction of its own under the maintenance scope of `scope_ctx` (its namespace, never its
+/// principal as an actor), with a standalone marker, then queues outbox partition 0 with `sealer` (XO HIGH on #1667:
+/// a start replay's quarantine often has no later PUT to queue it, and an unsealed event is invisible to every reader
+/// of sealed audit). A commit that may have landed (an error naming a reconcile) queues the namespace too.
+///
+/// # Errors
+/// An ID draw's; the transaction's.
+pub(crate) async fn commit_quarantine_audit<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    sealer: &super::audit_sealer::AuditSealer,
+    scope_ctx: &RequestContext,
+    draft: OutboxEventDraft,
+) -> Result<(), NvStxError> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_metadata::authority::{
+        GuardedTxn, MarkerPut, MetadataScope, TxnOptions, commit_placed,
+    };
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    use nv_stx_types::id::{CommitKind, InternalGenerationKind};
+    let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+    let mut entropy = super::entropy::OsEntropy::new();
+    let commit = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(internal)?;
+    let generation =
+        ids::mint::<Storage, InternalGenerationKind>(&mut entropy).map_err(internal)?;
+    let bucket = scope_ctx
+        .bucket()
+        .map(|b| b.bucket)
+        .ok_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build())?;
+    let partition = draft.partition;
+    let scope = MetadataScope::for_maintenance(scope_ctx, deadline());
+    let mut t = md
+        .begin(&scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    if let Err(e) = t.emit(draft).await {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity; it publishes no object
+    let marker = PublicationMarker {
+        commit_id: commit.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: QUARANTINE_MARKER_KEY.to_vec(),
+        generation: generation.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    match commit_placed(t, MarkerPut::standalone, marker).await {
+        Ok(_) => {
+            sealer.committed(scope_ctx, bucket, partition);
+            Ok(())
+        }
+        Err(e) => {
+            sealer.publish_failed(scope_ctx, bucket, &e);
+            Err(e)
+        }
     }
 }
 

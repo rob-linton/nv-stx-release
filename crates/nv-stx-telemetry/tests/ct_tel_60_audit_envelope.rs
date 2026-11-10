@@ -466,12 +466,30 @@ impl Flat {
                     f.b(&format!("{p}source_id"), &x.source_id);
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::ConAdminRoleChanged(x)) => {
+                    let p = f.m("details.con_admin_role_changed");
+                    f.b(&format!("{p}actor"), &x.actor);
+                    f.b(&format!("{p}target"), &x.target);
+                    if let Some(r) = x.from_role {
+                        f.u(&format!("{p}from_role"), u64::from(r));
+                    }
+                    if let Some(r) = x.to_role {
+                        f.u(&format!("{p}to_role"), u64::from(r));
+                    }
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
                     f.b(&format!("{p}claim_id"), &x.claim_id);
                     f.u(&format!("{p}binding_generation"), x.binding_generation);
                     f.u(&format!("{p}cause"), u64::from(x.cause));
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(
+                        &format!("{p}credential_generation"),
+                        x.credential_generation,
+                    );
+                    f.t(&format!("{p}unchanged"), x.unchanged);
+                    f.u(&format!("{p}initiator"), u64::from(x.initiator));
                 }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
@@ -499,9 +517,31 @@ impl Flat {
                         u64::from(x.unreadable_skipped),
                     );
                 }
+                Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
+                    let name = if matches!(d.details, Some(Details::MgtAccountCreated(_))) {
+                        "details.mgt_account_created"
+                    } else {
+                        "details.mgt_account_disabled"
+                    };
+                    let p = f.m(name);
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.u(&format!("{p}role_set"), u64::from(x.role_set));
+                }
                 Some(Details::TelAuditRefusalCeilingReached(x)) => {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);
+                }
+                Some(Details::MgtRecoveryPolicySet(x)) => {
+                    let p = f.m("details.mgt_recovery_policy_set");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}key_ids"), &x.key_ids);
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
@@ -515,6 +555,36 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::IoReplayRecordQuarantined(x)) => {
+                    let p = f.m("details.io_replay_record_quarantined");
+                    f.b(&format!("{p}segment_id"), &x.segment_id);
+                    f.u(&format!("{p}offset"), x.offset);
+                    f.u(&format!("{p}len"), x.len);
+                    f.u(&format!("{p}reason_code"), u64::from(x.reason_code));
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                }
+                Some(Details::ExtInstallationActivating(x)) => {
+                    let p = f.m("details.ext_installation_activating");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationActivated(x)) => {
+                    let p = f.m("details.ext_installation_activated");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationFailed(x)) => {
+                    let p = f.m("details.ext_installation_failed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
                 }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");

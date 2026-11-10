@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"schema","basis":"S4: the document is nv-stx.telemetry-sinks.v1; an unknown version is refused, never read as v1"}
