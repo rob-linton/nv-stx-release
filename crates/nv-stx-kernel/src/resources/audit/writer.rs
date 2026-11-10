@@ -332,8 +332,9 @@ impl<E: IdEntropy> Writer<E> {
             // reserve relief: alarms held below the recovery floor are retried once the tier allows them
             if !self.held.is_empty() && self.refusals_admitted() {
                 for s in std::mem::take(&mut self.held) {
-                    let unadmitted = self.dedupe.unadmitted(&s.commit_id);
-                    drafts.push(Draft::Superseded(s, unadmitted));
+                    if let Some(unadmitted) = self.dedupe.retry(&s.commit_id) {
+                        drafts.push(Draft::Superseded(s, unadmitted));
+                    }
                 }
             }
             self.admit(drafts);

@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),

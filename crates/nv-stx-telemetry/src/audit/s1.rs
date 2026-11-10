@@ -354,6 +354,8 @@ pub enum DedupeDecision {
 #[derive(Debug, Clone, Copy, Default)]
 struct DedupeEntry {
     admitted: bool,
+    /// An occurrence was let through and its append has not answered yet.
+    pending: bool,
     unadmitted: u32,
 }
 
@@ -390,24 +392,39 @@ impl<K: Eq + Hash + Clone> Dedupe<K> {
         }
     }
 
-    /// One occurrence of `k`.
+    /// One occurrence of `k`. Suppressed when `k` has an admitted event, or one in flight (let through and not yet
+    /// answered by [`admitted`](Self::admitted) or [`not_admitted`](Self::not_admitted)).
     pub fn occur(&mut self, k: &K) -> DedupeDecision {
-        let e = self.entries.get(k).copied().unwrap_or_default();
-        self.entries.insert(k.clone(), e);
-        self.touch(k);
-        if e.admitted {
+        let mut e = self.entries.get(k).copied().unwrap_or_default();
+        let decision = if e.admitted || e.pending {
             DedupeDecision::Suppress
         } else {
+            e.pending = true;
             DedupeDecision::Admit {
                 unadmitted: e.unadmitted,
             }
+        };
+        self.entries.insert(k.clone(), e);
+        self.touch(k);
+        decision
+    }
+
+    /// Reserve relief: lets `k` through again with its count when it has neither an admitted event nor one in
+    /// flight; `None` otherwise (also when the entry was evicted).
+    pub fn retry(&mut self, k: &K) -> Option<u32> {
+        let e = self.entries.get_mut(k)?;
+        if e.admitted || e.pending {
+            return None;
         }
+        e.pending = true;
+        Some(e.unadmitted)
     }
 
     /// `k`'s event was admitted: later occurrences are suppressed and the count is spent.
     pub fn admitted(&mut self, k: &K) {
         if let Some(e) = self.entries.get_mut(k) {
             e.admitted = true;
+            e.pending = false;
             e.unadmitted = 0;
         }
     }
@@ -415,6 +432,7 @@ impl<K: Eq + Hash + Clone> Dedupe<K> {
     /// `k`'s occurrence was not admitted: counted, the entry kept for the next occurrence or reserve relief.
     pub fn not_admitted(&mut self, k: &K) {
         let e = self.entries.entry(k.clone()).or_default();
+        e.pending = false;
         e.unadmitted = e.unadmitted.saturating_add(1);
         self.touch(k);
     }
@@ -554,5 +572,21 @@ mod tests {
         d.occur(&[2u8; 16]);
         d.occur(&[3u8; 16]);
         assert_eq!(d.occur(&k), DedupeDecision::Admit { unadmitted: 0 });
+    }
+
+    #[test]
+    fn dedupe_suppresses_while_the_first_is_in_flight_and_retries_after_a_miss() {
+        let mut d = Dedupe::new(4);
+        let k = [7u8; 16];
+        assert_eq!(d.occur(&k), DedupeDecision::Admit { unadmitted: 0 });
+        // the same batch: the first is not appended yet, so the second is suppressed
+        assert_eq!(d.occur(&k), DedupeDecision::Suppress);
+        assert_eq!(d.retry(&k), None, "nothing to retry while one is in flight");
+        d.not_admitted(&k);
+        assert_eq!(d.retry(&k), Some(1));
+        assert_eq!(d.retry(&k), None);
+        d.admitted(&k);
+        assert_eq!(d.occur(&k), DedupeDecision::Suppress);
+        assert_eq!(d.retry(&k), None);
     }
 }
