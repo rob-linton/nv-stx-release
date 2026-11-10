@@ -2815,9 +2815,14 @@ impl<S: ExecSource> SessionExec<S> {
             marker_generation,
             // the events' advisory time (SEAM-03 §3.6.11 time_ns, SEAM-18 occurred_unix_ns ≥ 1): the bed clock, never a
             // lock decision (SEAM-06 INV-LK-31)
+            #[cfg(feature = "bed-file-identity")]
             occurred_at_ns: i64::try_from(crate::acceptor::bed_system_clock().0)
                 .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
                 .max(1),
+            // no bed clock: unreachable, writer_lock_time_gate refused the op above (no trusted time outside a bed);
+            // the advisory minimum, never a lock decision
+            #[cfg(not(feature = "bed-file-identity"))]
+            occurred_at_ns: 1,
             events,
         };
         // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
