@@ -777,4 +777,23 @@ impl PlatformMatrixRow {
             && (required == QualificationClass::Development
                 || self.class == QualificationClass::Production)
     }
+
+    /// SEAM-26 INV-NVP-10: whether a claim of `required` class that depends on the `depends_on` resources may be
+    /// advertised from this row. [`Self::is_qualified_for`] first; a production claim is also refused while any
+    /// resource it depends on is unrecorded or recorded `qualification_eligible = false` (§3.5 row 11, CT-NVP-42).
+    pub fn is_qualified_for_claim<'a>(
+        &self,
+        required: QualificationClass,
+        registry: &crate::ownership::Registry,
+        depends_on: impl IntoIterator<
+            Item = (
+                crate::ownership::PlatformResourceKind,
+                &'a crate::ownership::ResourceId,
+            ),
+        >,
+    ) -> bool {
+        self.is_qualified_for(required)
+            && (required == QualificationClass::Development
+                || registry.production_blockers(depends_on).is_empty())
+    }
 }

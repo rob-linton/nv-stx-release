@@ -3,13 +3,19 @@
 //!
 //! - Intake takes NVTC checkpoints only (layout SEAM-18 §3.20; [`Baseline::ingest`], ruling R1). There is no NVTB or
 //!   NVTF path, so no datagram can feed a baseline; bytes that do not decode as NVTC are counted and change nothing
-//!   else. The provider's nvpv/1 `checkpoint` method (host-local) and, in a later slice, the collectors'
-//!   `cp020.telemetry.checkpoint` listener both feed this one intake.
+//!   else. The provider's nvpv/1 `checkpoint` method (host-local) and the collectors' `cp020.telemetry.checkpoint`
+//!   listener (`crate::intake`, which calls that method) both feed this one intake.
 //! - Interval `k` closes at `interval_end + 400 ms` ([`Baseline::close_due`], ruling R2). Every instant comes from the
 //!   caller: the core reads no clock. The first accepted checkpoint anchors the schedule: its interval ends at its
 //!   arrival, and interval `k` ends `k - k0` periods later.
 //! - Each (tenant, namespace) scope has its own replay ring, capped at 60 intervals and 4 MiB ([`replay`], ruling R3).
 //! - A cursor resumes or resets ([`Baseline::resume`], rulings R4 and R5). A reset is a typed outcome, not an error.
+//!
+//! Slice 2 (rulings S1-S4): a resume answers one page of at most [`PAGE_BYTES`] of entries with `more` (S1), and the
+//! intake caps a view's edges so that every view fits a page; a cursor a ring window behind the next interval, or
+//! behind its own scope's eviction, resets `expired`, which covers skipped intervals and freed scopes (S2, decided
+//! from the caller's scope alone); a collector reports in a scope only through a section of that scope (S3); a scope
+//! idle for a ring window with no expected collector frees its slot (S4).
 //!
 //! Slice-1 limits: no lease, assignment or topology check (a later slice), subset completeness is not checked (each
 //! `(collector, subset)` counts once), and intervals close only when the caller calls in (the provider does so at
@@ -69,6 +75,18 @@ pub const MAX_COLLECTORS_PER_SCOPE: usize = 1024;
 pub const MAX_COLLECTORS: usize = 65_536;
 /// Scopes the baseline holds rings for.
 pub const MAX_SCOPES: usize = 1024;
+/// The most bytes of encoded JSON one `resume` reply carries (slice 2 ruling S1). It sits below the `max_body` the
+/// nvpv/1 host grants (`DEFAULT_MAX_BODY`, 256 KiB, in `HELLO_ACK`), because the provider SDK answers a reply that
+/// does not fit with `ERR_LIMIT_EXCEEDED`, and a resume of a valid cursor must never get that.
+pub const REPLY_BUDGET: usize = 224 * 1024;
+/// Bytes of a `resume` reply reserved for everything but the entries (outcome, seqs, cursor, `more`).
+pub const REPLY_ENVELOPE: usize = 1024;
+/// Bytes of one page of entries, each counted with one separator byte.
+pub const PAGE_BYTES: usize = REPLY_BUDGET - REPLY_ENVELOPE;
+/// Edges one view (one scope, one interval) may hold. With [`MAX_COLLECTORS_PER_SCOPE`] missing collectors and every
+/// field at its widest, a view of this many edges still encodes within [`PAGE_BYTES`] (tested), so every entry fits a
+/// page and every cursor makes progress.
+pub const MAX_VIEW_EDGES: usize = 1024;
 
 /// The baseline's limits. The defaults are the constants above.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +112,10 @@ pub struct BaselineConfig {
     pub max_collectors: usize,
     /// Scopes ([`MAX_SCOPES`]).
     pub max_scopes: usize,
+    /// Edges per view ([`MAX_VIEW_EDGES`]).
+    pub max_view_edges: usize,
+    /// Bytes of entries one resume page carries ([`PAGE_BYTES`]).
+    pub page_bytes: usize,
 }
 
 impl Default for BaselineConfig {
@@ -109,6 +131,8 @@ impl Default for BaselineConfig {
             max_collectors_per_scope: MAX_COLLECTORS_PER_SCOPE,
             max_collectors: MAX_COLLECTORS,
             max_scopes: MAX_SCOPES,
+            max_view_edges: MAX_VIEW_EDGES,
+            page_bytes: PAGE_BYTES,
         }
     }
 }
@@ -135,6 +159,9 @@ pub enum Refused {
     /// Taking it would expect more than [`BaselineConfig::max_collectors_per_scope`] collectors in a scope or
     /// [`BaselineConfig::max_collectors`] in total.
     Collectors,
+    /// Taking it could give one view more than [`BaselineConfig::max_view_edges`] edges, so the view might not fit
+    /// a resume page.
+    ViewEdges,
 }
 
 /// What an accepted checkpoint did.
@@ -174,10 +201,12 @@ pub enum Resume {
     Resumed {
         /// The `[from_seq, to_seq]` the scope's ring actually holds; `None` when it holds nothing.
         retained: Option<(u64, u64)>,
-        /// Entries whose seq is at or after the cursor's.
+        /// Entries whose seq is at or after the cursor's, oldest first, as many as fit one page.
         entries: Vec<Arc<View>>,
-        /// The cursor to resume from next time.
+        /// The cursor to resume from next time: the first entry not returned when `more`, else the next interval.
         next_cursor: String,
+        /// The page ended before the ring's end; resume again from `next_cursor` for the rest.
+        more: bool,
     },
     /// The caller needs a new snapshot.
     Reset(ResetReason),
@@ -370,6 +399,19 @@ impl Baseline {
         if self.closer.reserved_series().saturating_add(new_series) > self.cfg.max_counter_series {
             return Err(self.refuse(Refused::CounterSeries));
         }
+        // SEAM-18 INV-TEL-26: every view must fit one resume page, or a cursor could stop making progress; the edges
+        // a view of (scope, k) could hold are counted over every queued checkpoint, before any state changes
+        let edges = self.closer.frame_edges(&frame, &scopes);
+        let (k, sender) = (
+            frame.checkpoint_seq,
+            (frame.collector_id, frame.subset_index),
+        );
+        let over = edges
+            .iter()
+            .any(|(s, n)| self.closer.view_edges_with(s, k, sender, *n) > self.cfg.max_view_edges);
+        if over {
+            return Err(self.refuse(Refused::ViewEdges));
+        }
         if self.anchor.is_none() {
             self.anchor = Some((frame.checkpoint_seq, now));
             self.next_k = frame.checkpoint_seq;
@@ -381,7 +423,7 @@ impl Baseline {
             .saturating_add(u64::try_from(ignored).unwrap_or(u64::MAX));
         let sections = frame.sections.len().saturating_sub(ignored);
         self.closer
-            .queue(frame, now, &scopes, bytes.len(), new_series);
+            .queue(frame, now, &scopes, bytes.len(), new_series, edges);
         Ok(Ingested {
             sections,
             ignored_sections: ignored,
@@ -410,6 +452,38 @@ impl Baseline {
     #[must_use]
     pub fn collectors(&self) -> usize {
         self.closer.collectors()
+    }
+
+    /// Scopes holding a slot (closer state, and a ring once a view closed).
+    #[must_use]
+    pub fn scopes(&self) -> usize {
+        self.closer.scopes()
+    }
+
+    /// Frees the slot of every scope that has no expected collector and whose ring holds no entry from the last
+    /// ring window, after closing interval `last` (slice 2, S4): its ring and its closer state go together. Its old
+    /// cursors are all a ring window behind `next_k` by then, so [`Baseline::resume`] resets them `expired` from the
+    /// cursor alone; freeing records nothing any other scope's resume could read.
+    fn free_idle_scopes(&mut self, last: u64) {
+        let window = self.cfg.ring_intervals.max(1);
+        let idle: Vec<Scope> = self
+            .closer
+            .scope_list()
+            .into_iter()
+            .filter(|s| self.closer.collectors_in(s) == 0)
+            .filter(|s| {
+                self.rings
+                    .get(s)
+                    .and_then(replay::Ring::range)
+                    .is_none_or(|(_, to)| to.saturating_add(window) <= last)
+            })
+            .collect();
+        for s in idle {
+            // SEAM-18 INV-TEL-09: freeing a scope leaves no baseline-wide trace, so whether some scope was freed can
+            // never be inferred from another scope's resume outcome
+            self.rings.remove(&s);
+            self.closer.free_scope(&s);
+        }
     }
 
     /// The collection deadline of interval `k` (at or after the anchor).
@@ -447,9 +521,9 @@ impl Baseline {
                 .counters
                 .skipped_intervals
                 .saturating_add(first - self.next_k);
-            for ring in self.rings.values_mut() {
-                ring.mark_skipped(first - 1);
-            }
+            // SEAM-18 INV-TEL-26: after this close `next_k` is `first + window`, so every cursor issued before the skip
+            // (seq at most the old `next_k`, below `first`) is a ring window behind and resets expired in `resume`,
+            // whether or not its scope had a ring (S2)
             self.next_k = first;
         }
         let mut closed = 0u64;
@@ -480,8 +554,9 @@ impl Baseline {
         }
         if closed > 0 {
             // SEAM-18 INV-TEL-26: collectors and counter series idle for a ring window are dropped
-            self.closer
-                .prune(self.next_k.saturating_sub(1), self.cfg.ring_intervals);
+            let last = self.next_k.saturating_sub(1);
+            self.closer.prune(last, self.cfg.ring_intervals);
+            self.free_idle_scopes(last);
         }
         closed
     }
@@ -508,24 +583,47 @@ impl Baseline {
                 if !cursor::tags_equal(&c.tag, &tag) {
                     return Resume::Reset(ResetReason::SnapshotRequired);
                 }
-                if c.seq > self.next_k {
-                    return Resume::Reset(ResetReason::SnapshotRequired);
-                }
-                // SEAM-18 INV-TEL-26: entries after the cursor were dropped: reset, never a silent skip
-                if ring
-                    .and_then(replay::Ring::evicted_through)
-                    .is_some_and(|e| e >= c.seq)
-                {
-                    return Resume::Reset(ResetReason::Expired);
+                // SEAM-18 INV-TEL-09: from here the outcome reads only the cursor, this scope's own ring and `next_k`;
+                // no other scope's state (its ring, its freeing, its last entry) can change it, so a resume reveals
+                // nothing of foreign activity
+                let held =
+                    ring.is_some_and(|r| r.since(c.seq).first().is_some_and(|v| v.seq == c.seq));
+                if !held && c.seq != self.next_k {
+                    // SEAM-18 INV-TEL-26: a cursor a ring window behind the next interval resets expired, whatever its
+                    // scope held: that covers intervals skipped while idle and every cursor of a freed scope
+                    let window = self.cfg.ring_intervals.max(1);
+                    if c.seq
+                        .checked_add(window)
+                        .is_some_and(|end| end <= self.next_k)
+                    {
+                        return Resume::Reset(ResetReason::Expired);
+                    }
+                    // SEAM-18 INV-TEL-26: below the ring's first retained entry, inside the window (an eviction):
+                    // reset, never a silent skip
+                    if ring
+                        .and_then(replay::Ring::range)
+                        .is_some_and(|(first, _)| c.seq < first)
+                    {
+                        return Resume::Reset(ResetReason::Expired);
+                    }
+                    if c.seq > self.next_k {
+                        return Resume::Reset(ResetReason::SnapshotRequired);
+                    }
                 }
                 c.seq
             }
         };
+        let (entries, unreturned) = ring
+            .map(|r| r.page(from, self.cfg.page_bytes))
+            .unwrap_or_default();
+        // when the page ended early, the cursor names the first entry not returned; otherwise every interval below
+        // next_k is closed and final, so the holder has all of them after this answer
+        let next = unreturned.unwrap_or(self.next_k);
         Resume::Resumed {
             retained: ring.and_then(replay::Ring::range),
-            entries: ring.map(|r| r.since(from)).unwrap_or_default(),
-            // every interval below next_k is closed and final, so the holder has all of them after this answer
-            next_cursor: self.cursor(scope, self.next_k),
+            entries,
+            next_cursor: self.cursor(scope, next),
+            more: unreturned.is_some(),
         }
     }
 }

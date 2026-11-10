@@ -165,6 +165,8 @@ struct Pending {
     bytes: usize,
     /// Counter series it may add, reserved against the series cap until it leaves the queue.
     new_series: usize,
+    /// Edges it may add to the view of each of its scopes for its interval, reserved against the per-view cap.
+    edges: Vec<(Scope, usize)>,
 }
 
 /// One applied counter point and the interval whose close last applied its series.
@@ -179,6 +181,14 @@ struct Applied {
 struct Seen {
     first: u64,
     last: u64,
+}
+
+/// The edges reserved for the view of one (scope, interval). A view takes one checkpoint per (collector, subset), so
+/// each sender reserves the most edges any of its queued checkpoints carries there, and a retransmission adds nothing.
+#[derive(Debug, Default)]
+struct EdgeReserve {
+    total: usize,
+    by_sender: HashMap<([u8; 16], u16), usize>,
 }
 
 /// The identity of one cumulative counter, per scope (SEAM-18 INV-TEL-09: scopes never share a series).
@@ -206,6 +216,8 @@ pub struct Closer {
     pending_bytes: usize,
     /// Series the queued checkpoints may add.
     pending_series: usize,
+    /// Edges the queued checkpoints may add to the view of (scope, interval).
+    pending_edges: HashMap<(Scope, u64), EdgeReserve>,
     max_series: usize,
     idle: u64,
 }
@@ -230,6 +242,7 @@ impl Closer {
             collectors: 0,
             pending_bytes: 0,
             pending_series: 0,
+            pending_edges: HashMap::new(),
             max_series,
             idle: idle.max(1),
         }
@@ -323,6 +336,59 @@ impl Closer {
     fn release(&mut self, p: &Pending) {
         self.pending_bytes = self.pending_bytes.saturating_sub(p.bytes);
         self.pending_series = self.pending_series.saturating_sub(p.new_series);
+        // every queued checkpoint of interval k leaves the queue in the same close (on time or late), so the view's
+        // whole reservation goes with the first of them
+        for (s, _) in &p.edges {
+            self.pending_edges.remove(&(*s, p.frame.checkpoint_seq));
+        }
+    }
+
+    /// The edges `frame` could add to the view of each scope in `scopes` (every cumulative counter of its sections
+    /// there; duplicates count, so this is an upper bound).
+    #[must_use]
+    pub fn frame_edges(&self, frame: &NvtcFrame, scopes: &[Scope]) -> Vec<(Scope, usize)> {
+        let mut out: Vec<(Scope, usize)> = Vec::new();
+        for s in &frame.sections {
+            let scope = Scope {
+                tenant: s.tenant_id,
+                namespace: s.namespace_id,
+            };
+            if !scopes.contains(&scope) {
+                continue;
+            }
+            let n = s
+                .blocks
+                .iter()
+                .map(|b| {
+                    b.entries
+                        .iter()
+                        .filter(|e| CounterPoint::from_entry(b, e).is_some())
+                        .count()
+                })
+                .fold(0usize, usize::saturating_add);
+            match out.iter_mut().find(|(o, _)| *o == scope) {
+                Some((_, m)) => *m = m.saturating_add(n),
+                None => out.push((scope, n)),
+            }
+        }
+        out
+    }
+
+    /// The edges the view of (`scope`, `k`) could hold once a checkpoint of `sender` (collector, subset) carrying `n`
+    /// edges there is queued as well.
+    #[must_use]
+    pub fn view_edges_with(
+        &self,
+        scope: &Scope,
+        k: u64,
+        sender: ([u8; 16], u16),
+        n: usize,
+    ) -> usize {
+        let Some(r) = self.pending_edges.get(&(*scope, k)) else {
+            return n;
+        };
+        let held = r.by_sender.get(&sender).copied().unwrap_or(0);
+        r.total.saturating_sub(held).saturating_add(held.max(n))
     }
 
     /// Whether `scope` is known (has an expected collector).
@@ -337,6 +403,21 @@ impl Closer {
         self.expected.len()
     }
 
+    /// The known scopes, in order.
+    #[must_use]
+    pub fn scope_list(&self) -> Vec<Scope> {
+        self.expected.keys().copied().collect()
+    }
+
+    /// Forgets `scope`: its expected collectors and its counter series (slice 2, S4). Queued checkpoints keep their
+    /// sections, which no longer apply anywhere unless the scope is admitted again.
+    pub fn free_scope(&mut self, scope: &Scope) {
+        if let Some(m) = self.expected.remove(scope) {
+            self.collectors = self.collectors.saturating_sub(m.len());
+        }
+        self.applied.retain(|k, _| k.scope != *scope);
+    }
+
     /// Queues an accepted checkpoint of `bytes` encoded bytes that may add `new_series` counter series, and records
     /// its collector as expected in `scopes` from its interval on. The caller has checked every cap.
     pub fn queue(
@@ -346,8 +427,18 @@ impl Closer {
         scopes: &[Scope],
         bytes: usize,
         new_series: usize,
+        edges: Vec<(Scope, usize)>,
     ) {
         let k = frame.checkpoint_seq;
+        let sender = (frame.collector_id, frame.subset_index);
+        for (s, n) in &edges {
+            let r = self.pending_edges.entry((*s, k)).or_default();
+            let held = r.by_sender.entry(sender).or_default();
+            if *n > *held {
+                r.total = r.total.saturating_add(*n - *held);
+                *held = *n;
+            }
+        }
         for s in scopes {
             let m = self.expected.entry(*s).or_default();
             match m.get_mut(&frame.collector_id) {
@@ -368,6 +459,7 @@ impl Closer {
             frame,
             bytes,
             new_series,
+            edges,
         });
     }
 
@@ -442,8 +534,6 @@ impl Closer {
         // one checkpoint per (collector, subset): the first to arrive
         on_time.sort_by_key(|p| (p.frame.collector_id, p.frame.subset_index, p.arrived));
         on_time.dedup_by_key(|p| (p.frame.collector_id, p.frame.subset_index));
-        let reporting: BTreeSet<[u8; 16]> = on_time.iter().map(|p| p.frame.collector_id).collect();
-
         let mut views = Vec::with_capacity(self.expected.len());
         for (scope, collectors) in &self.expected {
             // a collector idle for `idle` intervals is no longer expected, so no longer listed missing
@@ -455,9 +545,19 @@ impl Closer {
             if expected.is_empty() {
                 continue;
             }
+            // only checkpoints whose section of this scope was admitted at intake count here: their edges are the
+            // ones reserved against the per-view cap, so a section ignored at intake (no scope slot then) can never
+            // push a view past it
+            let admitted: Vec<&Pending> = on_time
+                .iter()
+                .filter(|p| p.edges.iter().any(|(s, _)| s == scope))
+                .collect();
+            // S3: a collector reports in this scope only if its on-time checkpoint carries a section of this scope
+            let reporting: BTreeSet<[u8; 16]> =
+                admitted.iter().map(|p| p.frame.collector_id).collect();
             let missing: Vec<[u8; 16]> = expected.difference(&reporting).copied().collect();
             let mut edges = Vec::new();
-            for p in &on_time {
+            for p in &admitted {
                 for s in &p.frame.sections {
                     // SEAM-18 INV-TEL-09: a view is built only from its own scope's sections
                     if s.tenant_id != scope.tenant || s.namespace_id != scope.namespace {

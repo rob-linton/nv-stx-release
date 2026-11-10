@@ -1282,6 +1282,7 @@ fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
         mark: 150,
         buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
         epoch: 3,
+        seen: 120,
     };
     let at = |s: &MetadataScope, n: u8| NodeWindowKey { node: node(n) }.encode(s).unwrap();
     let row =
@@ -1299,6 +1300,8 @@ fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
     assert_eq!(got[0].0, NodeWindowKey { node: node(0x10) });
     assert!(got[0].1.record.holds(&[1; 16], 150));
     assert!(!got[0].1.record.holds(&[1; 16], 149));
+    // q90 Q4: the reader cache's seen survives the stored round trip
+    assert_eq!(got[0].1.record.seen, 120);
     assert_eq!(got[1].0, NodeWindowKey { node: node(0x20) });
     assert!(got[1].1.record.buckets.is_empty());
     // DENY: node 0x20's body stored under node 0x10's key is malformed, on read and on write
@@ -1344,6 +1347,7 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
             mark: 5,
             buckets: Vec::new(),
             epoch: 1,
+            seen: 0,
         };
         let v = stored_record(&a, &key, &w, 0);
         (key, v)

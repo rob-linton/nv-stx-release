@@ -26,6 +26,29 @@ fn resolve() -> ResolveFlags {
     ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS
 }
 
+/// How many times [`retry_eagain`] runs an `openat2` that keeps returning `EAGAIN`.
+pub(crate) const EAGAIN_ATTEMPTS: u32 = 8;
+
+/// Runs one `openat2` under `RESOLVE_BENEATH` (or `RESOLVE_IN_ROOT`) and runs it again, after a yield and at most
+/// [`EAGAIN_ATTEMPTS`] times in all, while it returns `EAGAIN`. openat2(2) documents `EAGAIN` for these flags when
+/// the kernel could not ensure a `..` component did not escape (a race or a potential attack), and says the caller
+/// may retry. Hypothesis, not proven: one `EAGAIN` from `open_dir(root, "etc/../..")` in a parallel test run came
+/// from a concurrent rename elsewhere on the host. A retried walk is the same walk under the same flags, so
+/// containment is unchanged. Every other result, `EXDEV` included, is returned at once; after the last attempt the
+/// last `EAGAIN` is returned.
+pub(crate) fn retry_eagain<T>(mut op: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(Errno::AGAIN) if attempt < EAGAIN_ATTEMPTS => {
+                attempt += 1;
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
 /// What `fstat` says about a descriptor, in the form the checks use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Meta {
@@ -83,26 +106,30 @@ pub(crate) fn meta(fd: &OwnedFd) -> Result<Meta, Errno> {
 /// trailing symlink as `ENOTDIR`, not `ELOOP`), before any open side effect, so [`is_symlink`] tells the two apart; an
 /// absolute path or a `..` escape is `EXDEV`.
 pub(crate) fn open_dir(root: &OwnedFd, rel: &str) -> Result<OwnedFd, Errno> {
-    openat2(
-        root,
-        rel,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        resolve(),
-    )
+    retry_eagain(|| {
+        openat2(
+            root,
+            rel,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+    })
 }
 
 /// Whether the final component of `rel` is itself a symlink: an `O_PATH|O_NOFOLLOW` descriptor of the link (which
 /// `openat2` returns under `RESOLVE_NO_SYMLINKS` for exactly this case), then `fstat`. It opens nothing the link
 /// points to.
 pub(crate) fn is_symlink(root: &OwnedFd, rel: &str) -> Result<bool, Errno> {
-    let fd = openat2(
-        root,
-        rel,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        resolve(),
-    )?;
+    let fd = retry_eagain(|| {
+        openat2(
+            root,
+            rel,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+    })?;
     let st = fstat(&fd)?;
     Ok(FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
 }
@@ -110,13 +137,15 @@ pub(crate) fn is_symlink(root: &OwnedFd, rel: &str) -> Result<bool, Errno> {
 /// Opens a file to read beneath `root`: `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, plus `O_NONBLOCK` so that a FIFO found where
 /// a file should be cannot block the open (it is then refused by its type).
 pub(crate) fn open_file(root: &OwnedFd, rel: &str) -> Result<OwnedFd, Errno> {
-    openat2(
-        root,
-        rel,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        resolve(),
-    )
+    retry_eagain(|| {
+        openat2(
+            root,
+            rel,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            resolve(),
+        )
+    })
 }
 
 /// Whether the descriptor carries a POSIX access or default ACL. `ENODATA` and `EOPNOTSUPP` mean none.
