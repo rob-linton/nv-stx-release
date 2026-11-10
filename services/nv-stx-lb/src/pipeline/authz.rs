@@ -574,7 +574,7 @@ impl PolicyCache {
     }
 
     /// [`PolicyCache::lookup`]'s answer, claiming no refresh.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn get(
         &self,
         k: &SlotKey,
@@ -696,7 +696,7 @@ impl PolicyCache {
     }
 
     /// Every entry's `read_at` moved `by` into the past (a test's stand-in for waiting).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn backdate(&self, by: std::time::Duration) {
         for slot in self.slots().map.values_mut() {
             for e in &mut slot.by_stripe {
@@ -710,7 +710,7 @@ impl PolicyCache {
     }
 
     /// Every entry's (`read_at`, refresh running), expired or not.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn entries(&self) -> Vec<(std::time::Instant, bool)> {
         self.slots()
             .map
@@ -875,8 +875,9 @@ pub(crate) fn evaluator_for(
 #[cfg(feature = "provider-cp-018")]
 static CP018: std::sync::OnceLock<nv_stx_types::profile::ProviderRef> = std::sync::OnceLock::new();
 
-/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced).
-#[cfg(feature = "provider-cp-018")]
+/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced). Bed
+/// builds only: a product build has no `authz` key and admits none (S1.23), so a namespace selecting CP-018 is 503.
+#[cfg(all(feature = "provider-cp-018", feature = "bed-file-identity"))]
 pub(crate) fn admit_cp018(release: nv_stx_types::profile::ProviderRef) -> bool {
     *CP018.get_or_init(|| release) == release
 }

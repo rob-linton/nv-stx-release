@@ -179,8 +179,9 @@ pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
              nv-stx-plugin.toml is authoritative (SEAM-16 §3.4.1), so change Cargo.toml"
         )));
     }
+    let pins = lock_root(dir);
     for f in ["Cargo.lock", "rust-toolchain.toml"] {
-        let p = dir.join(f);
+        let p = pins.join(f);
         if !p.is_file() {
             return Err(Failure::new(
                 ErrorKind::NotFound,
@@ -189,6 +190,50 @@ pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
         }
     }
     Ok((name, version))
+}
+
+/// The directory that holds the project's `Cargo.lock` and `rust-toolchain.toml`. For a standalone project (what
+/// `new` makes) that is the project itself. For a member of a nested workspace, such as the first-party `plugins/`
+/// (SEAM-01 §3.1, OD-WS-05 (a): one lockfile and one toolchain pin for every member), it is the nearest ancestor
+/// whose `Cargo.toml` has a `[workspace]` table whose `members` list the project by its exact relative path. Anything
+/// else, an unlisted directory or a glob member included, stays the project itself, so a missing lockfile is reported
+/// where the author expects it.
+pub(crate) fn lock_root(dir: &Path) -> PathBuf {
+    if dir.join("Cargo.lock").is_file() {
+        return dir.to_path_buf();
+    }
+    // walk the real path, so a relative `--dir` (or `.`) still finds its workspace
+    let Ok(canon) = std::fs::canonicalize(dir) else {
+        return dir.to_path_buf();
+    };
+    for up in canon.ancestors().skip(1) {
+        let Ok(text) = std::fs::read_to_string(up.join("Cargo.toml")) else {
+            continue;
+        };
+        let Some(ws) = toml::from_str::<toml::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("workspace").cloned())
+        else {
+            continue;
+        };
+        let rel = canon.strip_prefix(up).ok().and_then(Path::to_str);
+        let listed = ws
+            .get("members")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|m| {
+                m.iter().any(|x| {
+                    x.as_str()
+                        .is_some_and(|s| Some(s.trim_end_matches('/')) == rel)
+                })
+            });
+        // the nearest workspace decides, as for cargo: an unlisted project is not that workspace's member
+        return if listed {
+            up.to_path_buf()
+        } else {
+            dir.to_path_buf()
+        };
+    }
+    dir.to_path_buf()
 }
 
 /// The `channel` of a `rust-toolchain.toml`.
@@ -614,6 +659,18 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     check_target(&a.target)?;
     let root = std::fs::canonicalize(&a.dir).map_err(|e| Failure::io(&a.dir, &e))?;
     let (name, version) = identity(&root)?;
+    // the one build pipeline reads the lockfile and writes target/ at the project directory, so a nested workspace
+    // member (the first-party plugins/) is refused before any build, never built against the wrong lockfile
+    if lock_root(&root) != root {
+        return Err(Failure::new(
+            ErrorKind::UnsupportedFeature,
+            format!(
+                "{}: a member of a nested workspace builds with its workspace's lockfile; `pack --build-only` \
+                 does not build one yet (`pack --check` and `dev` do)",
+                root.display()
+            ),
+        ));
+    }
     let head = check_git(&root)?;
     let spec = BuildSpec {
         root: root.clone(),
@@ -809,6 +866,61 @@ mod tests {
         let e = identity(&d).unwrap_err();
         assert!(e.detail.contains("authoritative"), "{e}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// WP-D2-01 task 2: a member of a nested workspace (the first-party `plugins/`) finds its workspace's lockfile and
+    /// toolchain pin; a standalone project keeps its own; a directory the nearest workspace does not list, or lists only
+    /// through a glob, is not a member and is refused as before.
+    #[test]
+    fn a_nested_workspace_member_takes_its_workspaces_lock_and_pin() {
+        let t = std::env::temp_dir().join(format!("nvstx-lock-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let ws = t.join("plugins");
+        let member = ws.join("probe");
+        let stray = ws.join("stray");
+        let globbed = t.join("g/x");
+        for d in [&member, &stray, &globbed] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"other\", \"probe/\"]\n",
+        )
+        .unwrap();
+        std::fs::write(t.join("g/Cargo.toml"), "[workspace]\nmembers = [\"*\"]\n").unwrap();
+        for f in ["Cargo.lock", "rust-toolchain.toml"] {
+            std::fs::write(ws.join(f), "").unwrap();
+            std::fs::write(t.join("g").join(f), "").unwrap();
+        }
+        for d in [&member, &stray, &globbed] {
+            std::fs::write(
+                d.join("nv-stx-plugin.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("Cargo.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        // ALLOW: the listed member takes the workspace's pins, and identity passes
+        assert_eq!(lock_root(&member), std::fs::canonicalize(&ws).unwrap());
+        assert_eq!(identity(&member).unwrap(), ("p".into(), "0.1.0".into()));
+        // DENY: unlisted, or listed only by a glob, stays itself and its missing lockfile is refused
+        for d in [&stray, &globbed] {
+            assert_eq!(lock_root(d), *d);
+            assert_eq!(
+                identity(d).unwrap_err().kind,
+                ErrorKind::NotFound,
+                "{}",
+                d.display()
+            );
+        }
+        // PRESERVE: a project with its own lockfile keeps it even inside a workspace
+        std::fs::write(stray.join("Cargo.lock"), "").unwrap();
+        assert_eq!(lock_root(&stray), stray);
+        std::fs::remove_dir_all(&t).ok();
     }
 
     #[test]
