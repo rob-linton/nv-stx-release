@@ -474,6 +474,17 @@ impl Flat {
                     f.b(&format!("{p}source_id"), &x.source_id);
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::ConAdminRoleChanged(x)) => {
+                    let p = f.m("details.con_admin_role_changed");
+                    f.b(&format!("{p}actor"), &x.actor);
+                    f.b(&format!("{p}target"), &x.target);
+                    if let Some(r) = x.from_role {
+                        f.u(&format!("{p}from_role"), u64::from(r));
+                    }
+                    if let Some(r) = x.to_role {
+                        f.u(&format!("{p}to_role"), u64::from(r));
+                    }
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

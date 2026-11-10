@@ -1,0 +1,1 @@
+{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"vendor","kind":"vendor_export","endpoint":"https://ingest.vendor.example/v2","planes":["audit"],"audit_ack":"none"}]}

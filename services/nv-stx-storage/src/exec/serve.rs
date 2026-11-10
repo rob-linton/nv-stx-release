@@ -610,8 +610,8 @@ impl ExecHost {
     ) -> Self {
         tracing::warn!(
             only_listed_buckets = buckets.is_some(),
-            "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
@@ -933,11 +933,10 @@ impl DataSink for ExecHost {
             );
             // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
             // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread
+            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
+            // the others' (`starts_window`)
             if let Some(b) = self.bench.as_ref()
-                && b.object_meta()
-                && !b.two_sync_everywhere()
-                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
+                && super::bench_ack::starts_window(b, self.source.source().holder_count())
             {
                 self.start_window(b);
             }

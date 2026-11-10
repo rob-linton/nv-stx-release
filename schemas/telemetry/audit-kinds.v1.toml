@@ -737,3 +737,18 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConSourceChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.16.1 (PackageSource), §11 (S/package-sources)"
+
+# WP-D1-01 T3 (nv-stx3's SEAM-23 ruling of 8 November 2026 named 0x000B000E for this kind once the C1 path carries it;
+# code first): an administrator created a console administrator with a role, or changed one's role
+# (`POST /v1/system/console-administrators`, `PATCH …/{principal_id}`, SEAM-17 audit code 25), written in the console
+# store's batch with the 0xC002 administrator record, before the answer. Folds the interim v1 string-kind record.
+# Target the administrator (system scope, `console_administrator`, its `PrincipalId`); details the role codes before
+# (0 on a create) and after, never the login, the password or its verifier.
+[[kind]]
+code           = 0x000B000E
+name           = "con.admin.role_changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConAdminRoleChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §11 (console role presets)"

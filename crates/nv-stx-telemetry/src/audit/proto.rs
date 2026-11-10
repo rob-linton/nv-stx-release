@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -624,6 +624,9 @@ pub mod audit_details {
         /// 0x000B000D `con.dev_session.invalidated` (SEAM-23; WP-D1-01 T6b).
         #[prost(message, tag = "720909")]
         ConDevSessionInvalidated(super::ConDevSessionInvalidated),
+        /// 0x000B000E `con.admin.role_changed` (SEAM-23; WP-D1-01 T3).
+        #[prost(message, tag = "720910")]
+        ConAdminRoleChanged(super::ConAdminRoleChanged),
         /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
         #[prost(message, tag = "720914")]
         ConDeviceGroupChanged(super::ConDeviceGroupChanged),
@@ -991,6 +994,25 @@ pub struct ConSourceChanged {
     /// 1-3: 1 created, 2 updated, 3 deleted.
     #[prost(uint32, tag = "2")]
     pub change: u32,
+}
+
+/// `ConAdminRoleChanged` (SEAM-23 §11 presets; WP-D1-01 T3): role codes are the console store's `0xC002` role byte
+/// (1 `console.admin`, 2 `console.read-only`); IDs and codes only, never a login, password, verifier, session or
+/// credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConAdminRoleChanged {
+    /// 16 bytes, the acting administrator's `PrincipalId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub actor: Vec<u8>,
+    /// 16 bytes, the administrator changed (`PrincipalId`).
+    #[prost(bytes = "vec", tag = "2")]
+    pub target: Vec<u8>,
+    /// 1-255 when present: the stored role code before; absent on a create.
+    #[prost(uint32, optional, tag = "3")]
+    pub from_role: Option<u32>,
+    /// 1-2 when present: the role set, never `from_role`; absent only on a remove, so never both absent.
+    #[prost(uint32, optional, tag = "4")]
+    pub to_role: Option<u32>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
