@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent reference for the SEAM-19 §3.17 / §3.20 `0x8032 InstallationRecord` host-journal payload
-(payload_version 1; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
+(payload_versions 1 and 2; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
 (`installation_record`). Written from the payload rules with dcbor_ref.py's hand-encoder (RFC 8949 §4.2.1), never from
 the Rust codec.
 
@@ -9,9 +9,12 @@ hostable provider list cp-023, cp-020), 3 artifact (bstr 32), 4 generation (uint
 2 active, 3 failed, 4 removed, 5 revoked), 6 dep_code (tstr, a registered SEAM-20 code name of any domain, present iff
 state 3), 7 floor (uint >= 1, present iff state 5). Every other key is refused.
 
-payload_version 2 (S2.2 task 5b; the CDDL's rule "a new state is payload_version 2") is version 1's map with exactly
-one more state, 6 staged (SEAM-16 §3.7.2 Active -> Staged on disable), and carries only that state: a version-1 body
-with state 6, and a version-2 body with any other state, are refused (Rule), so every record has one encoding.
+payload_version 2 (S2.2 task 5b; the CDDL's rule "a new field is payload_version 2") is version 1's map plus key 8
+desired (uint, exactly 2 = disabled, required in version 2). Key 5 state stays the effective state, 1..5 in both
+versions (the PATCH records the desired state only; the effective one follows the provider unit). Desired enabled is
+key 8 absent and always version 1, so every record has one encoding: key 8 in a version-1 body is UnknownKey, and a
+version-2 body without key 8, or with any other value, is refused (Rule). A version-1-only reader refuses every
+version-2 body as UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
@@ -64,7 +67,8 @@ IID = bytes(range(0x21, 0x31))
 ART = hashlib.sha256(b"cp-020-release").digest()
 MAX_GEN = (1 << 53) - 1
 
-ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED, STAGED = 1, 2, 3, 4, 5, 6
+ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED = 1, 2, 3, 4, 5
+DISABLED = 2  # key 8, payload_version 2 only
 
 
 def rec(state, upd=None):
@@ -88,6 +92,7 @@ ACCEPT = [
 REFUSE_VALUES = [
     ("unknown-key-0", "UnknownKey", {**rec(ACTIVE), 0: 0}),
     ("unknown-key-8", "UnknownKey", {**rec(ACTIVE), 8: 0}),
+    ("desired-disabled-in-v1", "UnknownKey", rec(ACTIVE, {8: DISABLED})),
     ("dep-code-on-activating", "Rule", rec(ACTIVATING, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-active", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-removed", "Rule", rec(REMOVED, {6: "DEP_HELPER_REFUSED"})),
@@ -118,21 +123,24 @@ REFUSE_VALUES = [
     ("not-a-map", "Rule", [1, 2, 3]),
 ]
 
-# payload_version 2: state 6 staged only
+# payload_version 2: key 8 desired = 2 (disabled), required; the effective state any of 1..5 with its own key rules
 ACCEPT_V2 = [
-    ("staged", STAGED, rec(STAGED)),
-    ("staged-cp-023-generation-max", STAGED, rec(STAGED, {2: "cp-023", 4: MAX_GEN})),
+    ("disabled-active", ACTIVE, rec(ACTIVE, {8: DISABLED})),
+    ("disabled-revoked", REVOKED, rec(REVOKED, {7: 2, 8: DISABLED})),
+    ("disabled-failed", FAILED, rec(FAILED, {6: "DEP_HELPER_REFUSED", 8: DISABLED})),
+    ("disabled-cp-023-generation-max", ACTIVE, rec(ACTIVE, {2: "cp-023", 4: MAX_GEN, 8: DISABLED})),
 ]
 
 REFUSE_V2 = [
-    ("active-in-v2", "Rule", rec(ACTIVE)),
-    ("activating-in-v2", "Rule", rec(ACTIVATING)),
-    ("failed-in-v2", "Rule", rec(FAILED, {6: "DEP_HELPER_REFUSED"})),
-    ("revoked-in-v2", "Rule", rec(REVOKED, {7: 2})),
-    ("dep-code-on-staged", "Rule", rec(STAGED, {6: "DEP_HELPER_REFUSED"})),
-    ("floor-on-staged", "Rule", rec(STAGED, {7: 2})),
-    ("state-7", "Rule", rec(7)),
-    ("unknown-key-8", "UnknownKey", {**rec(STAGED), 8: 0}),
+    ("no-desired-in-v2", "Rule", rec(ACTIVE)),
+    ("desired-1-in-v2", "Rule", rec(ACTIVE, {8: 1})),
+    ("desired-0-in-v2", "Rule", rec(ACTIVE, {8: 0})),
+    ("desired-3-in-v2", "Rule", rec(ACTIVE, {8: 3})),
+    ("desired-as-text", "Rule", rec(ACTIVE, {8: "disabled"})),
+    ("state-6-in-v2", "Rule", rec(6, {8: DISABLED})),
+    ("dep-code-on-active-v2", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED", 8: DISABLED})),
+    ("no-floor-on-revoked-v2", "Rule", rec(REVOKED, {8: DISABLED})),
+    ("unknown-key-9", "UnknownKey", {**rec(ACTIVE, {8: DISABLED}), 9: 0}),
 ]
 
 

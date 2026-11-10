@@ -572,6 +572,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
         "system.trust.get" => package::trust_route(&session, host),
+        // S2.2 task 5b: one plugin installation and its revision (the PATCH's If-Match), for node.admin only
+        "system.plugin_installations.get" => {
+            super::installations::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only

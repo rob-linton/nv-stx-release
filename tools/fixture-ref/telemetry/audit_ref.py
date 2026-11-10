@@ -527,8 +527,17 @@ def validate_member(name, m):
         need(m.get("reason_code", 0) != 0, "details.reason_code")
         c, gen = m.get("commit_id", b""), m.get("internal_generation", b"")
         need((c == b"") == (gen == b"") and (c == b"" or (id16(c) and id16(gen))), "details.commit_id")
-    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
-                  "ext_installation_disabled"):
+    elif name in ("ext_installation_disabled", "ext_installation_enabled"):
+        # S2.2 task 5b (INV-TEL-43): the desired state a PATCH recorded, with the old and new revision
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        old = m.get("old_revision", 0)
+        need(old >= 1, "details.old_revision")
+        need(m.get("new_revision", 0) == old + 1, "details.new_revision")
+        want = DESIRED_DISABLED if name == "ext_installation_disabled" else DESIRED_ENABLED
+        need(m.get("desired_state", 0) == want, "details.desired_state")
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
         need(m.get("generation", 0) >= 1, "details.generation")
@@ -739,10 +748,11 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
 K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
 PLUGIN_INSTALLATIONS_CREATE = 25
-# S2.2 task 5b: PATCH .../{installation_id} desired_state disabled (the record's Staged state); action 41 =
-# system.plugin_installations.update
-K_INST_DISABLED = 0x00080007
-PLUGIN_INSTALLATIONS_UPDATE = 41
+# S2.2 task 5b: PATCH .../{installation_id} recorded desired_state disabled or enabled (the effective state is not
+# changed; ExtInstallationDesired with the old and new revision); action 74 = system.plugin_installations.update
+K_INST_DISABLED, K_INST_ENABLED = 0x00080007, 0x00080008
+PLUGIN_INSTALLATIONS_UPDATE = 74
+DESIRED_ENABLED, DESIRED_DISABLED = 1, 2  # ExtDesiredState
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -966,14 +976,19 @@ def goldens():
                           "resource_id": INSTALLATION},
                   details={member: change})
         g[name] = ev
-    # S2.2 task 5b: a PATCH that disabled an installation, in the batch of its Staged 0x8032 record; same actor,
-    # target and details shape, action 41 (system.plugin_installations.update), no code
-    ev = base(65, K_INST_DISABLED)
-    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
-              action=PLUGIN_INSTALLATIONS_UPDATE, request_id=b"", claim_class=3,
-              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
-              details={"ext_installation_disabled": {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2}})
-    g["kind-ext-installation-disabled"] = ev
+    # S2.2 task 5b: a PATCH that recorded desired disabled (revision 2 -> 3), then enabled (3 -> 4), each in the batch
+    # of its 0x8032 record; same actor and target, action 74 (system.plugin_installations.update), ExtInstallationDesired
+    for n, kind, name, member, desired, old in (
+            (65, K_INST_DISABLED, "kind-ext-installation-disabled", "ext_installation_disabled", DESIRED_DISABLED, 2),
+            (66, K_INST_ENABLED, "kind-ext-installation-enabled", "ext_installation_enabled", DESIRED_ENABLED, 3)):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+                  action=PLUGIN_INSTALLATIONS_UPDATE, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation",
+                          "resource_id": INSTALLATION},
+                  details={member: {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2,
+                                    "old_revision": old, "new_revision": old + 1, "desired_state": desired}})
+        g[name] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1410,6 +1425,22 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_failed"].pop("code"))
     mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_failed"].update(code="dep_helper_refused"))
+    # S2.2 task 5b: ExtInstallationDesired's revision pair and its desired state, which must be the kind's
+    dis, ena = "kind-ext-installation-disabled", "kind-ext-installation-enabled"
+    mutate("refuse-desired-old-revision-zero", dis, "Invalid(details.old_revision)",
+           lambda e: e["details"]["ext_installation_disabled"].update(old_revision=0, new_revision=1))
+    mutate("refuse-desired-revision-skips", dis, "Invalid(details.new_revision)",
+           lambda e: e["details"]["ext_installation_disabled"].update(new_revision=4))
+    mutate("refuse-desired-revision-same", ena, "Invalid(details.new_revision)",
+           lambda e: e["details"]["ext_installation_enabled"].update(new_revision=3))
+    mutate("refuse-disabled-names-enabled", dis, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_disabled"].update(desired_state=DESIRED_ENABLED))
+    mutate("refuse-enabled-names-disabled", ena, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_enabled"].update(desired_state=DESIRED_DISABLED))
+    mutate("refuse-desired-state-unspecified", ena, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_enabled"].update(desired_state=0))
+    mutate("refuse-desired-generation-zero", ena, "Invalid(details.generation)",
+           lambda e: e["details"]["ext_installation_enabled"].update(generation=0))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

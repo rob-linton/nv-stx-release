@@ -14,12 +14,16 @@
 //! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
 //! §3.9 plugin-change warning, byte-identical to MVP §20 L1456 (INV-MGT-21). Pure: no I/O.
 //!
-//! `PATCH …/{installation_id}` (S2.2 task 5b) takes [`InstallationPatch`] and answers the same 202 shape.
+//! `PATCH …/{installation_id}` (S2.2 task 5b) takes [`InstallationPatch`] and answers the same 202 shape, with the
+//! installation's new [`Revision`]; `GET …/{installation_id}` answers [`InstallationView`] with that revision as its
+//! `ETag`. The PATCH records the desired state only: the effective `state` follows the provider unit (SEAM-16 owner
+//! ruling; ADMIN §3 L103).
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::WarningView;
 use crate::config::DesiredGeneration;
+use crate::meta::Revision;
 use crate::operation::Operation;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::InstallationId;
@@ -161,9 +165,9 @@ pub struct InstallationPatch {
 /// What a checked [`InstallationPatch`] asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesiredChange {
-    /// `enabled`: a disabled (staged) installation becomes active at its generation.
+    /// `enabled`: the desired state becomes enabled, for the current pinned release at its current generation.
     Enable,
-    /// `disabled`: an active installation becomes staged, keeping its generation.
+    /// `disabled`: the desired state becomes disabled, keeping the release and its generation.
     Disable,
 }
 
@@ -200,6 +204,42 @@ pub struct InstallationAccepted {
     pub operation: Operation,
     /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
     pub warnings: Vec<WarningView>,
+    /// The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded, the
+    /// next `If-Match` ([`Revision::etag`]). Absent on a create's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// [`InstallationView::state_reason`] while the desired state is recorded and the effective state has not followed
+/// it: the provider unit edge is not served yet (S2.2 task 5b records the desired state only; SEAM-16 owner ruling).
+pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
+
+/// `GET /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.get`; S2.2 task 5b, code
+/// first): one installation. `ETag` is its revision ([`Revision::etag`]), the `If-Match` of its `PATCH`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationView {
+    /// The installation.
+    pub installation_id: InstallationId,
+    /// The hosted provider instance, e.g. `cp-023`.
+    pub target_instance: String,
+    /// The installed release (`sha256:<64 lowercase hex>`).
+    pub artifact_digest: ArtifactDigest,
+    /// The installation generation, a canonical decimal string.
+    pub generation: DesiredGeneration,
+    /// The effective state: `activating`, `active`, `failed`, `removed` or `revoked` (SEAM-19 §3.17's record state;
+    /// it follows the provider unit, never the desired state alone).
+    pub state: String,
+    /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`].
+    pub desired_state: String,
+    /// The revision: the number of the installation's journal records, at least 1.
+    pub revision: Revision,
+    /// `failed` only: the registered SEAM-20 code name that failed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_code: Option<String>,
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]); absent when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
 }
 
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`

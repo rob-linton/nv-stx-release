@@ -11,9 +11,10 @@
 //! | 2 | `instance` | tstr, an entry of the closed `HOSTABLE_PROVIDERS` list ([`HostedInstance`]) |
 //! | 3 | `artifact` | bstr, 32 bytes: the release's `ArtifactDigest` |
 //! | 4 | `generation` | uint in 1..=[`MAX_GENERATION`] |
-//! | 5 | `state` | uint, an [`InstallationState`] code: 1..5 in `payload_version` 1, exactly 6 in version 2 |
+//! | 5 | `state` | uint, an [`InstallationState`] code 1..5 |
 //! | 6 | `dep_code` | tstr, a registered SEAM-20 code name, present if and only if the state is `failed` |
 //! | 7 | `floor` | uint ≥ 1, the revocation floor, present if and only if the state is `revoked` |
+//! | 8 | `desired` | `payload_version` 2 only, and there required: uint 2, desired state `disabled` |
 //!
 //! Two choices are the narrowest fail-closed ones where the owner ruling states no rule: `generation` is bounded by
 //! the helper's [`MAX_GENERATION`] (2^53 − 1, the generation `ActivateGeneration` carries) and is never 0, and `floor`
@@ -22,11 +23,13 @@
 //! `nv_stx_errors::registry::lookup_name` does not find is refused.
 //!
 //! **Version 2** (S2.2 task 5b, the installation PATCH; code first, the SEAM-19 rows in the daily docs PR): the CDDL's
-//! rule "a new field or state is payload_version 2". Version 2 is version 1's map with exactly one more state, 6
-//! `staged` (SEAM-16 §3.7.2 `Active → Staged` on `desired_state = disabled`; `Staged → Active` on `enabled`), and
-//! carries only that state, so every record has one encoding: states 1..5 are always written and read as version 1
-//! ([`InstallationRecord::payload_version`]), and a journal that never disabled an installation holds no version-2
-//! frame. A version-1 frame with state 6, or a version-2 frame with any other state, is refused.
+//! rule "a new field or state is payload_version 2". Key 5 `state` stays the effective state (states 1..5 only, in
+//! both versions). Version 2 is version 1's map plus key 8 `desired`, the operator's desired state, and is written
+//! only for desired `disabled` (code 2): desired `enabled` is key 8 absent, always version 1. So every record has one
+//! encoding, and a journal that never disabled an installation holds no version-2 frame. A version-1 frame with key 8
+//! is an unknown key (as on a version-1-only reader); a version-2 frame without key 8, or with any value but 2, is
+//! refused. A version-1-only reader refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading
+//! a byte ([`decode_up_to`] with [`PAYLOAD_VERSION`]); the journal store then opens `ReadOnly`, never unclaimed.
 //!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
 //! this codec (CT-DEP-76's method).
@@ -38,10 +41,41 @@ use crate::helper::{HostedInstance, MAX_GENERATION};
 
 /// The host-journal record type of this payload (SEAM-19 §3.20; critical, bit 15 set).
 pub const RECORD_TYPE: u16 = 0x8032;
-/// The payload version of states 1..5 (SEAM-19 §5).
+/// The payload version of a record whose desired state is `enabled` (key 8 absent; SEAM-19 §5).
 pub const PAYLOAD_VERSION: u16 = 1;
-/// The payload version of state 6 `staged`, and only of it (module doc, "Version 2").
-pub const PAYLOAD_VERSION_STAGED: u16 = 2;
+/// The payload version of a record whose desired state is `disabled`, and only of it (module doc, "Version 2").
+pub const PAYLOAD_VERSION_DESIRED: u16 = 2;
+
+/// The operator's desired state of an installation (SEAM-17 §3.14.3 `desired_state`; key 8). The record's `state` is
+/// the effective one, which follows the provider unit; this is only what was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DesiredState {
+    /// 1: enabled, the default: key 8 absent, payload version 1. Code 1 is never written.
+    #[default]
+    Enabled,
+    /// 2: disabled: key 8 = 2, payload version 2.
+    Disabled,
+}
+
+impl DesiredState {
+    /// The state's code (key 8 carries only [`DesiredState::Disabled`]'s).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            DesiredState::Enabled => 1,
+            DesiredState::Disabled => 2,
+        }
+    }
+
+    /// The state's wire name (`enabled`, `disabled`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            DesiredState::Enabled => "enabled",
+            DesiredState::Disabled => "disabled",
+        }
+    }
+}
 
 /// An installation's state with its payload code. The table is append-only and no code is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,20 +90,16 @@ pub enum InstallationState {
     Removed,
     /// 5: revoked; carries the revocation `floor` (SEAM-17 §3.13.1).
     Revoked,
-    /// 6 (payload version 2 only): disabled. SEAM-16 §3.7.2 `Staged`: the installed release and its generation are
-    /// kept, not enabled; `desired_state = enabled` returns it to `active` at the same generation.
-    Staged,
 }
 
 impl InstallationState {
     /// Every state, in code order.
-    pub const ALL: [InstallationState; 6] = [
+    pub const ALL: [InstallationState; 5] = [
         InstallationState::Activating,
         InstallationState::Active,
         InstallationState::Failed,
         InstallationState::Removed,
         InstallationState::Revoked,
-        InstallationState::Staged,
     ];
 
     /// The state's code in the payload.
@@ -81,7 +111,6 @@ impl InstallationState {
             InstallationState::Failed => 3,
             InstallationState::Removed => 4,
             InstallationState::Revoked => 5,
-            InstallationState::Staged => 6,
         }
     }
 
@@ -103,7 +132,6 @@ impl InstallationState {
             InstallationState::Failed => "failed",
             InstallationState::Removed => "removed",
             InstallationState::Revoked => "revoked",
-            InstallationState::Staged => "staged",
         }
     }
 }
@@ -125,6 +153,8 @@ pub struct InstallationRecord {
     pub dep_code: Option<String>,
     /// Key 7: ≥ 1, present if and only if `state` is [`InstallationState::Revoked`].
     pub floor: Option<u64>,
+    /// Key 8 (payload version 2 only): the desired state; [`DesiredState::Enabled`] is key 8 absent.
+    pub desired: DesiredState,
 }
 
 /// Why a payload is refused. The journal store treats every refusal of a critical record as `ReadOnly`
@@ -133,9 +163,10 @@ pub struct InstallationRecord {
 pub enum RecordError {
     /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), or an encoding would pass `MAX_CAP`.
     Malformed(DcborError),
-    /// A top-level key other than uint 1..7.
+    /// A top-level key other than uint 1..7 (version 1) or 1..8 (version 2).
     UnknownKey,
-    /// A `payload_version` other than [`PAYLOAD_VERSION`] and [`PAYLOAD_VERSION_STAGED`].
+    /// A `payload_version` the reader does not read: other than [`PAYLOAD_VERSION`] and
+    /// [`PAYLOAD_VERSION_DESIRED`], or above the reader's maximum ([`decode_up_to`]).
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
     Rule(&'static str),
@@ -176,27 +207,47 @@ const K_GENERATION: u64 = 4;
 const K_STATE: u64 = 5;
 const K_DEP_CODE: u64 = 6;
 const K_FLOOR: u64 = 7;
-const K_LAST: u64 = K_FLOOR;
+const K_DESIRED: u64 = 8;
 
-/// Decodes a `0x8032` payload of the given `payload_version`.
+/// Decodes a `0x8032` payload of the given `payload_version`: [`decode_up_to`] with this build's newest version,
+/// [`PAYLOAD_VERSION_DESIRED`].
+///
+/// # Errors
+/// As [`decode_up_to`].
+pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
+    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_DESIRED)
+}
+
+/// Decodes a `0x8032` payload of the given `payload_version` as a reader of versions 1..=`max_version` does: the one
+/// codec, with the version gate a build reads at. A reader of version 1 only (`max_version` [`PAYLOAD_VERSION`],
+/// an older core) refuses a version-2 frame before reading a byte (module doc, "Version 2").
 ///
 /// # Errors
 /// [`RecordError::UnknownPayloadVersion`] before any byte is read; [`RecordError::Malformed`] when the bytes are not
-/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside 1..7; otherwise
-/// [`RecordError::Rule`] for the first rule broken.
-pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
+/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside the version's table (1..7, or 1..8 in
+/// version 2); otherwise [`RecordError::Rule`] for the first rule broken.
+pub fn decode_up_to(
+    bytes: &[u8],
+    payload_version: u16,
+    max_version: u16,
+) -> Result<InstallationRecord, RecordError> {
     // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
-    if payload_version != PAYLOAD_VERSION && payload_version != PAYLOAD_VERSION_STAGED {
+    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_DESIRED)).contains(&payload_version) {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
     let DValue::Map(entries) = value else {
         return Err(RecordError::Rule("the payload is not a map"));
     };
-    // SEAM-19 INV-DEP-62: a key outside the v1 table is refused, never skipped
+    // SEAM-19 INV-DEP-62: a key outside the version's table is refused, never skipped
+    let last = if payload_version == PAYLOAD_VERSION {
+        K_FLOOR
+    } else {
+        K_DESIRED
+    };
     if entries
         .iter()
-        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=K_LAST).contains(n)))
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=last).contains(n)))
     {
         return Err(RecordError::UnknownKey);
     }
@@ -244,14 +295,26 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
             None => None,
             Some(v) => Some(uint(v, "floor is not a uint")?),
         },
+        // SEAM-19 INV-DEP-62: one encoding per record: version 2 exactly when desired is disabled (key 8 = 2); a
+        // version-1 frame never reaches here with key 8 (refused above as an unknown key)
+        desired: match field(K_DESIRED) {
+            None if payload_version == PAYLOAD_VERSION => DesiredState::Enabled,
+            None => {
+                return Err(RecordError::Rule(
+                    "payload_version 2 needs key 8 (desired disabled)",
+                ));
+            }
+            Some(DValue::Uint(n)) if *n == u64::from(DesiredState::Disabled.code()) => {
+                DesiredState::Disabled
+            }
+            Some(_) => {
+                return Err(RecordError::Rule(
+                    "desired is not 2 (disabled), the only value key 8 carries",
+                ));
+            }
+        },
     };
     record.validate()?;
-    // SEAM-19 INV-DEP-62: one encoding per record: state 6 only in version 2, and version 2 only for state 6
-    if record.payload_version() != payload_version {
-        return Err(RecordError::Rule(
-            "state 6 (staged) is payload_version 2, and every other state payload_version 1",
-        ));
-    }
     Ok(record)
 }
 
@@ -288,6 +351,12 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
     if let Some(floor) = record.floor {
         map.push((DValue::Uint(K_FLOOR), DValue::Uint(floor)));
     }
+    if record.desired == DesiredState::Disabled {
+        map.push((
+            DValue::Uint(K_DESIRED),
+            DValue::Uint(u64::from(DesiredState::Disabled.code())),
+        ));
+    }
     let bytes = nv_stx_dcbor::encode(&DValue::Map(map)).map_err(RecordError::Malformed)?;
     // SEAM-19 INV-DEP-62: decode caps at MAX_CAP (the journal's payload_len bound), so encode never writes more
     if bytes.len() > MAX_CAP {
@@ -297,14 +366,13 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
 }
 
 impl InstallationRecord {
-    /// The frame `payload_version` this record is written and read under: [`PAYLOAD_VERSION_STAGED`] for
-    /// [`InstallationState::Staged`], [`PAYLOAD_VERSION`] for every other state (module doc, "Version 2").
+    /// The frame `payload_version` this record is written and read under: [`PAYLOAD_VERSION_DESIRED`] for desired
+    /// [`DesiredState::Disabled`], [`PAYLOAD_VERSION`] otherwise (module doc, "Version 2").
     #[must_use]
     pub fn payload_version(&self) -> u16 {
-        if self.state == InstallationState::Staged {
-            PAYLOAD_VERSION_STAGED
-        } else {
-            PAYLOAD_VERSION
+        match self.desired {
+            DesiredState::Disabled => PAYLOAD_VERSION_DESIRED,
+            DesiredState::Enabled => PAYLOAD_VERSION,
         }
     }
 

@@ -284,7 +284,8 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_packages.uploads.complete"
         | "system.trust.update"
         | "system.plugin_installations.create"
-        | "system.plugin_installations.update" => Some(HostDependency::PackagesStore),
+        | "system.plugin_installations.update"
+        | "system.plugin_installations.get" => Some(HostDependency::PackagesStore),
         _ => None,
     }
 }
@@ -886,8 +887,8 @@ mod tests {
             .filter(|r| row_dependency(r.operation.0).is_some())
             .map(|r| r.operation.0)
             .collect();
-        // 7: S1.7 PR-2 adds system.plugin_installations.create; 8: S2.2 task 5b its update
-        assert_eq!(named.len(), 8, "{named:?}");
+        // 7: S1.7 PR-2 adds system.plugin_installations.create; 8 and 9: S2.2 task 5b its update and its view
+        assert_eq!(named.len(), 9, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(

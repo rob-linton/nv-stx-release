@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 524295, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -584,7 +584,10 @@ pub mod audit_details {
         ExtInstallationFailed(super::ExtInstallationChange),
         /// 0x00080007 `ext.installation.disabled` (SEAM-16; S2.2 task 5b).
         #[prost(message, tag = "524295")]
-        ExtInstallationDisabled(super::ExtInstallationChange),
+        ExtInstallationDisabled(super::ExtInstallationDesired),
+        /// 0x00080008 `ext.installation.enabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524296")]
+        ExtInstallationEnabled(super::ExtInstallationDesired),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -1113,6 +1116,43 @@ pub struct ExtInstallationChange {
     /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
     #[prost(string, tag = "4")]
     pub code: String,
+}
+
+/// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtDesiredState {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `enabled`.
+    Enabled = 1,
+    /// `disabled`.
+    Disabled = 2,
+}
+
+/// `ExtInstallationDesired` (SEAM-16; S2.2 task 5b): the details of `ext.installation.disabled` and `.enabled`, the
+/// desired state a PATCH recorded with the installation's old and new revision (INV-TEL-43). The effective state is
+/// not changed by it. The installation is the envelope's target. No principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationDesired {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` of the installation's release.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation, kept.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// At least 1: the installation's revision the `If-Match` named.
+    #[prost(uint64, tag = "4")]
+    pub old_revision: u64,
+    /// `old_revision + 1`: the installation's revision after this record.
+    #[prost(uint64, tag = "5")]
+    pub new_revision: u64,
+    /// [`ExtDesiredState`]: `Disabled` for `ext.installation.disabled`, `Enabled` for `.enabled`.
+    #[prost(enumeration = "ExtDesiredState", tag = "6")]
+    pub desired_state: i32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

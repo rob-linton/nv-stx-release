@@ -922,8 +922,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
     // 40 = WP-D1-01 S2.1's LocalOnly DELETE /v1/system/console-bindings/{binding_id} (39 + 1)
-    // 41 = S2.2 task 5b's PATCH /v1/system/plugin-installations/{installation_id} (40 + 1)
-    assert_eq!(ops.len(), 41, "the routes this host serves: {ops:?}");
+    // 42 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (40 + 2)
+    assert_eq!(ops.len(), 42, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 2, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -1069,8 +1069,33 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 answer
             }
         } else if path.contains("{installation_id}") {
-            // S2.2 task 5b's update: a well-formed ID reaches the handler's own checks (here: no Idempotency-Key, 400)
-            let target = path.replace("{installation_id}", "in_01h00000000000000000000035");
+            // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
+            // and the update reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::installation_record as irec;
+            let id: nv_stx_types::id::InstallationId =
+                "in_01h00000000000000000000035".parse().unwrap();
+            if method == "GET" {
+                let r = irec::InstallationRecord {
+                    installation_id: id,
+                    instance: "cp-023".parse().unwrap(),
+                    artifact: [9; 32],
+                    generation: 1,
+                    state: irec::InstallationState::Active,
+                    dep_code: None,
+                    floor: None,
+                    desired: irec::DesiredState::Enabled,
+                };
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        irec::RECORD_TYPE,
+                        r.payload_version(),
+                        irec::encode(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{installation_id}", &id.to_text());
             ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{operation_id}") {
             // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
@@ -3078,8 +3103,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
-    // 8: S2.2 task 5b's installation update (PATCH) needs it as well
-    assert_eq!(table.len(), 8);
+    // 8 and 9: S2.2 task 5b's installation update (PATCH) and view (GET) need it as well
+    assert_eq!(table.len(), 9);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);

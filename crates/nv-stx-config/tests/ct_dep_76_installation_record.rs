@@ -6,8 +6,8 @@
 
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_config::installation_record::{
-    InstallationRecord, InstallationState, PAYLOAD_VERSION, PAYLOAD_VERSION_STAGED, RECORD_TYPE,
-    RecordError, decode, encode,
+    DesiredState, InstallationRecord, InstallationState, PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED,
+    RECORD_TYPE, RecordError, decode, decode_up_to, encode,
 };
 use nv_stx_types::id::InstallationId;
 
@@ -89,62 +89,12 @@ fn ct_dep_76_installation_record_preserve_accept_vectors_round_trip() {
     assert_eq!(n, 9, "accept vectors read");
 }
 
-/// S2.2 task 5b: payload version 2 carries state 6 `staged`, round-trips byte for byte, and is the version the
-/// record names; under version 1 the same bytes are refused.
-#[test]
-fn ct_dep_76_installation_record_preserve_v2_staged_round_trips() {
-    let mut n = 0;
-    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
-        let rec = decode(&v.bytes, PAYLOAD_VERSION_STAGED)
-            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
-        assert_eq!(rec.state, InstallationState::Staged, "{}", v.label);
-        assert_eq!(u64::from(rec.state.code()), v.arg.parse::<u64>().unwrap());
-        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_STAGED);
-        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
-        // DENY: state 6 is never a version-1 record
-        assert!(
-            matches!(decode(&v.bytes, PAYLOAD_VERSION), Err(RecordError::Rule(_))),
-            "{}: accepted as version 1",
-            v.label
-        );
-        n += 1;
-    }
-    assert_eq!(n, 2, "accept-v2 vectors read");
-    // every version-1 accept vector names version 1
-    for v in vectors().iter().filter(|v| v.kind == "accept") {
-        assert_eq!(
-            decode(&v.bytes, PAYLOAD_VERSION).unwrap().payload_version(),
-            PAYLOAD_VERSION
-        );
-    }
-}
-
-/// S2.2 task 5b, DENY: version 2 carries state 6 only, with the same key rules as version 1.
-#[test]
-fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
-    let mut n = 0;
-    for v in vectors().iter().filter(|v| v.kind == "refuse-v2") {
-        let got = decode(&v.bytes, PAYLOAD_VERSION_STAGED);
-        let class = got.as_ref().map_err(RecordError::class);
-        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
-        n += 1;
-    }
-    assert_eq!(n, 8, "refuse-v2 vectors read");
-}
-
 #[test]
 fn ct_dep_76_installation_record_preserve_covers_every_state_and_bound() {
     let recs: Vec<InstallationRecord> = vectors()
         .iter()
-        .filter(|v| v.kind == "accept" || v.kind == "accept-v2")
-        .map(|v| {
-            let version = if v.kind == "accept" {
-                PAYLOAD_VERSION
-            } else {
-                PAYLOAD_VERSION_STAGED
-            };
-            decode(&v.bytes, version).unwrap()
-        })
+        .filter(|v| v.kind == "accept")
+        .map(|v| decode(&v.bytes, PAYLOAD_VERSION).unwrap())
         .collect();
     for s in InstallationState::ALL {
         assert!(
@@ -180,7 +130,83 @@ fn ct_dep_76_installation_record_deny_refuse_vectors_by_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 35, "refuse vectors read");
+    // 36: S2.2 task 5b's desired-disabled-in-v1 (key 8 is version 2's only)
+    assert_eq!(n, 36, "refuse vectors read");
+}
+
+/// S2.2 task 5b, PRESERVE: payload version 2 is a record whose desired state is `disabled` (key 8 = 2) in any
+/// effective state; it round-trips byte for byte and is the version the record names. Every version-1 accept vector
+/// is desired `enabled` and names version 1.
+#[test]
+fn ct_dep_76_installation_record_preserve_v2_desired_disabled_round_trips() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_DESIRED)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(rec.desired, DesiredState::Disabled, "{}", v.label);
+        assert_eq!(u64::from(rec.state.code()), v.arg.parse::<u64>().unwrap());
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_DESIRED);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        // DENY: key 8 is never a version-1 key
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4, "accept-v2 vectors read");
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION).unwrap();
+        assert_eq!(rec.desired, DesiredState::Enabled, "{}", v.label);
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION, "{}", v.label);
+    }
+}
+
+/// S2.2 task 5b, DENY (the SEAM-19 owner's pinned downgrade behaviour): a reader of version 1 only, as main's codec
+/// before this change and every older core, refuses each version-2 frame as `UnknownPayloadVersion(2)`, by type and
+/// before reading a byte, never skipping it (the journal store then opens `ReadOnly`, SEAM-19 §3.20). The same bytes
+/// decode under this build's gate, so only the version refused them.
+#[test]
+fn ct_dep_76_installation_record_deny_a_v1_only_reader_refuses_v2() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION),
+            Err(RecordError::UnknownPayloadVersion(2)),
+            "{}",
+            v.label
+        );
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_DESIRED).is_ok(),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4);
+    // PRESERVE: the version-1 reader still reads every version-1 accept vector
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION, PAYLOAD_VERSION).is_ok(),
+            "{}",
+            v.label
+        );
+    }
+}
+
+/// S2.2 task 5b, DENY: version 2 needs key 8 = 2 and keeps every version-1 key rule; state 6 does not exist.
+#[test]
+fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v2") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_DESIRED);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        n += 1;
+    }
+    assert_eq!(n, 9, "refuse-v2 vectors read");
 }
 
 #[test]
@@ -239,6 +265,7 @@ fn active() -> InstallationRecord {
         state: InstallationState::Active,
         dep_code: None,
         floor: None,
+        desired: DesiredState::Enabled,
     }
 }
 
@@ -261,8 +288,15 @@ fn ct_dep_76_installation_record_deny_encode_refuses_what_decode_refuses() {
             generation: MAX_GENERATION,
             ..active()
         },
+        // S2.2 task 5b: desired disabled, in an active and a revoked record (payload version 2)
         InstallationRecord {
-            state: InstallationState::Staged,
+            desired: DesiredState::Disabled,
+            ..active()
+        },
+        InstallationRecord {
+            state: InstallationState::Revoked,
+            floor: Some(4),
+            desired: DesiredState::Disabled,
             ..active()
         },
     ] {
@@ -317,14 +351,6 @@ fn ct_dep_76_installation_record_deny_encode_refuses_what_decode_refuses() {
             },
         ),
         (
-            "dep_code on staged",
-            InstallationRecord {
-                state: InstallationState::Staged,
-                dep_code: Some("DEP_HELPER_REFUSED".into()),
-                ..active()
-            },
-        ),
-        (
             "generation 0",
             InstallationRecord {
                 generation: 0,
@@ -357,8 +383,6 @@ fn ct_dep_76_installation_record_oracle_state_codes() {
         (3, "failed"),
         (4, "removed"),
         (5, "revoked"),
-        // S2.2 task 5b: version 2's one state (SEAM-16 §3.7.2 Staged)
-        (6, "staged"),
     ];
     assert_eq!(InstallationState::ALL.len(), ruling.len());
     for (s, (code, name)) in InstallationState::ALL.into_iter().zip(ruling) {
@@ -367,5 +391,5 @@ fn ct_dep_76_installation_record_oracle_state_codes() {
         assert_eq!(InstallationState::from_code(u64::from(code)), Some(s));
     }
     assert_eq!(InstallationState::from_code(0), None);
-    assert_eq!(InstallationState::from_code(7), None);
+    assert_eq!(InstallationState::from_code(6), None);
 }

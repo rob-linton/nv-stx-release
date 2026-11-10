@@ -24,6 +24,9 @@
 //! - **Installations** (S2.2 task 5b): `POST /v1/system/plugin-installations` and `PATCH …/{installation_id}` (group
 //!   `installations`) are served by `installations::serve`, the local routes' own handler, as the delegate, with
 //!   origin `console_channel`; the update's `If-Match` is request key 10 ([`super::delegation`]).
+//!   `GET …/{installation_id}` (group `observe`) answers `installations::view`'s body and ETag. The delegate reads
+//!   and updates only an installation its own binding created, checked before the installation is read: another
+//!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09).
 //! - **Operations** (S2.2 task 5b): `GET /v1/operations/{operation_id}` (group `observe`) answers the local route's
 //!   body for the delegate only, never as a node administrator: a binding reads only the operations its own console
 //!   delegate initiated; any other is the concealed 404.
@@ -87,7 +90,14 @@ pub(crate) async fn http(
         .then(|| call.path.strip_prefix(&format!("{OPERATIONS_PATH}/")))
         .flatten()
         .map(str::to_owned);
-    if !uploads && !upgrades && !config && !installs && operation.is_none() {
+    let install_view = installations::view_id(call.method, &call.path).map(str::to_owned);
+    if !uploads
+        && !upgrades
+        && !config
+        && !installs
+        && operation.is_none()
+        && install_view.is_none()
+    {
         return refusal(request_id, err::ERR_UNSUPPORTED);
     }
     // SEAM-17 INV-MGT-34: no packages store on this card is an error, never a silent success
@@ -118,6 +128,16 @@ pub(crate) async fn http(
             crate::mgmt::session::operation_answer(Some(p.as_ref()), owner, false, Some(&id));
         return response(request_id, answer);
     }
+    // S2.2 task 5b: one installation and its revision as the ETag (group observe), for the delegate alone: only an
+    // installation its own binding created, checked before it is read; any other is the same concealed 404
+    if let Some(id) = install_view {
+        if call.group != ActionGroup::Observe {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        // SEAM-17 INV-MGT-09: the local route's own body, never as a node administrator
+        let answer = installations::view(p.as_ref(), owner, false, Some(&id));
+        return response(request_id, answer);
+    }
     // S2.2 task 5b: the installation create and update as the console delegate, through the local routes' own serve
     // (key, If-Match from request key 10, body, one journal batch with its audit record); group installations only
     if installs {
@@ -126,8 +146,9 @@ pub(crate) async fn http(
         }
         let (head, body) = channel_head(call);
         let mut reader: &[u8] = &body;
+        // never admin: the delegate updates only an installation its own binding created
         let answer =
-            installations::serve(&mut reader, head, owner, Origin::ConsoleChannel, p).await;
+            installations::serve(&mut reader, head, owner, Origin::ConsoleChannel, false, p).await;
         return response(request_id, answer);
     }
     // WP-D1-03 T6a: the core-upgrade plan, start and view (group core_upgrade only: check 6 put the request's group

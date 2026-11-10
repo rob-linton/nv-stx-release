@@ -133,6 +133,7 @@ impl InstallCard {
             installation_id: InstallationId::parse_text(installation).unwrap(),
             operation: Operation::from_record(&record, true).unwrap(),
             warnings: vec![plugin_change_warning()],
+            revision: None,
         };
         self.ops.push(Op {
             record,

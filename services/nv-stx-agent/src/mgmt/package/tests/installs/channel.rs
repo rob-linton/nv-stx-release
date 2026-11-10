@@ -1,25 +1,30 @@
 //! S2.2 task 5b, the card half of plugin-installation jobs: the console's requests (the exact shapes
 //! `nv-stx-console`'s `rollout::install` sends: the v1 `InstallationCreate` under an `operation_key`, the `{desired_state}`
-//! PATCH with request key 10, and `GET /v1/operations/{id}` in `observe`) driven through the card's real `nvcc/1`
-//! session ([`exchange_over`]: HELLO / HELLO_ACK, the SEAM-23 §3.12 checks, step 10) by an in-memory h2 console, into
-//! the installation routes and the fake helper.
+//! PATCH with request key 10, `GET /v1/operations/{id}` in `observe`, and the installation view in `observe`) driven
+//! through the card's real `nvcc/1` session ([`exchange_over`]: HELLO / HELLO_ACK, the SEAM-23 §3.12 checks, step 10)
+//! by an in-memory h2 console, into the installation routes and the fake helper.
 //!
 //! - POST: ALLOW with the binding's `installations` delegation (202, the operation settles `succeeded`, origin
 //!   `console_channel`); DENY without it (`CON_ACTION_NOT_DELEGATED`, nothing journalled).
-//! - PATCH: ALLOW with a matching key 10; DENY with a stale one (`ERR_REVISION_CONFLICT`), with none
-//!   (`ERR_PRECONDITION_REQUIRED`) and without the delegation (`CON_ACTION_NOT_DELEGATED`).
+//! - GET the installation: ALLOW for the binding's own (200, ETag `"r<n>"`, the PATCH's key 10); DENY another
+//!   binding's and the node administrator's (byte for byte an absent one's concealed 404) and without `observe`.
+//! - PATCH: ALLOW with the view's revision as key 10, end to end; DENY with a stale one (`ERR_REVISION_CONFLICT`),
+//!   with none (`ERR_PRECONDITION_REQUIRED`), on another binding's installation (the absent one's 404) and without
+//!   the delegation (`CON_ACTION_NOT_DELEGATED`).
 //! - GET operations/{id}: ALLOW for the binding's own operation; DENY for another binding's and a node administrator's
-//!   (the concealed 404) and without the `observe` delegation (`CON_ACTION_NOT_DELEGATED`).
+//!   (byte for byte an absent one's concealed 404) and without the `observe` delegation (`CON_ACTION_NOT_DELEGATED`).
 
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
+use nv_stx_config::installation_record::DesiredState;
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, HttpMethod, RequestHeader,
+    ResponseHeader,
 };
 use nv_stx_console_proto::frame::{DEFAULT_MAX_FRAME_BODY, FrameHeader, FrameType, HEADER_LEN};
 use nv_stx_console_proto::hello::{
@@ -30,12 +35,13 @@ use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_identity::tls::console::ConsolePin;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
-    DESIRED_ACTIVE, InstallationAccepted, InstallationCreate, InstallationRelease,
+    DESIRED_ACTIVE, InstallationAccepted, InstallationCreate, InstallationRelease, InstallationView,
 };
+use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{Operation, OperationKind, Origin};
-use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, ConsoleId, RequestId};
+use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, ConsoleId, InstallationId, RequestId};
 
-use super::updates::{desired, installed, patch};
+use super::updates::{desired, patch};
 use super::*;
 use crate::mgmt::console::dispatch::delegate_principal;
 use crate::mgmt::console::renew::RenewStore;
@@ -371,33 +377,102 @@ fn delegate_ops(h: &Arc<ClaimHost>, b: [u8; 16]) -> Vec<Origin> {
         .collect()
 }
 
-/// ALLOW, the console's whole install and set_state flow on a binding delegating `observe` and `installations`: the
-/// create is accepted and its operation, read through the channel, settles `succeeded` (`active`); a PATCH with a
-/// stale key 10 is `ERR_REVISION_CONFLICT` and one without key 10 `ERR_PRECONDITION_REQUIRED`, each journalling
-/// nothing; with the current revision it disables and then enables, each operation read back `succeeded`. Every
-/// operation is the delegate's, with origin `console_channel`.
+/// The response's `ETag`.
+fn etag_of(r: &ChannelResponse) -> Option<String> {
+    r.headers
+        .iter()
+        .find(|(h, _)| *h == ResponseHeader::Etag)
+        .map(|(_, v)| v.clone())
+}
+
+/// SEAM-17 INV-MGT-09: two answers are byte for byte the same RESPONSE but for their request IDs.
+fn same_bytes(a: &ChannelResponse, b: &ChannelResponse) {
+    let norm = |r: &ChannelResponse| {
+        let mut r = r.clone();
+        r.request_id = RequestId::from_bytes([1; 16]).unwrap();
+        r.encode().unwrap()
+    };
+    assert_eq!(norm(a), norm(b), "{a:?} vs {b:?}");
+    refused(a, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a.http_status, 404);
+}
+
+/// The records' (effective state, desired state), in order.
+fn effective_and_desired(h: &Arc<ClaimHost>) -> Vec<(InstallationState, DesiredState)> {
+    installs(h).iter().map(|r| (r.state, r.desired)).collect()
+}
+
+impl ConsoleEnd {
+    /// `GET …/{id}` in `group`.
+    async fn view(&mut self, id: &str, group: ActionGroup) -> ChannelResponse {
+        let r = self.request(
+            HttpMethod::Get,
+            format!("{INSTALLATIONS_PATH}/{id}"),
+            group,
+            None,
+            None,
+            Vec::new(),
+        );
+        self.ask(r).await
+    }
+
+    /// The console's create (`install`) from generation `n` under `key`, then its settled outcome.
+    async fn install(&mut self, key: &str, n: u64) -> (InstallationAccepted, Operation) {
+        let r = self.request(
+            HttpMethod::Post,
+            INSTALLATIONS_PATH.to_owned(),
+            ActionGroup::Installations,
+            Some(key),
+            None,
+            create_body(n),
+        );
+        let a = accepted(&self.ask(r).await);
+        let op = self.settled(&a.operation.id.to_text()).await;
+        (a, op)
+    }
+}
+
+/// Binding `b` creates and settles a `cp-023` installation from generation 0 over the channel (the helper must run);
+/// returns its ID and the create's operation ID.
+fn bound_install(h: &Arc<ClaimHost>, d: &Path, b: [u8; 16]) -> (String, String) {
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let (a, op) = session(h, d, b, &groups, |mut c| async move {
+        let out = c.install("ik_chan_install_create_01", 0).await;
+        (c, out)
+    });
+    assert_eq!(op.state, OperationState::Succeeded);
+    (a.installation_id.to_text(), a.operation.id.to_text())
+}
+
+/// ALLOW, the console's whole flow on a binding delegating `observe` and `installations`, end to end: the create is
+/// accepted and its operation settles `succeeded`; the view (group `observe`) answers the installation with its
+/// revision as the ETag; a PATCH with that revision as key 10 disables it (desired only: the effective state stays
+/// `active`, the view shows `pending_unit_edge`), and the next view's revision enables it. DENY on the way: a stale
+/// key 10 is `ERR_REVISION_CONFLICT`, none `ERR_PRECONDITION_REQUIRED`, each journalling nothing. Every operation is
+/// the delegate's, with origin `console_channel`.
 #[test]
-fn a_console_installs_and_sets_state_with_the_installations_group() {
+fn a_console_installs_reads_and_sets_state_with_its_delegation() {
     let d = tmp("chan-install");
     stage(&d.0);
     let h = install_host(&d.0, Duration::from_secs(10));
     let helper = FakeHelper::start(&d.0, executes);
     let groups = [ActionGroup::Observe, ActionGroup::Installations];
-    let out = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+    let (seen, views) = session(&h, &d.0, BINDING, &groups, |mut c| async move {
         let mut seen = Vec::new();
-        // the create, then its outcome
-        let r = c.request(
-            HttpMethod::Post,
-            INSTALLATIONS_PATH.to_owned(),
-            ActionGroup::Installations,
-            Some("ik_chan_install_create_01"),
-            None,
-            create_body(0),
-        );
-        let a = accepted(&c.ask(r).await);
+        let mut views = Vec::new();
+        let (a, op) = c.install("ik_chan_install_create_01", 0).await;
         let id = a.installation_id.to_text();
-        let op = c.settled(&a.operation.id.to_text()).await;
         seen.push(op.state);
+        // the installation and its revision
+        let r = c.view(&id, ActionGroup::Observe).await;
+        let tag = etag_of(&r);
+        views.push((
+            r.http_status,
+            code(&r),
+            tag.clone(),
+            r.body.bytes().to_vec(),
+        ));
+        let tag = tag.unwrap_or_default();
         // DENY: a stale revision, and none, journal nothing
         let r = c
             .set_state(
@@ -405,7 +480,7 @@ fn a_console_installs_and_sets_state_with_the_installations_group() {
                 "disabled",
                 "ik_chan_install_patch_01",
                 ActionGroup::Installations,
-                Some("\"1\""),
+                Some("\"r1\""),
             )
             .await;
         refused(&r, err::ERR_REVISION_CONFLICT);
@@ -421,63 +496,95 @@ fn a_console_installs_and_sets_state_with_the_installations_group() {
             .await;
         refused(&r, err::ERR_PRECONDITION_REQUIRED);
         assert_eq!(r.http_status, 428);
-        // ALLOW: the current revision disables, then enables
-        let r = c
-            .set_state(
+        // ALLOW: the revision the view gave disables, then the next view's enables
+        let a = accepted(
+            &c.set_state(
                 &id,
                 "disabled",
                 "ik_chan_install_patch_03",
                 ActionGroup::Installations,
-                Some("\"2\""),
+                Some(&tag),
             )
-            .await;
-        let a = accepted(&r);
+            .await,
+        );
+        assert_eq!(a.revision.map(Revision::get), Some(3));
         seen.push(c.settled(&a.operation.id.to_text()).await.state);
-        let r = c
-            .set_state(
+        let r = c.view(&id, ActionGroup::Observe).await;
+        let tag = etag_of(&r);
+        views.push((
+            r.http_status,
+            code(&r),
+            tag.clone(),
+            r.body.bytes().to_vec(),
+        ));
+        let a = accepted(
+            &c.set_state(
                 &id,
                 "enabled",
                 "ik_chan_install_patch_04",
                 ActionGroup::Installations,
-                Some("\"3\""),
+                tag.as_deref(),
             )
-            .await;
-        let a = accepted(&r);
+            .await,
+        );
+        assert_eq!(a.revision.map(Revision::get), Some(4));
         seen.push(c.settled(&a.operation.id.to_text()).await.state);
-        (c, seen)
+        (c, (seen, views))
     });
     drop(helper);
-    assert_eq!(out, [OperationState::Succeeded; 3]);
-    let states: Vec<_> = installs(&h).iter().map(|r| r.state).collect();
+    assert_eq!(seen, [OperationState::Succeeded; 3]);
+    let view = |i: usize| -> InstallationView {
+        assert_eq!((views[i].0, views[i].1), (200, None));
+        serde_json::from_slice(&views[i].3).unwrap()
+    };
+    let (v0, v1) = (view(0), view(1));
+    assert_eq!(views[0].2.as_deref(), Some("\"r2\""));
     assert_eq!(
-        states,
+        (
+            v0.state.as_str(),
+            v0.desired_state.as_str(),
+            v0.revision.get()
+        ),
+        ("active", "enabled", 2)
+    );
+    assert_eq!(views[1].2.as_deref(), Some("\"r3\""));
+    assert_eq!(
+        (
+            v1.state.as_str(),
+            v1.desired_state.as_str(),
+            v1.state_reason.as_deref(),
+            v1.revision.get()
+        ),
+        ("active", "disabled", Some("pending_unit_edge"), 3)
+    );
+    assert_eq!(
+        effective_and_desired(&h),
         [
-            InstallationState::Activating,
-            InstallationState::Active,
-            InstallationState::Staged,
-            InstallationState::Active
+            (InstallationState::Activating, DesiredState::Enabled),
+            (InstallationState::Active, DesiredState::Enabled),
+            (InstallationState::Active, DesiredState::Disabled),
+            (InstallationState::Active, DesiredState::Enabled),
         ]
     );
     assert_eq!(delegate_ops(&h, BINDING), [Origin::ConsoleChannel; 3]);
 }
 
-/// DENY, the delegation: a binding that delegates `observe` and `packages` but not `installations` is refused the
-/// create and the PATCH (`CON_ACTION_NOT_DELEGATED`, nothing journalled, no helper request), as is a create sent
-/// under `observe`. PRESERVE: on the same fixture, a binding that delegates `installations` disables the
-/// administrator's installation at its revision.
+/// DENY, the delegation: on the binding's own installation, a session that delegates `observe` and `packages` but
+/// not `installations` is refused the create and the PATCH, as is a create sent under `observe`, and a session that
+/// delegates `installations` but not `observe` is refused the view (`CON_ACTION_NOT_DELEGATED`, nothing journalled,
+/// no helper request). PRESERVE: a session that delegates `installations` disables it at its revision.
 #[test]
 fn installation_routes_need_the_binding_delegation() {
     let d = tmp("chan-install-deny");
     stage(&d.0);
     let h = install_host(&d.0, Duration::from_secs(10));
-    let (_, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
-    let id = installed(&h, &admin);
+    let (id, _) = bound_install(&h, &d.0, BINDING);
     drop(helper);
     let before = journal_frames(&h).len();
     let target = id.clone();
     let groups = [ActionGroup::Observe, ActionGroup::Packages];
-    let out = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+    let mut out = session(&h, &d.0, BINDING, &groups, |mut c| async move {
         let mut out = Vec::new();
         for group in [ActionGroup::Installations, ActionGroup::Observe] {
             let r = c.request(
@@ -496,12 +603,24 @@ fn installation_routes_need_the_binding_delegation() {
                 "disabled",
                 "ik_chan_install_patch_05",
                 ActionGroup::Installations,
-                Some("\"2\""),
+                Some("\"r2\""),
             )
             .await;
         out.push(r);
         (c, out)
     });
+    let target = id.clone();
+    out.push(session(
+        &h,
+        &d.0,
+        BINDING,
+        &[ActionGroup::Installations],
+        |mut c| async move {
+            let r = c.view(&target, ActionGroup::Observe).await;
+            (c, r)
+        },
+    ));
+    assert_eq!(out.len(), 4);
     for r in &out {
         refused(r, con::CON_ACTION_NOT_DELEGATED);
     }
@@ -521,7 +640,7 @@ fn installation_routes_need_the_binding_delegation() {
                     "disabled",
                     "ik_chan_install_patch_06",
                     ActionGroup::Installations,
-                    Some("\"2\""),
+                    Some("\"r2\""),
                 )
                 .await;
             (c, r)
@@ -529,15 +648,89 @@ fn installation_routes_need_the_binding_delegation() {
     );
     accepted(&r);
     assert_eq!(
-        installs(&h).last().map(|r| r.state),
-        Some(InstallationState::Staged)
+        effective_and_desired(&h).last(),
+        Some(&(InstallationState::Active, DesiredState::Disabled))
     );
 }
 
-/// GET operations/{id} through the binding (SEAM-17 INV-MGT-09). ALLOW: a binding reads the operation its own
-/// delegate's PATCH created. DENY: the node administrator's create operation, an unknown ID and a malformed one are
-/// the concealed 404 to it; another binding gets the same 404 for the first binding's operation; a binding without
-/// `observe` is refused the read (`CON_ACTION_NOT_DELEGATED`).
+/// The installation through the binding (SEAM-17 INV-MGT-09; nv-stx3's ruling: ownership before any lookup). ALLOW:
+/// a binding reads its own installation. DENY: another binding's view and PATCH of it (at its true revision) are
+/// byte for byte the answers to an absent installation, and so is the binding's view of the node administrator's
+/// installation; another binding's PATCH journals nothing. The node administrator still reads every installation.
+#[test]
+fn a_binding_reads_and_updates_only_its_own_installations() {
+    let d = tmp("chan-install-own");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (mine, _) = bound_install(&h, &d.0, BINDING);
+    // the administrator's installation, at the next generation
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "1"));
+    assert_eq!(s, 202, "{r}");
+    let v = json(&r);
+    let admins = v["installation_id"].as_str().unwrap().to_owned();
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    drop(helper);
+    let absent = InstallationId::from_bytes([0x5e; 16]).unwrap().to_text();
+    let before = journal_frames(&h).len();
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let (m, a) = (mine.clone(), absent.clone());
+    let other = session(&h, &d.0, OTHER, &groups, |mut c| async move {
+        let mut out = Vec::new();
+        for id in [&m, &a] {
+            out.push(c.view(id, ActionGroup::Observe).await);
+        }
+        for (n, id) in [&m, &a].into_iter().enumerate() {
+            out.push(
+                c.set_state(
+                    id,
+                    "disabled",
+                    &format!("ik_chan_install_foreign_{n}"),
+                    ActionGroup::Installations,
+                    Some("\"r2\""),
+                )
+                .await,
+            );
+        }
+        (c, out)
+    });
+    // DENY: another binding's view and PATCH of an existing installation look exactly like an absent one's
+    same_bytes(&other[0], &other[1]);
+    same_bytes(&other[2], &other[3]);
+    assert_eq!(journal_frames(&h).len(), before);
+    let (m, a, ad) = (mine.clone(), absent.clone(), admins.clone());
+    let own = session(
+        &h,
+        &d.0,
+        BINDING,
+        &[ActionGroup::Observe],
+        |mut c| async move {
+            let mut out = Vec::new();
+            for id in [&m, &ad, &a] {
+                out.push(c.view(id, ActionGroup::Observe).await);
+            }
+            (c, out)
+        },
+    );
+    // ALLOW: its own
+    assert_eq!((own[0].http_status, code(&own[0])), (200, None));
+    let v: InstallationView = serde_json::from_slice(own[0].body.bytes()).unwrap();
+    assert_eq!(v.installation_id.to_text(), mine);
+    // DENY: the node administrator's installation is the absent one's answer
+    same_bytes(&own[1], &own[2]);
+    // the administrator reads both locally
+    for id in [&mine, &admins] {
+        let (s, _, r) = super::updates::view(&h, &admin, id);
+        assert_eq!(s, 200, "{id}: {r}");
+    }
+}
+
+/// GET operations/{id} through the binding (SEAM-17 INV-MGT-09). ALLOW: a binding reads the create operation of its
+/// own installation. DENY: the node administrator's create operation (which exists) is byte for byte the answer to
+/// an absent ID, as is a malformed one; another binding gets that same answer for the first binding's operation; a
+/// binding without `observe` is refused the read (`CON_ACTION_NOT_DELEGATED`).
 #[test]
 fn a_binding_reads_only_its_own_operations() {
     let d = tmp("chan-install-ops");
@@ -545,62 +738,58 @@ fn a_binding_reads_only_its_own_operations() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let (_, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
-    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    let (_, own) = bound_install(&h, &d.0, BINDING);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "1"));
     assert_eq!(s, 202, "{r}");
-    let v = json(&r);
-    let admin_op = v["operation"]["id"].as_str().unwrap().to_owned();
-    let id = v["installation_id"].as_str().unwrap().to_owned();
+    let admin_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
     assert_eq!(settled_op(&h, &admin_op).state, OperationState::Succeeded);
     drop(helper);
-    let groups = [ActionGroup::Observe, ActionGroup::Installations];
-    let unknown = OperationId::from_bytes([0x6b; 16]).unwrap().to_text();
-    let (own, answers) = session(&h, &d.0, BINDING, &groups, |mut c| async move {
-        let r = c
-            .set_state(
-                &id,
-                "disabled",
-                "ik_chan_install_patch_07",
-                ActionGroup::Installations,
-                Some("\"2\""),
-            )
-            .await;
-        let own = accepted(&r).operation.id.to_text();
-        let mut answers = vec![c.operation(&own, ActionGroup::Observe).await];
-        for other in [admin_op.as_str(), unknown.as_str(), "op_malformed"] {
-            answers.push(c.operation(other, ActionGroup::Observe).await);
-        }
-        (c, (own, answers))
-    });
+    let absent = OperationId::from_bytes([0x6b; 16]).unwrap().to_text();
+    let (o, ad, a) = (own.clone(), admin_op.clone(), absent.clone());
+    let answers = session(
+        &h,
+        &d.0,
+        BINDING,
+        &[ActionGroup::Observe],
+        |mut c| async move {
+            let mut out = Vec::new();
+            for id in [o.as_str(), ad.as_str(), a.as_str(), "op_malformed"] {
+                out.push(c.operation(id, ActionGroup::Observe).await);
+            }
+            (c, out)
+        },
+    );
     // ALLOW: its own
     assert_eq!((answers[0].http_status, code(&answers[0])), (200, None));
     let op: Operation = serde_json::from_slice(answers[0].body.bytes()).unwrap();
     assert_eq!(op.id.to_text(), own);
-    // DENY: the administrator's, an unknown and a malformed ID look alike
-    for r in &answers[1..] {
-        refused(r, err::ERR_CONCEALED_NOT_FOUND);
-        assert_eq!(r.http_status, 404);
-    }
-    // DENY: another binding, delegating observe, cannot see it; a binding without observe is refused the read
-    let theirs = own.clone();
-    let r = session(
+    // DENY: the administrator's existing operation and a malformed ID are the absent one's answer
+    same_bytes(&answers[1], &answers[2]);
+    same_bytes(&answers[3], &answers[2]);
+    // DENY: another binding, delegating observe, gets the absent answer for it; a binding without observe is refused
+    let (o, a) = (own.clone(), absent.clone());
+    let theirs = session(
         &h,
         &d.0,
         OTHER,
         &[ActionGroup::Observe],
         |mut c| async move {
-            let r = c.operation(&theirs, ActionGroup::Observe).await;
-            (c, r)
+            let out = (
+                c.operation(&o, ActionGroup::Observe).await,
+                c.operation(&a, ActionGroup::Observe).await,
+            );
+            (c, out)
         },
     );
-    refused(&r, err::ERR_CONCEALED_NOT_FOUND);
-    let theirs = own.clone();
+    same_bytes(&theirs.0, &theirs.1);
+    let o = own.clone();
     let r = session(
         &h,
         &d.0,
         BINDING,
         &[ActionGroup::Installations],
         |mut c| async move {
-            let r = c.operation(&theirs, ActionGroup::Observe).await;
+            let r = c.operation(&o, ActionGroup::Observe).await;
             (c, r)
         },
     );
@@ -620,7 +809,7 @@ fn a_binding_reads_only_its_own_operations() {
 
 /// The local PATCH and the channel's are one implementation: a key the delegate used over the channel is the
 /// delegate's, so the node administrator's PATCH under the same key is not its replay (it applies as its own), and
-/// the revisions they move are one sequence.
+/// the revisions they move are one sequence, which the binding's next view shows.
 #[test]
 fn the_channel_and_the_local_update_share_one_revision_sequence() {
     let d = tmp("chan-install-shared");
@@ -628,7 +817,7 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let (_, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
-    let id = installed(&h, &admin);
+    let (id, _) = bound_install(&h, &d.0, BINDING);
     drop(helper);
     let target = id.clone();
     let r = session(
@@ -643,20 +832,20 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
                     "disabled",
                     "ik_chan_install_shared_1",
                     ActionGroup::Installations,
-                    Some("\"2\""),
+                    Some("\"r2\""),
                 )
                 .await;
             (c, r)
         },
     );
-    accepted(&r);
+    assert_eq!(accepted(&r).revision.map(Revision::get), Some(3));
     // the administrator's PATCH at the channel's old revision is stale; at the next one it applies
     let (s, _, e) = patch(
         &h,
         &admin,
         Some("ik_chan_install_shared_1"),
         &id,
-        Some("\"2\""),
+        Some("\"r2\""),
         &desired("enabled"),
     );
     assert_eq!((s, detail(&e)), (412, "ERR_REVISION_CONFLICT".to_owned()));
@@ -665,12 +854,24 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
         &admin,
         Some("ik_chan_install_shared_1"),
         &id,
-        Some("\"3\""),
+        Some("\"r3\""),
         &desired("enabled"),
     );
     assert_eq!(s, 202, "{e}");
+    let target = id.clone();
+    let r = session(
+        &h,
+        &d.0,
+        BINDING,
+        &[ActionGroup::Observe],
+        |mut c| async move {
+            let r = c.view(&target, ActionGroup::Observe).await;
+            (c, r)
+        },
+    );
+    assert_eq!(etag_of(&r).as_deref(), Some("\"r4\""));
     assert_eq!(
-        installs(&h).last().map(|r| r.state),
-        Some(InstallationState::Active)
+        effective_and_desired(&h).last(),
+        Some(&(InstallationState::Active, DesiredState::Enabled))
     );
 }

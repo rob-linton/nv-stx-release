@@ -575,7 +575,18 @@ impl Flat {
                     f.s(&format!("{p}instance"), &x.instance);
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
-                    f.s(&format!("{p}code"), &x.code);
+                    f.u(&format!("{p}old_revision"), x.old_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.e(&format!("{p}desired_state"), x.desired_state);
+                }
+                Some(Details::ExtInstallationEnabled(x)) => {
+                    let p = f.m("details.ext_installation_enabled");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.u(&format!("{p}old_revision"), x.old_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.e(&format!("{p}desired_state"), x.desired_state);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

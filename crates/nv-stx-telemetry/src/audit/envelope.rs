@@ -306,6 +306,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
         (kinds::EXT_INSTALLATION_DISABLED, &LEAF),
+        (kinds::EXT_INSTALLATION_ENABLED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -384,6 +385,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
         Details::ExtInstallationDisabled(_) => kinds::EXT_INSTALLATION_DISABLED,
+        Details::ExtInstallationEnabled(_) => kinds::EXT_INSTALLATION_ENABLED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -733,7 +735,16 @@ fn error_code_ok(s: &str) -> bool {
 /// The fields every `ext.installation.*` member shares: the hosted instance (1-64 bytes, `[a-z][a-z0-9-]*`), the
 /// 32-byte `ArtifactDigest` and a generation of at least 1. `code` is checked per kind by the caller.
 fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditCodecError> {
-    let i = c.instance.as_bytes();
+    installation_ok(&c.instance, &c.artifact, c.generation)
+}
+
+/// The installation fields of every `ext.installation.*` member: the hosted instance, the artifact and the generation.
+fn installation_ok(
+    instance: &str,
+    artifact: &[u8],
+    generation: u64,
+) -> Result<(), AuditCodecError> {
+    let i = instance.as_bytes();
     ensure(
         i.len() <= 64
             && i.first().is_some_and(u8::is_ascii_lowercase)
@@ -741,8 +752,26 @@ fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditC
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
         "details.instance",
     )?;
-    ensure(c.artifact.len() == 32, "details.artifact")?;
-    ensure(c.generation >= 1, "details.generation")
+    ensure(artifact.len() == 32, "details.artifact")?;
+    ensure(generation >= 1, "details.generation")
+}
+
+/// `ExtInstallationDesired` (S2.2 task 5b): the installation fields, an old revision of at least 1 and a new one
+/// exactly one above it, and the desired state the kind names (`want`).
+fn installation_desired_ok(
+    d: &proto::ExtInstallationDesired,
+    want: proto::ExtDesiredState,
+) -> Result<(), AuditCodecError> {
+    installation_ok(&d.instance, &d.artifact, d.generation)?;
+    ensure(d.old_revision >= 1, "details.old_revision")?;
+    ensure(
+        d.old_revision.checked_add(1) == Some(d.new_revision),
+        "details.new_revision",
+    )?;
+    ensure(
+        proto::ExtDesiredState::try_from(d.desired_state) == Ok(want),
+        "details.desired_state",
+    )
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -986,11 +1015,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.commit_id",
             )
         }
-        Details::ExtInstallationActivating(c)
-        | Details::ExtInstallationActivated(c)
-        | Details::ExtInstallationDisabled(c) => {
+        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
             installation_change_ok(c)?;
             ensure(c.code.is_empty(), "details.code")
+        }
+        Details::ExtInstallationDisabled(d) => {
+            installation_desired_ok(d, proto::ExtDesiredState::Disabled)
+        }
+        Details::ExtInstallationEnabled(d) => {
+            installation_desired_ok(d, proto::ExtDesiredState::Enabled)
         }
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
