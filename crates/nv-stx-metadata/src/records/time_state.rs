@@ -1,6 +1,7 @@
 //! SEAM-03 §3.4.5 infrastructure TimePolicy `0x0F` and TimeFrontier `0x16`: the value bodies v1 ([`TimePolicy`],
 //! `schema_id` 0x0603; [`TimeFrontier`], 0x0604), mirroring `schemas/records/lk/time-policy.v1.proto` and
-//! `time-frontier.v1.proto` (SEAM-06 §3.15.2). SEAM-06 owns the meaning of every field; MD owns the bytes. Decoding
+//! `time-frontier.v1.proto` (SEAM-06 §3.15.2), and NodeTimeStatus `0x18` keyed by `node_id` ([`NodeTimeStatus`],
+//! 0x0605, `node-time-status.v1.proto`). SEAM-06 owns the meaning of every field; MD owns the bytes. Decoding
 //! goes through [`super::publication::decode_body`]: wire decode, the canonical re-encode check (R4), then
 //! [`Body::check`]. Every refusal is `MD_VALUE_MALFORMED`.
 //!
@@ -22,11 +23,18 @@ use crate::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 pub const FAMILY_TIME_POLICY: u8 = 0x0F;
 /// TimeFrontier's family tag.
 pub const FAMILY_TIME_FRONTIER: u8 = 0x16;
+/// NodeTimeStatus's family tag (key tuple `node_id`).
+pub const FAMILY_NODE_TIME_STATUS: u8 = 0x18;
 
 /// A time-state body: the family it is stored under.
 pub trait TimeStateBody: Body {
     /// The infrastructure family.
     const FAMILY: u8;
+    /// The node the body names, for a family keyed by `node_id` (the key's node must be this one); `None` for the
+    /// families with an empty key tuple.
+    fn key_node(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl TimeStateBody for TimePolicy {
@@ -35,6 +43,13 @@ impl TimeStateBody for TimePolicy {
 
 impl TimeStateBody for TimeFrontier {
     const FAMILY: u8 = FAMILY_TIME_FRONTIER;
+}
+
+impl TimeStateBody for NodeTimeStatus {
+    const FAMILY: u8 = FAMILY_NODE_TIME_STATUS;
+    fn key_node(&self) -> Option<&[u8]> {
+        Some(&self.node_id)
+    }
 }
 
 /// The TimePolicy key `<infrastructure> 0F` (empty tuple).
@@ -53,12 +68,30 @@ pub fn time_frontier_key() -> Result<Vec<u8>, MdCodecError> {
     KeyBuf::infrastructure(FAMILY_TIME_FRONTIER).finish()
 }
 
-fn time_header<B: TimeStateBody>(key: &[u8]) -> Result<KeyHeader, MdCodecError> {
-    let (kh, r) = read_header(key)?;
-    if kh.domain != DomainClass::Infrastructure
-        || kh.family != B::FAMILY
-        || !r.remaining().is_empty()
-    {
+/// The NodeTimeStatus key `<infrastructure> 18 <node_id>`.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for an all-zero `node`.
+pub fn node_time_status_key(node: &[u8; 16]) -> Result<Vec<u8>, MdCodecError> {
+    let mut k = KeyBuf::infrastructure(FAMILY_NODE_TIME_STATUS);
+    k.id(node)?;
+    k.finish()
+}
+
+/// The key's header, checked against the body's family and tuple: empty, or (NodeTimeStatus) exactly the node the
+/// body names.
+fn time_header<B: TimeStateBody>(key: &[u8], body: Option<&B>) -> Result<KeyHeader, MdCodecError> {
+    let (kh, mut r) = read_header(key)?;
+    if kh.domain != DomainClass::Infrastructure || kh.family != B::FAMILY {
+        return Err(bad("a key outside the record's infrastructure time family"));
+    }
+    if B::FAMILY == FAMILY_NODE_TIME_STATUS {
+        let node = r.id()?;
+        if body.is_some_and(|b| b.key_node() != Some(node.as_slice())) {
+            return Err(bad("a node's time status under another node's key"));
+        }
+    }
+    if !r.remaining().is_empty() {
         return Err(bad("a key outside the record's infrastructure time family"));
     }
     Ok(kh)
@@ -74,7 +107,7 @@ pub fn encode_time_record<B: TimeStateBody>(
     body: &B,
     revision: u64,
 ) -> Result<Vec<u8>, MdCodecError> {
-    let kh = time_header::<B>(key)?;
+    let kh = time_header::<B>(key, Some(body))?;
     let h = ValueHeader {
         domain: DomainClass::Infrastructure,
         family: B::FAMILY,
@@ -100,7 +133,7 @@ pub fn decode_time_record<B: TimeStateBody>(
     key: &[u8],
     bytes: &[u8],
 ) -> Result<(B, u64), MdCodecError> {
-    let kh = time_header::<B>(key)?;
+    let kh = time_header::<B>(key, None)?;
     let v = decode_value(&kh, bytes, &[])?;
     if v.header.schema_id != B::SCHEMA_ID
         || v.header.schema_version != TIME_STATE_SCHEMA_VERSION
@@ -111,7 +144,9 @@ pub fn decode_time_record<B: TimeStateBody>(
             "a time-state record with another schema, protection or flags",
         ));
     }
-    Ok((decode_body(&v.body)?, v.header.record_revision))
+    let body: B = decode_body(&v.body)?;
+    time_header::<B>(key, Some(&body))?;
+    Ok((body, v.header.record_revision))
 }
 
 /// `schema_version` of both bodies.
@@ -120,6 +155,8 @@ pub const TIME_STATE_SCHEMA_VERSION: u16 = 1;
 pub const TIME_POLICY_SCHEMA_ID: u16 = 0x0603;
 /// `schema_id` of [`TimeFrontier`].
 pub const TIME_FRONTIER_SCHEMA_ID: u16 = 0x0604;
+/// `schema_id` of [`NodeTimeStatus`].
+pub const NODE_TIME_STATUS_SCHEMA_ID: u16 = 0x0605;
 /// The most `sources`.
 pub const SOURCES_MAX: usize = 16;
 /// A source `id` is 1..=this many bytes.
@@ -200,6 +237,103 @@ pub struct TimeFrontier {
     pub generation: u64,
     #[prost(bool, tag = "4")]
     pub test_clock: bool,
+}
+
+/// SEAM-06 §3.15.3 evaluator state, as published (`node-time-status.v1` `state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NodeTimeState {
+    Unspecified = 0,
+    Unqualified = 1,
+    Qualifying = 2,
+    Qualified = 3,
+    Degraded = 4,
+    Blocked = 5,
+}
+
+/// SEAM-06 §3.15.3 alarms (`node-time-status.v1` `block_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TimeBlockReason {
+    Unspecified = 0,
+    Rollback = 1,
+    ForwardJump = 2,
+    SourceDisagreement = 3,
+    PeerDisagreement = 4,
+    Discontinuity = 5,
+}
+
+/// NodeTimeStatus `0x18` v1 (SEAM-06 §3.15.2): one evaluator's published state and interval, keyed by `node_id`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct NodeTimeStatus {
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    #[prost(enumeration = "NodeTimeState", tag = "2")]
+    pub state: i32,
+    #[prost(enumeration = "TimeBlockReason", tag = "3")]
+    pub block_reason: i32,
+    #[prost(int64, tag = "4")]
+    pub lower_ms: i64,
+    #[prost(int64, tag = "5")]
+    pub upper_ms: i64,
+    #[prost(uint32, tag = "6")]
+    pub uncertainty_ms: u32,
+    #[prost(uint32, tag = "7")]
+    pub sources_agreeing: u32,
+    #[prost(uint64, tag = "8")]
+    pub last_sample_age_ms: u64,
+    #[prost(bool, tag = "9")]
+    pub test_clock: bool,
+    #[prost(uint64, tag = "10")]
+    pub policy_generation: u64,
+}
+
+impl NodeTimeStatus {
+    /// The production rule on top of [`Body::check`]: never a test-clock status. Every non-bed reader and writer
+    /// applies it.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED`.
+    pub fn check_production(&self) -> Result<(), MdCodecError> {
+        self.check()?;
+        if self.test_clock {
+            return Err(bad("test_clock node time status outside the bed"));
+        }
+        Ok(())
+    }
+}
+
+impl Body for NodeTimeStatus {
+    const SCHEMA_ID: u16 = NODE_TIME_STATUS_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.node_id, "node_id is not a 16-byte NodeId")?;
+        let state: NodeTimeState = required_enum(self.state, "state is not a listed state")?;
+        if state == NodeTimeState::Blocked {
+            required_enum::<TimeBlockReason>(
+                self.block_reason,
+                "a blocked status names no reason",
+            )?;
+        } else if self.block_reason != 0 {
+            return Err(bad("block_reason on a status that is not blocked"));
+        }
+        let interval = match (self.lower_ms, self.upper_ms) {
+            (0, 0) => None,
+            // 1 <= l <= u, so u - l cannot overflow
+            (l, u) if 1 <= l && l <= u => u.checked_sub(l),
+            _ => return Err(bad("the interval is neither 0/0 nor 1 <= lower <= upper")),
+        };
+        if interval.is_none() && matches!(state, NodeTimeState::Qualified | NodeTimeState::Degraded)
+        {
+            return Err(bad("a qualified or degraded status carries no interval"));
+        }
+        if interval.unwrap_or(0) != i64::from(self.uncertainty_ms) {
+            return Err(bad("uncertainty_ms is not upper_ms - lower_ms"));
+        }
+        if usize::try_from(self.sources_agreeing).map_or(true, |n| n > SOURCES_MAX) {
+            return Err(bad("sources_agreeing above 16"));
+        }
+        Ok(())
+    }
 }
 
 fn ref_ok(s: &str) -> bool {
@@ -628,5 +762,148 @@ mod tests {
         assert_eq!(time_policy_key().unwrap(), infra(FAMILY_TIME_POLICY));
         assert_eq!(time_frontier_key().unwrap(), infra(FAMILY_TIME_FRONTIER));
         assert_ne!(time_policy_key().unwrap(), time_frontier_key().unwrap());
+        let nk = node_time_status_key(&[7; 16]).unwrap();
+        assert!(
+            scope.check_member(&nk).is_err(),
+            "a tenant scope reached 0x18"
+        );
+        assert!(node_time_status_key(&[0; 16]).is_err());
+    }
+
+    fn status(node: u8) -> NodeTimeStatus {
+        NodeTimeStatus {
+            node_id: vec![node; 16],
+            state: NodeTimeState::Qualified as i32,
+            block_reason: 0,
+            lower_ms: 1_794_268_800_000,
+            upper_ms: 1_794_268_800_040,
+            uncertainty_ms: 40,
+            sources_agreeing: 2,
+            last_sample_age_ms: 900,
+            test_clock: false,
+            policy_generation: 1,
+        }
+    }
+
+    /// ALLOW: a qualified status, an unqualified one without an interval and a blocked one with its reason round-trip
+    /// canonically. DENY: every rule of `node-time-status.v1`, and a test clock on a production read.
+    #[test]
+    fn the_node_time_status_rules() {
+        let none = NodeTimeStatus {
+            state: NodeTimeState::Unqualified as i32,
+            lower_ms: 0,
+            upper_ms: 0,
+            uncertainty_ms: 0,
+            sources_agreeing: 0,
+            policy_generation: 0,
+            ..status(7)
+        };
+        let blocked = NodeTimeStatus {
+            state: NodeTimeState::Blocked as i32,
+            block_reason: TimeBlockReason::Rollback as i32,
+            ..status(7)
+        };
+        for ok in [status(7), none.clone(), blocked.clone()] {
+            let b = encode_body(&ok).unwrap();
+            assert_eq!(decode_body::<NodeTimeStatus>(&b).unwrap(), ok);
+            ok.check_production().unwrap();
+        }
+        let bad = [
+            NodeTimeStatus {
+                node_id: vec![0; 16],
+                ..status(7)
+            },
+            NodeTimeStatus {
+                node_id: vec![7; 15],
+                ..status(7)
+            },
+            NodeTimeStatus {
+                state: 0,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                state: 6,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                block_reason: 0,
+                ..blocked.clone()
+            },
+            NodeTimeStatus {
+                block_reason: 6,
+                ..blocked.clone()
+            },
+            NodeTimeStatus {
+                block_reason: TimeBlockReason::Rollback as i32,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                lower_ms: 50,
+                upper_ms: 40,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                lower_ms: 0,
+                upper_ms: 40,
+                uncertainty_ms: 40,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Qualified as i32,
+                ..none.clone()
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Degraded as i32,
+                ..none.clone()
+            },
+            NodeTimeStatus {
+                uncertainty_ms: 39,
+                ..status(7)
+            },
+            NodeTimeStatus {
+                uncertainty_ms: 1,
+                ..none.clone()
+            },
+            NodeTimeStatus {
+                sources_agreeing: 17,
+                ..status(7)
+            },
+        ];
+        for b in bad {
+            assert!(
+                decode_body::<NodeTimeStatus>(&b.encode_to_vec()).is_err(),
+                "{b:?}"
+            );
+        }
+        let tc = NodeTimeStatus {
+            test_clock: true,
+            ..status(7)
+        };
+        let read = decode_body::<NodeTimeStatus>(&encode_body(&tc).unwrap()).unwrap();
+        assert!(read.check_production().is_err());
+    }
+
+    /// DENY: a node's status under another node's key is never encoded and never decoded; the envelope refuses the
+    /// other time families. ALLOW: a status under its own node's key round-trips.
+    #[test]
+    fn a_node_time_status_lives_only_under_its_own_node_key() {
+        let (k7, k8) = (
+            node_time_status_key(&[7; 16]).unwrap(),
+            node_time_status_key(&[8; 16]).unwrap(),
+        );
+        let v = encode_time_record(&k7, &status(7), 4).unwrap();
+        assert_eq!(
+            decode_time_record::<NodeTimeStatus>(&k7, &v).unwrap(),
+            (status(7), 4)
+        );
+        assert!(encode_time_record(&k8, &status(7), 1).is_err());
+        assert!(decode_time_record::<NodeTimeStatus>(&k8, &v).is_err());
+        // the empty-tuple families refuse a node key, and 0x18 refuses theirs
+        assert!(decode_time_record::<TimeFrontier>(&k7, &v).is_err());
+        assert!(encode_time_record(&time_frontier_key().unwrap(), &status(7), 1).is_err());
+        let mut long = k7.clone();
+        long.push(0);
+        assert!(encode_time_record(&long, &status(7), 1).is_err());
+        assert!(encode_time_record(k7.split_last().unwrap().1, &status(7), 1).is_err());
     }
 }

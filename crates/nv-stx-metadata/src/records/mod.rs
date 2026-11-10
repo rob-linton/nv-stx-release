@@ -38,8 +38,8 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
-// The infrastructure time state: TimePolicy 0x0F (0x0603) and TimeFrontier 0x16 (0x0604), SEAM-06 §3.15.2 (TrustedTime
-// T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
+// The infrastructure time state: TimePolicy 0x0F (0x0603), TimeFrontier 0x16 (0x0604) and NodeTimeStatus 0x18
+// (0x0605), SEAM-06 §3.15.2 (TrustedTime T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
 pub mod time_state;
 // NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
 pub mod node_window;

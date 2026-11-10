@@ -1,5 +1,6 @@
 //! nv-stx's SEAM-03 ruling (b) condition 1 (10 November 2026): the time-state methods of `TikvAuthority`
-//! (`read_time_state`, `cas_time_frontier`, `with_time_writer`) are CP-019-internal, and only nv-stx-storage calls them.
+//! (`read_time_state`, `cas_time_frontier`, `with_time_writer`, and `put_node_time_status` under the same rules) are
+//! CP-019-internal, and only nv-stx-storage calls them.
 //! No source outside this crate and `services/nv-stx-storage/` names them, and no source anywhere gives the time bodies
 //! a `Record` impl (which would open a scoped, typed path to families 0x0F and 0x16).
 //!
@@ -11,15 +12,17 @@
 use std::path::{Path, PathBuf};
 
 /// The names only CP-019 and nv-stx-storage may use.
-const METHODS: [&str; 3] = [
+const METHODS: [&str; 4] = [
     concat!("read_time", "_state("),
     concat!("cas_time", "_frontier("),
     concat!("with_time", "_writer("),
+    concat!("put_node_time", "_status("),
 ];
-/// A typed, scoped path to either body.
-const RECORD_IMPLS: [&str; 2] = [
+/// A typed, scoped path to any of the bodies.
+const RECORD_IMPLS: [&str; 3] = [
     concat!("Record for Time", "Policy"),
     concat!("Record for Time", "Frontier"),
+    concat!("Record for NodeTime", "Status"),
 ];
 /// The trees allowed to call the methods.
 const ALLOWED: [&str; 2] = [
