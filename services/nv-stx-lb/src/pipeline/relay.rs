@@ -186,6 +186,17 @@ pub(super) fn unresolved_get_code(c: ErrorCode) -> ErrorCode {
     }
 }
 
+/// The code a `ResolveRead` refusal renders with: for a `Null` selector, CP-019's `ERR_FEATURE_DISABLED` (a versioned or
+/// suspended bucket) is the `S3_OPERATION_UNSUPPORTED` 501 the request got before the null version was served, so the
+/// versioned answer is unchanged; every other code, and every code of a `Current` resolve, is as answered.
+pub(super) fn null_refusal(version: PublicVersionSelector, c: ErrorCode) -> ErrorCode {
+    if version == PublicVersionSelector::Null && c == err::ERR_FEATURE_DISABLED {
+        s3_codes::S3_OPERATION_UNSUPPORTED
+    } else {
+        c
+    }
+}
+
 pub(super) fn exec_err(e: ExecFail) -> S3Error {
     tracing::warn!(
         err.code = e.code.name(),
@@ -382,8 +393,14 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
-    fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
+    /// The C2 `ResolveRead` of the key's `version` (`Current`, or a GET's or HEAD's `Null`), in the accepted decision's
+    /// context.
+    fn resolve_request(
+        r: &Relay<'_, '_>,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> ResolveRead {
         ResolveRead {
             ctx: LbVerifiedContext {
                 endpoint: r.ev.endpoint,
@@ -399,7 +416,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             bucket: r.decided.bucket.bucket,
             key: key_bytes.to_vec(),
-            version: PublicVersionSelector::Current,
+            version,
             range: None,
             window_pages: 1,
         }
@@ -414,10 +431,26 @@ impl<C: MonotonicClock> Pipeline<C> {
         scope: NamespaceScope,
         key_bytes: &[u8],
     ) -> Result<LbReadPlan, S3Error> {
-        let resolve = Self::resolve_request(r, scope, key_bytes);
+        self.resolve_selected(r, eh, scope, key_bytes, PublicVersionSelector::Current)
+            .await
+    }
+
+    /// [`Self::resolve_current`] for a GET's or HEAD's selector. `Null` (`versionId=null`) resolves the current version
+    /// only on a never-versioned bucket, decided by CP-019 in the snapshot the decision is checked in; on a versioned
+    /// or suspended bucket it is `501 S3_OPERATION_UNSUPPORTED`, as before this fix, never a 404 that would say whether
+    /// a null version exists (SEAM-07 owner's condition 3, 10 November 2026).
+    pub(super) async fn resolve_selected(
+        &self,
+        r: &Relay<'_, '_>,
+        eh: &MetaHeader,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> Result<LbReadPlan, S3Error> {
+        let resolve = Self::resolve_request(r, scope, key_bytes, version);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
-            let c = e.resolve_code();
+            let c = null_refusal(version, e.resolve_code());
             // SEAM-14 INV-AUZ-29: the decision's generation or a guard moved since it was read, so a cached answer for
             // this credential and bucket is dropped, and the request is refused (never served on the old answer)
             if c == auz::AUZ_POLICY_CHANGED {
@@ -454,7 +487,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(err::ERR_INTERNAL));
         };
         // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds
-        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        let plan = self
+            .resolve_selected(&r, &eh, scope, key_bytes, normalized.version)
+            .await?;
         precondition(&normalized.conditions, &plan)?;
         let version = plan.public_version.map(|v| v.to_string());
         // LbReadPlan 15: the resolved version's stored user metadata
@@ -564,6 +599,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let peer = exec.peer();
         // checked below against the version this GET pins, then never sent (the v1 wire has no conditions)
         let conditions = core::mem::take(&mut normalized.conditions);
+        let selector = normalized.version;
         let scope = *r.authority.scope();
         let eh = MetaHeader {
             scope: envelope_scope(&scope, &r.decided.view),
@@ -609,6 +645,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
+                    // the current version, also for a GET of `versionId=null`: CP-019 resolves `Null` to the current
+                    // version only on a never-versioned bucket (`resolve_selected` below), and the token binds the
+                    // generation it named (SEAM-07 INV-S3-32). The kernel mints a read for a resolved generation only
+                    // under `Current` (SEAM-14 `read_from_unresolved`), so `Null` here refused every such GET (pilot
+                    // review HIGH-1)
                     selector: PublicVersionSelector::Current,
                 }),
                 authorized_range: None,
@@ -666,7 +707,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
-            let resolve = Self::resolve_request(&r, scope, key_bytes);
+            let resolve =
+                Self::resolve_request(&r, scope, key_bytes, PublicVersionSelector::Current);
             let deleted = || {
                 Relayed::Response(
                     self.adapter
@@ -719,7 +761,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // which checks the client's region against the resolved length before any transfer and writes the body there;
         // the unresolved read would serve it inline over the connection, a transport the client did not ask for
         let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
-        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
+        // SEAM-07 INV-S3-32: a GET of `versionId=null` keeps the resolved path too: CP-019 decides in its snapshot that
+        // the bucket was never versioned and names the generation, which the capability below binds before any read
+        let current = selector == PublicVersionSelector::Current;
+        if let (true, false, true, Some(if_match)) = (get, cuobject, current, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -865,7 +910,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Some((w, d))
                 }
             };
-            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let plan = self
+                .resolve_selected(&r, &eh, scope, key_bytes, selector)
+                .await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =
@@ -1037,6 +1084,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             _ => PutMetadata::default(),
         };
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
+        // byte; a refusal is the final answer and storage sees nothing of the PUT
+        if normalized.op == S3OperationId::PutObject {
+            super::put_admit::admit(self.gate.as_ref(), &ctx, &metadata)
+                .await
+                .map_err(code)?;
+        }
         let begun = exec
             .begin_put(
                 &eh,

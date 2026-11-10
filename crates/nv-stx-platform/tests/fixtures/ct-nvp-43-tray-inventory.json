@@ -1,0 +1,11 @@
+{
+  "_comment": "CT-NVP-43 golden fixture (SEAM-26 INV-NVP-47, PRESERVE): the same tray with the agent's probe of one BlueField (mode read as nic, while the fleet manager says DPU) and the operator's inventory of the other. Expected: both present, the probed one with the probe's mode, the imported one with no mode, a fleet-only third device Unassigned.",
+  "claims": [
+    { "device": "tray07-bf-a", "source": { "kind": "fleet-manager-mode", "manager": "mission-control", "mode": "DPU" } },
+    { "device": "tray07-bf-a", "source": { "kind": "tray-inventory", "probe": "pcie-rshim", "dpu_mode": "nic" } },
+    { "device": "tray07-bf-b", "source": { "kind": "management-address", "address": "10.40.7.12" } },
+    { "device": "tray07-bf-b", "source": { "kind": "operator-inventory", "import_id": 41 } },
+    { "device": "tray07-bf-c", "source": { "kind": "fleet-manager-mode", "manager": "bcm", "mode": "DPU" } }
+  ],
+  "expect": { "count": 2, "unassigned": ["tray07-bf-c"], "present": ["tray07-bf-a", "tray07-bf-b"], "modes": { "tray07-bf-a": "nic" } }
+}

@@ -75,9 +75,8 @@ mod resolve;
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
-/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
-/// path; not an adapter operation.
-#[cfg(feature = "bed-config-source")]
+/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a read beside the adapter, in every build, sharing its
+/// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
 use zeroize::Zeroizing;
@@ -1440,7 +1439,6 @@ impl<S: PolicySnapshot> Prefetch<S> {
     /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones) with the value it was
     /// answered, and hand the list to `sink` when this prefetch is dropped. S6 B1: the values let a read-lease populate
     /// cache only what this very read saw.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn record_reads(&mut self, max: usize, sink: ReadSink) {
         self.reads = Some(ReadLog {
             reads: Vec::new(),

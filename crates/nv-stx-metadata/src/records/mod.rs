@@ -42,6 +42,8 @@ pub mod destination_grant;
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// BackupRecord 0xB0 kinds 0x0C BackupCoverage and 0x0B BackupKeyDependency (SEAM-24 §3.12.1; pilot 0x0325/0x0326).
+pub mod backup;
 // NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
 pub mod node_window;
 // P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).

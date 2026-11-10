@@ -2105,6 +2105,8 @@ name = "nv-stx-billing"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-telemetry",
+ "nv-stx-types",
  "prost 0.14.4",
  "toml",
 ]
@@ -2908,6 +2910,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-config",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",

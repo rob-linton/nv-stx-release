@@ -2361,6 +2361,101 @@ fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain
     assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
 }
 
+/// SEAM-24 §3.12.1 (XO ruling (ii) condition 2): the one typed `0x0B` writer puts the dependency and the namespace's
+/// coverage as accepted in the same transaction. ALLOW: over no coverage row it writes `Some(accepted_seq)`; over a
+/// never-accepted row likewise. PRESERVE: over an accepted row it keeps the first seq (never lowered, never raised past
+/// the first). Both keys are the namespace's own (BackupRecord `0xB0`, kinds `0x0C` and `0x0B` with the sub suffix).
+#[test]
+fn upsert_key_dependency_writes_the_row_and_accepted_coverage_together() {
+    use crate::records::backup::{
+        BackupCoverage, BackupKeyDependency, RepositoryDependency, RepositoryState,
+    };
+    let s = scope(0x22, ScopePurpose::ObjectIo).unwrap();
+    let ns_id = s.namespace_id().unwrap();
+    let ck = BackupCoverageKey { namespace: ns_id };
+    let dk = BackupKeyDependencyKey {
+        key_id: [0x4B; 16],
+        key_version: 3,
+    };
+    let dep = BackupKeyDependency {
+        security_domain: vec![0x0F; 16],
+        purpose: 1,
+        provider: b"kms-1".to_vec(),
+        repositories: vec![RepositoryDependency {
+            repository_id: vec![0x22; 16],
+            first_seq: 5,
+            last_seq: 5,
+            state: RepositoryState::Live as i32,
+        }],
+    };
+    let seq = |n| core::num::NonZeroU64::new(n).unwrap();
+    let coverage_written = |stored: Option<BackupCoverage>, accepted| {
+        let mem = Mem::default();
+        if let Some(c) = stored {
+            let mut body = Vec::new();
+            c.encode_body(&mut body).unwrap();
+            mem.rows
+                .lock()
+                .unwrap()
+                .insert(ck.encode(&s).unwrap(), (1, body));
+        }
+        let mut t = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+        block_on(upsert_key_dependency(
+            &mut t,
+            ns_id,
+            &dk,
+            &dep,
+            seq(accepted),
+        ))
+        .unwrap();
+        let find = |k: &[u8]| {
+            t.writes
+                .iter()
+                .find(|(w, _)| w.as_slice() == k)
+                .and_then(|(_, b)| b.clone())
+        };
+        let dep_body = find(&dk.encode(&s).unwrap()).expect("the dependency row is written");
+        assert_eq!(BackupKeyDependency::decode_body(&dep_body, 1).unwrap(), dep);
+        let c = find(&ck.encode(&s).unwrap()).expect("the coverage row is written");
+        BackupCoverage::decode_body(&c, 1)
+            .unwrap()
+            .first_accepted_seq
+    };
+    assert_eq!(coverage_written(None, 5), Some(5), "no coverage row");
+    assert_eq!(
+        coverage_written(
+            Some(BackupCoverage {
+                first_accepted_seq: None
+            }),
+            5
+        ),
+        Some(5),
+        "never accepted"
+    );
+    assert_eq!(
+        coverage_written(
+            Some(BackupCoverage {
+                first_accepted_seq: Some(2)
+            }),
+            5
+        ),
+        Some(2),
+        "the first stays the first"
+    );
+    // the keys: family 0xB0, kind 0x0C with the namespace's id; kind 0x0B with key_id and the u64 sub suffix
+    let mut tail = vec![0xB0, 0x0C];
+    tail.extend_from_slice(ns_id.as_bytes());
+    assert!(ck.encode(&s).unwrap().ends_with(&tail));
+    let mut tail = vec![0xB0, 0x0B];
+    tail.extend_from_slice(&[0x4B; 16]);
+    tail.extend_from_slice(&3u64.to_be_bytes());
+    assert!(dk.encode(&s).unwrap().ends_with(&tail));
+    assert_eq!(
+        validate_key(&dk.encode(&s).unwrap()).unwrap().1.name,
+        "BackupRecord"
+    );
+}
+
 /// WP-D2-04 slice 5 review H1: every job family key validates against the generated registry (the one CP-019's
 /// commit checks every put against), so a job record family missing from `key-layout.v1.toml` fails here, not on the
 /// bed.
