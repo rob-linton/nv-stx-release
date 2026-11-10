@@ -321,6 +321,15 @@ Registry rules [PROPOSED] (OD-DM-20):
   SEAM-12 `mb` 0x00F1 `IngressMemberId` (OD-NET-16: members are keyed by SEAM-11 `InstanceRef`). Added at the same
   reconciliation: TOP 0x0028-0x002B (`st`, `pw`, `dp`, `is`; SEAM-11 OD-TOP-24) and MD 0x002C `mx`
   (SEAM-03 OD-MD-11). Each owning document changes in the same commit series (§13).
+- [PROPOSED] (P9 9b-2a, SEAM-02 owner ruling Q3 of 10 November 2026 (a), conditions 1 and 2; on main through #1848 at
+  3c1ff9d3c) `TenantId` 0x0001 and `NamespaceId` 0x0002 have one more issuer than the table's cell: the first pair at
+  cluster bootstrap is drawn by nv-stx-storage's first-tenant driver through the storage bootstrap funnel, the
+  feature `bootstrap-mint` (storage only, SEAM-01 `[kernel-features]`), `ids::STORAGE_BOOTSTRAP_ISSUED` and the single
+  draw site `nv_stx_kernel::bootstrap::draw_first_tenant_ids`, called only from nv-stx-storage's
+  `src/first_tenant.rs`. Every other tenant and namespace stays CP-023's. Operator-chosen IDs are refused (Q3 (b)).
+  This note sits outside the table on purpose: the kernel minter's oracle (`nv-stx-kernel` `ids.rs`) reads every
+  single-kind cell that names the kernel as part of `KERNEL_ISSUED`, which these two kinds are not. Conditions 3 and 4
+  (drawn once and latched in `0x2B`, reused on resume, §3.20's never-reused check in T2) are written when 9b-2b lands.
 
 [PROPOSED] (#1103, lane nv-stx3) **SEAM-02 §3.2, ConsoleBindingId 0x001A.** In the "Issued by" column, add nv-stx-agent (card-side register). Since B5 it is in `[mint.kinds] "nv-stx-agent"`. The agent already drew 0x001B EnrollmentClaimId, so that is unchanged.
 

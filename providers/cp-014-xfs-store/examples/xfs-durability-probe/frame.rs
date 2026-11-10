@@ -207,6 +207,7 @@ pub(crate) fn segment_header(
     target: u64,
 ) -> Result<Vec<u8>, String> {
     encode_segment_header(&SegmentHeaderV1 {
+        required_features: 0,
         optional_features: 0,
         record_alignment: ALIGN,
         check_block_size: CHECK_BLOCK,
