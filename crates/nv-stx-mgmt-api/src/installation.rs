@@ -8,7 +8,10 @@
 //! - `desired_state` must be `"active"`; anything else is `unsupported_feature`.
 //! - `expected_generation` is a canonical decimal string, the installation generation `n` the caller expects current.
 //! - `target_instance` is checked here for its shape only; the agent admits only an entry of SEAM-19's closed
-//!   `HOSTABLE_PROVIDERS` list (this crate has no `nv-stx-config` edge).
+//!   `HOSTABLE_PROVIDERS` list.
+//!
+//! `POST …/{installation_id}/revoke` takes [`RevokeRequest`] (its `reason` checked by the `0x8032` key 25 rule of
+//! `nv-stx-config`, this crate's L1 same-layer edge) and answers [`InstallationRevoked`].
 //!
 //! The answer is SEAM-17 §3.14.3's 202 operation: [`InstallationAccepted`] carries the installation ID, the
 //! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
@@ -259,10 +262,80 @@ pub fn revoke_path(id: &InstallationId) -> String {
     format!("{}{REVOKE_SUFFIX}", installation_path(id))
 }
 
+/// The revoke's `mode` words: [`TEARDOWN_DRAIN`] (the default) and [`TEARDOWN_CANCEL`], exactly the words the removal's
+/// `?teardown=` takes.
+pub const REVOKE_MODES: [&str; 2] = [TEARDOWN_DRAIN, TEARDOWN_CANCEL];
+
+/// The request body of `POST …/{installation_id}/revoke` (SEAM-17 §3.14.3 `RevokeRequest { reason, mode }`; code
+/// first). Unknown members are refused, `deadline_s` among them (no stop path exists, so a drain deadline would be a
+/// promise the node cannot keep), and so is a `mode` that is not a string (SEAM-17's `Drain { deadline_s }` object).
+/// - `reason` is required: the `0x8032` key 25 rule ([`nv_stx_config::installation_record::reason_ok`]: 1..=256
+///   bytes of UTF-8 without a Unicode Cc or Cf character), stored exactly as received, and never shaped like a token
+///   or key ([`secret_shaped`]): otherwise `validation_failed` naming `reason`.
+/// - `mode` is optional: `drain` (the default) or `cancel`, the removal's teardown words; anything else is
+///   `validation_failed` naming `mode`. It is recorded (the audit details' `mode`) and has no other effect yet: the
+///   agent has no stop path to the hosted supervisors.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeRequest {
+    /// Why the installation is revoked: free operator text, kept in the record, never in the audit stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `drain` or `cancel`; absent is `drain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// A checked [`RevokeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokeAsked {
+    /// The reason, exactly as received.
+    pub reason: String,
+    /// The mode asked for.
+    pub mode: nv_stx_config::installation_record::Teardown,
+}
+
+impl RevokeRequest {
+    /// The v1 checks, in order: `reason` (present, the key 25 rule, not secret-shaped), then `mode`.
+    ///
+    /// # Errors
+    /// [`CreateRefusal::Field`] naming the first member refused.
+    pub fn check(&self) -> Result<RevokeAsked, CreateRefusal> {
+        use nv_stx_config::installation_record::{Teardown, reason_ok};
+        let reason = match self.reason.as_deref() {
+            Some(r) if reason_ok(r) && !secret_shaped(r) => r.to_owned(),
+            _ => return Err(CreateRefusal::Field("reason")),
+        };
+        let mode = match self.mode.as_deref() {
+            None | Some(TEARDOWN_DRAIN) => Teardown::Drain,
+            Some(TEARDOWN_CANCEL) => Teardown::Cancel,
+            Some(_) => return Err(CreateRefusal::Field("mode")),
+        };
+        Ok(RevokeAsked { reason, mode })
+    }
+}
+
+/// Whether `text`, or any whitespace-separated word of it, is shaped like key or token material: nv-stxctl's rule for
+/// a secret-looking argument (`tools/nv-stxctl/src/recovery.rs` `looks_secret`, the broader of the CLI's two; a binary
+/// this crate cannot import), so a secret pasted as a reason is refused rather than journalled: a PEM armour line
+/// (`-----BEGIN`), an nv-stx token prefix (`nvx1`, SEAM-17 §3.24.1's shape), or 43 or more bytes of base64 or
+/// base64url alphabet only.
+#[must_use]
+pub fn secret_shaped(text: &str) -> bool {
+    let word = |a: &str| {
+        a.contains("-----BEGIN")
+            || a.starts_with("nvx1")
+            || (a.len() >= 43
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_' | b'=')))
+    };
+    word(text) || text.split_whitespace().any(word)
+}
+
 /// The 202 of `POST /v1/system/plugin-installations/{installation_id}/revoke` (`system.plugin_installations.revoke`,
 /// SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 `Active -> Revoked`; code first): the installation is `revoked`, its
 /// revocation floor recorded (SEAM-16 §3.3 `RevocationFloor`), and its `plugin_installation` operation, already
-/// `succeeded` (the provider unit is not stopped by this slice). No request body is read.
+/// `succeeded` (the provider unit is not stopped by this slice). The request body is a [`RevokeRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationRevoked {
@@ -314,6 +387,9 @@ pub struct InstallationView {
     /// A revoked installation's revocation floor (`0x8032` key 7, kept by its removal too); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_floor: Option<DesiredGeneration>,
+    /// A revoked installation's reason, as its revoke received it (`0x8032` key 25); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
@@ -450,10 +526,83 @@ mod tests {
         }
         assert!(p(r#"{"desired_state":"enabled","extra":1}"#).is_err());
         assert!(p(r#"{"desired_state":1}"#).is_err());
+        assert_eq!(REVOKE_MODES, [TEARDOWN_DRAIN, TEARDOWN_CANCEL]);
         let id = InstallationId::from_bytes([0x17; 16]).unwrap();
         assert_eq!(
             installation_path(&id),
             format!("{INSTALLATIONS_PATH}/{}", id.to_text())
         );
+    }
+
+    /// The revoke body: `reason` required (the key 25 rule, never secret-shaped), `mode` drain (default) or cancel,
+    /// unknown members (`deadline_s`) and a non-string `mode` refused by the parse.
+    #[test]
+    fn the_v1_revoke_body_and_its_refusals() {
+        use nv_stx_config::installation_record::Teardown;
+        let p = |s: &str| serde_json::from_str::<RevokeRequest>(s);
+        let ok = |s: &str| p(s).unwrap().check().unwrap();
+        assert_eq!(
+            ok(r#"{"reason":"credential leak"}"#),
+            RevokeAsked {
+                reason: "credential leak".into(),
+                mode: Teardown::Drain
+            }
+        );
+        assert_eq!(ok(r#"{"reason":"x","mode":"drain"}"#).mode, Teardown::Drain);
+        assert_eq!(
+            ok(r#"{"reason":"x","mode":"cancel"}"#).mode,
+            Teardown::Cancel
+        );
+        // 256 bytes of prose-shaped text (a single 256-byte base64-alphabet word would be secret-shaped)
+        let max = "r ".repeat(128);
+        assert_eq!(ok(&format!(r#"{{"reason":"{max}"}}"#)).reason, max);
+        assert_eq!(ok(r#"{"reason":"révoqué"}"#).reason, "révoqué");
+        let long = "r".repeat(257);
+        let cf_body = |c: u32| format!(r#"{{"reason":"a{}b"}}"#, char::from_u32(c).unwrap());
+        for (body, field) in [
+            ("{}", "reason"),
+            (r#"{"mode":"drain"}"#, "reason"),
+            (r#"{"reason":""}"#, "reason"),
+            (&*format!(r#"{{"reason":"{long}"}}"#), "reason"),
+            (r#"{"reason":"a\nb"}"#, "reason"),
+            (r#"{"reason":"a\u0000b"}"#, "reason"),
+            // U+202E and U+200B (Cf characters), built from their code points: a literal would hide them
+            (&*cf_body(0x202e), "reason"),
+            (&*cf_body(0x200b), "reason"),
+            (r#"{"reason":"nvx1a_0123456789abcdef"}"#, "reason"),
+            (r#"{"reason":"leaked nvx1r_abcdefghijklmnop"}"#, "reason"),
+            (r#"{"reason":"-----BEGIN PRIVATE KEY-----"}"#, "reason"),
+            (
+                r#"{"reason":"key AKIAabcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"}"#,
+                "reason",
+            ),
+            (r#"{"reason":"x","mode":"bogus"}"#, "mode"),
+            (r#"{"reason":"x","mode":"Drain"}"#, "mode"),
+            (r#"{"reason":"x","mode":""}"#, "mode"),
+        ] {
+            assert_eq!(
+                p(body).unwrap().check(),
+                Err(CreateRefusal::Field(field)),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"reason":"x","deadline_s":30}"#,
+            r#"{"reason":"x","mode":{"drain":{"deadline_s":30}}}"#,
+            r#"{"reason":7}"#,
+            r#"{"reason":"x","mode":2}"#,
+            "",
+        ] {
+            assert!(p(body).is_err(), "{body}");
+        }
+        // PRESERVE: ordinary prose, a short hex fragment and a 42-byte word are not secret-shaped
+        for text in [
+            "credential leak in release 0.5.0",
+            "CVE-2026-1234: see ticket OPS-77",
+            &"a".repeat(42),
+        ] {
+            assert!(!secret_shaped(text), "{text}");
+        }
+        assert!(secret_shaped(&"a".repeat(43)));
     }
 }
