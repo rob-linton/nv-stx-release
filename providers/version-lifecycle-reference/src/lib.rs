@@ -14,17 +14,33 @@
 //! [AWS versioning behavior](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
 //!
 //! S4.6 Object Lock slice 1: legal hold. Its lock state is schema 1, one byte, `0x01` = legal hold ON; with the hold
-//! OFF there is no lock state, so field 64 is removed (SEAM-03 R5 condition 4). A hold is placed only in a
-//! versioning-Enabled bucket (core asks `admit_legal_hold` only to place one; clearing is always admitted) (interim `LK_OBJECT_LOCK_NOT_ENABLED` until slice 2's bucket Object Lock configuration;
-//! S3 itself refuses Object Lock settings on a bucket without Object Lock). A version whose hold is ON is never
+//! OFF there is no lock state, so field 64 is removed (SEAM-03 R5 condition 4). A version whose hold is ON is never
 //! removed (`LK_LEGAL_HOLD_ACTIVE`, SEAM-06 INV-LK-25).
+//!
+//! S4.6 Object Lock slice 2: the bucket's Object Lock configuration, the same owner and schema 1, in the bucket's
+//! attachment (BucketRecord field 64; present = lock-enabled, owner rulings of 10 November 2026). Its bytes are exactly
+//! seven, `[0xB1, mode, unit, amount (u32 big-endian)]`: mode 1 GOVERNANCE or 2 COMPLIANCE, unit 1 days or 2 years,
+//! amount 1..=36,500 days or 1..=100 years (CP-021's `DEFAULT_RETENTION_DAYS_MAX` / `YEARS_MAX`); mode, unit and amount
+//! are all zero exactly when there is no default rule. Anything else is refused, never read as "no rule"
+//! (`ERR_INTERNAL`, as for a version's bytes). The tag byte `0xB1` and the length keep the two kinds apart: a version's
+//! `0x01` is never read as a bucket's configuration, nor a bucket's as a version's hold.
+//!
+//! - Enabling Object Lock needs versioning Enabled, else `LK_OBJECT_LOCK_NOT_ENABLED` (kind `state_conflict`, 409:
+//!   S3 answers `InvalidBucketState` 409 to PutObjectLockConfiguration on a bucket whose versioning is not Enabled).
+//!   Once enabled it stays: there is no disabled configuration to set, and only the rule changes.
+//! - A rule out of the bounds above is `S3_XML_MALFORMED` (kind `invalid_argument`, 400), the code CP-021's parser
+//!   answers for the same document (`retention_count`), so a client sees one answer whichever layer refuses it.
+//! - A hold is placed only in a lock-enabled bucket (`LK_OBJECT_LOCK_NOT_ENABLED` otherwise; core asks
+//!   `admit_legal_hold` only to place one, clearing is always admitted).
+//!
 //! [AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
 #![forbid(unsafe_code)]
 
-use nv_stx_errors::{NvStxError, err, lk};
+use nv_stx_errors::{NvStxError, err, lk, s3};
 use nv_stx_extension_api::version_lifecycle::{
-    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Supersede,
-    VersionLifecycleProvider, VersioningState,
+    DefaultRetention, DeleteDisposition, LegalHold, LockConfig, LockOwner, PublicVersion,
+    PublishDisposition, RetentionMode, RetentionPeriod, Supersede, VersionLifecycleProvider,
+    VersioningState,
 };
 use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::{ArtifactDigest, ProviderRef};
@@ -59,6 +75,76 @@ fn hold_of(lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
         Some(b) if b == HELD => Ok(LegalHold::On),
         Some(_) => Err(NvStxError::builder(err::ERR_INTERNAL).build()),
     }
+}
+
+/// The tag byte of a bucket's Object Lock configuration.
+const BUCKET_TAG: u8 = 0xB1;
+/// The longest default retention in days (CP-021 `DEFAULT_RETENTION_DAYS_MAX`).
+pub const DEFAULT_RETENTION_DAYS_MAX: u32 = 36_500;
+/// The longest default retention in years (CP-021 `DEFAULT_RETENTION_YEARS_MAX`).
+pub const DEFAULT_RETENTION_YEARS_MAX: u32 = 100;
+
+/// A rule within the bounds, or `S3_XML_MALFORMED` (module doc).
+fn in_bounds(rule: DefaultRetention) -> Result<DefaultRetention, NvStxError> {
+    let ok = match rule.period {
+        RetentionPeriod::Days(n) => (1..=DEFAULT_RETENTION_DAYS_MAX).contains(&n),
+        RetentionPeriod::Years(n) => (1..=DEFAULT_RETENTION_YEARS_MAX).contains(&n),
+    };
+    if ok {
+        Ok(rule)
+    } else {
+        Err(NvStxError::builder(s3::S3_XML_MALFORMED).build())
+    }
+}
+
+/// A bucket configuration's canonical seven bytes (module doc).
+fn encode_config(config: &LockConfig) -> Result<Vec<u8>, NvStxError> {
+    let (mode, unit, amount) = match config.default_retention {
+        None => (0, 0, 0),
+        Some(rule) => {
+            let rule = in_bounds(rule)?;
+            let mode = match rule.mode {
+                RetentionMode::Governance => 1,
+                RetentionMode::Compliance => 2,
+            };
+            match rule.period {
+                RetentionPeriod::Days(n) => (mode, 1, n),
+                RetentionPeriod::Years(n) => (mode, 2, n),
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(7);
+    out.extend_from_slice(&[BUCKET_TAG, mode, unit]);
+    out.extend_from_slice(&amount.to_be_bytes());
+    Ok(out)
+}
+
+/// The configuration a bucket's bytes record; anything [`encode_config`] never writes is refused (`ERR_INTERNAL`),
+/// never read as "no rule".
+fn decode_config(bytes: &[u8]) -> Result<LockConfig, NvStxError> {
+    let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+    let [BUCKET_TAG, mode, unit, a0, a1, a2, a3] = *bytes else {
+        return Err(internal());
+    };
+    let amount = u32::from_be_bytes([a0, a1, a2, a3]);
+    let default_retention = match (mode, unit, amount) {
+        (0, 0, 0) => None,
+        (1 | 2, 1 | 2, _) => {
+            let mode = if mode == 1 {
+                RetentionMode::Governance
+            } else {
+                RetentionMode::Compliance
+            };
+            let period = if unit == 1 {
+                RetentionPeriod::Days(amount)
+            } else {
+                RetentionPeriod::Years(amount)
+            };
+            Some(in_bounds(DefaultRetention { mode, period }).map_err(|_| internal())?)
+        }
+        _ => return Err(internal()),
+    };
+    Ok(LockConfig { default_retention })
 }
 
 /// The provider. Stateless; [`PROVIDER`] is the one instance.
@@ -115,13 +201,49 @@ impl VersionLifecycleProvider for ReferenceVersioning {
         owner()
     }
 
-    fn admit_legal_hold(&self, state: VersioningState) -> Result<(), NvStxError> {
-        match state {
-            VersioningState::Enabled => Ok(()),
-            VersioningState::Unversioned | VersioningState::Suspended => {
-                Err(NvStxError::builder(lk::LK_OBJECT_LOCK_NOT_ENABLED).build())
+    /// Only in a lock-enabled bucket (nv-stx6 condition 4); bytes it never wrote are refused.
+    fn admit_legal_hold(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        match bucket_lock {
+            None => Err(NvStxError::builder(lk::LK_OBJECT_LOCK_NOT_ENABLED).build()),
+            Some(b) => decode_config(b).map(|_| ()),
+        }
+    }
+
+    fn lock_config(&self, bucket_lock: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        bucket_lock.map(decode_config).transpose()
+    }
+
+    /// Enabling needs versioning Enabled (`LK_OBJECT_LOCK_NOT_ENABLED`, module doc); a lock-enabled bucket's rule may
+    /// change (its versioning is Enabled by the record rule; anything else is refused as internal).
+    fn admit_lock_config_change(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        state: VersioningState,
+    ) -> Result<(), NvStxError> {
+        let enabled = state == VersioningState::Enabled;
+        match bucket_lock {
+            None if enabled => Ok(()),
+            None => Err(NvStxError::builder(lk::LK_OBJECT_LOCK_NOT_ENABLED).build()),
+            Some(b) => {
+                decode_config(b)?;
+                if enabled {
+                    Ok(())
+                } else {
+                    Err(NvStxError::builder(err::ERR_INTERNAL).build())
+                }
             }
         }
+    }
+
+    fn set_lock_config(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        next: &LockConfig,
+    ) -> Result<Vec<u8>, NvStxError> {
+        if let Some(b) = bucket_lock {
+            decode_config(b)?;
+        }
+        encode_config(next)
     }
 
     fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
@@ -187,22 +309,28 @@ mod tests {
         );
     }
 
-    /// S4.6 Object Lock slice 1. ALLOW: a hold in an Enabled bucket; ON writes one byte, OFF leaves no lock state; a
-    /// version with no lock state or with the hold OFF is removable. DENY: a hold outside an Enabled bucket
-    /// (`LK_OBJECT_LOCK_NOT_ENABLED`); removing a held version (`LK_LEGAL_HOLD_ACTIVE`); bytes it never wrote.
+    /// S4.6 Object Lock slice 1 (slice 2's admission). ALLOW: a hold in a lock-enabled bucket; ON writes one byte, OFF
+    /// leaves no lock state; a version with no lock state or with the hold OFF is removable. DENY: a hold in a bucket
+    /// that is not lock-enabled (`LK_OBJECT_LOCK_NOT_ENABLED`); removing a held version (`LK_LEGAL_HOLD_ACTIVE`);
+    /// bytes it never wrote.
     #[test]
     fn a_legal_hold_blocks_removal_until_it_is_off() {
-        use VersioningState as S;
         let p = &PROVIDER;
         let o = p.lock_owner().unwrap();
         assert_eq!(o.schema, LOCK_SCHEMA);
-        assert!(p.admit_legal_hold(S::Enabled).is_ok());
-        for s in [S::Unversioned, S::Suspended] {
-            assert_eq!(
-                p.admit_legal_hold(s).unwrap_err().code(),
-                lk::LK_OBJECT_LOCK_NOT_ENABLED
-            );
-        }
+        let enabled = p
+            .set_lock_config(
+                None,
+                &LockConfig {
+                    default_retention: None,
+                },
+            )
+            .unwrap();
+        assert!(p.admit_legal_hold(Some(&enabled)).is_ok());
+        assert_eq!(
+            p.admit_legal_hold(None).unwrap_err().code(),
+            lk::LK_OBJECT_LOCK_NOT_ENABLED
+        );
         let on = p.set_legal_hold(None, LegalHold::On).unwrap().unwrap();
         assert_eq!(p.legal_hold(Some(&on)).unwrap(), LegalHold::On);
         assert_eq!(
@@ -218,6 +346,158 @@ mod tests {
             assert!(
                 p.set_legal_hold(Some(bad), LegalHold::Off).is_err(),
                 "{bad:?}"
+            );
+        }
+    }
+
+    fn rule(mode: RetentionMode, period: RetentionPeriod) -> LockConfig {
+        LockConfig {
+            default_retention: Some(DefaultRetention { mode, period }),
+        }
+    }
+
+    /// The canonical encoding (oracle: the byte layout of the module doc, written out by hand here, never produced by
+    /// the encoder under test): each configuration encodes to exactly these bytes and decodes back to itself.
+    #[test]
+    fn the_bucket_configuration_round_trips_canonically() {
+        use RetentionMode::{Compliance, Governance};
+        use RetentionPeriod::{Days, Years};
+        let p = &PROVIDER;
+        let cases: [(LockConfig, [u8; 7]); 5] = [
+            (
+                LockConfig {
+                    default_retention: None,
+                },
+                [0xB1, 0, 0, 0, 0, 0, 0],
+            ),
+            (rule(Governance, Days(1)), [0xB1, 1, 1, 0, 0, 0, 1]),
+            (
+                rule(Governance, Days(36_500)),
+                [0xB1, 1, 1, 0, 0, 0x8E, 0x94],
+            ),
+            (rule(Compliance, Years(1)), [0xB1, 2, 2, 0, 0, 0, 1]),
+            (rule(Compliance, Years(100)), [0xB1, 2, 2, 0, 0, 0, 100]),
+        ];
+        for (config, bytes) in cases {
+            assert_eq!(p.set_lock_config(None, &config).unwrap(), bytes);
+            assert_eq!(p.lock_config(Some(&bytes)).unwrap(), Some(config));
+            // a rule change over a valid configuration gives the new one whole
+            assert_eq!(
+                p.set_lock_config(Some(&[0xB1, 1, 1, 0, 0, 0, 7]), &config)
+                    .unwrap(),
+                bytes
+            );
+        }
+        // ALLOW: no attachment is no configuration
+        assert_eq!(p.lock_config(None).unwrap(), None);
+    }
+
+    /// DENY: every byte string the encoder never writes is refused (`ERR_INTERNAL`), never read as "no rule"; a
+    /// version's hold byte is never a bucket's configuration, nor a bucket's configuration a version's hold (cross-kind).
+    #[test]
+    fn malformed_and_cross_kind_bytes_are_refused() {
+        let p = &PROVIDER;
+        let bad: &[&[u8]] = &[
+            &[],
+            &[0x01],                         // a version's hold
+            &[0xB1],                         // short
+            &[0xB1, 0, 0, 0, 0, 0],          // six bytes
+            &[0xB1, 0, 0, 0, 0, 0, 0, 0],    // trailing byte
+            &[0xB2, 0, 0, 0, 0, 0, 0],       // another tag
+            &[0x00, 0, 0, 0, 0, 0, 0],       // no tag
+            &[0xB1, 1, 0, 0, 0, 0, 0],       // a mode with no unit
+            &[0xB1, 0, 1, 0, 0, 0, 1],       // a unit with no mode
+            &[0xB1, 0, 0, 0, 0, 0, 1],       // an amount with no rule
+            &[0xB1, 3, 1, 0, 0, 0, 1],       // an unknown mode
+            &[0xB1, 1, 3, 0, 0, 0, 1],       // an unknown unit
+            &[0xB1, 1, 1, 0, 0, 0, 0],       // zero days
+            &[0xB1, 2, 2, 0, 0, 0, 0],       // zero years
+            &[0xB1, 1, 1, 0, 0, 0x8E, 0x95], // 36,501 days
+            &[0xB1, 2, 2, 0, 0, 0, 101],     // 101 years
+            &[0xB1, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF],
+        ];
+        for b in bad {
+            assert_eq!(
+                p.lock_config(Some(b)).unwrap_err().code(),
+                err::ERR_INTERNAL,
+                "{b:?}"
+            );
+            assert_eq!(
+                p.admit_legal_hold(Some(b)).unwrap_err().code(),
+                err::ERR_INTERNAL,
+                "{b:?}"
+            );
+            assert_eq!(
+                p.admit_lock_config_change(Some(b), VersioningState::Enabled)
+                    .unwrap_err()
+                    .code(),
+                err::ERR_INTERNAL,
+                "{b:?}"
+            );
+            assert!(
+                p.set_lock_config(
+                    Some(b),
+                    &LockConfig {
+                        default_retention: None
+                    }
+                )
+                .is_err(),
+                "{b:?}"
+            );
+        }
+        // a bucket's configuration is never a version's lock state
+        let enabled = [0xB1, 0, 0, 0, 0, 0, 0];
+        assert!(p.legal_hold(Some(&enabled)).is_err());
+        assert!(p.admit_removal(Some(&enabled)).is_err());
+        assert!(p.set_legal_hold(Some(&enabled), LegalHold::Off).is_err());
+    }
+
+    /// `admit_lock_config_change`. ALLOW: enabling in a versioning-Enabled bucket; changing the rule of a lock-enabled
+    /// one. DENY: enabling in an Unversioned or Suspended bucket (`LK_OBJECT_LOCK_NOT_ENABLED`, the 409 S3 answers as
+    /// `InvalidBucketState`); a lock-enabled record whose versioning is not Enabled (no record may hold one:
+    /// `ERR_INTERNAL`).
+    #[test]
+    fn object_lock_is_enabled_only_on_a_versioned_bucket() {
+        use VersioningState as S;
+        let p = &PROVIDER;
+        let enabled = [0xB1, 2, 2, 0, 0, 0, 1];
+        assert!(p.admit_lock_config_change(None, S::Enabled).is_ok());
+        assert!(
+            p.admit_lock_config_change(Some(&enabled), S::Enabled)
+                .is_ok()
+        );
+        for s in [S::Unversioned, S::Suspended] {
+            assert_eq!(
+                p.admit_lock_config_change(None, s).unwrap_err().code(),
+                lk::LK_OBJECT_LOCK_NOT_ENABLED
+            );
+            assert_eq!(
+                p.admit_lock_config_change(Some(&enabled), s)
+                    .unwrap_err()
+                    .code(),
+                err::ERR_INTERNAL
+            );
+        }
+    }
+
+    /// `set_lock_config`. ALLOW: the bounds themselves (round-trip test). DENY: a rule outside them is
+    /// `S3_XML_MALFORMED`, the code CP-021's parser gives the same document, and nothing is returned.
+    #[test]
+    fn a_rule_out_of_bounds_is_refused() {
+        use RetentionMode::{Compliance, Governance};
+        use RetentionPeriod::{Days, Years};
+        let p = &PROVIDER;
+        for config in [
+            rule(Governance, Days(0)),
+            rule(Compliance, Days(DEFAULT_RETENTION_DAYS_MAX + 1)),
+            rule(Governance, Years(0)),
+            rule(Compliance, Years(DEFAULT_RETENTION_YEARS_MAX + 1)),
+            rule(Compliance, Days(u32::MAX)),
+        ] {
+            assert_eq!(
+                p.set_lock_config(None, &config).unwrap_err().code(),
+                s3::S3_XML_MALFORMED,
+                "{config:?}"
             );
         }
     }
