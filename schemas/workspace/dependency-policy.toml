@@ -138,8 +138,8 @@ crates = [
   # never a normal dependency. tracing-subscriber 0.3.23 is also a direct dependency of nv-stx-lb and nv-stx-storage
   # since the XO's ruling of 6 November 2026 (the bed's stderr log), default features off, `std`, `fmt` and
   # `env-filter`: nv-stx-lb in every build since S1.23 (the XO ruling of 10 November 2026: the product lb logs its
-  # refusals to stderr), nv-stx-storage still in bed builds only (optional, `bed-config-source`); confined to those two
-  # packages in [first-party.confined] below:
+  # refusals to stderr), nv-stx-storage in every build since the XO's S1.23 e2e finding of 11 November 2026 (the
+  # product storage logs its failures to stderr); confined to those two packages in [first-party.confined] below:
   "tracing-subscriber", "tracing-log", "sharded-slab", "thread_local", "matchers", "nu-ansi-term", "valuable",
   "loom", "generator", "scoped-tls",
   # Deterministic CBOR and COSE_Sign1 (CBOR/COSE qualification; approved by nv-stx as option A in the SEAM-01 review
@@ -366,8 +366,8 @@ listenfd      = ["nv-stx-provider-sdk"]
 # P3a: nv-stx-storage's and nv-stx-lb's dev edges, for the product-identity tests (a cluster PKI signing the §3.4 bundle)
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb"] }
 # The services' stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber: nv-stx-lb
-# in every build since S1.23 (the XO ruling of 10 November 2026), nv-stx-storage in bed builds only
-# (`bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it transitively, under cfg(loom), as a
+# in every build since S1.23 (the XO ruling of 10 November 2026), nv-stx-storage in every build since the XO's S1.23
+# e2e finding (11 November 2026); libraries never do (SEAM-18 §3.3). loom still brings it transitively, under cfg(loom), as a
 # dev-dependency of nv-stx-nvidia.
 tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 # S1.9 C1b (nv-stx's SEAM-01 ruling (a), 7 November 2026; SEAM-23 §3.8 OD-CON-02): the outbound channel's h2, one
