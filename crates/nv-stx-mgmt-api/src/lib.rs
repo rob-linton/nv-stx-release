@@ -25,6 +25,8 @@ pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// The `0x0042` IdempotencyRecord host-journal payload codec (SEAM-17 §3.6; SEAM-20 §3.16 record fields).
+pub mod idempotency;
 pub mod meta;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;

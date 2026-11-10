@@ -755,24 +755,46 @@ fn the_trust_put_journals_one_batch_and_takes_effect() {
         (&v["source"], &v["generation"]),
         (&serde_json::json!("journal"), &serde_json::json!("6"))
     );
-    // exactly one batch: the 0x8011 record, then its audit record
+    // exactly one batch: the 0x8011 record, the answer's 0x0042 idempotency record, then the audit record
     let frames = journal_frames(&h);
     let new = &frames[before..];
-    assert_eq!(new.len(), 2);
+    assert_eq!(new.len(), 3);
     assert_eq!(
-        (new[0].record_type, new[1].record_type),
+        (new[0].record_type, new[1].record_type, new[2].record_type),
         (
             crate::mgmt::trust_record::RECORD_TYPE,
+            nv_stx_mgmt_api::idempotency::RECORD_TYPE,
             crate::journal::store::AUDIT_RECORD
         )
     );
     assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
-    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    assert!(new[1].flags & (FLAG_BATCH_START | FLAG_BATCH_END) == 0);
+    assert!(new[2].flags & FLAG_BATCH_START == 0 && new[2].flags & FLAG_BATCH_END != 0);
     let (json6, _) =
         crate::mgmt::trust_record::decode_trust_record(&new[0].payload, new[0].payload_version)
             .unwrap();
     assert_eq!(json6, gen6, "the exact bytes the PUT sent");
-    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = nv_stx_telemetry::audit::decode(&new[2].payload).unwrap();
+    // the 0x0042 record holds the answer and names this batch's audit event
+    let rec = nv_stx_mgmt_api::idempotency::decode_idempotency_record(
+        &new[1].payload,
+        new[1].payload_version,
+    )
+    .unwrap();
+    assert_eq!(
+        (rec.key.as_str(), rec.operation.as_str(), rec.http_status),
+        (TRUST_KEY, super::TRUST_UPDATE_OPERATION, 200)
+    );
+    assert_eq!(rec.etag.as_deref(), Some("\"6\""));
+    assert_eq!(
+        rec.body,
+        nv_stx_mgmt_api::idempotency::ReplayBody::Inline(body.clone().into_bytes())
+    );
+    assert_eq!(
+        rec.audit_ref.as_bytes().as_slice(),
+        ev.event().event_id.as_slice()
+    );
+    assert!(!rec.time_qualified, "the agent's clock is unqualified");
     let ev = ev.event();
     assert_eq!(
         ev.kind_code,
@@ -832,6 +854,183 @@ fn the_trust_put_journals_one_batch_and_takes_effect() {
         (source, policy.map(|p| p.generation)),
         (TrustSource::Journal, Some(6))
     );
+}
+
+/// The `0x0042` idempotency records among `frames`, decoded.
+fn idempotency_records(
+    frames: &[nv_stx_journal::frame::Frame],
+) -> Vec<nv_stx_mgmt_api::idempotency::IdempotencyRecord> {
+    use nv_stx_mgmt_api::idempotency::{RECORD_TYPE, decode_idempotency_record};
+    frames
+        .iter()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .map(|f| decode_idempotency_record(&f.payload, f.payload_version).unwrap())
+        .collect()
+}
+
+/// SEAM-17 INV-MGT-07/-10 (CT-MGT-10), the trust PUT across a restart. DENY: a host rebuilt from the same journal
+/// directory answers the same key and body with the stored 200 (`Idempotent-Replayed`, ETag `"6"`), never a 412
+/// against the generation it now holds, and journals nothing; the same key with another body is 409
+/// `ERR_IDEMPOTENCY_KEY_REUSED` and applies nothing. ALLOW: a new key applies once, and the journal holds exactly one
+/// change batch (`0x8011`, `0x0042`, audit) per applied key.
+#[test]
+fn ct_mgt_10_trust_put_replays_its_stored_answer_after_a_restart() {
+    use crate::mgmt::trust_record::RECORD_TYPE as TRUST_RECORD;
+    let d = tmp("trust-put-restart");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let gen6 = admissible_policy_json(6);
+    let (status, _, first) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{first}");
+    drop(h);
+
+    // the restart: the replay state comes back from the journal alone
+    let (h, _, _) = trust_host(&d.0);
+    let admin = login(&h);
+    let after_restart = journal_frames(&h).len();
+    let (status, head, body) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.contains("idempotent-replayed: true\r\n") && head.contains("etag: \"6\"\r\n"),
+        "{head}"
+    );
+    assert_eq!(body, first, "the stored answer, byte for byte");
+    assert_eq!(
+        journal_frames(&h).len(),
+        after_restart,
+        "a replay journals nothing"
+    );
+    // DENY: the same key with another body (and the current If-Match) is a conflict and runs nothing
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"6\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(
+        (status, detail(&b)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
+    );
+    assert_eq!(journal_frames(&h).len(), after_restart);
+    assert_eq!(trust_in_force(&h, &admin), 6);
+
+    // ALLOW: a new key applies once; its retry replays
+    let key7 = "trust-put-key-0000000007";
+    let gen7 = admissible_policy_json(7);
+    let (status, head, body7) = trust_put(&h, Some(&admin), Some("\"6\""), Some(key7), &gen7);
+    assert_eq!(status, 200, "{body7}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    let (status, head, again) = trust_put(&h, Some(&admin), Some("\"6\""), Some(key7), &gen7);
+    assert_eq!((status, again), (200, body7));
+    assert!(head.contains("idempotent-replayed: true\r\n"), "{head}");
+    assert_eq!(trust_in_force(&h, &admin), 7);
+    // one change batch per applied key: the seed (no key), gen 6 under TRUST_KEY, gen 7 under key7
+    let frames = journal_frames(&h);
+    let trust: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.record_type == TRUST_RECORD)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(trust.len(), 3, "gen 5 seeded, 6 and 7 applied once each");
+    for &i in &trust[1..] {
+        assert_eq!(
+            frames[i + 1].record_type,
+            nv_stx_mgmt_api::idempotency::RECORD_TYPE,
+            "each change carries its idempotency record in its own batch"
+        );
+    }
+    let keys: Vec<String> = idempotency_records(&frames)
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(keys, [TRUST_KEY.to_owned(), key7.to_owned()]);
+}
+
+/// SEAM-20 INV-ERR-24 (CT-MGT-10): the record is keyed by actor and key. DENY: another principal retrying with the
+/// first principal's key and body is a fresh request, so it never receives the first principal's stored 200: after a
+/// restart its stale If-Match is a plain 412 and nothing is journalled. ALLOW: the same key under that principal with
+/// the current If-Match applies, as its own record.
+#[test]
+fn ct_mgt_10_another_principal_never_gets_the_first_principals_answer() {
+    let d = tmp("trust-put-actor");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let gen6 = admissible_policy_json(6);
+    let (status, _, b) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{b}");
+    drop(h);
+    let (h, _, _) = trust_host(&d.0);
+    let p = h.packages.as_ref().unwrap();
+    let before = journal_frames(&h).len();
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    let rq = nv_stx_types::id::RequestId::from_bytes([0x42; 16]).unwrap();
+    match p.update_trust(other, TRUST_KEY, "\"5\"", &gen6, &rq) {
+        Answer::Refused(r) => {
+            assert!(
+                r == Refusal::problem(err::ERR_REVISION_CONFLICT),
+                "a fresh 412"
+            );
+        }
+        Answer::Replayed(..) | Answer::ReplayedTagged(..) => {
+            panic!("another principal got the first principal's stored answer")
+        }
+        _ => panic!("another principal's stale If-Match was applied"),
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    // ALLOW: its own request under the same key applies
+    let gen7 = admissible_policy_json(7);
+    match p.update_trust(other, TRUST_KEY, "\"6\"", &gen7, &rq) {
+        Answer::Tagged(200, _, tag) => assert_eq!(tag, "\"7\""),
+        _ => panic!("the other principal's own request was not applied"),
+    }
+    let recs = idempotency_records(&journal_frames(&h));
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].key, recs[1].key);
+    assert_ne!(recs[0].actor, recs[1].actor, "one record per actor");
+    assert_eq!(recs[1].actor, other);
+}
+
+/// SEAM-19 §3.20 (CT-MGT-10): the `0x0042` records are on disk. `recover::scan` over the journal's `log-*.nvj` files,
+/// read independently of the store, returns the same idempotency records the host answered from.
+#[test]
+fn ct_mgt_10_the_idempotency_records_read_back_from_the_journal_files() {
+    let d = tmp("trust-put-scan");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    for (g, key) in [(6, TRUST_KEY), (7, "trust-put-key-0000000007")] {
+        let (status, _, b) = trust_put(
+            &h,
+            Some(&admin),
+            Some(&format!("\"{}\"", g - 1)),
+            Some(key),
+            &admissible_policy_json(g),
+        );
+        assert_eq!(status, 200, "{b}");
+    }
+    let in_memory = idempotency_records(&journal_frames(&h));
+    drop(h);
+    let dir = d.0.join("journal");
+    let mut logs: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with("log-") && n.ends_with(".nvj")
+        })
+        .collect();
+    logs.sort();
+    assert!(!logs.is_empty(), "no log segment in {}", dir.display());
+    let bytes: Vec<Vec<u8>> = logs.iter().map(|p| fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let scan = nv_stx_journal::recover::scan(&refs);
+    assert!(scan.truncate.is_none(), "a clean tail");
+    let on_disk = idempotency_records(&scan.frames);
+    assert_eq!(on_disk.len(), 2);
+    assert_eq!(on_disk, in_memory);
+    assert_eq!(on_disk[0].key, TRUST_KEY);
+    assert_eq!(on_disk[1].etag.as_deref(), Some("\"7\""));
 }
 
 /// A `0x8011` payload of [`admissible_policy_json`] at `generation`.

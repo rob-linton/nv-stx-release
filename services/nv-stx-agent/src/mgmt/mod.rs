@@ -15,6 +15,7 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+pub(crate) mod idempotency;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
