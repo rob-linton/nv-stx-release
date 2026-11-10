@@ -18,6 +18,10 @@
 //! again in a fresh transaction, whose read resolves the earlier transaction's locks: the same four answers, and an
 //! absent row is `MD_CONFLICT` (retry T1 with the same IDs). The outcome is never inferred from absence alone
 //! (INV-MD-60).
+//!
+//! The first tenant's `endpoints[].front` catalog row is armed after bootstrap, from the latched pair, and
+//! [`check_front`] refuses a row armed before the latch or naming another pair (XO ruling of 10 November 2026,
+//! option (a)).
 
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::authority::{
@@ -199,6 +203,58 @@ where
         tenant,
         namespace,
     }))
+}
+
+/// (P9 9b-2; XO ruling of 10 November 2026 on nv-stx8's first-tenant gap, option (a)) Why a catalog's
+/// `endpoints[].front` row may not bind the first tenant's alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontRefusal {
+    /// No statement holds the latch yet: the catalog was armed before bootstrap.
+    NotLatched,
+    /// The row names another tenant than the latched one.
+    OtherTenant,
+    /// The row names another namespace than the latched one.
+    OtherNamespace,
+}
+
+/// (P9 9b-2; XO ruling of 10 November 2026, option (a)) Storage alone draws the first tenant's IDs (the kernel funnel,
+/// SEAM-02 Q3 (a)), and the latch records them. A catalog's `endpoints[].front` row for the first tenant is armed
+/// after bootstrap, from the latched pair, so the lb's alias names the namespace storage created. This judges a row's
+/// `(tenant, namespace)` against `latched` (from [`read_latch`], or the start's `Claimed`/`AlreadyLatched` outcome).
+///
+/// # Errors
+/// [`FrontRefusal::NotLatched`] when `latched` is `None`; `OtherTenant` or `OtherNamespace` when the row differs.
+pub fn check_front(
+    latched: Option<&BootstrapLatch>,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<(), FrontRefusal> {
+    // SEAM-03 INV-MD-12: the latch is the one record of the first pair; a front row never names another
+    let l = latched.ok_or(FrontRefusal::NotLatched)?;
+    if l.tenant != tenant {
+        return Err(FrontRefusal::OtherTenant);
+    }
+    if l.namespace != namespace {
+        return Err(FrontRefusal::OtherNamespace);
+    }
+    Ok(())
+}
+
+/// [`check_front`] against the latch as the store holds it now ([`read_latch`] under the `ClusterBootstrap` `scope`).
+///
+/// # Errors
+/// The outer error is [`read_latch`]'s; the inner one [`check_front`]'s.
+pub async fn check_front_against_latch<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<Result<(), FrontRefusal>, MdError>
+where
+    A: MetadataAuthority,
+{
+    let latched = read_latch(authority, scope).await?;
+    Ok(check_front(latched.as_ref(), tenant, namespace))
 }
 
 /// The IDs a latch row records.

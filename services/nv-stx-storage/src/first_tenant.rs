@@ -6,7 +6,9 @@
 //! 2. [`run`]: the kernel mints the system-scope [`ClusterBootstrapGrant`](nv_stx_types::context::ClusterBootstrapGrant)
 //!    for this admitted storage instance and that digest, which becomes the `ClusterBootstrap` scope; a current
 //!    statement draws the first tenant's pair (the funnel) and claims the latch, and an expired one is a no-op only
-//!    when the latch already records its digest (CP-019 `first_tenant_start`).
+//!    when the latch already records its digest (CP-019 `first_tenant_start`). Each success logs `first-tenant
+//!    latched` with the latched `tenant` and `namespace`: the catalog's `endpoints[].front` row is armed from that
+//!    pair after bootstrap, never before (XO ruling of 10 November 2026, option (a); CP-019 `check_front`).
 //!
 //! The generic storage start has no metadata authority yet (the product MetaHost is P6), so the start does not call
 //! [`run`] until then; a configured expired statement is still refused there (fail closed: no latch can be read).
@@ -98,7 +100,27 @@ pub(crate) async fn run<A: MetadataAuthority>(
             statement_digest: *d,
         },
     };
-    first_tenant_start(authority, &scope, &statement)
+    let outcome = first_tenant_start(authority, &scope, &statement)
         .await
-        .map_err(|e| format!("first-tenant start refused: {}", e.code()))
+        .map_err(|e| format!("first-tenant start refused: {}", e.code()))?;
+    let (kind, tenant, namespace) = match (&outcome, &statement) {
+        (StartOutcome::Claimed, StartStatement::Current(l)) => ("claimed", l.tenant, l.namespace),
+        (StartOutcome::Resumed { tenant, namespace }, _) => ("resumed", *tenant, *namespace),
+        (StartOutcome::AlreadyLatched { tenant, namespace }, _) => {
+            ("already_latched", *tenant, *namespace)
+        }
+        // CP-019 answers `Claimed` only for a current statement
+        (StartOutcome::Claimed, StartStatement::Expired { .. }) => {
+            return Err("first-tenant start: Claimed for an expired statement".to_owned());
+        }
+    };
+    // XO ruling of 10 November 2026, option (a): the launcher arms the catalog's `endpoints[].front` row from this
+    // latched pair (public IDs only, no key material)
+    tracing::info!(
+        outcome = kind,
+        tenant = %tenant,
+        namespace = %namespace,
+        "first-tenant latched"
+    );
+    Ok(outcome)
 }

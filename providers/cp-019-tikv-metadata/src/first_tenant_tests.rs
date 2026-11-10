@@ -14,8 +14,8 @@
 
 use super::*;
 use crate::first_tenant::{
-    BootstrapLatch, LatchOutcome, StartOutcome, StartStatement, claim_latch, first_tenant_start,
-    read_latch,
+    BootstrapLatch, FrontRefusal, LatchOutcome, StartOutcome, StartStatement, check_front,
+    check_front_against_latch, claim_latch, first_tenant_start, read_latch,
 };
 use nv_stx_metadata::authority::ClusterBootstrapKey;
 use nv_stx_metadata::records::cluster_bootstrap::ClusterBootstrap;
@@ -218,6 +218,82 @@ fn allow_an_expired_statement_whose_latch_is_recorded_is_a_noop() {
     assert_eq!(
         block_on(read_latch(&mem, &boot(3))).unwrap(),
         Some(latch(DIGEST, 0x0A, 0x0B))
+    );
+}
+
+/// (XO ruling of 10 November 2026, option (a)) ALLOW: after the start latched the pair storage drew, a front row
+/// armed from that outcome names exactly the latched namespace, through the start's answer and through the store's
+/// latch alike, so the lb alias resolves to the namespace storage created. A resumed start answers the same pair.
+#[test]
+fn allow_a_front_row_armed_from_the_latched_pair() {
+    let mem = Mem::default();
+    let drawn = latch(DIGEST, 0x0A, 0x0B);
+    assert_eq!(
+        block_on(first_tenant_start(
+            &mem,
+            &boot(1),
+            &StartStatement::Current(drawn)
+        ))
+        .unwrap(),
+        StartOutcome::Claimed
+    );
+    // the arming step reads the pair back (never from the statement or the request)
+    let held = block_on(read_latch(&mem, &boot(2))).unwrap().unwrap();
+    assert_eq!(
+        check_front(Some(&held), held.tenant, held.namespace),
+        Ok(())
+    );
+    assert_eq!(
+        block_on(check_front_against_latch(
+            &mem,
+            &boot(3),
+            drawn.tenant,
+            drawn.namespace
+        ))
+        .unwrap(),
+        Ok(())
+    );
+    let StartOutcome::AlreadyLatched { tenant, namespace } = block_on(first_tenant_start(
+        &mem,
+        &boot(4),
+        &StartStatement::Expired {
+            statement_digest: DIGEST,
+        },
+    ))
+    .unwrap() else {
+        panic!("an expired statement with its own latch is AlreadyLatched")
+    };
+    assert_eq!(check_front(Some(&held), tenant, namespace), Ok(()));
+}
+
+/// DENY: a front row armed before the latch exists, or naming another namespace or tenant than the latched pair, is
+/// refused; reading the latch for the check writes nothing.
+#[test]
+fn deny_a_front_row_armed_before_the_latch_or_naming_another_pair() {
+    let mem = Mem::default();
+    let t = TenantId::from_bytes([0x0A; 16]).unwrap();
+    let n = NamespaceId::from_bytes([0x0B; 16]).unwrap();
+    assert_eq!(
+        block_on(check_front_against_latch(&mem, &boot(1), t, n)).unwrap(),
+        Err(FrontRefusal::NotLatched)
+    );
+    assert!(mem.snapshot().is_empty());
+    block_on(claim_latch(&mem, &boot(1), &latch(DIGEST, 0x0A, 0x0B))).unwrap();
+    let before = mem.snapshot();
+    let other_ns = NamespaceId::from_bytes([0x0C; 16]).unwrap();
+    let other_tn = TenantId::from_bytes([0x0D; 16]).unwrap();
+    assert_eq!(
+        block_on(check_front_against_latch(&mem, &boot(2), t, other_ns)).unwrap(),
+        Err(FrontRefusal::OtherNamespace)
+    );
+    assert_eq!(
+        block_on(check_front_against_latch(&mem, &boot(2), other_tn, n)).unwrap(),
+        Err(FrontRefusal::OtherTenant)
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        code(block_on(check_front_against_latch(&mem, &ns_scope(), t, n))),
+        md::MD_SCOPE_VIOLATION
     );
 }
 
