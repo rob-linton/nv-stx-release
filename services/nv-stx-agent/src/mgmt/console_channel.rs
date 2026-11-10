@@ -1182,6 +1182,8 @@ impl Session {
         let mut wake = renewal.wake(&tt, failed_here);
         loop {
             tokio::select! {
+                // the release arm is polled first: a frame that is ready in the same wakeup never wins over it
+                biased;
                 // the binding left `active` durably (SEAM-23 §3.7.3, §3.13): the notice goes before the close, and no
                 // answer is awaited (the binding is no longer the card's to act under)
                 () = state.release_wake.notified() => {
@@ -1324,7 +1326,14 @@ impl Session {
                                     .devmode
                                     .as_deref()
                                     .map_or((ModeCode::Production, NonZeroU64::MIN), mode_now);
-                                let resp = match auth.authorize(&req, received, Instant::now(), (mode, epoch.get())) {
+                                // SEAM-23 INV-CON-16: a binding that left `active` durably acts on nothing more, even a
+                                // request read in the same wakeup as the release (the release arm runs first, biased)
+                                let authorized = if state.released().is_some() {
+                                    Err(con::CON_BINDING_STALE)
+                                } else {
+                                    auth.authorize(&req, received, Instant::now(), (mode, epoch.get()))
+                                };
+                                let resp = match authorized {
                                     Ok(ConsoleOp::DelegationUpdate(u)) => match update_delegation(
                                         &renewal.store,
                                         tt.binding_id,
@@ -1829,8 +1838,13 @@ mod tests {
     /// One session against an h2 console double that answers the POST and HELLO, waits for the card to be connected,
     /// then (with `release`) asks the card's state for a release: the frames the card sent after HELLO (`None` for a
     /// quiet 300 ms) and how the session closed. Without `release` the console ends its body after the quiet wait.
-    fn session(release: bool) -> (Option<NoticeFrames>, Close) {
-        let (_d, keys, renew) = renew_store(if release { "rel" } else { "quiet" });
+    /// With `racing_request` the console queues a console REQUEST just before the release, in the same wakeup.
+    fn session(release: bool, racing_request: bool) -> (Option<NoticeFrames>, Close) {
+        let (_d, keys, renew) = renew_store(match (release, racing_request) {
+            (false, _) => "quiet",
+            (true, false) => "rel",
+            (true, true) => "race",
+        });
         let t = target();
         let state = Arc::new(ChannelState::default());
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1874,6 +1888,12 @@ mod tests {
                     send.send_data(Bytes::new(), true).unwrap();
                     return None;
                 }
+                if racing_request {
+                    // a REQUEST on the console's first odd stream, with no await before the release: both are ready
+                    // when the card's session is next polled
+                    send.send_data(frame(FrameType::Request, 0, 1, &[0xA0]).unwrap(), false)
+                        .unwrap();
+                }
                 st.release(ReleaseReason::Removed);
                 // every frame up to the end of the card's body, so a lost notice shows what did arrive
                 let mut got = Vec::new();
@@ -1910,7 +1930,7 @@ mod tests {
     /// key, then `GOAWAY(CON_BINDING_STALE)` ending the card's body, and the session closes `Released`.
     #[test]
     fn a_release_sends_con_binding_released_then_goaway() {
-        let (seen, close) = session(false);
+        let (seen, close) = session(false, false);
         assert!(seen.is_none());
         assert_eq!(
             close,
@@ -1918,7 +1938,7 @@ mod tests {
             "DENY: no release, no close by the card"
         );
 
-        let (seen, close) = session(true);
+        let (seen, close) = session(true, false);
         let (h1, b1, last, last_body) = seen.expect("the card's frames");
         assert_eq!(close, Close::Released);
         assert_eq!((close.cause(), close.code()), ("released", 0));
@@ -1951,6 +1971,25 @@ mod tests {
             GoAway::decode(&last_body).unwrap().reason,
             con::CON_BINDING_STALE.get()
         );
+    }
+
+    /// SEAM-23 INV-CON-16 (review MED-1): a console REQUEST that is ready in the same wakeup as the release is never
+    /// acted on. The session's select is biased to the release arm, so the card's only frames are the notice and the
+    /// GOAWAY (`session` asserts exactly two), with no RESPONSE or SESSION_ERROR to the request. Repeated, because an
+    /// unbiased select picks a ready arm at random.
+    #[test]
+    fn a_request_racing_the_release_is_never_answered() {
+        for _ in 0..8 {
+            let (seen, close) = session(true, true);
+            let (h1, b1, last, _) = seen.expect("the card's frames");
+            assert_eq!(close, Close::Released);
+            assert_eq!((h1.frame_type, h1.stream_id), (FrameType::Request, 2));
+            assert_eq!(
+                ChannelRequest::decode(&b1).unwrap().op,
+                ChannelOp::Named(BINDING_RELEASED_OP.to_owned())
+            );
+            assert_eq!(last.frame_type, FrameType::GoAway);
+        }
     }
 
     /// The task half: a released task never dials again (it ends at once, `Released`); PRESERVE, the paired control:

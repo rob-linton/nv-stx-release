@@ -1497,6 +1497,14 @@ impl ConsoleHost {
         }
     }
 
+    /// Marks the channel of `id`, if it runs, released with `reason`, without waiting: its session refuses every later
+    /// request `CON_BINDING_STALE` and sends the notice. Called under the journal lock; takes only the slot lock.
+    fn mark_released(&self, id: ConsoleBindingId, reason: ReleaseReason) {
+        if let Some(c) = self.channel_slot().as_ref().filter(|c| c.binding_id == id) {
+            c.state.release(reason);
+        }
+    }
+
     /// Ends the channel task of `id` after a durable release (SEAM-23 §3.7.3, §3.13): a connected session first sends
     /// `con.binding.released` (`reason`) and `GOAWAY`, waited for at most [`RELEASE_WAIT`]; the task is aborted
     /// either way and never dials again. Blocking (called off the async workers, like every journal handler).
@@ -1627,6 +1635,11 @@ impl ConsoleHost {
         // class: both audit floors pass), so a card whose journal is at the mutation floor can still leave its console
         let appended = journal
             .append_teardown(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes), audit]);
+        if appended.is_ok() {
+            // SEAM-23 INV-CON-16: the channel learns of the removal before the journal lock drops, so no request is
+            // authorized under the binding after its removal is durable (the notice and close follow, below)
+            self.mark_released(id, ReleaseReason::Removed);
+        }
         drop(journal);
         match appended {
             Ok(_) => {
