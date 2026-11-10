@@ -1034,6 +1034,7 @@ fn trust_set_puts_the_file_with_the_generation_as_if_match() {
 }
 
 mod dev_sessions;
+mod devices_desired;
 mod devices_set;
 
 /// Serves one connection on `l`: reads the head and its `Content-Length` body, answers `status` with `body` (no body
