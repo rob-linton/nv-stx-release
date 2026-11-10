@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"valid","exports":1,"grants":0,"basis":"An OTLP metrics sink without audit is valid (SEAM-18 §3.29 OTLP profile v1); no grant, built once"}

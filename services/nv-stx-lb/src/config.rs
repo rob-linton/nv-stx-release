@@ -13,7 +13,7 @@ use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
-use nv_stx_net::registry::ListenerId;
+use nv_stx_net::registry::{ListenerId, ServiceKind};
 use serde::Deserialize;
 
 /// SEAM-12 §3.3 listener 0x0010 `lb.s3`.
@@ -22,10 +22,22 @@ pub(crate) const LB_S3: ListenerId = ListenerId(0x0010);
 pub(crate) const LB_S3_DEFAULT_PORT: u16 = 443;
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
-/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, relative to the runtime directory.
-pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
-/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
-pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, the storage socket the lb dials for its sessions.
+pub(crate) const STORAGE_RPC: ListenerId = ListenerId(0x0021);
+/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, the storage payload socket.
+pub(crate) const STORAGE_PAYLOAD: ListenerId = ListenerId(0x0022);
+
+/// The socket path of a storage local listener, relative to the runtime directory, from nv-stx-net's generated
+/// `LISTENERS` table (SEAM-12 §3.3, WP-D0-16 P4a-2): the path nv-stx-storage binds. `None` unless the row exists, is
+/// nv-stx-storage's and is a Unix socket; the lb then refuses its configuration rather than dial a guessed path.
+pub(crate) fn storage_socket(id: ListenerId) -> Option<&'static str> {
+    let l = nv_stx_net::registry::listener(id)?;
+    if l.service == ServiceKind::Storage && l.transport.is_unix() {
+        l.default_socket
+    } else {
+        None
+    }
+}
 /// The SEAM-02 `ServiceRole` name the effective config must carry.
 pub(crate) const ROLE: &str = "lb";
 
@@ -37,6 +49,10 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    identity: Option<Identity>,
     /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
     /// is defined here. Required in a bed build, whose HELLO needs them; absent elsewhere (a production build starts no
@@ -155,11 +171,68 @@ struct LbS3 {
     port: Option<u32>,
 }
 
-#[cfg(feature = "bed-file-identity")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[cfg(feature = "bed-file-identity")]
     files: IdentityFiles,
+    /// P3a of the product data path: `[identity.store]`, the product identity source ([`IdentityStore`]), in every
+    /// build. With `identity.files` it refuses (78).
+    #[serde(default)]
+    store: Option<StoreValues>,
+}
+
+/// `[identity.store]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreValues {
+    root_spki_sha256: String,
+    trust_bundle: String,
+    service_cert_chain: String,
+    key_store: String,
+    admission_result: String,
+}
+
+/// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): the lb's product identity source.
+/// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR); the key's name in the store is `service`. The bundle's
+/// held generation is not persisted yet (floor 0, a named residual). A product start refuses (78, OD-LK-25) until
+/// SEAM-06 trusted time exists (P8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityStore {
+    /// `identity.store.root_spki_sha256` (64 lowercase hex digits): SHA-256 of the cluster root's DER SPKI.
+    pub(crate) root_spki_sha256: [u8; 32],
+    /// `identity.store.trust_bundle`: the signed §3.4 bundle.
+    pub(crate) trust_bundle: PathBuf,
+    /// `identity.store.service_cert_chain`: PEM, leaf first.
+    pub(crate) service_cert_chain: PathBuf,
+    /// `identity.store.key_store`: the role's `FileKeyStore` directory.
+    pub(crate) key_store: PathBuf,
+    /// `identity.store.admission_result`: the lb's signed admission decision.
+    pub(crate) admission_result: PathBuf,
+}
+
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+fn identity_store(v: &StoreValues) -> Result<IdentityStore, LbConfigError> {
+    let root_spki_sha256 = hex32(&v.root_spki_sha256).ok_or(field(
+        "identity.store.root_spki_sha256",
+        "must be 64 lowercase hex digits",
+    ))?;
+    let path = |p: &str, key: &'static str| -> Result<PathBuf, LbConfigError> {
+        if p.split('/').any(|s| s == "." || s == "..") {
+            return Err(field(key, "must not contain `.` or `..`"));
+        }
+        absolute(p, key)
+    };
+    Ok(IdentityStore {
+        root_spki_sha256,
+        trust_bundle: path(&v.trust_bundle, "identity.store.trust_bundle")?,
+        service_cert_chain: path(&v.service_cert_chain, "identity.store.service_cert_chain")?,
+        key_store: path(&v.key_store, "identity.store.key_store")?,
+        admission_result: path(&v.admission_result, "identity.store.admission_result")?,
+    })
 }
 
 /// The bed's file-backed identity inputs (the XO's ruling: a file-backed SEAM-13 `CertResolver` for the bed and dev
@@ -200,9 +273,15 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
+    pub(crate) storage_rpc_rel: &'static str,
+    /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
+    pub(crate) storage_payload_rel: &'static str,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// P3a: the product identity source (`[identity.store]`); `None` when absent.
+    pub(crate) identity_store: Option<IdentityStore>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: Topology,
@@ -226,14 +305,14 @@ pub(crate) struct LbConfig {
 }
 
 impl LbConfig {
-    /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
+    /// 0x0021's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_rpc_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_RPC_SOCKET)
+        self.runtime_dir.join(self.storage_rpc_rel)
     }
 
-    /// `<runtime_dir>/storage/payload.sock` (SEAM-12 0x0022).
+    /// 0x0022's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_payload_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
+        self.runtime_dir.join(self.storage_payload_rel)
     }
 }
 
@@ -258,6 +337,15 @@ pub(crate) enum LbConfigError {
         /// The SEAM-13 `ID_*` code (`DecisionError::code`).
         id_code: &'static str,
     },
+    /// P3a: the product identity (`identity.store`) was refused by SEAM-13's load check (`service_identity::load`).
+    Store {
+        /// The `identity.store.*` key of the refused input.
+        key: &'static str,
+        /// Why, in words (never key bytes).
+        reason: String,
+        /// The SEAM-13 `ID_*` code.
+        id_code: &'static str,
+    },
     /// SEAM-06 OD-LK-25 (P5-3d-2, XO conditions of 5 November 2026): the bed's system-clock `QualifiedNow` producer
     /// (`clock = "system-bed"`) is refused outside a `dev-<id>` trust domain. It carries SEAM-19 §6's name
     /// `DEP_CONFIG_INVALID` (not yet registered in SEAM-20's `dep.v1.toml`); no new code. Only the build with the
@@ -274,7 +362,7 @@ impl LbConfigError {
     pub(crate) fn rule(&self) -> &'static str {
         match self {
             LbConfigError::Effective(e) => e.rule(),
-            LbConfigError::Field { .. } => "DEP_CONFIG_INVALID",
+            LbConfigError::Field { .. } | LbConfigError::Store { .. } => "DEP_CONFIG_INVALID",
             #[cfg(feature = "bed-file-identity")]
             LbConfigError::Admission { .. } => "DEP_CONFIG_INVALID",
             // SEAM-06 OD-LK-25: the bed clock's refusal reuses SEAM-19 §6's name (unregistered), never a new code
@@ -289,6 +377,11 @@ impl core::fmt::Display for LbConfigError {
         match self {
             LbConfigError::Effective(e) => write!(f, "{e}"),
             LbConfigError::Field { key, rule } => write!(f, "`{key}`: {rule}"),
+            LbConfigError::Store {
+                key,
+                reason,
+                id_code,
+            } => write!(f, "`{key}`: {reason} ({id_code})"),
             #[cfg(feature = "bed-file-identity")]
             LbConfigError::Admission { rule, id_code } => {
                 write!(f, "`identity.files.admission_result`: {rule} ({id_code})")
@@ -422,6 +515,33 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // the storage sockets are the registry's rows, the paths nv-stx-storage binds (SEAM-12 §3.3)
+    let storage_rpc_rel = storage_socket(STORAGE_RPC).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage socket 0x0021",
+    ))?;
+    let storage_payload_rel = storage_socket(STORAGE_PAYLOAD).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage socket 0x0022",
+    ))?;
+    // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
+    #[cfg(feature = "bed-file-identity")]
+    let identity_store = match &v.identity.store {
+        Some(_) => {
+            return Err(field(
+                "identity.store",
+                "identity.store and identity.files together: name one identity source",
+            ));
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_store = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.store.as_ref())
+        .map(identity_store)
+        .transpose()?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -534,8 +654,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             disabled: false,
         },
         runtime_dir,
+        storage_rpc_rel,
+        storage_payload_rel,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        identity_store,
         #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-file-identity")]

@@ -79,15 +79,33 @@ mod bench_ack_tests;
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod node_window;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_tests;
+// q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_q4_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
+// WP-D1-07 task 3, interim: the bed's list of buckets bound to the development gate
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod jobs;
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod binding_gate;
+// S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
+// OutboxScan probe and the FeedDelivery scope of one page)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key
