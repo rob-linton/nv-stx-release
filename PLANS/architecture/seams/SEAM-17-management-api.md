@@ -398,6 +398,20 @@ requested by SEAM-18 0.10 §13).
   `dep.core.enabled` event as built (it was 1, which is `unrouted`; `ACTION_CORE_ENABLE`,
   `services/nv-stx-agent/src/mgmt/core_audit.rs`, with a test that pins it). The next free code is 25.
 
+  [PROPOSED] (SEAM-17 owner rulings, lane nv-stx3, 10-11 November 2026; numbers agreed with lane nv-stx4) Rows of
+  lane nv-stx3's core-upgrade and observability work. Each is in flight until its PR merges, and whoever merges
+  second renumbers. Codes 25-76 and 80 are recorded by their owners' PRs; 80 is held by lane nv-stx4.
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 77 | `system.upgrades.create` | `POST /v1/system/upgrades` (§3.15): the `action` of SEAM-18 `dep.upgrade.planned` (0x000A0009); #1901 |
+  | 78 | `system.upgrades.start` | `POST /v1/system/upgrades/{upgrade_id}/start` (§3.15): the `action` of `dep.upgrade.started` (0x000A000A); #1901 |
+  | 79 | `local.core.update` | `POST /local/v1/core/update` (agent.admin.local, root only; §3.15 "Local start"): the `action` of `dep.upgrade.started`, actor node-root, origin `local_socket`. It is not a compiled registry row, like `local.trust.reprovision` (12), so a refused peer stays `unrouted` (1); #1901 |
+  | 81 | `system.observability.config.update` | `PUT /v1/system/observability/config` (WP-D3-22 S1): the `action` of SEAM-18 `tel.observability.config_changed` (0x000C0003). It was drafted as 25, a code already held, and moved to 81 before merge; branch `PR/s422-observability-config` |
+
+  `system.plugin_installations.create` moves from 25 to 73 (owner ruling of 10 November 2026: 25 stays with the
+  console's `console.administrators.role_change`). Its row is lane nv-stx4's.
+
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
 `/v1/system/upgrades`, `/v1/system/enrollment-claims`, `/v1/system/console-bindings`, `/local/v1/` are
