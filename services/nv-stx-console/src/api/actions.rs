@@ -211,6 +211,15 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/os-actions", DEV_SESSION, true),
+    // T6c/T6d card reads (nv-stx3's ruling, 10 November 2026): reads, so console.read-only holds them; `D/start` and
+    // `D/stop` have no row and stay console.admin
+    row(
+        "GET",
+        "/dev/v1/sessions/*/cards/*/capabilities",
+        DEV_SESSION,
+        true,
+    ),
+    row("GET", "/dev/v1/sessions/*/cards/*/state", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/builds", DEV_SESSION, false),
@@ -250,7 +259,7 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
 ];
 
 /// Whether `path` matches `pattern` segment by segment (`*` = one non-empty segment).
-fn matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     let (mut p, mut t) = (pattern.split('/'), path.split('/'));
     loop {
         match (p.next(), t.next()) {
@@ -447,6 +456,18 @@ mod tests {
             DEV_SESSION,
             false,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/capabilities",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/state",
+            DEV_SESSION,
+            true,
+        ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
@@ -563,14 +584,18 @@ mod tests {
             required("DELETE", "/v1/auth/sessions/current"),
             Required::OwnAccount
         );
-        // deny by default: an empty ID segment, an unknown path, a method no row names
+        // deny by default: an empty ID segment, an unknown path, a method no row names; D/start and D/stop stay
+        // console.admin, and a card read's write method or empty card segment has no row
         for (method, target) in [
             ("GET", "/v1/system/registered-devices/"),
             ("GET", "/v1/system/unknown"),
             ("POST", "/v1/system/registered-devices"),
             ("PUT", "/dev/v1/sessions"),
             ("POST", "/v1/system/audit"),
-            ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+            ("POST", "/dev/v1/sessions/ds_x/start"),
+            ("POST", "/dev/v1/sessions/ds_x/stop"),
+            ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+            ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);
             assert_eq!(need, Required::Unlisted, "{method} {target}");
