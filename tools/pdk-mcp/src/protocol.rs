@@ -176,6 +176,13 @@ enum Action {
     },
 }
 
+/// How a worker runs one call: the tool's own wait in seconds, and whether the tool changes state.
+#[derive(Clone, Copy)]
+struct Run {
+    wait: u64,
+    writes: bool,
+}
+
 impl<'a, W: Write + Send> Server<'a, W> {
     fn read_loop<'s>(
         &'s self,
@@ -303,7 +310,14 @@ impl<'a, W: Write + Send> Server<'a, W> {
         let spawned = std::thread::Builder::new()
             .name("pdk-mcp-call".to_owned())
             .spawn_scoped(scope, move || {
-                self.work(worker_id, &worker_key, &argv, wait, writes, &flag, &nonce);
+                self.work(
+                    worker_id,
+                    &worker_key,
+                    &argv,
+                    Run { wait, writes },
+                    &flag,
+                    &nonce,
+                );
             });
         if spawned.is_err() {
             let mut calls = lock(&self.calls);
@@ -325,8 +339,7 @@ impl<'a, W: Write + Send> Server<'a, W> {
         id: Value,
         key: &str,
         argv: &[String],
-        wait: u64,
-        writes: bool,
+        run: Run,
         flag: &AtomicBool,
         nonce: &str,
     ) {
@@ -342,7 +355,7 @@ impl<'a, W: Write + Send> Server<'a, W> {
         let out = child::run(
             self.cfg,
             argv,
-            std::time::Duration::from_secs(wait),
+            std::time::Duration::from_secs(run.wait),
             flag,
             &self.readers,
         );
@@ -357,7 +370,7 @@ impl<'a, W: Write + Send> Server<'a, W> {
                 true
             }
         };
-        if answer && let Err(e) = self.write(&result(id, tool_result(&out, writes, nonce))) {
+        if answer && let Err(e) = self.write(&result(id, tool_result(&out, run.writes, nonce))) {
             lock(&self.worker_write).get_or_insert(e);
         }
     }

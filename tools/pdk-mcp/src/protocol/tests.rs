@@ -315,7 +315,7 @@ const DS: &str = "ds_0123456789abcdefghjkmnpqrs";
 const ND: &str = "nd_00000000000000000000000001";
 
 /// ALLOW, through the fake child: each dev-session tool's exact argv reaches nv-stxctl, and exit 0 is isError false
-/// with the child's JSON stdout passed through as stdout_json.
+/// with the child's JSON stdout passed through as untrusted_stdout_json.
 #[test]
 fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
     let _g = SPAWN.lock().unwrap();
@@ -385,6 +385,7 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
         let r = drive(
             &cfg(&p, Duration::from_secs(20)),
             call_line(1, name, args.clone()).as_bytes(),
+            1,
         );
         let argv = std::fs::read_to_string(d.join("argv")).unwrap();
         assert_eq!(argv.lines().collect::<Vec<_>>(), *want, "{name}");
@@ -394,11 +395,11 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
         assert_eq!(sc["exit_code"], json!(0));
         assert_eq!(sc["kind"], json!("ok"));
         assert_eq!(
-            sc["stdout_json"],
+            sc["untrusted_stdout_json"],
             json!({"session_id": DS, "state": "active"})
         );
-        let text = res["content"][0]["text"].as_str().unwrap();
-        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
+        let text = wrapped(res);
+        assert_eq!(text.lines().next(), Some("[exit_code=0 kind=ok]"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -423,6 +424,7 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
         let r = drive(
             &cfg(&p, Duration::from_secs(20)),
             call_line(1, name, args).as_bytes(),
+            1,
         );
         assert!(r[0].get("error").is_none(), "{}", r[0]);
         let res = &r[0]["result"];
@@ -431,10 +433,16 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
         assert_eq!(sc["exit_code"], json!(12));
         assert_eq!(sc["kind"], json!("outcome_unknown"));
         assert_eq!(sc["kinds"], json!(["outcome_unknown"]));
-        assert!(sc.get("stdout_json").is_none());
-        let text = res["content"][0]["text"].as_str().unwrap();
-        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
-        assert!(text.contains("may have created"));
+        assert!(sc.get("untrusted_stdout_json").is_none());
+        // the stderr line sits between the nonce-marked start and end lines, never before the start line
+        let text = wrapped(res);
+        let n = nonce_of(res);
+        let begin = text.find(&begin_line(&n)).unwrap();
+        let at = text.find("may have created").unwrap();
+        assert!(
+            begin < at && at < text.rfind(&end_line(&n)).unwrap(),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -494,7 +502,7 @@ fn bad_dev_session_arguments_are_refused_with_32602_and_never_spawn() {
         call_line(17, "dev_sessions_list", json!({"session_id": DS})),
     ]
     .concat();
-    let r = drive(&c, bad.as_bytes());
+    let r = drive(&c, bad.as_bytes(), 17);
     assert_eq!(r.len(), 17);
     for v in &r {
         assert_eq!(v["error"]["code"], json!(-32602), "{v}");
@@ -504,7 +512,7 @@ fn bad_dev_session_arguments_are_refused_with_32602_and_never_spawn() {
         );
     }
     assert!(!d.join("argv").exists(), "the child was spawned");
-    let good = drive(&c, call_line(18, "dev_sessions_create", ok).as_bytes());
+    let good = drive(&c, call_line(18, "dev_sessions_create", ok).as_bytes(), 1);
     assert_eq!(good[0]["result"]["isError"], json!(false));
     assert!(d.join("argv").exists());
     let _ = std::fs::remove_dir_all(&d);
@@ -789,6 +797,7 @@ fn a_timed_out_write_is_outcome_unknown_and_a_timed_out_read_is_deadline_exceede
         let r = drive(
             &cfg(&p, Duration::from_millis(500)),
             call_line(1, tool, args).as_bytes(),
+            1,
         );
         let res = &r[0]["result"];
         assert_eq!(res["isError"], json!(true), "{tool}: {res}");
@@ -817,6 +826,7 @@ fn a_write_ended_by_a_signal_is_outcome_unknown_and_a_read_stays_internal() {
         let r = drive(
             &cfg(&p, Duration::from_secs(20)),
             call_line(1, tool, args).as_bytes(),
+            1,
         );
         let res = &r[0]["result"];
         assert_eq!(res["isError"], json!(true), "{tool}: {res}");
