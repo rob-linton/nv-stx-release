@@ -28,6 +28,10 @@ static PKG: OnceLock<PathBuf> = OnceLock::new();
 static PKG_FILE: OnceLock<CString> = OnceLock::new();
 static PKG_NEW: OnceLock<CString> = OnceLock::new();
 static SCRATCH_NEW: OnceLock<CString> = OnceLock::new();
+/// `<tmp>/nvstx-sbx/outside`: a file the fixture creates beside, never beneath, the rule set's two directories, so
+/// the deny probe's target exists on every host (a host file such as `/etc/hostname` is absent on the BF3 card,
+/// where its open was ENOENT, not EACCES: S2.7 step A, 10 November 2026).
+static OUTSIDE_FILE: OnceLock<CString> = OnceLock::new();
 static LEAKED: AtomicI32 = AtomicI32::new(-1);
 
 /// One fixed tree, `<tmp>/nvstx-sbx`, reused by every run and by the child processes the tests start, so no
@@ -43,7 +47,11 @@ fn dirs() -> &'static PathBuf {
         if !pkg.join("file").exists() {
             std::fs::write(pkg.join("file"), b"package").unwrap();
         }
+        if !base.join("outside").exists() {
+            std::fs::write(base.join("outside"), b"outside the rule set").unwrap();
+        }
         let c = |p: PathBuf| CString::new(p.into_os_string().into_encoded_bytes()).unwrap();
+        OUTSIDE_FILE.set(c(base.join("outside"))).unwrap();
         PKG_FILE.set(c(pkg.join("file"))).unwrap();
         PKG_NEW.set(c(pkg.join("new"))).unwrap();
         SCRATCH_NEW
@@ -161,8 +169,12 @@ fn open_errno(path: &CStr, flags: OFlags) -> i32 {
 }
 
 fn p_landlock() -> i32 {
-    let (Some(file), Some(new), Some(scratch)) = (PKG_FILE.get(), PKG_NEW.get(), SCRATCH_NEW.get())
-    else {
+    let (Some(file), Some(new), Some(scratch), Some(outside)) = (
+        PKG_FILE.get(),
+        PKG_NEW.get(),
+        SCRATCH_NEW.get(),
+        OUTSIDE_FILE.get(),
+    ) else {
         return 100;
     };
     // one scratch file per probing process. The tree is shared by every test process on the host, and with one fixed
@@ -180,8 +192,9 @@ fn p_landlock() -> i32 {
         return 100;
     };
     let mut bad = 0;
-    // denied: outside the rule set, and writing into the read-only package
-    if open_errno(c"/etc/hostname", OFlags::RDONLY) != libc::EACCES {
+    // denied: an existing file outside the rule set (EACCES only: a missing file's ENOENT never passes), and writing
+    // into the read-only package
+    if open_errno(outside, OFlags::RDONLY) != libc::EACCES {
         bad |= 1;
     }
     if open_errno(new, OFlags::CREATE | OFlags::WRONLY) != libc::EACCES {
@@ -637,7 +650,10 @@ fn landlock_denies_outside_paths() {
     let falsified = run(&open);
     // the unconfined probe really created pkg/new: remove it, so the shared tree keeps only pkg/file
     let _ = std::fs::remove_file(dirs().join("pkg").join("new"));
-    assert_ne!(falsified, WorkerExit::Exited(0));
+    // exactly the two denied cases flip (bits 1 and 2), and every allowed case still holds
+    assert_eq!(falsified, WorkerExit::Exited(3));
+    // the deny target exists and is readable outside the sandbox, so the sandboxed EACCES is Landlock's
+    assert!(std::fs::File::open(dirs().join("outside")).is_ok());
 }
 
 #[test]
