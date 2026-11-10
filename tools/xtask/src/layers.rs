@@ -8939,16 +8939,80 @@ mod tests {
         assert!(f.has("kernel feature object"));
     }
 
-    /// A temporary package directory with `files` written (path relative to it, text).
-    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-23-g-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    /// A temporary package directory with `files` written (path relative to it, text). The package is `pkg/` inside a
+    /// directory of this run's own, so its parent (where a test puts an out-of-package target such as `elsewhere.rs`)
+    /// is private to the run: never the shared temp root, where another lane's run on the same builder could write or
+    /// delete the same name mid-test.
+    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> PkgDir {
+        let root = RunDir::new(&format!("nvstx-ct-ws-23-g-{tag}"));
+        let path = root.0.join("pkg");
         for (rel, text) in files {
-            let p = d.join(rel);
+            let p = path.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
         }
-        d
+        PkgDir { _root: root, path }
+    }
+
+    /// A directory this run created (`create_dir`, which fails on an existing path, so it is never another run's) and
+    /// the only path it ever removes: on drop, its own stored path, never one derived from a parent.
+    struct RunDir(PathBuf);
+
+    impl RunDir {
+        fn new(prefix: &str) -> RunDir {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            RunDir::create(
+                std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+            )
+        }
+
+        fn create(p: PathBuf) -> RunDir {
+            std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            RunDir(p)
+        }
+    }
+
+    impl Drop for RunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A `pkg_dir` package: `pkg/` inside its own `RunDir`, removed with it.
+    struct PkgDir {
+        _root: RunDir,
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for PkgDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl PkgDir {
+        /// The package path for a caller that keeps it past this value (stored in a `Pkg`): the run directory is then
+        /// left in place (still private to the run, never the temp root), as these callers did before.
+        fn keep(self) -> PathBuf {
+            std::mem::ManuallyDrop::new(self).path.clone()
+        }
+    }
+
+    impl AsRef<Path> for PkgDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// DENY: a `RunDir` never adopts an existing directory, the shared temp root included: creating one there panics
+    /// before a `RunDir` exists, so nothing is owned and nothing is removed.
+    #[test]
+    #[should_panic(expected = "File exists")]
+    fn ct_ws_23_run_dir_never_adopts_an_existing_directory() {
+        // ManuallyDrop: even if creation ever succeeded, this RunDir must never drop and remove the temp root
+        let _never_dropped = std::mem::ManuallyDrop::new(RunDir::create(std::env::temp_dir()));
     }
 
     /// What `check-layers` reports for `entry` of a package at `dir` (SEAM-01 0.43): the follow refusals plus the
@@ -9030,8 +9094,37 @@ mod tests {
             let e = scan_with_includes(&d, entry, true);
             assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
         }
-        let _ = std::fs::remove_file(&elsewhere);
-        let _ = std::fs::remove_dir_all(&d);
+        // `d`'s RunDir removes the package and `elsewhere.rs` with it on drop
+    }
+
+    /// The out-of-package target of CT-WS-23 is private to the run. Two lanes' runs share one builder and one temp
+    /// root, and the target once sat at `<temp root>/elsewhere.rs`, where another run's cleanup deleted it mid-test
+    /// (the refusal then read "names no readable file"). Deleting that shared name, as another run does, must leave
+    /// this run's target and its "reaches outside the package" refusal untouched.
+    #[test]
+    fn ct_ws_23_out_of_package_target_is_private_to_the_run() {
+        let d = pkg_dir(
+            "private",
+            &[(
+                "src/outside.rs",
+                "#[path = \"../../elsewhere.rs\"]\nmod m;\n",
+            )],
+        );
+        let parent = d.parent().unwrap();
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "the package's parent is the shared temp root"
+        );
+        let elsewhere = parent.join("elsewhere.rs");
+        // never the shared name another lane's run writes and deletes (this test touches nothing outside its RunDir)
+        assert_ne!(elsewhere, std::env::temp_dir().join("elsewhere.rs"));
+        std::fs::write(&elsewhere, "fn clean() {}\n").unwrap();
+        let e = scan_with_includes(&d, "src/outside.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:?}"
+        );
     }
 
     /// PRESERVE: a clean included file, an out-of-package `#[path]` from test code, `include_str!` of text naming the
@@ -11105,7 +11198,7 @@ mod tests {
                 walked.push((rel, text));
             }
         }
-        (d, walked)
+        (d.keep(), walked)
     }
 
     /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
@@ -11650,7 +11743,7 @@ mod tests {
     /// (`test_pkg` has no source directory; plan-check L5).
     fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
         let mut p = test_pkg(name, meta(None), &[]);
-        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files).keep();
         p
     }
 
@@ -12128,7 +12221,7 @@ mod tests {
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
         );
-        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]).keep();
         let topology = src_pkg(
             "nv-stx-topology",
             "p-topology",
