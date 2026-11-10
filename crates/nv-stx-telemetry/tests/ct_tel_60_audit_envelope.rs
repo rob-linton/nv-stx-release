@@ -529,6 +529,27 @@ impl Flat {
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
                 }
+                Some(Details::ExtInstallationActivating(x)) => {
+                    let p = f.m("details.ext_installation_activating");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationActivated(x)) => {
+                    let p = f.m("details.ext_installation_activated");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationFailed(x)) => {
+                    let p = f.m("details.ext_installation_failed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");
                     f.e(&format!("{p}reason"), x.reason);

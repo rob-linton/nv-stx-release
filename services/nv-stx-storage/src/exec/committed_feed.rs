@@ -169,7 +169,8 @@ struct Work {
 /// What one page runs under ([`CommittedFeed::page_scope`]).
 enum PageScope {
     /// The page's scope, and the bucket its commits' markers name (`None` under a grant: the page's own events').
-    Ready(MetadataScope, Option<BucketId>),
+    /// (boxed: a scope is over 200 bytes since the bootstrap scope's CommitId, P9 9b-1)
+    Ready(Box<MetadataScope>, Option<BucketId>),
     /// The grant was refused at revalidation: the namespace is dropped.
     Dropped,
     /// The live view was not read: retried next tick.
@@ -376,9 +377,10 @@ impl CommittedFeed {
     async fn page_scope(&self, auth: &FeedAuthority) -> PageScope {
         let deadline = Deadline::after(Instant::now(), STEP_DEADLINE);
         match auth {
-            FeedAuthority::Live { ctx, bucket } => {
-                PageScope::Ready(MetadataScope::for_maintenance(ctx, deadline), Some(*bucket))
-            }
+            FeedAuthority::Live { ctx, bucket } => PageScope::Ready(
+                Box::new(MetadataScope::for_maintenance(ctx, deadline)),
+                Some(*bucket),
+            ),
             FeedAuthority::Grant(grant) => {
                 let Some(port) = self.grant_live.as_deref() else {
                     return PageScope::Dropped;
@@ -390,7 +392,7 @@ impl CommittedFeed {
                 // SEAM-14 INV-AUZ-30: S6.25 (F) condition 1, revalidated before every page; a refusal is logged there
                 match outbox_scan::delivery_scope(&*live, &port.local(), grant, CONSUMER, deadline)
                 {
-                    Ok(s) => PageScope::Ready(s, None),
+                    Ok(s) => PageScope::Ready(Box::new(s), None),
                     Err(_) => PageScope::Dropped,
                 }
             }
