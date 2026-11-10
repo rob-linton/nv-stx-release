@@ -1436,6 +1436,15 @@ impl Store {
                             .as_ref()
                             .is_none_or(|w| *w.authority() == self.authority)
                 }
+                Family::NamespaceEscrow => {
+                    let n =
+                        crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                    crate::state::families::namespace_escrow_key(scope, n.nsk.recovery_generation)
+                        == r.key
+                        && n.nrk.domain().scope() == scope
+                        && *n.nrk.authority() == self.authority
+                }
                 Family::BucketProfile => BepRecord::from_record_bytes(&r.value)
                     .map(|_| true)
                     .map_err(StoreError::Record)?,
@@ -1498,6 +1507,12 @@ impl Store {
                         )?;
                         versions += 1;
                     }
+                    Family::NamespaceEscrow => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
                     Family::BucketProfile => self.put_in(
                         &mut t,
                         &r.key,
@@ -2596,11 +2611,14 @@ fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
 
 /// The namespace families a layout-2 section carries and a restore re-seals (S4.14 slice 4). The seal-nonce log
 /// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
-pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 6] = [
+/// The namespace roots (`0x15`, S4.14 CP-022) travel too: without them a restored `local-software` KEK has no NRK to
+/// open under. Their NSK escrow is re-wrapped for the restored epoch by the restore before it reaches the store.
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 7] = [
     Family::Domain,
     Family::Policy,
     Family::Lineage,
     Family::Version,
+    Family::NamespaceEscrow,
     Family::BucketProfile,
     Family::Assignment,
 ];
@@ -2701,6 +2719,17 @@ fn snapshot_in(
         )?;
         raw_family::<KeyLineageRecord>(&lineages, authority, keys, &scope, &mut records)?;
         raw_family::<KeyVersionRecord>(&versions, authority, keys, &scope, &mut records)?;
+        // S4.14 CP-022: the namespace roots, so a restored KEK still unwraps (a store from before family 0x15 has none)
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            t => raw_family::<crate::state::records::NamespaceRootsRecord>(
+                &t.map_err(io)?,
+                authority,
+                keys,
+                &scope,
+                &mut records,
+            )?,
+        }
         raw_family::<BepRecord>(
             &open(Family::BucketProfile)?,
             authority,
