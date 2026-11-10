@@ -317,7 +317,7 @@ impl Binding {
             authority_id: node,
             actor_scope: ActorScope::System,
             actor: *actor.as_bytes(),
-            operation,
+            operation_id: operation,
             target,
             if_match: if_match.map(str::as_bytes),
             schema_digest: None,
