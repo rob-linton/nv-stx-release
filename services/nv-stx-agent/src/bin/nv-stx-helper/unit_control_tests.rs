@@ -387,21 +387,38 @@ fn other_record(seq: u64) -> Vec<u8> {
 
 /// A one-frame batch holding `instance`'s `0x8032` record of `state` for `artifact`, through the one codec.
 fn install_of(seq: u64, instance: &str, artifact: [u8; 32], state: InstallationState) -> Vec<u8> {
-    let r = InstallationRecord {
-        installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
+    install_rec(seq, &record_of(0x17, 1, instance, artifact, state))
+}
+
+/// Installation `id` (its ID bytes) of `instance` at `generation`, in `state`, desired enabled.
+fn record_of(
+    id: u8,
+    generation: u64,
+    instance: &str,
+    artifact: [u8; 32],
+    state: InstallationState,
+) -> InstallationRecord {
+    InstallationRecord {
+        installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
         instance: instance.parse().unwrap(),
         artifact,
-        generation: 1,
+        generation,
         state,
         dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
-        floor: (state == InstallationState::Revoked).then_some(1),
-    };
+        floor: (state == InstallationState::Revoked).then_some(generation),
+        desired: irec::DesiredState::Enabled,
+        removal: None,
+    }
+}
+
+/// A one-frame batch holding `r` at its own payload version, through the one codec.
+fn install_rec(seq: u64, r: &InstallationRecord) -> Vec<u8> {
     encode(
         seq,
         FLAG_BATCH_START | FLAG_BATCH_END,
         irec::RECORD_TYPE,
-        irec::PAYLOAD_VERSION,
-        irec::encode(&r).unwrap(),
+        r.payload_version(),
+        irec::encode(r).unwrap(),
     )
 }
 
@@ -725,23 +742,15 @@ fn s22_5db1_deny_start_on_a_record_that_is_not_active() {
     }
 }
 
-/// S2.2 5d-b-1 DENY: a desired-disabled record (`0x8032` payload version 2, S2.2 task 5b) is not read by this helper
-/// as enabled: the whole read fails closed for Start. Stop on the same journal passes (a provider can always be
-/// stopped; [`s22_5db1_allow_stop_with_an_unreadable_journal`]).
+/// S2.2 5d-b-1 DENY: a version-2 `0x8032` frame that is not a desired-disabled record (a version-1 payload, no key 8)
+/// is not read by this helper as enabled: the whole read fails closed for Start. Stop on the same journal passes (a
+/// provider can always be stopped; [`s22_5db1_allow_stop_with_an_unreadable_journal`]).
 #[test]
 fn s22_5db1_deny_a_desired_disabled_record_fails_closed() {
     for op in ["start", "stop"] {
         let b = bed();
         // the version-1 payload under payload_version 2, framed by the encoder (its CRC is the encoder's)
-        let r = InstallationRecord {
-            installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
-            instance: cp023(),
-            artifact: b.digest.0,
-            generation: 1,
-            state: InstallationState::Active,
-            dep_code: None,
-            floor: None,
-        };
+        let r = record_of(0x17, 1, "cp-023", b.digest.0, InstallationState::Active);
         let v2 = encode(
             5,
             FLAG_BATCH_START | FLAG_BATCH_END,
@@ -755,7 +764,7 @@ fn s22_5db1_deny_a_desired_disabled_record_fails_closed() {
             &request(SOCKET, op, &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
         );
         if op == "start" {
-            denied(&b, "unknown payload_version 2");
+            denied(&b, "`desired` (key 8) is valid only in payload_version 2");
         } else {
             let mut r = rec(&b);
             assert_eq!(run(&b, &mut r), Ok(Done::Executed));
@@ -808,6 +817,90 @@ fn s22_5db1_deny_start_whose_record_was_superseded() {
     );
     put(&b, &start(&b));
     denied(&b, "superseded by the record at seq 5");
+}
+
+/// S2.2 5d-b, two installations on one instance: A (`0x17`, generation 1, active at seq 4) is replaced by B (`0xb2`,
+/// generation 2, active at seq 5), then A is disabled (seq 6) and removed (seq 7), so A's records are the newest.
+/// ALLOW: a Start bound to B's active record executes: A's newer records never supersede it. DENY: a Stop bound to A's
+/// removal, or to B's active record, is refused. Mirror: B revoked (seq 7), then A's removal at seq 8 newest, a Stop
+/// bound to B's revoked record executes, and one bound to A's removal is refused.
+#[test]
+fn s22_5db_a_replaced_installations_records_never_supersede_the_current_one() {
+    use InstallationState::{Active, Revoked};
+    let a = |b: &Bed| record_of(0x17, 1, "cp-023", b.digest.0, Active);
+    let b_of = |b: &Bed, state| record_of(0xb2, 2, "cp-023", b.digest.0, state);
+    let a_disabled = |b: &Bed| InstallationRecord {
+        desired: irec::DesiredState::Disabled,
+        ..a(b)
+    };
+    let a_removed = |b: &Bed| InstallationRecord {
+        state: InstallationState::Removed,
+        removal: Some(irec::Removal {
+            by: nv_stx_types::id::PrincipalId::from_bytes([7; 16]).unwrap(),
+            key: "ik_install_remove_01".to_owned(),
+            teardown: irec::Teardown::Cancel,
+            prior: Active,
+        }),
+        ..a(b)
+    };
+    let replaced = |b: &Bed| {
+        [
+            journal(b, EPOCH),
+            install_rec(5, &b_of(b, Active)),
+            install_rec(6, &a_disabled(b)),
+            install_rec(7, &a_removed(b)),
+        ]
+        .concat()
+    };
+    let b = bed();
+    write_journal(&b, &[(1, replaced(&b))]);
+    put(
+        &b,
+        &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 5),
+    );
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    for (seq, cause) in [
+        (7, "superseded by the record at seq 5"),
+        (5, "is active and enabled"),
+    ] {
+        let b = bed();
+        write_journal(&b, &[(1, replaced(&b))]);
+        put(
+            &b,
+            &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, seq),
+        );
+        denied(&b, cause);
+    }
+    // mirror: the current installation B revoked, then A removed (the newest record)
+    let revoked = |b: &Bed| {
+        [
+            journal(b, EPOCH),
+            install_rec(5, &b_of(b, Active)),
+            install_rec(6, &a_disabled(b)),
+            install_rec(7, &b_of(b, Revoked)),
+            install_rec(8, &a_removed(b)),
+        ]
+        .concat()
+    };
+    let b = bed();
+    write_journal(&b, &[(1, revoked(&b))]);
+    put(
+        &b,
+        &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, 7),
+    );
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [Call::StopSocket(cp023()), Call::StopService(cp023())]
+    );
+    let b = bed();
+    write_journal(&b, &[(1, revoked(&b))]);
+    put(
+        &b,
+        &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, 8),
+    );
+    denied(&b, "superseded by the record at seq 7");
 }
 
 /// S2.2 5d-b-1 DENY: a `journal_seq` that names no frame, or a frame of another type (the header, the `0x8050`

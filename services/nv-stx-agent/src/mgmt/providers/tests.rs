@@ -987,22 +987,44 @@ fn install_frame(
     state: nv_stx_config::installation_record::InstallationState,
     payload_version: u16,
 ) -> nv_stx_journal::frame::Frame {
-    use nv_stx_config::installation_record::{self as irec, InstallationRecord, InstallationState};
-    let r = InstallationRecord {
-        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x17; 16]).unwrap(),
+    let mut f = record_frame(seq, &install_record(0x17, 1, instance, state));
+    f.payload_version = payload_version;
+    f
+}
+
+/// Installation `id` (its ID bytes) of `instance` at `generation`, in `state`, desired enabled.
+fn install_record(
+    id: u8,
+    generation: u64,
+    instance: &str,
+    state: nv_stx_config::installation_record::InstallationState,
+) -> nv_stx_config::installation_record::InstallationRecord {
+    use nv_stx_config::installation_record::{DesiredState, InstallationRecord, InstallationState};
+    InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([id; 16]).unwrap(),
         instance: instance.parse().unwrap(),
         artifact: exe_digest(),
-        generation: 1,
+        generation,
         state,
         dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
-        floor: (state == InstallationState::Revoked).then_some(1),
-    };
+        floor: (state == InstallationState::Revoked).then_some(generation),
+        desired: DesiredState::Enabled,
+        removal: None,
+    }
+}
+
+/// A `0x8032` frame at `seq` holding `r`, through the one codec, at `r`'s own payload version.
+fn record_frame(
+    seq: u64,
+    r: &nv_stx_config::installation_record::InstallationRecord,
+) -> nv_stx_journal::frame::Frame {
+    use nv_stx_config::installation_record as irec;
     nv_stx_journal::frame::Frame {
         flags: 0,
         seq,
         record_type: irec::RECORD_TYPE,
-        payload_version,
-        payload: irec::encode(&r).unwrap(),
+        payload_version: r.payload_version(),
+        payload: irec::encode(r).unwrap(),
     }
 }
 
@@ -1117,7 +1139,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     assert!(never_running(&s23, Duration::from_millis(600)));
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     assert_eq!(s20.get(), ProviderState::NotInstalled);
-    // a 0x8032 frame of a newer payload version (S2.2 5b's desired-disabled v2) is the same refusal
+    // a version-2 0x8032 frame that is not a desired-disabled record (no key 8: DesiredShape) is the same refusal
     set.reconcile(&journal_of(
         vec![install_frame(4, "cp-023", Active, 2)],
         false,
@@ -1530,4 +1552,234 @@ fn s22_5db_no_stop_for_a_node_toml_or_active_instance_or_an_unreadable_journal()
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[0], (cp023, 9));
     set.stop_all();
+}
+
+/// The removal record (version 3) of `r`, removed from `r`'s effective state.
+fn removal_of(
+    r: &nv_stx_config::installation_record::InstallationRecord,
+) -> nv_stx_config::installation_record::InstallationRecord {
+    use nv_stx_config::installation_record::{
+        DesiredState, InstallationRecord, InstallationState, Removal, Teardown,
+    };
+    InstallationRecord {
+        state: InstallationState::Removed,
+        dep_code: None,
+        desired: DesiredState::Enabled,
+        removal: Some(Removal {
+            by: nv_stx_types::id::PrincipalId::from_bytes([7; 16]).unwrap(),
+            key: "ik_install_remove_01".to_owned(),
+            teardown: Teardown::Cancel,
+            prior: r.state,
+        }),
+        ..r.clone()
+    }
+}
+
+/// S2.2 task 5d-b, two installations on one instance (the 5d-a pilot review's trap). CP-023's installation A
+/// (generation 1, seq 4) is replaced by B (generation 2, seq 5), and the provider runs from B. A is then disabled
+/// (seq 6) and removed (seq 7): A's records are the instance's newest. ALLOW: CP-023 stays supervised and running,
+/// its socket live. DENY: A's records trigger no Stop, through reconcile or the ticker. Mirror: B, the current
+/// installation, revoked (seq 8) ends CP-023's supervision and queues one Stop bound to B's revoked record; a later
+/// record of A (its removal replayed at seq 9 as the newest record) does not move the binding.
+#[test]
+fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
+    use nv_stx_config::installation_record::{
+        DesiredState,
+        InstallationState::{Active, Revoked},
+    };
+    let b = bed("stop-two");
+    let uid = own_uid(&b);
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let interval = Duration::from_millis(300);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(10)),
+    );
+    let a = install_record(0xa1, 1, "cp-023", Active);
+    let b2 = install_record(0xb2, 2, "cp-023", Active);
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![record_frame(4, &a), record_frame(5, &b2)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    let [s23, _] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // A replaced, then disabled, then removed: the newest records are A's
+    let a_disabled = nv_stx_config::installation_record::InstallationRecord {
+        desired: DesiredState::Disabled,
+        ..a.clone()
+    };
+    frames.lock().unwrap().0.push(record_frame(6, &a_disabled));
+    set.reconcile(&journal);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(7, &removal_of(&a_disabled)));
+    set.reconcile(&journal);
+    // DENY: no Stop, through reconcile or across several ticks; ALLOW: B keeps running
+    std::thread::sleep(interval.saturating_mul(2));
+    set.reconcile(&journal);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    assert_eq!(s23.get(), ProviderState::Running);
+    // mirror: B revoked, then A's record again the newest: one Stop, bound to B's revoked record
+    let b_revoked = install_record(0xb2, 2, "cp-023", Revoked);
+    frames.lock().unwrap().0.push(record_frame(8, &b_revoked));
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(9, &removal_of(&a_disabled)));
+    set.reconcile(&journal);
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    std::thread::sleep(interval);
+    assert_eq!(asked.lock().unwrap()[..], [(cp023, 8)]);
+    set.stop_all();
+    assert!(p23.finish() >= 1);
+}
+
+/// S2.2 task 5d-b, the live-socket signal over a fabricated `/proc/net/unix`. ALLOW: a listening stream socket
+/// (`__SO_ACCEPTCON`, `SOCK_STREAM`, unconnected) at exactly the path. DENY: the path absent from the table (a stale
+/// file), a connected or a datagram socket at it, a listener at another path or a prefix of it, an unparsable row.
+#[test]
+fn s22_5db_listening_in_reads_only_a_listening_stream_socket_at_the_path() {
+    let path = Path::new("/run/nv-stx/providers/cp-023/nvpv.sock");
+    let head = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+    let row = |flags: &str, ty: &str, st: &str, p: &str| {
+        format!("0000000000000000: 00000002 00000000 {flags} {ty} {st} 457459716 {p}\n")
+    };
+    let p = path.to_str().unwrap();
+    assert!(listening_in(
+        &format!("{head}{}", row("00010000", "0001", "01", p)),
+        path
+    ));
+    for table in [
+        head.to_owned(),
+        format!("{head}{}", row("00000000", "0001", "03", p)),
+        format!("{head}{}", row("00010000", "0002", "01", p)),
+        format!(
+            "{head}{}",
+            row(
+                "00010000",
+                "0001",
+                "01",
+                "/run/nv-stx/providers/cp-020/nvpv.sock"
+            )
+        ),
+        format!(
+            "{head}{}",
+            row(
+                "00010000",
+                "0001",
+                "01",
+                "/run/nv-stx/providers/cp-023/nvpv.sock.old"
+            )
+        ),
+        format!("{head}{}", row("zz", "0001", "01", p)),
+        format!("{head}0000000000000000: 00000002 00000000 00010000 0001 01 457459716\n"),
+    ] {
+        assert!(!listening_in(&table, path), "{table}");
+    }
+}
+
+/// S2.2 task 5d-b, the live-socket signal over the real kernel table. DENY: a stale socket file (its listener closed:
+/// the file stays, as after a socket unit stop without `RemoveOnStop=`) is not live, so a revoked instance gets no
+/// Stop. ALLOW: the same path listening again is live, and the Stop is queued, bound to the revoked record.
+#[test]
+fn s22_5db_a_stale_socket_file_is_not_live() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    let b = bed("stop-stale");
+    let uid = own_uid(&b);
+    let path = b.0.join("run/providers/cp-023/nvpv.sock");
+    drop(unit_socket(&b, "cp-023"));
+    assert!(
+        std::fs::symlink_metadata(&path).is_ok(),
+        "the stale file stays"
+    );
+    assert!(!socket_live(&path));
+    let set = Arc::new(
+        provider_set(&b, uid, &[])
+            .with_restart_timing(Duration::from_millis(100), Duration::from_millis(10)),
+    );
+    let journal = journal_of(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(5, "cp-023", Revoked, 1),
+        ],
+        false,
+    );
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(asked.lock().unwrap().is_empty());
+    // PRESERVE: listening again (UnixListener::bind needs the stale file gone first, as systemd's socket start does)
+    let _live = unit_socket(&b, "cp-023");
+    assert!(socket_live(&path));
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert_eq!(asked.lock().unwrap()[0], (cp023, 5));
+    set.stop_all();
+}
+
+/// S2.2 task 5d-b, a route's append (a removal, made on the async runtime) asks for a reconcile instead of running
+/// one. ALLOW: the ticker runs it at its next tick: CP-023's supervision ends and its Stop is queued, bound to the
+/// removal record. DENY: before the request, the appended record changes nothing (the ticker does not fold the journal
+/// while CP-023 is supervised and its socket present).
+#[test]
+fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("stop-request");
+    let uid = own_uid(&b);
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let set = Arc::new(
+        provider_set(&b, uid, &[])
+            .with_restart_timing(Duration::from_millis(300), Duration::from_millis(10)),
+    );
+    let a = install_record(0xa1, 1, "cp-023", Active);
+    let frames = Arc::new(Mutex::new(Frames(vec![record_frame(4, &a)], false)));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    let [s23, _] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(5, &removal_of(&a)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s23.get(), ProviderState::Running);
+    assert!(asked.lock().unwrap().is_empty());
+    set.request_reconcile();
+    assert!(wait_for(
+        &s23,
+        ProviderState::NotInstalled,
+        Duration::from_secs(5)
+    ));
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert_eq!(asked.lock().unwrap()[0], (cp023, 5));
+    set.stop_all();
+    assert!(p23.finish() >= 1);
 }

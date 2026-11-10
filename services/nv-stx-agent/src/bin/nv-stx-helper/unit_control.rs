@@ -10,7 +10,9 @@
 //!    result, and no systemctl call. The unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, Start or Stop, with no instance token. The helper then reads the host journal itself
 //!    ([`read_host_journal`], never the agent's word): the frame at the request's `journal_seq` must be a `0x8032`
-//!    installation record of instance `<i>`, and the latest `0x8032` record of `<i>` (A2). `Stop` needs that record
+//!    installation record of instance `<i>`, and the record that decides for `<i>` (A2;
+//!    `nv_stx_config::provider_run::Fold::deciding`: its current installation's latest record, or with none ever
+//!    active its latest record, so a replaced installation's newer record never supersedes it). `Stop` needs that record
 //!    not to be active and enabled; when the journal cannot be read whole, `Stop` still passes on the unit rule alone
 //!    (a provider can always be stopped; logged at warn), while `Start` fails closed. `Start` needs the record active
 //!    and enabled, its artifact equal to `expected_release` and
@@ -635,12 +637,13 @@ pub(crate) fn authorize(
             rec.instance.as_str()
         )));
     }
-    // A2: a stale journal_seq is refused; the record must still be the instance's latest
-    match fold.latest(i) {
-        Some((latest, _)) if latest == seq => {}
-        Some((latest, _)) => {
+    // A2: a stale journal_seq is refused; the record must still be the instance's deciding record (its current
+    // installation's latest, S2.2 task 5d-b: a replaced installation's newer disable or removal never supersedes it)
+    match fold.deciding(i) {
+        Some((deciding, _)) if deciding == seq => {}
+        Some((deciding, _)) => {
             return Err(Refusal::refused(format!(
-                "the 0x8032 record at journal_seq {seq} is superseded by the record at seq {latest} for {i}"
+                "the 0x8032 record at journal_seq {seq} is superseded by the record at seq {deciding} for {i}"
             )));
         }
         None => {
@@ -650,7 +653,7 @@ pub(crate) fn authorize(
         }
     }
     if matches!(op, UnitOp::Stop) {
-        // A2: a provider can always be stopped unless its latest record says it runs
+        // A2: a provider can always be stopped unless its deciding record says it runs
         if provider_run::runs(rec) {
             return Err(Refusal::refused(format!(
                 "Stop of {i} is refused: its latest 0x8032 record (seq {seq}) is active and enabled"

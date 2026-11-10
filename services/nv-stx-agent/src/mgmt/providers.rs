@@ -563,6 +563,8 @@ pub(crate) struct ProviderSet {
     stop_interval: Duration,
     /// When an unreadable journal last kept the ticker from stopping anything (logged at most once per interval).
     stop_blocked_logged: Mutex<Option<Instant>>,
+    /// A route's `0x8032` append asked for a reconcile the ticker runs at its next tick ([`Self::request_reconcile`]).
+    reconcile_owed: AtomicBool,
 }
 
 impl ProviderSet {
@@ -585,7 +587,16 @@ impl ProviderSet {
             stops: Mutex::new([Stopping::default(), Stopping::default()]),
             stop_interval: STOP_INTERVAL,
             stop_blocked_logged: Mutex::new(None),
+            reconcile_owed: AtomicBool::new(false),
         }
+    }
+
+    /// Asks the restart ticker ([`Self::start_restarts`]) to run [`Self::reconcile`] over its journal at its next tick
+    /// (S2.2 task 5d-b): for a `0x8032` append made on the async runtime (a desired-state change, a removal), where a
+    /// reconcile, which may join a supervisor, must not run. Non-blocking. Without a ticker, the next reconcile (the
+    /// next install's append, or agent start) covers it.
+    pub(crate) fn request_reconcile(&self) {
+        self.reconcile_owed.store(true, Ordering::SeqCst);
     }
 
     /// The same set with a test's restart interval (the Stop interval too) and tick.
@@ -937,6 +948,11 @@ fn restart_ticker(
         let Some(set) = set.upgrade() else {
             return;
         };
+        // a route's append asked for a whole reconcile (ProviderSet::request_reconcile): run set, Starts and Stops
+        if set.reconcile_owed.swap(false, Ordering::SeqCst) {
+            set.reconcile(journal);
+            continue;
+        }
         let (missing, stop_owed) = (set.any_missing(), set.any_stop_owed());
         if missing || stop_owed {
             let (run, stop) = set.read_desired(journal);

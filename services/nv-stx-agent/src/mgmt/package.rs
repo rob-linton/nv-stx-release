@@ -1904,6 +1904,14 @@ impl PackageHost {
         }
     }
 
+    /// Asks the provider set's ticker to recompute the run set and the stop set at its next tick (S2.2 task 5d-b), for
+    /// an append made on the async runtime; non-blocking. Unset (a test's store): nothing.
+    pub(crate) fn request_provider_reconcile(&self) {
+        if let Some(set) = self.providers.get() {
+            set.request_reconcile();
+        }
+    }
+
     /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
     /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
     pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {

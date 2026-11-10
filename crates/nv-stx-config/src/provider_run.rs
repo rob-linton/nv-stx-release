@@ -4,7 +4,16 @@
 //! `nv-stx-helper`'s `UnitControl` (which reads the journal itself, never trusting the agent's word) and the agent's
 //! run set.
 //!
-//! - **An instance runs** iff its latest `0x8032` record is `active` with its desired state enabled ([`runs`]).
+//! - **The deciding record.** An instance can hold several installations over time (an update replaces one; a
+//!   replaced one can still be disabled or removed later), so its newest `0x8032` record is not always its state. The
+//!   record that decides for an instance is its current installation's latest record ([`current_installation`]: the
+//!   installation with the instance's highest-generation `active` record, S2.2 task 5d-a), or, when none of its
+//!   installations was ever active, the instance's latest record ([`Fold::deciding`]). A desired-state or removal
+//!   record of a replaced installation never decides.
+//! - **An instance runs** iff its deciding record is `active` with its desired state enabled ([`runs`]).
+//! - **An instance is stopped** (S2.2 task 5d-b, [`Fold::stop_set`]) iff its current installation's latest record is
+//!   `failed`, `removed` or `revoked`, or it has no current installation and every one of its installations is
+//!   `removed`. The run set and the stop set read the same deciding record, so they never disagree.
 //! - **The journal wins.** Any `0x8032` record for an instance decides for it, `removed`, `failed` and `revoked`
 //!   included (not running). Only an instance with no record ever falls back to node.toml's interim
 //!   `[providers] hosted` ([`Fold::run_set`]), so a bed or development card without installations runs as before.
@@ -17,19 +26,19 @@ use std::collections::BTreeMap;
 
 use crate::bootstrap::{HOSTABLE_PROVIDERS, Providers};
 use crate::helper::HostedInstance;
-use crate::installation_record::{self as irec, InstallationRecord, InstallationState};
+use crate::installation_record::{
+    self as irec, DesiredState, InstallationRecord, InstallationState,
+};
+use nv_stx_types::id::InstallationId;
 
 /// The provider socket template's name before the instance: `nv-stx-provider@<instance>.socket`.
 pub const PROVIDER_SOCKET_PREFIX: &str = "nv-stx-provider@";
 /// The provider socket unit's suffix.
 pub const PROVIDER_SOCKET_SUFFIX: &str = ".socket";
 
-/// Whether `rec` lets its instance run: `active`, with the desired state enabled.
-///
-/// Every record this build decodes is `payload_version` 1, and a version-1 record's desired state is enabled (the
-/// desired state `disabled` is version 2 only, S2.2 task 5b, which this build refuses as an unknown payload version,
-/// so a disabled installation fails closed here). The destructuring is exhaustive on purpose: a new record field,
-/// such as 5b's `desired`, does not compile here until this rule names it.
+/// Whether `rec` lets its instance run: `active`, with the desired state enabled (a version-2 record's desired
+/// `disabled` does not run; a version-3 removal record is `removed`). The destructuring is exhaustive on purpose: a new
+/// record field does not compile here until this rule names it.
 #[must_use]
 pub fn runs(rec: &InstallationRecord) -> bool {
     let InstallationRecord {
@@ -40,8 +49,41 @@ pub fn runs(rec: &InstallationRecord) -> bool {
         state,
         dep_code: _,
         floor: _,
+        desired,
+        removal: _,
     } = rec;
-    *state == InstallationState::Active
+    *state == InstallationState::Active && *desired == DesiredState::Enabled
+}
+
+/// The states of a current installation's latest record that stop its instance's provider (S2.2 task 5d-b).
+pub const STOPPING_STATES: [InstallationState; 3] = [
+    InstallationState::Failed,
+    InstallationState::Removed,
+    InstallationState::Revoked,
+];
+
+/// The installation that holds `instance` now, with its generation: the one with the instance's highest-generation
+/// `active` record (the later one on a tie). Only an activation moves it. A desired-state record copies an older
+/// installation's generation and a removal record is `removed`, so neither is ever read as the instance's newest
+/// state. `None` when no installation of the instance was ever active.
+///
+/// S2.2 task 5d-a's rule (nv-stx4), here so that `nv-stx-helper` (its own binary, which reads the journal itself) and
+/// the agent (the routes, the run set and the stop set) share one implementation.
+#[must_use]
+pub fn current_installation<'r>(
+    records: impl IntoIterator<Item = &'r InstallationRecord>,
+    instance: &str,
+) -> Option<(InstallationId, u64)> {
+    let mut current: Option<(InstallationId, u64)> = None;
+    for r in records {
+        if r.instance.as_str() == instance
+            && r.state == InstallationState::Active
+            && current.is_none_or(|(_, g)| r.generation >= g)
+        {
+            current = Some((r.installation_id, r.generation));
+        }
+    }
+    current
 }
 
 /// The instance of a provider socket unit name: exactly `nv-stx-provider@<instance>.socket`, `<instance>` in the closed
@@ -88,7 +130,8 @@ impl std::error::Error for FoldError {}
 /// Why an instance is in the run set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunSource {
-    /// Its latest `0x8032` record, at this seq, is active and enabled.
+    /// Its deciding `0x8032` record ([`Fold::deciding`]: its current installation's latest), at this seq, is active
+    /// and enabled.
     Journal {
         /// The record's seq: a `UnitControl` request's `journal_seq`.
         seq: u64,
@@ -141,14 +184,63 @@ impl Fold {
             .map(|(s, r)| (*s, r))
     }
 
-    /// The instances that run, each with why (module doc): the journal decides for every instance it has a record of;
-    /// node.toml's `hosted` only for an instance with none.
+    /// The latest record of installation `id` of `instance`, with its seq.
+    fn latest_of(&self, instance: &str, id: InstallationId) -> Option<(u64, &InstallationRecord)> {
+        self.records
+            .iter()
+            .rev()
+            .find(|(_, r)| r.installation_id == id && r.instance.as_str() == instance)
+            .map(|(s, r)| (*s, r))
+    }
+
+    /// What the journal says of `instance` (module doc, "The deciding record").
+    fn decision(&self, instance: &str) -> Decision<'_> {
+        let mine = || {
+            self.records
+                .iter()
+                .filter(move |(_, r)| r.instance.as_str() == instance)
+        };
+        // the current installation has an active record of this instance, so its latest record is always found
+        if let Some((seq, rec)) = current_installation(mine().map(|(_, r)| r), instance)
+            .and_then(|(id, _)| self.latest_of(instance, id))
+        {
+            return Decision::Current { seq, rec };
+        }
+        let Some((seq, rec)) = self.latest(instance) else {
+            return Decision::NoRecord;
+        };
+        let all_removed = mine().all(|(_, r)| {
+            self.latest_of(instance, r.installation_id)
+                .is_some_and(|(_, l)| l.state == InstallationState::Removed)
+        });
+        Decision::NoneActive {
+            seq,
+            rec,
+            all_removed,
+        }
+    }
+
+    /// The record that decides for `instance`, with its seq (module doc): its current installation's latest record
+    /// ([`current_installation`]), or, when none of its installations was ever active, its latest record. `None` only
+    /// for an instance with no record. A `UnitControl` request for the instance binds to this record's seq (A2).
+    #[must_use]
+    pub fn deciding(&self, instance: &str) -> Option<(u64, &InstallationRecord)> {
+        match self.decision(instance) {
+            Decision::Current { seq, rec } | Decision::NoneActive { seq, rec, .. } => {
+                Some((seq, rec))
+            }
+            Decision::NoRecord => None,
+        }
+    }
+
+    /// The instances that run, each with why (module doc): the journal decides for every instance it has a record of,
+    /// through its deciding record; node.toml's `hosted` only for an instance with none.
     #[must_use]
     pub fn run_set(&self, hosted: &Providers) -> BTreeMap<&'static str, RunSource> {
         let mut set = BTreeMap::new();
         for &instance in HOSTABLE_PROVIDERS {
-            match self.latest(instance) {
-                // SEAM-19 INV-DEP-07: any record overrides node.toml; only an active, enabled one runs
+            match self.deciding(instance) {
+                // SEAM-19 INV-DEP-07: any record overrides node.toml; only an active, enabled deciding record runs
                 Some((seq, rec)) => {
                     if runs(rec) {
                         set.insert(instance, RunSource::Journal { seq });
@@ -165,27 +257,54 @@ impl Fold {
     }
 
     /// The instances the agent's reconcile stops (S2.2 task 5d-b, the shared stop slice of 5d-b-2 and 5d-b-3), each
-    /// with the seq of its latest `0x8032` record, the Stop's `journal_seq`: an instance whose latest record does not
-    /// run and is `failed`, `removed` or `revoked` (a desired-disabled `active` record, 5b, joins once it decodes). The
-    /// helper allows that Stop on its own reading (A2: Stop needs only that the latest record does not run).
+    /// with the seq of its deciding record ([`Self::deciding`]), the Stop's `journal_seq`:
+    /// - an instance whose current installation's latest record is `failed`, `removed` or `revoked`
+    ///   ([`STOPPING_STATES`]);
+    /// - an instance with no current installation (none was ever active) whose installations are all `removed`.
     ///
-    /// Never in it: an instance with no record (node.toml's fallback decides for it, and this path never stops what
-    /// node.toml hosts), and one whose latest record is `activating` (the installation worker owns it until its
-    /// outcome is journalled, and its helper requests are serialized with that worker's).
+    /// A record of a replaced installation (its disable, its removal) never stops the current one. Never in it: an
+    /// instance with no record (node.toml's fallback decides for it, and this path never stops what node.toml hosts);
+    /// one whose deciding record is `activating` (the installation worker owns it until its outcome is journalled);
+    /// one whose current installation is `active` but desired `disabled` (not in the run set, and not stopped by this
+    /// slice). Every member's deciding record does not run, so no instance is in both sets, and the helper allows the
+    /// Stop on its own reading (A2: Stop needs only that the deciding record does not run).
     #[must_use]
     pub fn stop_set(&self) -> BTreeMap<&'static str, u64> {
         let mut set = BTreeMap::new();
         for &instance in HOSTABLE_PROVIDERS {
-            // SEAM-16 INV-EXT-13: an instance the journal says must not run is fenced; only a record decides
-            if let Some((seq, rec)) = self.latest(instance)
-                && !runs(rec)
-                && rec.state != InstallationState::Activating
-            {
+            // SEAM-16 INV-EXT-13: an instance the journal says must not run is fenced; only its deciding record decides
+            let stop = match self.decision(instance) {
+                Decision::Current { seq, rec } => {
+                    STOPPING_STATES.contains(&rec.state).then_some(seq)
+                }
+                Decision::NoneActive {
+                    seq, all_removed, ..
+                } => all_removed.then_some(seq),
+                Decision::NoRecord => None,
+            };
+            if let Some(seq) = stop {
                 set.insert(instance, seq);
             }
         }
         set
     }
+}
+
+/// What the journal says of one instance ([`Fold::deciding`]).
+enum Decision<'f> {
+    /// No `0x8032` record names the instance.
+    NoRecord,
+    /// Its current installation's latest record.
+    Current {
+        seq: u64,
+        rec: &'f InstallationRecord,
+    },
+    /// No installation of it was ever active: its latest record, and whether every installation's latest is `removed`.
+    NoneActive {
+        seq: u64,
+        rec: &'f InstallationRecord,
+        all_removed: bool,
+    },
 }
 
 #[cfg(test)]
@@ -208,7 +327,62 @@ mod tests {
             state,
             dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
             floor: (state == InstallationState::Revoked).then_some(1),
+            desired: DesiredState::Enabled,
+            removal: None,
         }
+    }
+
+    /// Installation `id` (its ID bytes) of `instance` at `generation`, in `state`.
+    fn inst(
+        id: u8,
+        instance: &str,
+        generation: u64,
+        state: InstallationState,
+    ) -> InstallationRecord {
+        InstallationRecord {
+            installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
+            generation,
+            ..rec(instance, state)
+        }
+    }
+
+    /// `r` with its desired state disabled (a version-2 record).
+    fn disabled(r: InstallationRecord) -> InstallationRecord {
+        InstallationRecord {
+            desired: DesiredState::Disabled,
+            ..r
+        }
+    }
+
+    /// The removal record (version 3) of `r`, removed from `r`'s state.
+    fn removed_from(r: &InstallationRecord) -> InstallationRecord {
+        InstallationRecord {
+            state: InstallationState::Removed,
+            dep_code: None,
+            floor: r.floor,
+            desired: DesiredState::Enabled,
+            removal: Some(irec::Removal {
+                by: nv_stx_types::id::PrincipalId::from_bytes([7; 16]).unwrap(),
+                key: "ik_install_remove_01".to_owned(),
+                teardown: irec::Teardown::Cancel,
+                prior: r.state,
+            }),
+            ..r.clone()
+        }
+    }
+
+    /// Frames of `recs`, each at its own payload version (1, 2 for a desired-state record, 3 for a removal).
+    fn versioned(recs: &[(u64, InstallationRecord)]) -> Vec<(u64, u16, u16, Vec<u8>)> {
+        recs.iter()
+            .map(|(s, r)| {
+                (
+                    *s,
+                    irec::RECORD_TYPE,
+                    r.payload_version(),
+                    irec::encode(r).unwrap(),
+                )
+            })
+            .collect()
     }
 
     /// `(seq, record_type, payload_version, payload)` frames: the records through the one encoder, plus a frame of
@@ -340,7 +514,7 @@ mod tests {
         let mut bad = good.clone();
         bad.push((5, irec::RECORD_TYPE, irec::PAYLOAD_VERSION, vec![0xff]));
         assert_eq!(folded(&bad).unwrap_err().seq, 5);
-        // a newer payload version (5b's desired-disabled v2) is refused too, never read as enabled
+        // a version-2 frame that is not a desired-disabled record (no key 8) is refused too, never read as enabled
         let mut v2 = good.clone();
         v2.push((
             6,
@@ -375,6 +549,151 @@ mod tests {
                 s == InstallationState::Active,
                 "{s:?}"
             );
+            // DENY: desired disabled never runs, whatever the state
+            assert!(!runs(&disabled(rec("cp-023", s))), "{s:?}");
+        }
+    }
+
+    /// S2.2 task 5d-b, two installations on one instance (nv-stx4's 5d-a pilot review HIGH 1+2, the same trap): the
+    /// older installation A (generation 1) is replaced by B (generation 2), then A is disabled and removed, so A's
+    /// records are the instance's newest. ALLOW: B is the deciding record throughout, so CP-023 stays in the run set at
+    /// B's active seq. DENY: none of A's records puts CP-023 in the stop set. Mirror: B revoked is in the stop set at
+    /// B's revoked seq, and stays there (bound to it) after a later record of A.
+    #[test]
+    fn s22_5db_a_replaced_installations_records_never_stop_the_current_one() {
+        use InstallationState::{Active, Revoked};
+        let none = hosted(&[]);
+        let a = inst(0xa1, "cp-023", 1, Active);
+        let b = inst(0xb2, "cp-023", 2, Active);
+        let runs_b = BTreeMap::from([("cp-023", RunSource::Journal { seq: 5 })]);
+        let mut recs = vec![(3, a.clone()), (5, b.clone())];
+        // A, replaced, then disabled: the instance's newest record, never its deciding one
+        recs.push((7, disabled(a.clone())));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert_eq!(f.latest("cp-023").map(|(s, _)| s), Some(7));
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(5));
+        assert_eq!(f.run_set(&none), runs_b);
+        assert!(f.stop_set().is_empty());
+        // A removed (from its desired-disabled active state): still B decides
+        recs.push((9, removed_from(&disabled(a.clone()))));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert_eq!(f.latest("cp-023").map(|(s, _)| s), Some(9));
+        assert_eq!(f.run_set(&none), runs_b);
+        assert!(f.stop_set().is_empty());
+        // removed straight from active, with no disable first: the same
+        let f = folded(&versioned(&[
+            (3, a.clone()),
+            (5, b.clone()),
+            (9, removed_from(&a)),
+        ]))
+        .unwrap();
+        assert_eq!(f.run_set(&none), runs_b);
+        assert!(f.stop_set().is_empty());
+        // mirror: the current installation B revoked, a Stop bound to B's revoked record
+        let b_revoked = InstallationRecord {
+            floor: Some(2),
+            ..inst(0xb2, "cp-023", 2, Revoked)
+        };
+        recs.push((11, b_revoked.clone()));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert!(f.run_set(&none).is_empty());
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 11)]));
+        // A replaced and disabled, B revoked, then A removed: A's removal is the newest record, yet the binding stays
+        // on B's revoked record and the instance is not revived
+        let mut later = recs[..3].to_vec();
+        later.push((11, b_revoked));
+        later.push((13, removed_from(&disabled(a))));
+        let f = folded(&versioned(&later)).unwrap();
+        assert_eq!(f.latest("cp-023").map(|(s, _)| s), Some(13));
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(11));
+        assert!(f.run_set(&none).is_empty());
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 11)]));
+    }
+
+    /// S2.2 task 5d-b, an instance none of whose installations was ever active. DENY: a failed first install, or a
+    /// failed one beside a removed one, is not stopped (no Start was ever issued for it) and does not run. ALLOW: once
+    /// every installation is removed, the instance is stopped at its latest record. A later activation makes the new
+    /// installation current: it runs and leaves the stop set.
+    #[test]
+    fn s22_5db_with_no_current_installation_only_all_removed_is_stopped() {
+        use InstallationState::{Activating, Active, Failed};
+        let none = hosted(&[]);
+        let x = inst(0xc3, "cp-023", 1, Failed);
+        let y = inst(0xd4, "cp-023", 1, Failed);
+        let f = folded(&versioned(&[
+            (3, inst(0xc3, "cp-023", 1, Activating)),
+            (4, x.clone()),
+        ]))
+        .unwrap();
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(4));
+        assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
+        assert!(f.stop_set().is_empty());
+        let mut recs = vec![(4, x.clone()), (6, y.clone()), (8, removed_from(&x))];
+        let f = folded(&versioned(&recs)).unwrap();
+        assert!(f.stop_set().is_empty(), "y is failed, not removed");
+        recs.push((10, removed_from(&y)));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 10)]));
+        recs.push((12, inst(0xe5, "cp-023", 2, Active)));
+        let f = folded(&versioned(&recs)).unwrap();
+        assert_eq!(
+            f.run_set(&none),
+            BTreeMap::from([("cp-023", RunSource::Journal { seq: 12 })])
+        );
+        assert!(f.stop_set().is_empty());
+    }
+
+    /// The deciding record (module doc). A desired-disabled current installation is in neither set (this slice stops
+    /// only failed, removed and revoked). The run set and the stop set never share an instance, over every pair of
+    /// states for two installations of one instance.
+    #[test]
+    fn s22_5db_the_run_set_and_the_stop_set_never_disagree() {
+        let f = folded(&versioned(&[
+            (4, inst(0xa1, "cp-023", 1, InstallationState::Active)),
+            (
+                6,
+                disabled(inst(0xa1, "cp-023", 1, InstallationState::Active)),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(6));
+        assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
+        assert!(f.stop_set().is_empty());
+        let shapes = |id: u8, generation: u64| {
+            let mut v: Vec<InstallationRecord> = InstallationState::ALL
+                .iter()
+                .map(|s| inst(id, "cp-023", generation, *s))
+                .collect();
+            v.push(disabled(inst(
+                id,
+                "cp-023",
+                generation,
+                InstallationState::Active,
+            )));
+            v
+        };
+        for first in shapes(0xa1, 1) {
+            for second in shapes(0xb2, 2) {
+                for order in [[&first, &second], [&second, &first]] {
+                    let f = folded(&versioned(&[(4, order[0].clone()), (6, order[1].clone())]))
+                        .unwrap();
+                    let run = f.run_set(&hosted(&["cp-023"]));
+                    let stop = f.stop_set();
+                    assert!(
+                        !(run.contains_key("cp-023") && stop.contains_key("cp-023")),
+                        "{order:?}"
+                    );
+                    // a member of either set binds to the deciding record
+                    let deciding = f.deciding("cp-023").map(|(s, _)| s);
+                    if let Some(RunSource::Journal { seq }) = run.get("cp-023") {
+                        assert_eq!(Some(*seq), deciding, "{order:?}");
+                    }
+                    if let Some(seq) = stop.get("cp-023") {
+                        assert_eq!(Some(*seq), deciding, "{order:?}");
+                    }
+                }
+            }
         }
     }
 

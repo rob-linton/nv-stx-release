@@ -10,7 +10,8 @@
 //! and whose socket unit still listens gets the helper's `UnitControl Stop` the same way, bound to that record
 //! ([`stopper`]; S2.2 task 5d-b, `super::providers::ProviderSet::stop_unwanted`). The deciding record is the current
 //! installation's latest ([`current_installation`]; `nv_stx_config::provider_run::Fold::deciding`), never a replaced
-//! installation's newer record. The run set is also recomputed after a desired-state change and a removal.
+//! installation's newer record. The run set is also recomputed after a desired-state change and a removal, at the
+//! provider set ticker's next tick.
 //!
 //! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13); the cluster listener never
 //!   reaches here (`session::route` answers it first).
@@ -1127,17 +1128,12 @@ async fn remove_route<S: AsyncRead + Unpin>(
 }
 
 /// S2.2 task 5d-b-1 plan decision 1 (the run set and the stop set are recomputed after every `0x8032` append), for the
-/// appends a route makes on the async runtime (a desired-state change, a removal): on its own short-lived thread,
-/// outside the store's hold, since reconcile takes the journal's lock and may join a supervisor. A removed current
-/// installation's provider leaves supervision and gets its Stop here (S2.2 task 5d-b), not only at the next append.
-fn reconcile_after_append(p: &Arc<PackageHost>) {
-    let p = Arc::clone(p);
-    if let Err(e) = std::thread::Builder::new()
-        .name("nvstx-provider-reconcile".to_owned())
-        .spawn(move || p.reconcile_providers())
-    {
-        tracing::warn!(error = %e, "installations: the provider reconcile thread did not start; the run set is recomputed at the next 0x8032 append");
-    }
+/// appends a route makes on the async runtime (a desired-state change, a removal): never inline, since reconcile takes
+/// the journal's lock and may join a supervisor, so the provider set's ticker runs it at its next tick
+/// (`super::providers::ProviderSet::request_reconcile`). A removed current installation's provider then leaves
+/// supervision and gets its Stop (S2.2 task 5d-b), not only at the next install's append.
+fn reconcile_after_append(p: &PackageHost) {
+    p.request_provider_reconcile();
 }
 
 /// The 200 body of a removal: the record at frame `at` of `records` (the removal record), the state it removed
