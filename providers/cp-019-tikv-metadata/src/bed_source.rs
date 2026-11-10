@@ -1377,6 +1377,9 @@ pub struct BindingSeed {
     pub schema_digest: [u8; 32],
     /// The hooks, in strictly increasing hook order (R22).
     pub subscriptions: Vec<nv_stx_metadata::records::plugin_binding::Subscription>,
+    /// The binding's settings values (C2, PluginBinding field 32): canonical JSON of one object under a schema that
+    /// has settings, or `None` for a configless binding. Written with capability `md.binding-settings`.
+    pub settings: Option<Vec<u8>>,
 }
 
 /// What the binding seed did. Only `Written` wrote anything.
@@ -1418,6 +1421,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        settings: seed.settings.clone(),
     };
     let head = BindingSetHead {
         binding_set_generation: 1,

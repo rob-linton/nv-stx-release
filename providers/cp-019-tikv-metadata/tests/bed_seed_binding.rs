@@ -93,7 +93,61 @@ fn seed(bucket: BucketId) -> BindingSeed {
                 deadline_ms: 0,
             },
         ],
+        settings: None,
     }
+}
+
+/// C2 (nv-stx's SEAM-03 and SEAM-02 rulings of 10 November 2026): a seed with settings writes PluginBinding field 32
+/// with `md.binding-settings` (0x0004) in the value header. DENY: a reader whose known capabilities lack 0x0004 refuses
+/// the record (INV-DM-10 / INV-MD-39), never reading it as configless; settings under the configless schema write
+/// nothing. ALLOW: a reader that knows 0x0004 reads the settings back; a configless seed's header names no capability.
+#[test]
+fn c2_a_binding_with_settings_requires_md_binding_settings() {
+    use nv_stx_metadata::families::validate_key;
+    use nv_stx_metadata::value::decode_value;
+    let mut store = seeded();
+    let settings = br#"{"max_id_len":64,"mode":"enforce"}"#.to_vec();
+    let s = BindingSeed {
+        settings: Some(settings.clone()),
+        ..seed(bucket())
+    };
+    assert_eq!(run(&mut store, &s).0, BindingSeedOutcome::Written);
+    let kb = PluginBindingKey::binding(bucket(), BindingId::from_bytes([0x88; 16]).unwrap(), 1)
+        .unwrap()
+        .encode_in(&scope())
+        .unwrap();
+    let (kh, _) = validate_key(&kb).unwrap();
+    // DENY: a reader that predates the field
+    assert!(
+        decode_value(&kh, &store[&kb], &[]).is_err(),
+        "a reader without 0x0004 read the binding"
+    );
+    // ALLOW: a reader that knows it (the code written out, not CP-019's own list)
+    let v = decode_value(&kh, &store[&kb], &[0x0004]).unwrap();
+    assert_eq!(v.header.required_caps, vec![0x0004]);
+    let b = PluginBinding::decode_body(&v.body, v.header.schema_version).unwrap();
+    assert_eq!(b.settings.as_deref(), Some(settings.as_slice()));
+    assert!(nv_stx_cp_019_tikv_metadata::authority::KNOWN_CAPS.contains(&0x0004));
+    // DENY: settings under the configless schema digest are refused before anything is written
+    let mut fresh = seeded();
+    let before = fresh.len();
+    let mut t = MemTxn::new(&mut fresh);
+    let configless = BindingSeed {
+        schema_digest: [0; 32],
+        ..s.clone()
+    };
+    assert!(block_on(seed_binding_in(&mut t, &configless, event())).is_err());
+    assert_eq!(t.inserts.len(), 0);
+    drop(t);
+    assert_eq!(fresh.len(), before);
+    // ALLOW: a configless seed names no capability, so every reader reads it
+    let mut plain = seeded();
+    assert_eq!(
+        run(&mut plain, &seed(bucket())).0,
+        BindingSeedOutcome::Written
+    );
+    let v = decode_value(&kh, &plain[&kb], &[]).unwrap();
+    assert!(v.header.required_caps.is_empty());
 }
 
 fn event() -> BindingEvent {

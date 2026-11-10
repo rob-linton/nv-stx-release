@@ -45,27 +45,29 @@ use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
-use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
-    MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey,
-    ScanRows, ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
-    ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, conflict,
-    heads_after_range, index_definitions_after_range, outbox_after_range,
+    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_PLUGIN_BINDING, Guard, GuardedTxn,
+    HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey,
+    OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange, TxnOptions,
+    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    check_outbox_run, check_scan_limit, conflict, heads_after_range, index_definitions_after_range,
+    outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
+use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, check_caps};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_metadata::records::plugin_binding::{PLUGIN_BINDING_SCHEMA_ID, PluginBinding};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
@@ -396,7 +398,6 @@ pub struct BindingWrite<'a> {
 pub fn check_plugin_binding_coupling<'a>(
     writes: impl IntoIterator<Item = BindingWrite<'a>>,
 ) -> Result<(), MdError> {
-    use nv_stx_metadata::authority::FAMILY_PLUGIN_BINDING;
     use nv_stx_metadata::records::plugin_binding::{
         BINDING_SET_HEAD_SCHEMA_ID, BindingSetHead, PLUGIN_BINDING_SCHEMA_ID, PluginBinding,
     };
@@ -893,7 +894,8 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
     }
 }
 
-/// The value header a write of `R` carries under `scope`, its revision set at commit.
+/// The value header a write of `R` carries under `scope`, its revision set at commit. The writer sets
+/// `required_caps` to the body's own ([`Record::required_caps`]; C2).
 fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
     let (t, n) = owner(scope)?;
     Ok(ValueHeader {
@@ -918,6 +920,25 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
     if family == FAMILY_OBJECT_HEAD {
         decode_object_head(body, record_revision)?;
     }
+    Ok(())
+}
+
+/// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
+    let has_settings =
+        if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
+            Some(
+                PluginBinding::decode_body(body, header.schema_version)?
+                    .settings
+                    .is_some(),
+            )
+        } else {
+            None
+        };
+    // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
+    // refuses the record instead of running a binding without its settings (C2 condition 1)
+    check_caps(&header.required_caps, has_settings)?;
     Ok(())
 }
 
@@ -989,7 +1010,7 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
     // under (MD_OWNERSHIP_MISMATCH), before any field is used
     let (kh, _) = validate_key(key)?;
-    let v = decode_value(&kh, bytes, &[])?;
+    let v = decode_value(&kh, bytes, KNOWN_CAPS)?;
     if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
         return Err(malformed());
     }
@@ -999,6 +1020,7 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
         return Err(unsupported());
     }
     check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
+    check_caps_rule(&v.header, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
     check_self_key_in(&kh, &record, key)?;
     Ok(Versioned {
@@ -1357,8 +1379,13 @@ impl TikvAuthority {
 /// The stored revision of `key` (any record type), validating the value it reads.
 fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     let (kh, _) = validate_key(key)?;
-    Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
+    Ok(decode_value(&kh, bytes, KNOWN_CAPS)?.header.record_revision)
 }
+
+/// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2). A record requiring any other code is unreadable here, never
+/// stripped or downgraded.
+pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP];
 
 /// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
 #[cfg(feature = "bed-config-source")]
@@ -2502,7 +2529,10 @@ impl TikvTxn<'_> {
                 let size = key.len().saturating_add(body.len());
                 (
                     Op::Put {
-                        header: header_of::<R>(&self.scope)?,
+                        header: ValueHeader {
+                            required_caps: v.required_caps(),
+                            ..header_of::<R>(&self.scope)?
+                        },
                         body,
                     },
                     size,
@@ -2648,6 +2678,7 @@ impl TikvTxn<'_> {
                     header.record_revision = next;
                     // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
                     check_header_rules(header.family, next, &body)?;
+                    check_caps_rule(&header, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
                     let bytes = encode_value(&kh, &header, &body)?;
                     if insert {

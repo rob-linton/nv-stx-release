@@ -61,6 +61,7 @@ fn valid() -> PluginBinding {
             },
         ],
         order: 1,
+        settings: None,
     }
 }
 
@@ -405,4 +406,62 @@ fn ct_md_04_plugin_binding_catalogue() {
         HOOK_MODES.len() - 1,
         "every catalogue hook is in the table"
     );
+}
+
+/// C2 (WP-D1-08 task 2; nv-stx's SEAM-03 ruling of 10 November 2026), field 32 `settings`.
+/// - Condition 1: absent ⇒ the body is the field-free body byte for byte and needs no capability; present ⇒ the
+///   same bytes plus exactly field 32 (tag 32, wire type 2: `0x82 0x02`, then the length and the bytes), and the
+///   capability `md.binding-settings` (0x0004).
+/// - Condition 3: a settings body under a configless schema is refused; the same settings under a real schema pass.
+/// - Condition 2 (MD half): `Debug` shows the length, never the values.
+#[test]
+fn c2_settings_field_32_bytes_capability_and_redaction() {
+    use nv_stx_metadata::records::binding_settings::{
+        BINDING_SETTINGS_CAP, CONFIGLESS_SCHEMA_SHA256,
+    };
+    let plain = valid();
+    let mut plain_bytes = Vec::new();
+    plain.encode_body(&mut plain_bytes).unwrap();
+    assert!(
+        Record::required_caps(&plain).is_empty(),
+        "no settings, no capability"
+    );
+    let settings =
+        br#"{"max_id_len":64,"mode":"enforce","probe_key":"secret-looking-value"}"#.to_vec();
+    let with = PluginBinding {
+        settings: Some(settings.clone()),
+        ..valid()
+    };
+    let mut with_bytes = Vec::new();
+    with.encode_body(&mut with_bytes).unwrap();
+    let mut want = plain_bytes.clone();
+    want.extend_from_slice(&[0x82, 0x02, u8::try_from(settings.len()).unwrap()]);
+    want.extend_from_slice(&settings);
+    assert_eq!(with_bytes, want, "field 32 is appended, nothing else moves");
+    assert_eq!(round_trip(&with).unwrap(), with);
+    assert_eq!(Record::required_caps(&with), vec![BINDING_SETTINGS_CAP]);
+    // DENY (condition 3): the same settings under the configless schema or a bed's all-zero digest
+    for schema in [CONFIGLESS_SCHEMA_SHA256.to_vec(), vec![0; 32]] {
+        refused(
+            &PluginBinding {
+                schema_digest: schema,
+                ..with.clone()
+            },
+            "settings under a configless schema",
+        );
+    }
+    // DENY: not canonical (a space), not an object, empty
+    for bad in [&b"{ }"[..], b"[]", b""] {
+        refused(
+            &PluginBinding {
+                settings: Some(bad.to_vec()),
+                ..valid()
+            },
+            "malformed settings",
+        );
+    }
+    // condition 2, MD half: Debug renders the length only
+    let shown = format!("{with:?}");
+    assert!(shown.contains("settings_len: Some(69)"), "{shown}");
+    assert!(!shown.contains("secret-looking-value"), "{shown}");
 }

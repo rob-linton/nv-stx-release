@@ -1177,6 +1177,12 @@ pub trait Record: Sized + Send + Sync {
     fn self_key_in(&self, _ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         Ok(None)
     }
+    /// The SEAM-02 §3.12 capability codes this body's value header must name in `required_caps` (§3.5; INV-MD-39):
+    /// the store writes them with the body, so a reader that does not know one refuses the record. None by default;
+    /// PluginBinding names `md.binding-settings` exactly when it carries settings (C2).
+    fn required_caps(&self) -> Vec<u16> {
+        Vec::new()
+    }
 }
 
 fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -2674,6 +2680,9 @@ impl Record for crate::records::plugin_binding::PluginBinding {
             self.binding()?,
             self.generation,
         )?))
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        crate::records::plugin_binding::PluginBinding::required_caps(self)
     }
 }
 

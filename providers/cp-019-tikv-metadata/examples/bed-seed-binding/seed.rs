@@ -14,8 +14,10 @@
 //!    the binding pins, written as the storage `[dev_gate]` `release_digest` is (64 lower-case hex digits, not all
 //!    zero), so a bed gate and its binding name one release; `--hooks` lists the subscribed hooks, from `put.admit`
 //!    (sync, `--deadline-ms`, required unless `--gate optional`) and `object.committed` (async), default both;
-//!    `--schema-digest` (64 hex) defaults to all zero (a bed release has no settings schema). A flag of another verb
-//!    is a usage error.
+//!    `--schema-digest` (64 hex) defaults to all zero (a bed release has no settings schema); `--settings <file>`
+//!    (C2) holds the binding's settings values, one canonical JSON object under a `--schema-digest` that has settings,
+//!    checked before any connection and written as PluginBinding field 32 with capability `md.binding-settings`. A
+//!    flag of another verb is a usage error.
 //! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
 //!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
 //!    the verified domain; it is a second check, never the gate.
@@ -43,6 +45,7 @@ use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_metadata::records::binding_settings::{MAX_SETTINGS_LEN, check_settings};
 use nv_stx_metadata::records::plugin_binding::{
     DisableMode, HookMode, MAX_DEADLINE_MS, Subscription,
 };
@@ -69,6 +72,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "--disable-mode",
     "--trust-domain",
     "--meta-link",
+    "--settings",
 ];
 
 /// The flags only `create` takes.
@@ -78,10 +82,12 @@ const CREATE_FLAGS: &[&str] = &[
     "--hooks",
     "--gate",
     "--deadline-ms",
+    "--settings",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-binding [create] <common> --release-digest <64 hex> \
-[--schema-digest <64 hex>] [--hooks put.admit,object.committed] [--gate required|optional] \
+[--schema-digest <64 hex>] [--settings <file: one canonical JSON object>] \
+[--hooks put.admit,object.committed] [--gate required|optional] \
 [--deadline-ms <1..=30000, default 5000>]\n       bed-seed-binding enable <common> --binding <bd_…>\n       \
 bed-seed-binding disable <common> --binding <bd_…> [--disable-mode drain|cancel]\n  <common>: --pd <host:port> \
 --ca <pem> --cert <pem> --key <0600 pem> --tenant <tn_…> --namespace <ns_…> --bucket <bk_…> \
@@ -113,6 +119,8 @@ pub(crate) enum Op {
         schema_digest: [u8; 32],
         /// In strictly increasing hook order (R22).
         subscriptions: Vec<Subscription>,
+        /// `--settings`: the file holding the binding's settings values (C2), read and checked before any write.
+        settings: Option<PathBuf>,
     },
     /// One binding's desired state.
     Change {
@@ -222,6 +230,7 @@ fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
         release_digest,
         schema_digest,
         subscriptions: subscriptions(&hooks, required, deadline_ms)?,
+        settings: opt("--settings").map(PathBuf::from),
     })
 }
 
@@ -513,14 +522,22 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
             release_digest,
             schema_digest,
             subscriptions,
-        } => create(
-            a,
-            writer,
-            domain.as_str(),
-            *release_digest,
-            *schema_digest,
-            subscriptions,
-        ),
+            settings,
+        } => {
+            let settings = settings
+                .as_deref()
+                .map(|p| read_settings(p, schema_digest))
+                .transpose()?;
+            create(
+                a,
+                writer,
+                domain.as_str(),
+                *release_digest,
+                *schema_digest,
+                subscriptions,
+                settings,
+            )
+        }
         Op::Change { binding, change } => {
             let event = draw_event(&SystemRandom::new())?;
             let out = writer.change(a, *binding, *change, event)?;
@@ -555,6 +572,26 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
     }
 }
 
+/// Reads `--settings` (at most [`MAX_SETTINGS_LEN`] bytes) and applies the MD rules a reader applies (C2 rule 2: one
+/// canonical JSON object, never under a configless `schema_digest`), so the tool never writes what a reader refuses.
+/// The values are tenant configuration, never a secret: the admission subset (SEAM-17 PCFG V9) has no secret class, so
+/// no admitted schema declares a secret field (SEAM-16 §3.22.3). [DESIGN] interim: the values are not checked against
+/// the release's schema here (the bed tool has no descriptor); the worker parses them at start (slice C2b).
+///
+/// # Errors
+/// The file cannot be read, or the MD rules refuse it; nothing is written.
+fn read_settings(path: &Path, schema_digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let cap = u64::try_from(MAX_SETTINGS_LEN).map_or(u64::MAX, |n| n.saturating_add(1));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap).read_to_end(&mut bytes))
+        .map_err(|e| format!("--settings: {e}"))?;
+    check_settings(&bytes, schema_digest)
+        .map_err(|e| format!("--settings is refused: {e}; nothing written"))?;
+    Ok(bytes)
+}
+
 fn create(
     a: &Args,
     writer: &dyn BindingWriter,
@@ -562,6 +599,7 @@ fn create(
     release_digest: [u8; 32],
     schema_digest: [u8; 32],
     subscriptions: &[Subscription],
+    settings: Option<Vec<u8>>,
 ) -> Result<String, String> {
     // 4. the records
     let rng = SystemRandom::new();
@@ -573,6 +611,7 @@ fn create(
         release_digest,
         schema_digest,
         subscriptions: subscriptions.to_vec(),
+        settings,
     };
     let event = draw_event(&rng)?;
     // 5. TiKV
