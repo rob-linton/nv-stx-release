@@ -33,6 +33,10 @@ fn lz4_text() -> String {
     fixture("schemas/records/fixtures/ext/cp-010/lz4-records.v1.txt")
 }
 
+fn deflate_text() -> String {
+    fixture("crates/nv-stx-nvidia/examples/doca-kat/deflate-vectors.v1.txt")
+}
+
 fn delegation(device: &str) -> kat::Delegation {
     kat::Delegation {
         schema: kat::DELEGATION_SCHEMA.to_owned(),
@@ -256,6 +260,42 @@ fn doca_kat_lz4_vectors_and_negatives() {
     assert!(v.iter().all(|x| !x.plaintext.is_empty()));
 }
 
+/// Every DEFLATE vector parses to its plaintext, every level is present, and each reference gets one truncated
+/// negative that is a strict prefix of it.
+#[test]
+fn doca_kat_deflate_vectors_and_negatives() {
+    let v = kat::deflate_vectors(&deflate_text()).expect("parse");
+    for form in ["level-0", "level-1", "level-6", "level-9"] {
+        assert!(v.iter().any(|x| x.form == form && !x.negative), "{form}");
+    }
+    let refs: Vec<_> = v.iter().filter(|x| !x.negative).collect();
+    let negs: Vec<_> = v.iter().filter(|x| x.negative).collect();
+    assert_eq!(negs.len(), refs.len());
+    for n in negs {
+        let full = refs
+            .iter()
+            .find(|x| x.name == n.name.replace("truncated-stream", "reference"))
+            .expect("its reference");
+        assert!(n.blob.len() + 2 == full.blob.len() && full.blob.starts_with(&n.blob));
+    }
+    assert!(v.iter().all(|x| !x.plaintext.is_empty()));
+}
+
+/// A DEFLATE negative that decodes to the plaintext fails the run; a refused or failed one does not.
+#[test]
+fn doca_kat_deflate_negative_that_decodes_fails() {
+    let good = vec![
+        out("deflate", "level-6/text-4k/reference", PASS),
+        out("deflate", "level-6/text-4k/truncated-stream", REFUSED),
+    ];
+    let s = kat::score(&good, 0);
+    assert_eq!((s.ec_failed, s.deflate_wrong_output, s.exit), (0, 0, 0));
+    let mut bad = good.clone();
+    bad.push(out("deflate", "level-9/zeros-66000/truncated-stream", PASS));
+    let s = kat::score(&bad, 0);
+    assert_eq!((s.ec_failed, s.deflate_wrong_output, s.exit), (0, 1, 1));
+}
+
 fn load_null() -> NativeContext {
     use std::os::unix::fs::PermissionsExt;
     let built =
@@ -322,6 +362,20 @@ fn doca_kat_null_backend_positive_control() {
                 !(o.accepted && o.matches),
                 "a truncated frame decoded: {o:?}"
             );
+        }
+    }
+    let v = kat::deflate_vectors(&deflate_text()).expect("parse");
+    let dz = kat::run_deflate(&dev, &v, 1000, &mut late).expect("run deflate");
+    assert_eq!(late, 0);
+    assert_eq!(dz.len(), v.len());
+    for (o, x) in dz.iter().zip(&v) {
+        if x.negative {
+            assert!(
+                !(o.accepted && o.matches),
+                "a truncated stream decoded: {o:?}"
+            );
+        } else {
+            assert!(o.accepted && o.matches, "{o:?}");
         }
     }
     assert_eq!(c.quarantined_bytes(), 0);
