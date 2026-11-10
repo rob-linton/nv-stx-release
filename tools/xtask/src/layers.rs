@@ -540,6 +540,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in net_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                for e in catalog_door_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 let rel = Path::new(&path)
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
@@ -586,6 +589,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 for e in net_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in catalog_door_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -665,6 +671,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     for e in net_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    for e in catalog_door_violations(&p.name, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
@@ -5006,6 +5015,57 @@ pub fn net_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
+/// The metadata catalog's two doors that build a `Catalog` from bytes no signature was checked on (SEAM-03 OD-MD-36
+/// C1, S1.23 P11): `from_verified` (the product door, after `trust::verify_catalog`) and `parse_unsigned` (the bed's).
+pub const CATALOG_DOOR_CONSTRUCTORS: &[(&str, &str)] =
+    &[("Catalog", "from_verified"), ("Catalog", "parse_unsigned")];
+
+/// The packages [`CATALOG_DOOR_CONSTRUCTORS`] exempts: the parser's crate, CP-019 (storage's signed door and the bed
+/// source) and nv-stx-lb (its signed door).
+pub const CATALOG_DOOR_HOLDERS: &[&str] = &[
+    "nv-stx-metadata",
+    "nv-stx-cp-019-tikv-metadata",
+    "nv-stx-lb",
+];
+
+/// SEAM-03 OD-MD-36 C1 (S1.23 P11, nv-stx6's condition): no package outside [`CATALOG_DOOR_HOLDERS`] reaches
+/// [`CATALOG_DOOR_CONSTRUCTORS`], by the routes [`net_only_constructor_violations`] refuses (a path with or without a
+/// call, a qualified path, an `impl … for` the type, a rename of the type, the function on a macro metavariable), so a
+/// product catalog is built only behind the one signature verifier. Every other package loads one through CP-019's
+/// `SignedCatalog`.
+pub fn catalog_door_violations(pkg: &str, src: &str) -> Vec<String> {
+    if CATALOG_DOOR_HOLDERS.contains(&pkg) {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in CATALOG_DOOR_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its catalog doors (SEAM-03 OD-MD-36)"
+                )
+            } else {
+                format!(
+                    "{pkg} calls {ty}::{ctor} ({form}; only {CATALOG_DOOR_HOLDERS:?} may, SEAM-03 OD-MD-36)"
+                )
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its catalog doors are checked by name (SEAM-03 OD-MD-36)"
+            ));
+        }
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; a catalog door could hide behind it (SEAM-03 OD-MD-36)"
+            ));
+        }
+    }
+    v.into_iter().collect()
+}
+
 /// The seal `PeerCred::from_socket_peer` takes (SEAM-12 0.8 §3.19): no package outside [`NET_ONLY_HOLDERS`] may name
 /// it, so a package with a manifest edge to `nv-stx-peer-seal` for the `PeerCred` type (S4c-2b's nv-stx-auth) still
 /// cannot build one.
@@ -7809,6 +7869,50 @@ mod tests {
         ] {
             assert!(
                 net_only_constructor_violations("nv-stx-auth", src).is_empty(),
+                "{src}"
+            );
+        }
+    }
+
+    /// SEAM-03 OD-MD-36 C1 (S1.23 P11): the catalog's unsigned doors are refused outside nv-stx-metadata, CP-019 and
+    /// nv-stx-lb. DENY: each route in nv-stx-storage, nv-stx-agent and a plugin. PRESERVE: the holders, storage's
+    /// signed door (`SignedCatalog::load_signed`), the accessors, and the names in a comment or a string.
+    #[test]
+    fn catalog_unsigned_doors_refused_outside_their_holders() {
+        let deny = [
+            "let c = Catalog::from_verified(9, &doc, 1, \"prod\", &cluster)?;",
+            "let c = nv_stx_metadata::catalog::Catalog::from_verified(9, &doc, 1, td, &cl);",
+            "let (c, _) = Catalog::parse_unsigned(&bytes, |_| Ok(()))?;",
+            "let f = Catalog::from_verified;",
+            "use nv_stx_metadata::catalog::Catalog as C;\nlet c = C::from_verified(9, &d, 1, td, &cl);",
+            "type C = nv_stx_metadata::catalog::Catalog;",
+            "macro_rules! forge { ($t:ident) => { $t::parse_unsigned(&b, |_| Ok(())) } }",
+        ];
+        for src in deny {
+            for pkg in [
+                "nv-stx-storage",
+                "nv-stx-agent",
+                "nv-stx-cp-001-notifications",
+            ] {
+                let v = catalog_door_violations(pkg, src);
+                assert!(
+                    v.iter().any(|m| m.contains("OD-MD-36")),
+                    "{pkg}: {src}: {v:?}"
+                );
+            }
+            for pkg in CATALOG_DOOR_HOLDERS {
+                assert!(catalog_door_violations(pkg, src).is_empty(), "{pkg}: {src}");
+            }
+        }
+        for src in [
+            "use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, SignedCatalog};\nlet c = Catalog::load_signed(&p, &b, f)?;",
+            "fn rows(c: &Catalog) -> usize { c.pools().len() + c.front_endpoints().len() }",
+            "let g = catalog.generation();",
+            "// Catalog::from_verified is the lb's and CP-019's\nlet s = \"Catalog::parse_unsigned\";",
+            "let v = serde_json::from_slice::<V>(&b)?; let n: u64 = s.parse()?;",
+        ] {
+            assert!(
+                catalog_door_violations("nv-stx-storage", src).is_empty(),
                 "{src}"
             );
         }
