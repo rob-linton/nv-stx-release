@@ -169,6 +169,34 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// S6.25 (XO, 9 Nov 2026): the replay minted `ctx` for a carrier of `bucket`/`key` in this namespace. Its
+    /// `object.committed` event (or another of the namespace's) may never have been delivered before the crash, and
+    /// the feeds learn a namespace only from a commit handed to them. The port hands it to its feeds
+    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again. A port
+    /// without a feed does nothing.
+    fn seen(&self, _ctx: &RequestContext, _bucket: BucketId, _key: &ObjectKey) {}
+}
+
+/// S6.25 (P): hands the namespace of `ctx` to the committed feed and the content-type index feed at the partition of
+/// `bucket`/`key`, as a live publication does (`MdPublisher`), under the replay's own kernel context. A feed's first
+/// sighting of a namespace queues all its partitions, and each feed reads from its consumer cursor, so everything past
+/// the cursor is delivered and nothing it has passed is delivered again. Residual for (F), delivery latency only, no
+/// loss: a namespace with no replay carrier at this start (an idle namespace whose only undelivered event came from a
+/// two-sync PUT whose reply was lost, or whose carriers are all below the E5 replay floor).
+pub(crate) fn queue_settled(
+    feed: Option<&super::committed_feed::CommittedFeed>,
+    index: Option<&super::index_feed::IndexFeed>,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+) {
+    let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+    if let Some(feed) = feed {
+        feed.committed(ctx, bucket, partition);
+    }
+    if let Some(index) = index {
+        index.committed(ctx, bucket, partition);
+    }
 }
 
 /// What [`settle_until_clear`] did: its sweeps, the locks the first one found and the locks the last one left.
@@ -259,6 +287,31 @@ struct Named {
     commit_id: CommitId,
     manifest_id: ManifestId,
     principal: PrincipalContext,
+}
+
+/// The kernel's recovery context for carrier `m` (named `n`) under `live` (SEAM-02 INV-DM-09: from the live view; a
+/// bucket the namespace does not own is refused there, concealed). `Err(None)`: the request ID does not decode (the
+/// record's own fault); `Err(Some(e))`: the kernel refused the context.
+fn carrier_context(
+    live: &RecoveryLive,
+    m: &ObjectMetaV1,
+    n: &Named,
+    deadline: &dyn Fn() -> Deadline,
+) -> Result<std::sync::Arc<RequestContext>, Option<nv_stx_types::DomainError>> {
+    // SEAM-18 INV-TEL-45: a v2 meta carries the PUT's own RequestId; a v1 meta keeps the pre-E3 stand-in
+    let request_id =
+        RequestId::from_bytes(m.audit.map_or(m.commit_id, |a| a.request_id)).map_err(|_| None)?;
+    mint_recovery_context(
+        live,
+        &live.local,
+        live.scope,
+        n.bucket,
+        n.key.clone(),
+        n.principal,
+        request_id,
+        deadline(),
+    )
+    .map_err(Some)
 }
 
 fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
@@ -372,10 +425,26 @@ pub(crate) fn replay_namespace_quarantining(
     let classify_ms = classify_started.elapsed().as_millis();
     let slow_started = std::time::Instant::now();
     let mut slow = 0u64;
+    // S6.25 (P): a namespace whose carriers are all current takes no context on the fast path; its feeds learn it
+    // once, through the first current carrier's (any context of the namespace queues all its partitions)
+    let mut fed = false;
     for ((m, receipt), current) in metas.into_iter().zip(fast) {
         if current {
             out.current = out.current.saturating_add(1);
             out.fast = out.fast.saturating_add(1);
+            if !fed && let Ok(n) = named(&m) {
+                match carrier_context(live, &m, &n, deadline) {
+                    Ok(ctx) => {
+                        port.seen(&ctx, n.bucket, &n.key);
+                        fed = true;
+                    }
+                    // the next current carrier tries; a namespace none can serve waits for its next commit (F)
+                    Err(_) => tracing::warn!(
+                        namespace = %live.scope.namespace,
+                        "BENCH REPLAY: no context for a current carrier; its feeds are not told of the namespace by it"
+                    ),
+                }
+            }
             continue;
         }
         slow = slow.saturating_add(1);
@@ -541,6 +610,9 @@ fn replay_one(
             return Ok(());
         }
     };
+    // S6.25 (P): the namespace's feeds learn it here, whatever the decision below (current, superseded or settled
+    // carriers may all have events the crash left undelivered)
+    port.seen(&ctx, n.bucket, &n.key);
     match decide(
         m.generation,
         m.committed_at_ns,
@@ -745,6 +817,16 @@ impl ReplayPort for MdReplay {
         use super::bench_ack::BgPublish;
         self.publisher
             .marker_on(&self.rt, &job.ctx, &job.put, job.commit_id)
+    }
+
+    fn seen(&self, ctx: &RequestContext, bucket: BucketId, key: &ObjectKey) {
+        queue_settled(
+            self.publisher.feed.as_deref(),
+            self.publisher.index.as_deref(),
+            ctx,
+            bucket,
+            key,
+        );
     }
 
     fn current_generations(
