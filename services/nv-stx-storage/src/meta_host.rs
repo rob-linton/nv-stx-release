@@ -21,7 +21,6 @@
 //! `ERR_DEADLINE_EXCEEDED` (status 23 through `meta_status_for`). Nothing here logs a body or any key material.
 // SEAM-03 INV-MD-61 OD-MD-29: every bed stand-in here leaves with its owner's record or API (C4: never T1-100 evidence)
 
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,22 +32,18 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, PolicyStateStore,
     ServiceAssignments,
 };
 use nv_stx_cp_019_tikv_metadata::read_lease::ReadLeases;
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
-use nv_stx_errors::NvStxError;
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
-use nv_stx_metadata::authority::MetadataScope;
-use nv_stx_object_io::pipeline::get::{HeldRead, SnapshotSource};
 
 use crate::acceptor::{Identity, MetaAnchors, ServiceAnchors, read_identity_file};
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
-use crate::meta_serve::MetaHost;
+use crate::meta_serve::{MetaHost, SharedAuthority};
 
 /// The longest the start waits for CP-019's PD connection.
 pub(crate) const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,54 +91,6 @@ where
             tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
             crate::broker::deadline_refusal()
         })
-    }
-}
-
-/// The one CP-019 `TikvAuthority` (one PD client) of a bed build, shared by the META host and the GET engine (D9 E2b
-/// task 6). Storage's own type: it delegates `PolicyStateStore` for the adapter, and object-io's `SnapshotSource` for
-/// the GET engine, the latter through `TikvAuthority`'s own `SnapshotSource` (the `MetadataAuthority` blanket), so the
-/// fresh-timestamp rule stays in one place. It implements no `MetadataAuthority` itself, so the two impls never
-/// overlap.
-#[derive(Clone)]
-pub(crate) struct SharedAuthority(Arc<TikvAuthority>);
-
-impl SharedAuthority {
-    /// The one `TikvAuthority`: D9-4's PUT arm publishes through it (`MdPublisher`), so a PUT's records are the ones
-    /// the GET engine and the lb's `ResolveRead` read.
-    pub(crate) fn authority(&self) -> &TikvAuthority {
-        &self.0
-    }
-}
-
-impl PolicyStateStore for SharedAuthority {
-    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
-
-    fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, NvStxError>> + Send {
-        PolicyStateStore::snapshot(&*self.0)
-    }
-}
-
-impl SnapshotSource for SharedAuthority {
-    type Snap<'a> = <TikvAuthority as SnapshotSource>::Snap<'a>;
-
-    fn open_snapshot<'a>(
-        &'a self,
-        scope: &'a MetadataScope,
-    ) -> impl Future<Output = Result<Self::Snap<'a>, NvStxError>> + Send + 'a {
-        SnapshotSource::open_snapshot(&*self.0, scope)
-    }
-}
-
-/// D37 item 2: the snapshot a GET's exec view read at, handed to the GET engine (`GetEngine::get_held`) so that its
-/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two.
-#[derive(Debug)]
-pub(crate) struct HeldView(pub(crate) HeldSnapshot);
-
-impl HeldRead for HeldView {
-    type Snap = HeldScoped;
-
-    fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
-        self.0.into_scoped(scope)
     }
 }
 

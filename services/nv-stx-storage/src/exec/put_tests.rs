@@ -270,7 +270,7 @@ type Attempt = (
 
 /// The attempt facts a `Pub` starts with: the bed fixture's records (bucket Active, stripe 0 at 4), one attempt.
 fn default_attempts() -> Vec<Attempt> {
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     {
         use crate::exec::tests::bed_view;
         vec![(
@@ -280,7 +280,7 @@ fn default_attempts() -> Vec<Attempt> {
             Some(bed_view::stripe0(4)),
         )]
     }
-    #[cfg(not(feature = "bed-config-source"))]
+    #[cfg(not(feature = "data-path"))]
     Vec::new()
 }
 
@@ -1792,8 +1792,8 @@ fn deny_the_rerun_reads_the_permits_own_view() {
     nothing_published(&put, &publisher);
 }
 
-/// The bed's CP-019 view at the re-run (D9 E3; `bed-config-source` only).
-#[cfg(feature = "bed-config-source")]
+/// The bed's CP-019 view at the re-run (D9 E3; `data-path` builds).
+#[cfg(feature = "data-path")]
 mod bed_rerun {
     use super::*;
 
@@ -2030,7 +2030,7 @@ mod bed_rerun {
                 bucket,
                 meters,
                 live,
-                crate::stamp::StampClock::Bed,
+                crate::stamp::tests::ANY,
             )
         }
 
@@ -2080,7 +2080,7 @@ mod bed_rerun {
                     live,
                     // the record path: this test watches the records' staging lease
                     limits: RECORD_PATH,
-                    #[cfg(feature = "bed-config-source")]
+                    #[cfg(feature = "data-path")]
                     bench: None,
                     stamp,
                     early_windows: script.early,
@@ -2362,7 +2362,7 @@ mod bed_rerun {
         }
 
         /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         mod bench {
             use super::*;
 
@@ -2569,7 +2569,7 @@ mod bed_rerun {
                         live: None,
                         limits,
                         bench,
-                        stamp: crate::stamp::StampClock::Bed,
+                        stamp: crate::stamp::tests::ANY,
                         early_windows: 0,
                     },
                     script,
@@ -2587,7 +2587,7 @@ mod bed_rerun {
                 let rt = runtime();
                 let live = Arc::new(Reclaimer::new(
                     Duration::from_secs(3600),
-                    crate::stamp::StampClock::Bed,
+                    crate::stamp::tests::ANY,
                 ));
                 let held = Arc::new(Held {
                     live: Some(Arc::clone(&live)),
@@ -2647,7 +2647,7 @@ mod bed_rerun {
             /// Option (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
             /// record, its data, whose header carries the OBJECT_META naming itself as the whole object (no record
             /// list), before the answer; the publication (still held at the answer) gets that record's receipt.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn one_sync_the_data_record_carries_the_mark_under_one_write() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
@@ -2693,7 +2693,7 @@ mod bed_rerun {
             /// S6.20 E3, ALLOW (SEAM-18 INV-TEL-02): unarmed, a one-sync PUT's background publication writes exactly
             /// one T1 event, whose event ID and request ID are the ones its durable OBJECT_META (v2) carries; and the
             /// request ID is the admitted request's own.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn e3_the_normal_one_sync_path_publishes_one_event_with_the_records_ids() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
@@ -2765,7 +2765,7 @@ mod bed_rerun {
             /// the v2 maximum less one and the maximum is held and written with its OBJECT_META (one sync, answered
             /// before its publication); one byte more never fits, so the PUT is not held, takes the synchronous
             /// publication (two syncs, no mark) and is still answered with success, never refused.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn e3_metadata_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds() {
                 use nv_stx_format::object_meta::{
@@ -4379,7 +4379,7 @@ mod bed_rerun {
             /// takes the synchronous publication (two syncs, no mark) and still succeeds. A tag S3 accepts but the
             /// codec cannot carry (a 128-character key of 2-byte characters: 256 bytes) is never held either: two syncs,
             /// success, never the refusal a held PUT whose value does not encode would get.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn e3a_a_tagged_put_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds() {
                 use nv_stx_format::object_meta::{
@@ -4649,7 +4649,7 @@ mod bed_rerun {
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
             /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
             /// answered), and the normal port publishes it with that record before the answer.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn one_sync_a_held_put_without_an_early_place_writes_a_plain_record_then_publishes() {
                 let rt = runtime();
@@ -4724,7 +4724,7 @@ mod bed_rerun {
             /// under the server's default limits (B4 inline on) writes its bytes as one record carrying its OBJECT_META,
             /// is answered after that record's one fdatasync, before its publication, and is then published inline, so
             /// GET reads it from its version as on the two-sync path (the record is only the mark and the replay's copy).
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn one_sync_a_small_put_is_answered_after_one_sync_and_published_inline() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
@@ -4768,7 +4768,7 @@ mod bed_rerun {
 
             /// S6.21, PRESERVE: a small PUT of a bucket (versioned) or a process (multi-node) that fell back to
             /// two-sync keeps B4 inline under the default limits: no record, published before its answer.
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             #[test]
             fn one_sync_a_small_put_after_a_two_sync_fallback_stays_inline() {
                 for process in [false, true] {
@@ -5031,7 +5031,7 @@ mod bed_rerun {
                 assert_ne!(put.state(), PutState::Committed);
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 let scope = put.read_scope().0;
-                let bed = crate::stamp::StampClock::Bed;
+                let bed = crate::stamp::tests::ANY;
                 assert_eq!(
                     super::route_put::commit_time(&reads, rt.handle(), &scope, true, bed),
                     Err(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
@@ -5563,7 +5563,7 @@ fn deny_pilot_part_upload_missing_or_commit_ambiguous() {
 /// reclaimer timed by the kernel clock while it is unsynchronised skips its pass: no handoff is consumed, no sweep is
 /// planned (the namespace it noted is never visited), nothing is retired or unlinked. ALLOW: the same reclaimer with a
 /// synchronised reading runs the pass and visits the namespace. (The tick thread of a product host: P3b-2 S4/S5.)
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn background_tick_skips_without_a_synced_stamp() {
     use crate::exec::audit_sealer::run_tests::{Mem, block_on, ctx};

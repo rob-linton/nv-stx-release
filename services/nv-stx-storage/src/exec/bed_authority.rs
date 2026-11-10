@@ -13,8 +13,8 @@
 //! - The SEAM-05 W1 point read (`version_at`, D9-3a's row w) fails closed too, so every PUT is refused as authority
 //!   unavailable until the bed's PUT path brings that read.
 //!
-//! The stand-ins (namespace values, endpoint rows) come only from the sealed `GuardStandIns` (SEAM-03 OD-MD-29), in a
-//! `bed-config-source` build only.
+//! The stand-ins (namespace values, endpoint rows) come only from the sealed `GuardStandIns` (SEAM-03 OD-MD-29): the
+//! bed file's in a `bed-config-source` build, the signed catalog's (`ProductStandIns`) in a product one (P3b-2 S4).
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     ExecFacts, GetHints, HeadOrder, ObjectPrime, exec_facts_of, read_exec_facts,
@@ -156,7 +156,6 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     ///
     /// # Errors
     /// `ReadFailed` when a read fails (the replay fails closed).
-    #[cfg(feature = "bed-config-source")]
     pub(crate) async fn recovery_live(
         &self,
         local: nv_stx_kernel::authority::LocalService,
@@ -192,7 +191,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     }
 }
 
-impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
+impl<G: GuardStandIns> ExecReads<crate::meta_serve::SharedAuthority, G> {
     /// [`ExecReads::view`] for a GET, also returning the snapshot it read at, which the GET engine's resolve then reads
     /// at (`GetEngine::get_held`): one TSO for both. `None` when nothing was read (a namespace the peer is not
     /// authorized for). S6.11: `object` is what the GET reads next (its records and carried guards), fetched in the
@@ -209,7 +208,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         bucket: Option<BucketId>,
         object: Option<ObjectPrime<'_>>,
         guards: Option<&nv_stx_types::guard::PolicyGuardSet>,
-    ) -> Result<(ExecView, Option<crate::meta_host::HeldView>), ReadFailed> {
+    ) -> Result<(ExecView, Option<crate::meta_serve::HeldView>), ReadFailed> {
         // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read (nor primed)
         if !peer.authorizes(&scope.namespace) {
             return Ok((ExecView::empty(scope, peer, peer_admission), None));
@@ -231,7 +230,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         .await
         .map_err(|e| read_failed(&e, &scope))?;
         let view = ExecView::from_facts(scope, bucket, peer, peer_admission, facts);
-        Ok((view, Some(crate::meta_host::HeldView(held))))
+        Ok((view, Some(crate::meta_serve::HeldView(held))))
     }
 
     /// B3: whether the `Dispatch`'s carried guard set is current in `held`, the snapshot the view was read at, so an
@@ -242,7 +241,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
     /// A failed or malformed read (never "not current").
     pub(crate) async fn guards_current(
         &self,
-        held: &mut crate::meta_host::HeldView,
+        held: &mut crate::meta_serve::HeldView,
         scope: &NamespaceScope,
         guards: &nv_stx_types::guard::PolicyGuardSet,
     ) -> Result<bool, ReadFailed> {

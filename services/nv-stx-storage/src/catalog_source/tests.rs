@@ -44,9 +44,14 @@ struct Cluster {
 
 impl Cluster {
     fn sign(&self, generation: u64) -> Vec<u8> {
+        self.sign_doc(generation, &doc())
+    }
+
+    /// `doc` at `generation`, root-signed.
+    fn sign_doc(&self, generation: u64, doc: &serde_json::Value) -> Vec<u8> {
         sign_catalog(
             generation,
-            &serde_json::to_vec(&doc()).unwrap(),
+            &serde_json::to_vec(doc).unwrap(),
             &self.root_der,
             |tbs| {
                 self.root_key
@@ -210,6 +215,51 @@ fn allow_a_signed_catalog_answers_and_raises_the_floor() {
     assert_eq!(load(&cfg, &c.bundle).unwrap().generation(), Some(9));
     assert_eq!(floor_file(&cfg).as_deref(), Some(&b"9\n"[..]));
     assert!(!dir.join(".catalog.floor.tmp").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3b-2 S4, ALLOW: a product exec source over a root-signed catalog serves the catalog's assignment rows and its node's
+/// pool row (`exec::source::ProductSource`), and nothing for a node the catalog does not name (the DENY half with no
+/// catalog is `exec::source::tests`).
+#[cfg(feature = "data-path")]
+#[test]
+fn allow_a_product_exec_source_serves_the_catalogs_rows() {
+    use crate::exec::source::{ExecSource, ProductSource};
+    use nv_stx_types::id::{InstanceId, PoolId};
+    let c = cluster();
+    let node = NodeId::from_bytes([0x4C; 16]).unwrap();
+    let pool = PoolId::from_bytes([0x70; 16]).unwrap();
+    let mut d = doc();
+    d["holders"] = serde_json::json!([{
+        "node": node.to_text(),
+        "instance": InstanceId::from_bytes([0x71; 16]).unwrap().to_text(),
+        "instance_generation": 1,
+    }]);
+    d["pools"] = serde_json::json!([{
+        "node": node.to_text(),
+        "mount": "/srv/nvstx-pool",
+        "pool": pool.to_text(),
+        "fs_uuid": "0f0e0d0c-0b0a-4908-8706-050403020100",
+        "attachment": "dpu-pcie",
+    }]);
+    let (dir, cfg) = scratch("exec-source", 5);
+    std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+    let s = stand_ins(Some(&cfg), &c.bundle);
+    assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+    let src = ProductSource::new(
+        s,
+        std::sync::Arc::new(crate::exec::source::tests::rings_with_active()),
+    );
+    assert_eq!(src.assigned_namespaces(&node), vec![scope()]);
+    assert_eq!(
+        src.pool_row(&node),
+        Some((PathBuf::from("/srv/nvstx-pool"), pool))
+    );
+    assert!(src.stand_ins().namespace_authority(&scope()).is_some());
+    // DENY: a node the catalog names in no row
+    let other = NodeId::from_bytes([0x4D; 16]).unwrap();
+    assert!(src.assigned_namespaces(&other).is_empty());
+    assert!(src.pool_row(&other).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1,5 +1,6 @@
 //! Early answers with background publication, used by two switches (`PLANS/architecture/proposals/small-put-parity.md`):
-//! - Option (A) 1-sync (data path, every `bed-config-source` build; XO, 9 November 2026): the config key
+//! - Option (A) 1-sync (data path, every `data-path` build since P3b-2 S4, configured by a bed's start until S6; XO,
+//!   9 November 2026): the config key
 //!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
 //!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
 //!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
@@ -123,11 +124,9 @@ pub(crate) struct BenchAck {
     process_two_sync: std::sync::atomic::AtomicBool,
     /// Option (A) ([`object_meta_gate`]): 0 off; 2 the 1-sync form (an eligible one-record PUT holds its record and
     /// writes it with its OBJECT_META after the verdict, one fdatasync). 1 (the removed bench 2-sync form) is never set.
-    #[cfg(feature = "bed-config-source")]
     object_meta: std::sync::atomic::AtomicU8,
     /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
-    #[cfg(feature = "bed-config-source")]
     replayed: std::sync::atomic::AtomicBool,
 }
 
@@ -135,7 +134,6 @@ pub(crate) struct BenchAck {
 /// [`crate::config::OBJECT_META_ONE_SYNC_KEY`]. Off: `ack` as given (the ceiling's, or `None`). On: the ceiling's
 /// `BenchAck` if it is active, else a new one, set to the 1-sync form, with one WARN line. No marker: (A) is crash-safe
 /// (its answer waits for the fdatasync of the record that carries the OBJECT_META, and the start replays it).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn object_meta_gate(
     ack: Option<Arc<BenchAck>>,
     one_sync: bool,
@@ -162,7 +160,6 @@ pub(crate) fn object_meta_gate(
 /// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
 /// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
 /// one-sync (S6.23); `true` means that fallback applies.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
@@ -172,7 +169,6 @@ pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
 /// (`namespace_profiles.writer_lock_acquire`) every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]):
 /// no acknowledged write can meet a lock, and the start is never refused. `true` means that fallback applies. S6.25
 /// slice 1 (the pre-ack lock read) narrows it to the locked keys.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn writer_lock_fallback(one_sync: bool, writer_lock_acquire: bool) -> bool {
     one_sync && writer_lock_acquire
 }
@@ -184,7 +180,6 @@ pub(crate) fn writer_lock_fallback(one_sync: bool, writer_lock_acquire: bool) ->
 /// ([`BenchAck::two_sync_bucket`]). Returns those buckets; `None` when a bucket ID does not parse (the caller then
 /// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning must drain the bucket's pending
 /// publications and call [`BenchAck::two_sync_bucket`] before it commits (S6.24 lifts this).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
     use nv_stx_metadata::records::policy_state::Versioning;
     buckets
@@ -350,13 +345,11 @@ impl BenchAck {
     }
 
     /// Option (A): whether the start passed [`object_meta_gate`] with the key set.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn object_meta(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) != 0
     }
 
     /// Option (A): the crash replay finished; META reads are served from now on.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn mark_replayed(&self) {
         self.replayed.store(true, Ordering::Release);
         self.cleared.notify_waiters();
@@ -364,13 +357,11 @@ impl BenchAck {
 
     /// Option (A): whether a META read must still wait for the crash replay (the arm is on and it has not
     /// finished).
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn replay_pending(&self) -> bool {
         self.object_meta() && !self.replayed.load(Ordering::Acquire)
     }
 
     /// Option (A): whether the start chose the 1-sync form.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn one_sync(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) == 2
     }
@@ -414,7 +405,6 @@ impl BenchAck {
     /// Option (A), S6.20 E5: the replay floor's epoch. Every PUT whose record carries an OBJECT_META takes its ticket
     /// ([`Self::admit`]) before that record is written, so a record already in a segment when this is read holds a
     /// lower ticket.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn floor_epoch(&self) -> u64 {
         self.epoch()
     }
@@ -422,7 +412,6 @@ impl BenchAck {
     /// Option (A), S6.20 E5: blocks until every background publication holding a ticket below `epoch` (of any bucket)
     /// has finished, at most `bound`; whether it did. Finished means settled (committed, superseded, or given up as
     /// the named loss): a process whose answered PUT did not settle stops before this can see it.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn settled_before(&self, epoch: u64, bound: Duration) -> bool {
         self.wait_until(bound, |s| {
             s.buckets
@@ -477,7 +466,6 @@ impl BenchAck {
     pub(crate) async fn meta_barrier(&self, method: u16, body: &[u8], bound: Duration) -> bool {
         match meta_bucket(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
-            #[cfg(feature = "bed-config-source")]
             Some(_) if self.replay_pending() => false,
             Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
             None => true,
@@ -658,7 +646,6 @@ pub(crate) trait BgPublish: Send + Sync {
     ///
     /// # Errors
     /// The marker read's.
-    #[cfg(feature = "bed-config-source")]
     fn marker_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -687,7 +674,6 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         rt.block_on(self.reconcile(ctx, put, commit_id))
     }
 
-    #[cfg(feature = "bed-config-source")]
     fn marker_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -703,11 +689,9 @@ impl<P: Publish + Send + Sync> BgPublish for P {
 /// leader election or a PD blip is a few seconds). A transient failure (a lost quorum, an ambiguous commit) is never
 /// given up: past this budget it is retried without end, with one WARN (S6.22, XO ruling of 9 November 2026 under q79
 /// and q82: storage never exits on a long quorum loss; no new write is acked meanwhile, and it resumes by itself).
-#[cfg(feature = "bed-config-source")]
 pub(crate) const SETTLE_BUDGET: Duration = Duration::from_secs(20);
 
 /// Option (A): the pause before [`publish_settled`]'s `attempt`-th try (from 1): 100 ms doubling to 2 s.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn settle_pause(attempt: u32) -> Duration {
     Duration::from_millis(
         100u64
@@ -717,7 +701,6 @@ pub(crate) fn settle_pause(attempt: u32) -> Duration {
 }
 
 /// Option (A): the pause before the start replay's `attempt`-th retry (from 1): 1 s doubling to 30 s.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
     Duration::from_secs(
         1u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))
@@ -726,7 +709,6 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 }
 
 /// Option (A): how many consecutive start-replay attempts one record must fail permanently before it is quarantined.
-#[cfg(feature = "bed-config-source")]
 pub(crate) const POISON_ATTEMPTS: u32 = 3;
 
 /// Option (A), S6.22 slice A (review MED-1; A2: no margin): records the start's TSO `ts` on the commit clock (its
@@ -738,7 +720,6 @@ pub(crate) const POISON_ATTEMPTS: u32 = 3;
 ///
 /// # Errors
 /// The timestamp read's error, naming no record.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn seed_commit_clock(
     ts: Result<u64, NvStxError>,
 ) -> Result<u64, super::bench_replay::ReplayFailure> {
@@ -769,7 +750,6 @@ pub(crate) fn seed_commit_clock(
 /// (so every later start reports it again), and the replay goes on. Any other failure (transient, or a fault of the
 /// node, the namespace or the store, such as an RNG failure or a guard refusal) keeps the backoff and resets the count,
 /// so it never quarantines a record: writes stay at 503 until it clears.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
         &std::collections::BTreeSet<super::bench_replay::RecordAt>,
@@ -834,7 +814,6 @@ pub(crate) fn replay_until_done<T>(
 /// the coordinator fences the lapsed lease (`MD_LEASE_FENCED`, or `MD_SNAPSHOT_TOO_OLD` for a snapshot taken under
 /// it), and the broker's renewal thread re-registers it by itself within one renewal period. No operator change is
 /// needed, so a recovered quorum never ends the publication (XO: storage never exits on a long quorum loss).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn transient(e: &NvStxError) -> bool {
     use nv_stx_errors::{RetryClass, md};
     matches!(
@@ -858,7 +837,6 @@ pub(crate) fn transient(e: &NvStxError) -> bool {
 /// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent and that
 /// error is not [`transient`] (the next start's replay publishes it); `IO_INTEGRITY_FAILURE` for an `Abandoned` marker
 /// (withdrawn elsewhere: the commit can never land) or an outcome that is not this job's.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn publish_settled(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
@@ -871,7 +849,6 @@ pub(crate) fn publish_settled(
 ///
 /// # Errors
 /// As [`publish_settled`].
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn publish_settled_with(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
@@ -1096,14 +1073,11 @@ impl BenchPut {
                 pending.ack.wait_turn(&pending.ticket);
                 // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
                 // withdrawn (an unsettled one is left to the next start's replay)
-                #[cfg(feature = "bed-config-source")]
                 let published = if pending.ack.object_meta() {
                     publish_settled(&*publisher, &rt, &job)
                 } else {
                     publish_job(&*publisher, &rt, &job)
                 };
-                #[cfg(not(feature = "bed-config-source"))]
-                let published = publish_job(&*publisher, &rt, &job);
                 match published {
                     Ok(()) => {
                         let n = pending
@@ -1122,7 +1096,6 @@ impl BenchPut {
                     // is never let go (its read barrier and lease released, its records then orphans): the process
                     // stops as a crash does, and the next start's replay publishes it before anything is served. A
                     // transient failure (a lost quorum) never gets here: publish_settled waits it out (S6.22, q79)
-                    #[cfg(feature = "bed-config-source")]
                     Err(e)
                         if pending.ack.object_meta() && e.code() != io::IO_INTEGRITY_FAILURE =>
                     {

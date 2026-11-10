@@ -30,16 +30,16 @@ use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
 use nv_stx_encoded_store::pool::{
     Attachment, AttachmentClass, PoolLifecycle, PoolRegistration, StorageDiscovery,
 };
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_encoded_store::store::EncodedStore;
 use nv_stx_encoded_store::store::PfError;
 use nv_stx_errors::NvStxError;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::buffers::PoolConfig;
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_kernel::resources::buffers::{HostPool, Reuse};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
 use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
@@ -670,28 +670,37 @@ pub(crate) trait Host<P> {
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spool;
 
-/// Hosts object-io's GET engine over the one open pool, on the read runtime.
-#[cfg(any(test, feature = "bed-config-source"))]
+/// Hosts object-io's GET engine over the one open pool, on the read runtime. P3b-2 S4: in every `data-path` build (a
+/// product start hosts it from S5); the spool stays the bed's.
+#[cfg(any(test, feature = "data-path"))]
+#[cfg_attr(
+    not(any(test, feature = "bed-config-source")),
+    allow(dead_code, reason = "a product start hosts it from P3b-2 S5")
+)]
 pub(crate) struct GetHost<M> {
     meta: Option<M>,
     read: Handle,
     slots: PoolConfig,
     /// D9-4 PILOT: the exec server, given the engine and the opened store once hosted.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
     /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's one pool).
     #[cfg(feature = "bed-config-source")]
     spool_mount: Option<PathBuf>,
 }
 
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
+#[cfg_attr(
+    not(any(test, feature = "bed-config-source")),
+    allow(dead_code, reason = "a product start hosts it from P3b-2 S5")
+)]
 impl<M> GetHost<M> {
     pub(crate) fn new(meta: M, read: Handle) -> Self {
         Self {
             meta: Some(meta),
             read,
             slots: GET_POOL,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
@@ -706,7 +715,11 @@ impl<M> GetHost<M> {
     }
 
     /// D9-4 PILOT: hands the hosted engine and store to `sink` (the exec server).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
+    #[cfg_attr(
+        not(feature = "bed-config-source"),
+        allow(dead_code, reason = "a product start hosts it from P3b-2 S5")
+    )]
     pub(crate) fn with_sink(mut self, sink: Option<Arc<dyn crate::exec::serve::DataSink>>) -> Self {
         self.sink = sink;
         self
@@ -719,7 +732,7 @@ impl<M> GetHost<M> {
             meta: Some(meta),
             read,
             slots,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
@@ -727,7 +740,7 @@ impl<M> GetHost<M> {
     }
 }
 
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 'static> Host<P>
     for GetHost<M>
 {
@@ -762,10 +775,11 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
             Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, GET_READ))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         if let Some(sink) = &self.sink {
             sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
-            // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines
+            // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines (the bed's)
+            #[cfg(feature = "bed-config-source")]
             if let Some(mount) = self.spool_mount.as_deref() {
                 sink.attach_spans(mount);
             }
@@ -842,7 +856,7 @@ pub(crate) fn bed_opening(
 ) -> Opening<
     nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
     HostDiscovery,
-    GetHost<crate::meta_host::SharedAuthority>,
+    GetHost<crate::meta_serve::SharedAuthority>,
 > {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};

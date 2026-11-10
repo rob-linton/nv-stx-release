@@ -3,22 +3,77 @@
 //! product META host (`crate::product_meta`) serves C2 through the same rules: each validated META request runs as a
 //! task on the process runtime (D37: a session's calls run concurrently), bounded by the envelope's budget and
 //! [`MAX_META_CALL`]; a bound that runs out is `ERR_DEADLINE_EXCEEDED` (status 23 through `meta_status_for`). Nothing
-//! here logs a body or any key material. The bench read barrier and the crash-replay gate stay bed-only.
+//! here logs a body or any key material. The bench read barrier stays bed-only; the crash-replay gate is in every
+//! `data-path` build (P3b-2 S4).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_auth::s3cred::{Clock, SecretOpener};
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
 };
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{NvStxError, err};
+use nv_stx_metadata::authority::MetadataScope;
+use nv_stx_object_io::pipeline::get::{HeldRead, SnapshotSource};
 use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
 use crate::acceptor::{MetaDone, MetaFailure, MetaServe};
+
+/// The one CP-019 `TikvAuthority` (one PD client) of a build, shared by the META host and the GET engine (D9 E2b
+/// task 6; moved here from the bed's `meta_host` by P3b-2 S4, so the exec server compiles in a product build).
+/// Storage's own type: it delegates `PolicyStateStore` for the adapter, and object-io's `SnapshotSource` for the GET
+/// engine, the latter through `TikvAuthority`'s own `SnapshotSource` (the `MetadataAuthority` blanket), so the
+/// fresh-timestamp rule stays in one place. It implements no `MetadataAuthority` itself, so the two impls never
+/// overlap.
+#[derive(Clone)]
+pub(crate) struct SharedAuthority(pub(crate) Arc<TikvAuthority>);
+
+impl SharedAuthority {
+    /// The one `TikvAuthority`: D9-4's PUT arm publishes through it (`MdPublisher`), so a PUT's records are the ones
+    /// the GET engine and the lb's `ResolveRead` read.
+    pub(crate) fn authority(&self) -> &TikvAuthority {
+        &self.0
+    }
+}
+
+impl PolicyStateStore for SharedAuthority {
+    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
+
+    fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, NvStxError>> + Send {
+        PolicyStateStore::snapshot(&*self.0)
+    }
+}
+
+impl SnapshotSource for SharedAuthority {
+    type Snap<'a> = <TikvAuthority as SnapshotSource>::Snap<'a>;
+
+    fn open_snapshot<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+    ) -> impl Future<Output = Result<Self::Snap<'a>, NvStxError>> + Send + 'a {
+        SnapshotSource::open_snapshot(&*self.0, scope)
+    }
+}
+
+/// D37 item 2: the snapshot a GET's exec view read at, handed to the GET engine (`GetEngine::get_held`) so that its
+/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two.
+#[derive(Debug)]
+pub(crate) struct HeldView(pub(crate) HeldSnapshot);
+
+impl HeldRead for HeldView {
+    type Snap = HeldScoped;
+
+    fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
+        self.0.into_scoped(scope)
+    }
+}
 
 /// The longest one META call may block its session thread, whatever the envelope's budget.
 pub(crate) const MAX_META_CALL: Duration = Duration::from_secs(5);
@@ -34,13 +89,15 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// Option (A), review M1 raised to HIGH by the XO: the start's crash replay finished (set by the exec host). Until
     /// it has, every object read (`ResolveRead`, listing) is refused as unavailable, whatever `object_meta_one_sync`
     /// says now: a crash with it on may have left answered PUTs only the replay publishes. Unset: no exec host, no gate.
-    #[cfg(feature = "bed-config-source")]
+    /// (P3b-2 S4: every `data-path` build; a product exec host sets it from S5.)
+    #[cfg(feature = "data-path")]
     replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
-/// `MD_AUTHORITY_UNAVAILABLE` when the bucket's background publications did not end within `bound`.
-#[cfg(feature = "bed-config-source")]
+/// `MD_AUTHORITY_UNAVAILABLE` when the bucket's background publications did not end within `bound`. Before it, option
+/// (A)'s replay gate (every `data-path` build): an object read before the start's crash replay finished is refused alike.
+#[cfg(feature = "data-path")]
 async fn bench_barrier(
     bench: Option<&crate::exec::bench_ack::BenchAck>,
     replayed: Option<&std::sync::atomic::AtomicBool>,
@@ -96,7 +153,7 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             rt,
             #[cfg(feature = "bed-config-source")]
             bench: std::sync::OnceLock::new(),
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             replayed: std::sync::OnceLock::new(),
         }
     }
@@ -108,8 +165,21 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         let _ = self.bench.set(bench);
     }
 
+    /// The bench ceiling's barrier, when a bed start set one ([`Self::set_bench`]); `None` in a product build.
+    #[cfg(feature = "data-path")]
+    fn bench(&self) -> Option<&crate::exec::bench_ack::BenchAck> {
+        #[cfg(feature = "bed-config-source")]
+        return self.bench.get().map(|b| &**b);
+        #[cfg(not(feature = "bed-config-source"))]
+        None
+    }
+
     /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg_attr(
+        not(feature = "bed-config-source"),
+        allow(dead_code, reason = "a product start sets it from P3b-2 S5")
+    )]
+    #[cfg(feature = "data-path")]
     pub(crate) fn set_replay_gate(&self, replayed: Arc<std::sync::atomic::AtomicBool>) {
         let _ = self.replayed.set(replayed);
     }
@@ -144,10 +214,11 @@ where
         // the timer is created inside block_on, where the runtime's context is entered (a `timeout` built on the
         // session thread itself panics: no reactor there)
         let served = self.rt.block_on(async {
-            // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first
-            #[cfg(feature = "bed-config-source")]
+            // option (A)'s replay gate, then (BENCH CEILING ONLY) a read of a bucket with background publications
+            // waits for them first
+            #[cfg(feature = "data-path")]
             if let Err(e) = bench_barrier(
-                self.bench.get().map(|b| &**b),
+                self.bench(),
                 self.replayed.get().map(|r| &**r),
                 method,
                 body,
@@ -177,10 +248,11 @@ where
         let rt = self.rt.clone();
         let bound = budget.min(MAX_META_CALL);
         rt.spawn(async move {
-            // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first (on this task)
-            #[cfg(feature = "bed-config-source")]
+            // option (A)'s replay gate, then (BENCH CEILING ONLY) a read of a bucket with background publications
+            // waits for them first (on this task)
+            #[cfg(feature = "data-path")]
             if let Err(e) = bench_barrier(
-                self.bench.get().map(|b| &**b),
+                self.bench(),
                 self.replayed.get().map(|r| &**r),
                 method,
                 &body,

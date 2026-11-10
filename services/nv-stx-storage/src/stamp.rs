@@ -82,7 +82,7 @@ impl StampClock {
 
 /// The reading's realtime when it is synchronised within the bound and after the epoch.
 fn synced_ns(read: ReadKernelClock) -> Option<i64> {
-    // SEAM-06 OD-LK-25 (widened by the XO's ruling): unauthenticated time, informational only, gated as the start is
+    // SEAM-06 OD-LK-25: (widened by the XO's ruling) unauthenticated time, informational only, gated as the start is
     let r = read().ok()?;
     if !crate::product_start::synced(&r) {
         return None;
@@ -177,6 +177,33 @@ pub(crate) mod tests {
     pub(crate) fn synced() -> io::Result<KernelClockReading> {
         Ok(reading(1_000))
     }
+
+    /// A synchronised reading at the system's wall clock (P3b-2 S4): a product build's stand-in for the bed's clock in
+    /// a test that is not about the clock (its stamps still advance as the bed's do).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a unit test's stand-in for the bed clock, never product code"
+    )]
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(dead_code, reason = "a bed build's tests stamp with the bed clock")
+    )]
+    pub(crate) fn synced_now() -> io::Result<KernelClockReading> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        Ok(KernelClockReading {
+            realtime_ns: i128::try_from(now.as_nanos()).map_err(io::Error::other)?,
+            ..reading(1_000)
+        })
+    }
+
+    /// The clock of a unit test that is not about the clock: the bed's in a bed build, else [`synced_now`].
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) const ANY: StampClock = StampClock::Bed;
+    /// The clock of a unit test that is not about the clock: the bed's in a bed build, else [`synced_now`].
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) const ANY: StampClock = StampClock::Synced { read: synced_now };
     pub(crate) fn unsync_status() -> io::Result<KernelClockReading> {
         Ok(KernelClockReading {
             status: STA_UNSYNC,

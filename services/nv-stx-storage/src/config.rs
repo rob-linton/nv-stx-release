@@ -225,8 +225,8 @@ struct NamespaceProfiles {
     writer_lock_acquire: bool,
 }
 
-/// The key path of the S4.6 writer-lock acquire switch.
-#[cfg(feature = "bed-config-source")]
+/// The key path of the S4.6 writer-lock acquire switch (named by the exec server's log lines in every `data-path` build).
+#[cfg(feature = "data-path")]
 pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.

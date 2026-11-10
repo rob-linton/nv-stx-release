@@ -9,7 +9,8 @@
 //!
 //! The delay is SEAM-05 §3.23's conservative reclamation delay (default 1 hour): a GET that resolved the old version
 //! before the overwrite finishes long before its records go. `NVSTX_BED_RECLAIM_DELAY_S` shortens it on a bed only
-//! (this module is bed-only, `bed-config-source`).
+//! ([`Reclaimer::from_env`], `bed-config-source`; the module compiles in every `data-path` build since P3b-2 S4, and a
+//! product host takes [`Reclaimer::product`], which reads no environment variable).
 //!
 //! The namespace's scope comes from the latest request context and capability noted for it (the kernel minted both;
 //! the maintenance scope changes only the deadline, `MetadataScope::for_maintenance`). Residual: after a restart a
@@ -126,7 +127,6 @@ impl Reclaimer {
     }
 
     /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn hold(&self, segments: impl IntoIterator<Item = [u8; 16]>) {
         let mut held = self
             .held
@@ -157,7 +157,20 @@ impl Reclaimer {
         }
     }
 
-    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds).
+    /// The reclamation delay in milliseconds (tests).
+    #[cfg(test)]
+    pub(crate) fn delay_ms(&self) -> u64 {
+        self.delay_ms
+    }
+
+    /// [`RECLAIM_DELAY`]: a product host's (P3b-2 S4, F5).
+    pub(crate) fn product(clock: crate::stamp::StampClock) -> Self {
+        Self::new(RECLAIM_DELAY, clock)
+    }
+
+    /// [`RECLAIM_DELAY`], or the bed's `NVSTX_BED_RECLAIM_DELAY_S` (whole seconds). A bed build only: a product host
+    /// takes [`Self::product`].
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env(clock: crate::stamp::StampClock) -> Self {
         let delay = std::env::var("NVSTX_BED_RECLAIM_DELAY_S")
             .ok()

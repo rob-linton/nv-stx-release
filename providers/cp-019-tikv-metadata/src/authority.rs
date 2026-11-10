@@ -1641,7 +1641,7 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let before = census(&found, &start, &end);
-        // SEAM-03 §3.14 (S1.23 P3b-2, now in every build): reader resolution only, the client's
+        // reader resolution only (SEAM-03 §3.14; S1.23 P3b-2, now in every build), the client's
         // `transaction::resolve_locks`, the very function every snapshot read runs when it meets a lock
         // (`request::plan` ResolveLock); never the forced GC `cleanup_locks`, which `cleanup_locks_guard` keeps out of
         // every function that is not the GC's or bed-only

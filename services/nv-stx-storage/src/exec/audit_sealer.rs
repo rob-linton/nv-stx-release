@@ -21,7 +21,8 @@
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
-//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
+//! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
@@ -157,7 +158,9 @@ pub(crate) enum SealFailpoint {
 }
 
 impl SealFailpoint {
-    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's. A bed build
+    /// only: a product host arms none.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Option<Self> {
         let spec = std::env::var(super::failpoint::ENV).ok()?;
         let fp = Self::parse(&spec);

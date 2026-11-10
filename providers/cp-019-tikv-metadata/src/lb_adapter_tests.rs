@@ -3736,7 +3736,7 @@ mod policy_state {
             ProductStandIns::Catalog(std::sync::Arc::new(cat))
         }
 
-        // SEAM-03 OD-MD-36 C1 (S1.23 P3b-2, the exec reads now in every build): DENY: a product build without a
+        // SEAM-03 OD-MD-36: (C1; S1.23 P3b-2, the exec reads now in every build) DENY: a product build without a
         // catalog (`ProductStandIns::None`) gives no namespace authority, so storage refuses the `Dispatch` before any
         // namespace read: NsPolicy stripe 0 is never read, no endpoint is answered, and no stand-in value appears
         #[test]

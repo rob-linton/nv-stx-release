@@ -516,7 +516,7 @@ fn order_and_last_modified_come_from_the_tso_never_the_wall_clock() {
 /// finishes; a bound that runs out answers `false` (the pass lists nothing). PRESERVE: a ticket taken after the epoch
 /// (its record is written after the segments the pass took) never holds it, and with nothing earlier pending it passes
 /// at once.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     let ack = BenchAck::default();

@@ -79,7 +79,7 @@ impl ProductRings {
                         .iter()
                         .find(|k| k.state == RingKeyState::Active)
                         .map(|k| (k.key_id, k.secret.clone()));
-                    // SEAM-13 §3.19: Active and VerifyOnly members open; a Retired one opens nothing
+                    // Active and VerifyOnly members open; a Retired one opens nothing (SEAM-13 §3.19)
                     let members = ring
                         .keys
                         .into_iter()

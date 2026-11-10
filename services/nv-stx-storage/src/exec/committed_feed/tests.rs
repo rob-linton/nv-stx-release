@@ -63,7 +63,7 @@ fn feed() -> (CommittedFeed, Arc<Script>) {
         CommittedFeed::new(
             Box::new(Port(s.clone())),
             Arc::default(),
-            crate::stamp::StampClock::Bed,
+            crate::stamp::tests::ANY,
         ),
         s,
     )
@@ -321,6 +321,7 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_a_refused_one_queu
 /// naming hook `object.committed`, the package's release digest, a null binding generation, mode `async`, the outcome
 /// and the commit as its correlation; a retried event writes a line per attempt, and nothing from the event's key,
 /// bucket or metadata reaches a line. A port that names no package (no provider) writes none.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_writes_none() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-spans-{}", std::process::id()));
@@ -348,7 +349,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     let f = CommittedFeed::new(
         Box::new(Port(s.clone())),
         sink.clone(),
-        crate::stamp::StampClock::Bed,
+        crate::stamp::tests::ANY,
     )
     .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     f.committed(&c, bucket(), P);
@@ -396,7 +397,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     let bare = CommittedFeed::new(
         Box::new(Port(Arc::new(Script::default()))),
         sink.clone(),
-        crate::stamp::StampClock::Bed,
+        crate::stamp::tests::ANY,
     );
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
@@ -413,6 +414,7 @@ fn hex_str(b: &[u8]) -> String {
 /// WP-D1-07 task 3, interim (CT-EXT-43 functional half, the delivery side): with a bucket list, an unlisted bucket's
 /// event is consumed with no provider call and no span (the empty plan, INV-EXT-38); a listed bucket's is delivered and
 /// recorded as before.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn only_a_listed_bucket_s_events_reach_the_provider() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-only-{}", std::process::id()));
@@ -444,7 +446,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         let f = CommittedFeed::new(
             Box::new(Port(port.clone())),
             sink.clone(),
-            crate::stamp::StampClock::Bed,
+            crate::stamp::tests::ANY,
         )
         .with_buckets(Some(Arc::new(only)));
         (f, port)

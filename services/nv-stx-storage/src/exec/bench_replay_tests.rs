@@ -25,12 +25,16 @@ use nv_stx_identity::decision::{
     AdmissionDecision, DecisionCommon, DecisionMode, MemberKey,
     NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms, sign_decision,
 };
+#[cfg(feature = "bed-config-source")]
 use nv_stx_identity::revocation::RevocationView;
 use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_types::DomainError;
 
+#[cfg(feature = "bed-config-source")]
 use crate::acceptor::{OwnAdmission, bed_system_clock};
-use crate::own_admission::{NotAdmitted, OwnInputs, Revocation, admitted_at};
+use crate::own_admission::OwnInputs;
+#[cfg(feature = "bed-config-source")]
+use crate::own_admission::{NotAdmitted, Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -600,9 +604,11 @@ fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
 }
 
 /// A writer for [`logged`]: every line a subscriber writes, kept.
+#[cfg(feature = "bed-config-source")]
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+#[cfg(feature = "bed-config-source")]
 impl std::io::Write for Log {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(b);
@@ -614,6 +620,7 @@ impl std::io::Write for Log {
 }
 
 /// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+#[cfg(feature = "bed-config-source")]
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let log = Log::default();
     let w = log.clone();
@@ -624,6 +631,19 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         .finish();
     let out = tracing::subscriber::with_default(sub, f);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// `f`'s result and every line it logged at WARN or above, one event per line, in a build with no fmt subscriber
+/// (tracing-subscriber is the bed's): `exec::tests::captured`, filtered to the same levels.
+#[cfg(not(feature = "bed-config-source"))]
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let (out, text) = super::tests::captured(f);
+    let text = text
+        .lines()
+        .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR "))
+        .collect::<Vec<_>>()
+        .join("\n");
     (out, text)
 }
 
@@ -1632,8 +1652,7 @@ fn a_transient_fault_on_a_record_never_quarantines_it() {
 /// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
 #[test]
 fn a_segment_the_replay_holds_is_never_reclaimed() {
-    let reclaim =
-        super::reclaim::Reclaimer::new(Duration::from_secs(1), crate::stamp::StampClock::Bed);
+    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY);
     let (_, poison) = meta(BUCKET, b"b", 2, 101);
     let held = poison.locator.segment_id;
     reclaim.hold([held]);
@@ -1880,6 +1899,7 @@ fn mint_under(admission: Option<AdmissionRef>) -> Result<(), DomainError> {
 
 /// ALLOW: a valid, unrevoked decision is admitted now (the pure check at a time, and the bed wrapper on the bed
 /// clock), its answer is exactly the instance's admission, and the recovery mint succeeds under it.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     let s = own_signer();
@@ -1902,6 +1922,7 @@ fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
 /// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
 /// the bed clock), the refusal is logged with the generation and the reason, and the mint refuses (concealed). ALLOW
 /// pair: the same bytes before expiry, asked after the refusals, are admitted (every call re-verifies; nothing cached).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -1935,6 +1956,7 @@ fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
 
 /// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
 /// admission refuses nothing, and the same check answers anew on each call (revoked after an admitted answer).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -1964,6 +1986,7 @@ fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
 /// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
 /// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
 /// pair: with no feed configured the same decision is admitted (expiry only).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     let s = own_signer();

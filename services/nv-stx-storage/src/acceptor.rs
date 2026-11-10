@@ -213,14 +213,14 @@ pub(crate) fn read_identity_file(
 /// The service-plane CA certificates (`identity.files.trust_bundle`), DER: what storage's own service leaf and its
 /// nvrpc/1 peers verify to. Its own type, so it is never handed where the meta-plane CA is expected (Q8).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct ServiceAnchors(pub(crate) Vec<Vec<u8>>);
 
 /// The meta-plane CA certificates (`identity.files.metadata_trust_bundle`), DER: what storage's meta-plane leaf
 /// verifies to, and (by path) what CP-019's client verifies PD/TiKV against. Never the service-plane bundle (nv-stx
 /// ruling, 5 November 2026; SEAM-13 INV-ID-25).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct MetaAnchors(pub(crate) Vec<Vec<u8>>);
 
 /// What storage trusts a peer's decision under: the trust domain and cluster, the verifier members' decision keys
@@ -283,9 +283,9 @@ pub(crate) struct Identity {
     admission_generation: u64,
     node_id: [u8; 16],
     /// D9-4: key 30's device `AdmissionId` and key 33 of storage's own verified decision (the holder digest's input).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     device_admission: [u8; 16],
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
     /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
@@ -310,7 +310,7 @@ fn bed_feed_clock() -> u64 {
 /// cached answer), so a crash replay's recovery context (`exec::bench_replay`) is minted only while this instance is
 /// admitted. Built by [`Identity::own_admission`] after the feed started. P3a: the same probe over a product identity
 /// (the bundle's admission members, production outside `dev-*`, its injected clock) is #1745 M4's product probe.
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct OwnAdmission {
     admission_result: Vec<u8>,
     /// The admission-signer trust (the bed's signers file, or the product bundle's members).
@@ -335,7 +335,7 @@ impl core::fmt::Debug for OwnAdmission {
     }
 }
 
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
     /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
     /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
@@ -740,7 +740,7 @@ impl Identity {
 
     /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
     /// build it after [`Self::start_feed`].
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn own_admission(&self) -> OwnAdmission {
         OwnAdmission {
             admission_result: self.admission_result.clone(),
@@ -758,7 +758,7 @@ impl Identity {
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
     /// SEAM-14 holder digest over keys 7, 30 and 33. `None` when an ID is all zero.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn exec_service(
         &self,
     ) -> Option<(nv_stx_kernel::authority::LocalService, [u8; 16])> {
@@ -782,14 +782,14 @@ impl Identity {
 
     /// S4.6: the cluster of the admitted signers file, the cluster a writer-lock token is bound to; `None` for an
     /// all-zero cluster id.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
         nv_stx_types::id::ClusterId::from_bytes(self.peers.cluster_id).ok()
     }
 
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
     /// leaf key and leaf, the registered T1 sealer role (SEAM-18 §3.8 Signers). `None` without a leaf.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn audit_seal_key(&self) -> Option<crate::exec::audit_sealer::SealSigner> {
         crate::exec::audit_sealer::SealSigner::new(
             Arc::clone(&self.keystore),
@@ -800,25 +800,25 @@ impl Identity {
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn service_chain(&self) -> &[Vec<u8>] {
         &self.chain
     }
 
     /// The service-plane CA certificates.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn service_anchors(&self) -> &ServiceAnchors {
         &self.service_anchors
     }
 
     /// The meta-plane CA certificates.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn meta_anchors(&self) -> &MetaAnchors {
         &self.meta_anchors
     }
 
     /// Storage's own node, from its verified admission decision (the pool rows it may open name this node).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn node_id(&self) -> [u8; 16] {
         self.node_id
     }
@@ -956,7 +956,7 @@ pub(crate) fn admit_peer(
 /// Why a META host gave no answer (CP-019's `ServeMetaError`, mirrored so that this module names no provider type).
 #[derive(Debug)]
 #[cfg_attr(
-    not(feature = "bed-config-source"),
+    not(feature = "data-path"),
     allow(
         dead_code,
         reason = "only the bed-config-source META host constructs one"
@@ -1021,7 +1021,7 @@ pub(crate) struct ProcessCtx {
     /// The sessions holding a [`SessionSlot`].
     active: Arc<AtomicUsize>,
     /// D9-4 PILOT: the exec server, when this build and config have one.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     exec: Option<Arc<dyn ExecServe>>,
 }
 
@@ -1079,13 +1079,13 @@ impl ProcessCtx {
             topology,
             epoch: AtomicU64::new(1),
             active: Arc::new(AtomicUsize::new(0)),
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             exec: None,
         })
     }
 
     /// D9-4 PILOT: serves EXEC requests through `exec`.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn with_exec(mut self, exec: Arc<dyn ExecServe>) -> Self {
         self.exec = Some(exec);
         self
@@ -1093,7 +1093,7 @@ impl ProcessCtx {
 
     /// D9-4 (bed-config-source): this process is the instance the bed's `holders[]` row names for its node, so a
     /// `Dispatch` routed to ResolveRead's candidate passes exec check (a).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn with_instance(mut self, instance: nv_stx_types::topology::InstanceRef) -> Self {
         self.instance_id = *instance.id.as_bytes();
         self.instance_generation = instance.generation.get();
@@ -1256,7 +1256,8 @@ pub(crate) fn early_windows_cap() -> u32 {
     })
 }
 
-/// A build without the PUT route (no `bed-config-source`) offers no early windows, so bit 20 is never offered.
+/// Every build but the bed's (P3b-2 S4, F5: a product build reads no `NVSTX_STORAGE_EARLY_WINDOWS`) offers no early
+/// windows, so bit 20 is never offered there (a product exec host's sessions hold none either, `exec::serve::Knobs`).
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) fn early_windows_cap() -> u32 {
     0
@@ -1341,13 +1342,13 @@ struct VerifiedLb {
     /// Q8: the lb's node as its verified admission decision names it: the META peer, never a HELLO field.
     node: NodeId,
     /// D9-4: what the exec arm needs of the verified lb.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     exec: LbExecPeer,
 }
 
 /// D9-4: the lb as the exec arm sees it, every field from the HELLO checks 1-4 (SEAM-13 §3.15a).
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct LbExecPeer {
     /// Its service instance (node and role `Lb`), as the HELLO `admission_ref` names it and check 4 matched.
     pub(crate) service: nv_stx_types::topology::ServiceInstanceRef,
@@ -1360,7 +1361,7 @@ pub(crate) struct LbExecPeer {
 }
 
 /// D9-4 PILOT: the exec server, when this build and config have one (`exec::serve::ExecHost`).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) trait ExecServe: Send + Sync {
     /// One Ready session's exec state, holding the session's keys; `None` when it cannot be built (logged).
     fn open(
@@ -1378,7 +1379,7 @@ pub(crate) trait ExecServe: Send + Sync {
 }
 
 /// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) trait ExecConn: Send {
     /// EXEC 1: the terminal answer.
     fn reserve(
@@ -1555,13 +1556,13 @@ struct Conn {
     reading_since: std::cell::Cell<Option<Instant>>,
     /// The one packet buffer of the GET `WindowPosted` frames ([`Conn::send_window`]), reused for every window and
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     send_buf: std::cell::RefCell<Zeroizing<Vec<u8>>>,
     /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     send_cap: usize,
     /// (operator q44 R-E) The session's bound GET relay pool, once `BindRelayPool` was accepted.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
@@ -1591,7 +1592,7 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 
 /// The most bytes a GET `WindowPosted` event adds around its window: the oneof key and length, `seq`, `logical_offset`,
 /// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
-#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
 
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
@@ -1638,7 +1639,7 @@ impl Conn {
     /// packet buffer were about 5.6% of storage's GET CPU). The reused buffer holds a frame header, offsets and a CRC
     /// only, so it is wiped once, when the connection drops. The bytes are those [`Conn::send_frame`] would send for the
     /// same header and event (`a_get_window_frame_is_prosts_encoding`).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     fn send_window(&self, header: &FrameHeader, w: &WindowRef<'_>) -> bool {
         let mut buf = self.send_buf.borrow_mut();
         buf.clear();
@@ -1887,12 +1888,12 @@ impl Drop for Conn {
 /// Q8 adds what the META arm needs: the negotiated features and the verified lb's node.
 struct ReadyKeys {
     /// Moved into the exec server's session state when this process has one (D9-4), else held until the end.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     cap_key: Option<SessionCapKey>,
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     permit_key: Option<PermitKey>,
     /// D9-4: the verified lb, for the exec server.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     lb: LbExecPeer,
     /// The session's negotiated feature set (`validate_meta_envelope` checks `required` and bit 15 against it).
     negotiated: FeatureSet,
@@ -1947,13 +1948,13 @@ fn serve_admitted(
         passed_fd: None,
     };
     conn.size_buffer();
-    #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
     let Some(mut keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
         return;
     };
     tracing::info!("nvrpc/1 session ready");
     // D9-4 PILOT: the session's keys move into its exec state, which zeroizes them on drop
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     let mut exec = match (&ctx.exec, keys.cap_key.take(), keys.permit_key.take()) {
         (Some(e), Some(cap), Some(permit)) => Arc::clone(e).open(
             keys.lb.clone(),
@@ -1963,22 +1964,22 @@ fn serve_admitted(
         ),
         _ => None,
     };
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     serve(&mut conn, ctx, &keys, exec.as_deref_mut(), stop);
-    #[cfg(not(feature = "bed-config-source"))]
+    #[cfg(not(feature = "data-path"))]
     serve(&mut conn, ctx, &keys, None, stop);
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     drop(exec);
     drop(keys);
 }
 
 /// A build with no exec server: EXEC is refused like every unserved service.
-#[cfg(not(feature = "bed-config-source"))]
+#[cfg(not(feature = "data-path"))]
 enum NoExec {}
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 type ExecArm<'a> = Option<&'a mut (dyn ExecConn + 'static)>;
-#[cfg(not(feature = "bed-config-source"))]
+#[cfg(not(feature = "data-path"))]
 type ExecArm<'a> = Option<&'a mut NoExec>;
 
 /// HELLO → HELLO_ACK → HELLO_FINISH (plan §3 steps 2-6). `None` after any refusal (already sent).
@@ -2493,7 +2494,7 @@ struct MetaInflight {
     pending: usize,
     /// R4: the exec server's span sink, when this process has one; each call started here writes its META span there
     /// (`exec::spans` "META spans") once the sink is attached.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     spans: Option<Arc<crate::exec::spans::ExecSpans>>,
 }
 
@@ -2558,7 +2559,7 @@ impl MetaInflight {
             wake,
             waker: Arc::new(waker),
             pending: 0,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             spans: None,
         })
     }
@@ -2574,7 +2575,7 @@ impl MetaInflight {
         keys: &ReadyKeys,
     ) -> bool {
         // R4: the call's span, from the hand-off to the host to its answer (nothing is read while spans are off)
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         let span = self
             .spans
             .as_ref()
@@ -2597,7 +2598,7 @@ impl MetaInflight {
             call.body,
             call.budget,
             Box::new(move |served| {
-                #[cfg(feature = "bed-config-source")]
+                #[cfg(feature = "data-path")]
                 if let Some((sink, span)) = span {
                     span.end(&sink, served.is_ok());
                 }
@@ -2642,7 +2643,7 @@ impl MetaInflight {
 }
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope) -> bool {
     let body = Zeroizing::new(resp.encode_to_vec());
     let Ok(len) = u32::try_from(body.len()) else {
@@ -2668,7 +2669,7 @@ fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope
 /// D9-4 PILOT: one EXEC request. `validate_envelope` first (a refusal keeps its `ExecError` status, as on the META
 /// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time. C2 META
 /// requests that arrive meanwhile are answered by `meta` inline (D9-4b).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn answer_exec(
     conn: &mut Conn,
     stream_id: u64,
@@ -2728,7 +2729,7 @@ fn answer_exec(
 /// that opens another stream meanwhile is answered inline by the META host, exactly as the Ready loop answers it
 /// (D9-4b: the lb's authentication and authorization of its next request never wait for this one); any other REQUEST
 /// is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 struct ConnStream<'a> {
     conn: &'a mut Conn,
     id: u64,
@@ -2747,7 +2748,7 @@ struct ConnStream<'a> {
 
 /// (D36 (c), SEAM-09 INV-TR-05) Zeroes the bytes of every PUT window still held in `pending` (early windows of a PUT
 /// that ended before `Accepted`), in place, before they are freed.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>) {
     for ev in pending.iter_mut() {
         if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &mut ev.event {
@@ -2757,7 +2758,7 @@ fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::S
 }
 
 /// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl Drop for ConnStream<'_> {
     fn drop(&mut self) {
         wipe_held(&mut self.pending);
@@ -2767,7 +2768,7 @@ impl Drop for ConnStream<'_> {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
     fn pump(
@@ -2876,7 +2877,7 @@ impl ConnStream<'_> {
 /// is wiped when its connection drops.
 /// A GET `WindowPosted` event whose `window` bytes are borrowed (the read lease's), so its frame is sent without a copy
 /// ([`Conn::send_window`]).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WindowRef<'a> {
     pub(crate) seq: u32,
@@ -2886,7 +2887,7 @@ pub(crate) struct WindowRef<'a> {
     pub(crate) crc32c: u32,
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl WindowRef<'_> {
     /// `StreamEvent.window_posted`'s field number (`exec.proto`).
     const EVENT_FIELD: u32 = 3;
@@ -2956,7 +2957,7 @@ impl WindowRef<'_> {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     matches!(
         ev.event,
@@ -2966,7 +2967,7 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     )
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     fn recv_event(
         &mut self,
@@ -3077,7 +3078,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl Conn {
     /// (operator q44 R-E) `BindRelayPool`: takes `fd`, the descriptor its packet carried, as the session's GET relay
     /// pool of `b.slots` slots (`RelayPool::adopt` checks it is a regular file sealed against shrink, grow and seal
@@ -3164,7 +3165,7 @@ impl Conn {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
     /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
@@ -3212,10 +3213,7 @@ impl ConnStream<'_> {
 }
 
 /// The Ready loop (plan §3 steps 7-8).
-#[cfg_attr(
-    not(feature = "bed-config-source"),
-    allow(unused_mut, unused_variables)
-)]
+#[cfg_attr(not(feature = "data-path"), allow(unused_mut, unused_variables))]
 fn serve(
     conn: &mut Conn,
     ctx: &ProcessCtx,
@@ -3233,7 +3231,7 @@ fn serve(
             .ok()
     });
     // R4: this session's META spans go to the exec server's span sink
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     if let Some(q) = inflight.as_mut() {
         q.spans = ctx.exec.as_ref().and_then(|e| e.spans());
     }
@@ -3284,7 +3282,7 @@ fn serve(
                         }
                     }
                     // D9-4 PILOT: EXEC, when this process has an exec server
-                    #[cfg(feature = "bed-config-source")]
+                    #[cfg(feature = "data-path")]
                     (Some(Ok(env)), _) if env.service == service::EXEC && exec.is_some() => {
                         match exec.as_deref_mut() {
                             Some(e) => {

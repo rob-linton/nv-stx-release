@@ -5,10 +5,10 @@
 
 use super::*;
 use crate::exec::bucket::{BucketAdmitted, admit_principal};
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 use crate::exec::serve::create_principal_with;
 use nv_stx_auth::capability::BucketAdminTarget;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 use nv_stx_cp_019_tikv_metadata::principal_admin::CreatedPrincipal;
 use nv_stx_kernel::authority::op;
 use nv_stx_metadata::authority::MetadataScope;
@@ -181,7 +181,7 @@ fn principal_create_deny_another_namespaces_token_or_principal() {
 }
 
 /// The `PrincipalDone` of a response, if it is one.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn principal_done(r: &proto::ResponseEnvelope) -> Option<&px::PrincipalDone> {
     match r.body.as_ref()? {
         proto::response_envelope::Body::Completed(c) => match c.outcome.as_ref()?.kind.as_ref()? {
@@ -201,7 +201,7 @@ fn principal_done(r: &proto::ResponseEnvelope) -> Option<&px::PrincipalDone> {
 /// the secret (raw bytes, hex or its text form) or the access key ID, the `PrincipalDone` `Debug` shows neither, the
 /// audit evidence persists no row (none is drafted), and a refused create answers its code with no outcome.
 /// The handler lives in `serve`, compiled in a bed build only, so this half runs with `--features bed-config-source`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
     let mut fx = Fx::std();
@@ -211,7 +211,7 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
     let ((ok, refused), log) = captured(|| {
         let a = fx.admit_principal(&env, CARRIED, fx.t0).expect("admitted");
         let md = MetadataScope::for_principal_admin(&a.ctx).expect("a principal scope");
-        let ok = create_principal_with(&md, crate::stamp::StampClock::Bed, |req| {
+        let ok = create_principal_with(&md, crate::stamp::tests::ANY, |req| {
             seen = Some((
                 req.principal,
                 req.credential,
@@ -225,7 +225,7 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
                 commit_ts: 1,
             })
         });
-        let refused = create_principal_with(&md, crate::stamp::StampClock::Bed, |_| {
+        let refused = create_principal_with(&md, crate::stamp::tests::ANY, |_| {
             Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
         });
         (ok, refused)
@@ -294,7 +294,7 @@ fn principal_create_answers_the_secret_once_and_logs_none_of_it() {
 /// record's `created_at_ms` with that reading's realtime and answers `PrincipalDone`. DENY: an unsynchronised reading
 /// refuses the create `AuthorityUnavailable` + `AUZ_TIME_UNTRUSTED` (retryable) before CP-019's transaction runs, never
 /// stamping it from another clock. (End to end over a product `ExecHost`: P3b-2 S4/S5.)
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn product_informational_stamps_come_from_the_synced_kernel_clock() {
     use crate::stamp::{StampClock, tests as clock};

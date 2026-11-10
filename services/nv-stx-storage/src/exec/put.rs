@@ -66,7 +66,7 @@ use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
 
 use super::{Admitted, AdmittedTarget, AuthoritySource, ExecSession};
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 use {
     super::ExecAuthority,
     super::bed_authority::ExecReads,
@@ -99,7 +99,7 @@ pub(crate) trait Publish {
     ) -> Result<Reconciled, NvStxError>;
     /// Option (A): `commit_id`'s marker, read only (an absent one is never withdrawn). A port without it
     /// refuses.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -401,7 +401,7 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     token: Vec<u8>,
     /// PILOT (D9-4): the admitted token's guard digest, which admission matched against the carried guard set; the
     /// re-run's step 6 reads it through `bed_authority::PilotView`.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     guard_digest: [u8; 16],
     /// The head's pass, consumed by the re-run (a refusal consumes it too).
     pass: Option<StagePass>,
@@ -428,13 +428,13 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     object_meta: bool,
     /// Option (A) 1-sync: the ingest holds the one record ([`Self::defer_for_bench`]).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     deferring: bool,
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
 }
 
@@ -592,12 +592,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             ready: None,
             entropy,
             outcome: Outcome::Pending,
-            #[cfg(feature = "bed-config-source")]
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
+            #[cfg(feature = "data-path")]
             object_meta: false,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             deferring: false,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             deferred: None,
         })
     }
@@ -740,7 +740,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         };
         // option (A) 1-sync: the held record, written with its OBJECT_META after the verdict (its manifest is staged
         // then, not here)
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         let finished = if self.deferring {
             ingest.finish_deferred().map(|(ready, held)| {
                 self.deferred = held;
@@ -749,7 +749,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         } else {
             ingest.finish()
         };
-        #[cfg(not(feature = "bed-config-source"))]
+        #[cfg(not(feature = "data-path"))]
         let finished = ingest.finish();
         match finished {
             Ok(ready) => self.ready = Some(ready),
@@ -758,7 +758,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 return Err(self.abandon(r));
             }
         }
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         if self.deferred.is_some() {
             return Ok(());
         }
@@ -810,7 +810,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// BucketRecord at the attempt's start timestamp), before its first write, again on every conflict retry; the
     /// pass is consumed only when the publication ends. An UploadPart reads one fresh [`ExecReads::view`] of
     /// [`Self::read_scope`] and re-runs before publication, as before (a failed read is passed as `None`: 12).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_over_reads<S, G>(
         &mut self,
@@ -984,9 +984,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
         // 4. SEAM-05 INV-IO-19: §3.12 walking skeleton, no StagingLease body; publish in-request
         // (BENCH ARM (A) 1-sync: a held record's manifest is staged when it is written, after this step)
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         let held = self.holds_deferred();
-        #[cfg(not(feature = "bed-config-source"))]
+        #[cfg(not(feature = "data-path"))]
         let held = false;
         if self.worker.verdict_persisted().is_err() || !(self.worker.ready_to_publish() || held) {
             let r = internal(PutCheck::Order);
@@ -1188,9 +1188,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
     /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
     fn tso_ordered(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         return self.object_meta;
-        #[cfg(not(feature = "bed-config-source"))]
+        #[cfg(not(feature = "data-path"))]
         false
     }
 
@@ -1229,7 +1229,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
         // BENCH ARM (A) 1-sync ONLY: a held record that falls back to this synchronous path (no early place) is
         // written first, as a plain data record with no commit mark, so the publication references a durable record
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         if self.deferred.is_some()
             && let Err(r) = self.flush_deferred(None).await
         {
@@ -1577,7 +1577,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): what [`PutExec::permit_early`] answers.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[derive(Debug)]
 pub(crate) enum Early {
     /// The terminal `Completed`, built before the publication, and the publication to run in the background.
@@ -1590,7 +1590,7 @@ pub(crate) enum Early {
     Normal,
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// The object key's wire bytes (the bench ceiling orders background publications per key).
     pub(crate) fn key_bytes(&self) -> &[u8] {
@@ -1615,9 +1615,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // option (A): with the OBJECT_META asked for, only a PUT whose one record is held (it carries its OBJECT_META
         // under one fdatasync, and was checked to fit when it was held, `defer_for_bench`); any other keeps the
         // synchronous publication (the bench 2-sync form, a separate OBJECT_META record, is removed: never replayed)
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         let meta_ok = self.deferred.is_some() || !self.object_meta;
-        #[cfg(not(feature = "bed-config-source"))]
+        #[cfg(not(feature = "data-path"))]
         let meta_ok = true;
         self.outcome == Outcome::Pending
             && self.part.is_none()
@@ -1629,7 +1629,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn set_object_meta(&mut self, on: bool) {
         self.object_meta = on;
     }
@@ -1641,7 +1641,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
     /// `object_meta::MAX_TAG_KEY` (a held PUT whose value does not encode is refused, `permit_early`).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     fn object_meta_fits(&self, records: usize) -> bool {
         use nv_stx_format::object_meta::{MAX_TAG_KEY, MAX_TAG_VALUE, MAX_TAGS};
         let m = &self.req.metadata;
@@ -1673,7 +1673,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// OBJECT_META under one `fdatasync` ([`Self::flush_deferred`]). Only a PUT that will be [`Self::early_eligible`]
     /// whatever its body (a whole, unconditional, raw PutObject of one record whose metadata fits); called right after
     /// [`Self::accept`], before any window. Returns whether the record is held.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) fn defer_for_bench(&mut self) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
             matches!(b.deduplication, nv_stx_types::profile::Selection::None)
@@ -1696,9 +1696,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
     fn holds_deferred(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         return self.deferred.is_some();
-        #[cfg(not(feature = "bed-config-source"))]
+        #[cfg(not(feature = "data-path"))]
         false
     }
 
@@ -1708,7 +1708,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     ///
     /// # Errors
     /// `ERR_INTERNAL` with nothing held or no ready body; the store's error.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     async fn flush_deferred(&mut self, meta: Option<Vec<u8>>) -> Result<(), PutRefused> {
         let Some(held) = self.deferred.take() else {
             return Err(internal(PutCheck::Order));
@@ -1756,7 +1756,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no
     /// record list), with the request ID and `audit_event_id`, the T1 event's ID drawn before the answer, so the
     /// replay writes that very event. `None` when it does not encode (a bound).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     fn object_meta_value(
         &self,
         etag: &[u8],
@@ -1801,7 +1801,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// is built from what the stream already holds (generation, ETag, commit, `null` version, the caller's audit
     /// evidence: the T1 `AuditRef` exists only once the publication commits), and the publication is returned as a
     /// [`super::bench_ack::Job`] holding the same request [`Self::publish_prepared`] would publish, less the gate.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_early<S, G>(
         &mut self,
@@ -1892,7 +1892,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // option (A): the OBJECT_META record (object metadata + commit mark), durable before the answer, after
         // every check above that can still refuse; a failure refuses the PUT, which then has no mark
         // (1-sync: the held data record itself carries it, under the data's one fdatasync)
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         {
             let marked = if self.deferred.is_some() {
                 match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {

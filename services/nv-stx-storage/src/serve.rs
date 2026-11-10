@@ -741,7 +741,9 @@ async fn start_and_serve(
     // D9-4 PILOT: the exec server over the bed metadata, when this process has it (the pool open pass gives it the
     // GET engine and the store once the pool is open)
     #[cfg(feature = "bed-config-source")]
-    let exec_host: Option<Arc<crate::exec::serve::ExecHost>> = match (&bed, ident.exec_service()) {
+    let exec_host: Option<
+        Arc<crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>>,
+    > = match (&bed, ident.exec_service()) {
         (Some(b), Some((service, digest))) => {
             let host = crate::exec::serve::ExecHost::new(
                 b.meta.clone(),
