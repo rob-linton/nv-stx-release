@@ -352,6 +352,13 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
+    #[serde(default)]
+    metadata_trust_bundle: Option<String>,
+    #[serde(default)]
+    metadata_cert_chain: Option<String>,
+    #[serde(default)]
+    metadata_key: Option<String>,
     /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
     #[serde(default)]
     secret_rings: Option<SecretRingValues>,
@@ -361,13 +368,6 @@ struct StoreValues {
     /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
     #[serde(default)]
     bootstrap_statement: Option<String>,
-    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
-    #[serde(default)]
-    metadata_trust_bundle: Option<String>,
-    #[serde(default)]
-    metadata_cert_chain: Option<String>,
-    #[serde(default)]
-    metadata_key: Option<String>,
 }
 
 /// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
@@ -428,14 +428,14 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
+    pub(crate) meta: Option<MetaStore>,
     /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
     pub(crate) secret_rings: Option<SecretRings>,
     /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
     pub(crate) ring_key: String,
     /// `identity.store.bootstrap_statement` (P9): verified at start when present, held for the T1 writer.
     pub(crate) bootstrap_statement: Option<PathBuf>,
-    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
-    pub(crate) meta: Option<MetaStore>,
 }
 
 #[cfg_attr(
@@ -468,6 +468,25 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        meta: match (
+            v.metadata_trust_bundle.as_deref(),
+            v.metadata_cert_chain.as_deref(),
+            v.metadata_key.as_deref(),
+        ) {
+            (None, None, None) => None,
+            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
+                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
+                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
+                key: normalized_absolute(key, "identity.store.metadata_key")?,
+            }),
+            _ => {
+                return Err(field(
+                    "identity.store.metadata_trust_bundle",
+                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
+                     not at all",
+                ));
+            }
+        },
         secret_rings: match &v.secret_rings {
             None => None,
             Some(r) => Some(SecretRings {
@@ -493,25 +512,6 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             .as_deref()
             .map(|p| normalized_absolute(p, "identity.store.bootstrap_statement"))
             .transpose()?,
-        meta: match (
-            v.metadata_trust_bundle.as_deref(),
-            v.metadata_cert_chain.as_deref(),
-            v.metadata_key.as_deref(),
-        ) {
-            (None, None, None) => None,
-            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
-                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
-                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
-                key: normalized_absolute(key, "identity.store.metadata_key")?,
-            }),
-            _ => {
-                return Err(field(
-                    "identity.store.metadata_trust_bundle",
-                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
-                     not at all",
-                ));
-            }
-        },
     })
 }
 
