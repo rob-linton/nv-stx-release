@@ -1764,16 +1764,29 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
-/// WP-D1-07 task 2 t2b: the one service that may forward it, and only from a bed feature (`dev-worker`).
-const LOCAL_LAUNCH_BED_HOLDER: &str = "nv-stx-storage";
+/// The services that may forward it, each only from a feature whose closure reaches its bed feature (`dev-worker`):
+/// nv-stx-storage (WP-D1-07 task 2 t2b) and nv-stx-lb (S2.7, its put.admit gate; SEAM-16 OD-EXT-04 (a)).
+const LOCAL_LAUNCH_BED_HOLDERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "bed-config-source"),
+    ("nv-stx-lb", "bed-file-identity"),
+];
+
+/// The bed feature `name` may forward the local-development launch from, if it is a bed holder.
+fn local_launch_bed_feature(name: &str) -> Option<&'static str> {
+    LOCAL_LAUNCH_BED_HOLDERS
+        .iter()
+        .find(|(p, _)| *p == name)
+        .map(|(_, f)| *f)
+}
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. One exception (WP-D1-07
-/// task 2 t2b): nv-stx-storage may forward it from a feature whose closure includes `bed-config-source` (its
-/// `dev-worker`, the supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. The exceptions
+/// ([`LOCAL_LAUNCH_BED_HOLDERS`]): nv-stx-storage may forward it from a feature whose closure includes
+/// `bed-config-source`, and nv-stx-lb from one whose closure includes `bed-file-identity` (each its `dev-worker`, the
+/// supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1804,29 +1817,35 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
-                let bed_only = p.name == LOCAL_LAUNCH_BED_HOLDER
-                    && feat != "default"
-                    && feat != "generic"
-                    && feature_closure(p, feat).contains(DEV_GATE_BED_FEATURE);
+                let bed_only = local_launch_bed_feature(&p.name).is_some_and(|bed| {
+                    feat != "default" && feat != "generic" && feature_closure(p, feat).contains(bed)
+                });
                 if !bed_only {
                     f.err(format!(
                         "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                         {LOCAL_LAUNCH_HOLDER} may, and {LOCAL_LAUNCH_BED_HOLDER} from a {DEV_GATE_BED_FEATURE} \
-                         feature",
-                        p.name
+                         {LOCAL_LAUNCH_HOLDER} may, and a bed holder ({}) from its bed feature",
+                        p.name,
+                        LOCAL_LAUNCH_BED_HOLDERS
+                            .iter()
+                            .map(|(p, b)| format!("{p}: {b}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
             }
         }
     }
-    // the bed holder's release sets never reach the forward through another feature
-    if let Some(p) = ws.pkgs.get(LOCAL_LAUNCH_BED_HOLDER) {
+    // a bed holder's release sets never reach the forward through another feature
+    for (holder, _) in LOCAL_LAUNCH_BED_HOLDERS {
+        let Some(p) = ws.pkgs.get(*holder) else {
+            continue;
+        };
         for root in ["default", "generic"] {
             if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
             {
                 f.err(format!(
-                    "SEAM-16 §3.21: {LOCAL_LAUNCH_BED_HOLDER}'s `{root}` feature set enables \
-                     nv-stx-extension/{LOCAL_LAUNCH}; the local-development launch stays out of every release graph"
+                    "SEAM-16 §3.21: {holder}'s `{root}` feature set enables nv-stx-extension/{LOCAL_LAUNCH}; the \
+                     local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -6989,11 +7008,54 @@ mod tests {
             f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
             "{f:?}"
         );
-        let mut lb = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
-        lb.name = "nv-stx-lb".into();
-        let f = check_local_launch_confined(&ws(vec![lb]));
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): lb is a bed holder too, from a feature whose closure reaches bed-file-identity
+        let bed_lb = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("bed-file-identity".into(), vec![]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        // PRESERVE: lb's dev-worker, through bed-file-identity
+        let ok = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: an lb feature that does not reach its bed feature, and lb's `default` naming it
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            (
+                "default",
+                vec!["bed-file-identity", "nv-stx-extension/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_lb(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-lb feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        reach
+            .features
+            .insert("generic".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
         assert!(
-            f.has("SEAM-16 §3.21: nv-stx-lb feature `dev-worker` enables"),
+            f.has("SEAM-16 §3.21: nv-stx-lb's `generic` feature set enables"),
+            "{f:?}"
+        );
+        // DENY: a service that is no bed holder, with storage's shape
+        let mut kms = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        kms.name = "nv-stx-kms".into();
+        let f = check_local_launch_confined(&ws(vec![kms]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-kms feature `dev-worker` enables"),
             "{f:?}"
         );
         // DENY: nv-stx-extension's own `full` chaining to it

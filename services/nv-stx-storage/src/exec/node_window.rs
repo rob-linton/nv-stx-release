@@ -864,13 +864,13 @@ pub(crate) fn spawn_ticks(
 
 /// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.
 pub(crate) struct MdWindow {
-    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
 }
 
 impl WindowPort for MdWindow {
     fn tso(&self) -> Result<u64, NvStxError> {
-        self.rt.block_on(self.meta.authority().bed_timestamp())
+        self.rt.block_on(self.meta.authority().current_ts())
     }
     fn read(
         &self,

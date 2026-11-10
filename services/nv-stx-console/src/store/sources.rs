@@ -52,7 +52,10 @@ pub(crate) struct PackageSource {
     pub(crate) max_concurrent_downloads: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bandwidth_limit_bytes_per_s: Option<u64>,
-    /// `system` only in this slice.
+    /// `system`, or `ca_file:<name>` for a CA file beneath `<state>/sources/trust/` (slice 2, R3). On the wire (the
+    /// journal's JSON) the string `"system"` or the object `{"ca_file": "<name>"}`, so records written before slice 2
+    /// decode unchanged ([`trust_wire`]).
+    #[serde(with = "trust_wire")]
     pub(crate) tls_trust: String,
     /// The write-only credential reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,49 @@ impl Enrollment {
     /// The live sources.
     pub(crate) fn live_package_sources(&self) -> impl Iterator<Item = &PackageSource> {
         self.package_sources.iter().filter(|s| !s.deleted)
+    }
+}
+
+/// The in-memory prefix of a CA-file trust (a trust name never holds `:`).
+pub(crate) const CA_FILE_PREFIX: &str = "ca_file:";
+
+/// The CA file name of a stored `tls_trust`, `None` for `system`.
+pub(crate) fn ca_file(tls_trust: &str) -> Option<&str> {
+    tls_trust.strip_prefix(CA_FILE_PREFIX)
+}
+
+/// `tls_trust`'s JSON: `"system"` stays a string; `ca_file:<n>` is the object `{"ca_file": "<n>"}`.
+pub(crate) mod trust_wire {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CaFile {
+        ca_file: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Named(String),
+        CaFile(CaFile),
+    }
+
+    pub(crate) fn serialize<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+        match super::ca_file(v) {
+            Some(n) => Wire::CaFile(CaFile {
+                ca_file: n.to_owned(),
+            }),
+            None => Wire::Named(v.to_owned()),
+        }
+        .serialize(s)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Ok(match Wire::deserialize(d)? {
+            Wire::Named(n) => n,
+            Wire::CaFile(c) => format!("{}{}", super::CA_FILE_PREFIX, c.ca_file),
+        })
     }
 }
 
