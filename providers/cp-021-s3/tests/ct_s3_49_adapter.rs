@@ -1434,16 +1434,29 @@ fn ct_s3_49_object_lock_headers_are_501_until_modelled() {
     );
 }
 
-/// SEAM-07 §3.10 L1097 (OD-S3-25): the 0.3 model carries no tag set. DENY: `x-amz-tagging` on a PUT is `501`.
-/// PRESERVE: the PUT without it.
+/// S4.6 (SEAM-07 §3.10 L1097, OD-S3-25; replaces the 501 this test held while no tag set was modelled). ALLOW:
+/// `x-amz-tagging` on a PUT normalizes (the lb carries the set as `PutTarget` field 7). DENY: a set outside S3's
+/// bounds (eleven tags, a 129-character key, a repeated key, a malformed escape) is `S3_TAG_INVALID`, `400` with the
+/// kind's default `InvalidArgument` until §3.23 lists `InvalidTag`; never truncated, never 501.
 #[test]
-fn ct_s3_49_tagging_is_501_until_modelled() {
+fn ct_s3_49_tagging_is_served_on_put_within_s3s_bounds() {
+    for ok in ["a=b", "k1=v1&k2=v2", "Project=Blue+Sky&empty="] {
+        assert!(normalized("PUT", &[("x-amz-tagging", ok)]).is_ok(), "{ok}");
+    }
+    let eleven: Vec<String> = (0..11).map(|i| format!("k{i:02}=v")).collect();
+    let eleven = eleven.join("&");
+    let k129 = format!("{}=v", "k".repeat(129));
     refused_each(
         "PUT",
-        &[("x-amz-tagging", "a=b"), ("x-amz-tagging", "k1=v1&k2=v2")],
-        "S3_HEADER_UNSUPPORTED",
-        501,
-        "NotImplemented",
+        &[
+            ("x-amz-tagging", eleven.as_str()),
+            ("x-amz-tagging", k129.as_str()),
+            ("x-amz-tagging", "a=1&a=2"),
+            ("x-amz-tagging", "k=%zz"),
+        ],
+        "S3_TAG_INVALID",
+        400,
+        "InvalidArgument",
     );
 }
 
@@ -1535,6 +1548,39 @@ fn ct_s3_49_signed_lock_token_and_processing_state_are_501() {
             "{method} without {name}"
         );
     }
+}
+
+/// S1.23 P3b-2 S2 (XO ruling, 10 November 2026: retention and legal hold are refused in a product until SEAM-06
+/// `TrustedClock`; storage has no Object Lock exec path). DENY: on a signed PutObject each Object Lock header (mode,
+/// retain-until-date, legal hold), whatever its value (`OFF` and a past date included) and in any header-name case, is
+/// `501 NotImplemented` `S3_HEADER_UNSUPPORTED`, never stored without its retention. PRESERVE: the same signed PUT
+/// without them normalizes.
+#[test]
+fn put_object_lock_headers_are_refused_until_trusted_time() {
+    for (name, value) in [
+        ("x-amz-object-lock-mode", "GOVERNANCE"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        ("X-Amz-Object-Lock-Mode", "GOVERNANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2030-01-01T00:00:00Z",
+        ),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2000-01-01T00:00:00Z",
+        ),
+        ("x-amz-object-lock-legal-hold", "ON"),
+        ("x-amz-object-lock-legal-hold", "OFF"),
+    ] {
+        let e = normalized_signed("PUT", &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}: {value}");
+        assert_eq!(
+            rendered(&e),
+            (501, "NotImplemented".into()),
+            "{name}: {value}"
+        );
+    }
+    assert!(normalized_signed("PUT", &[]).is_ok(), "PUT without them");
 }
 
 /// SEAM-07 §3.10 L1101. DENY: an `x-amz-storage-class` other than `STANDARD` (the published example's

@@ -29,8 +29,8 @@
 //! D9-4's (it owns the session), so `admit` only reports it.
 //!
 //! The authority is passed per call (D9 E3), never kept on the session. Since D9 E3 the bed build has a CP-019-backed
-//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`bed-config-source`
-//! only). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
+//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`data-path`
+//! builds, the product's too since P3b-2 S4). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
 //! until the carried guard set and SEAM-03's `WriterLock` exist. Not wired yet: the session (E4) passes the view, the
 //! production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
 
@@ -64,40 +64,95 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
-// WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer, fed by the PUT arm after its commits
-#[cfg(feature = "bed-config-source")]
+// S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
+// CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do
+// stays behind `bed-config-source` inside them: the environment-driven knobs (failpoints, the reclaim delay, the warm
+// worker switch, early windows), the bench ceiling (`bench-ack-before-publish`), the spool and the span clock.
+// WP-D0-11 (e) slice 2c-2: the T1 audit sealer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod audit_sealer;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod bed_authority;
-// WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
+// Option (A)'s early answers and read barrier; the BENCH CEILING (NOT CRASH-SAFE) inside it compiles only with
+// `bench-ack-before-publish`, never in a release feature set, refused by `xtask dist`
+#[cfg(feature = "data-path")]
+pub(crate) mod bench_ack;
+#[cfg(all(test, feature = "data-path"))]
+mod bench_ack_tests;
+#[cfg(feature = "data-path")]
+pub(crate) mod bench_replay;
+#[cfg(all(test, feature = "data-path"))]
+mod bench_replay_tests;
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
+// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
 #[cfg(feature = "bed-config-source")]
+pub(crate) mod node_window;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_tests;
+// q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_q4_tests;
+// WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
+// WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
+// `[dev_gate]` table configures one; a product host binds none)
+#[cfg(feature = "data-path")]
+pub(crate) mod gate_buckets;
+// S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
+#[cfg(feature = "data-path")]
+pub(crate) mod index_feed;
+// WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
+#[cfg(feature = "data-path")]
+pub(crate) mod jobs;
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it;
+// data-path with the put.admit gate and the committed feed that read it (P3b-2 S4)
+#[cfg(feature = "data-path")]
+pub(crate) mod binding_gate;
+// S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
+// OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
+#[cfg(feature = "data-path")]
+pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
-// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
+// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key
+#[cfg(feature = "data-path")]
+pub(crate) mod writer_lock;
+// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the metadata authority and its one open pool
 mod credits;
 mod currency;
 pub(crate) mod entropy;
 // D9 S1.13 bed evidence: SEAM-05 §3.29 W6 failpoints that leave a PUT or DELETE commit undetermined, armed by key prefix
-#[cfg(feature = "bed-config-source")]
+// (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
+#[cfg(feature = "data-path")]
 pub(crate) mod failpoint;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod serve;
-// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
-#[cfg(feature = "bed-config-source")]
+// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) mod versioning;
+// WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) mod destination_grant;
+// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
-// WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
-#[cfg(feature = "bed-config-source")]
+// WP-D0-13 task 6 (basic CP-017): the reclaimer, fed by the PUT and DELETE arms after their commits
+#[cfg(feature = "data-path")]
 pub(crate) mod reclaim;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
+#[cfg(feature = "data-path")]
+pub(crate) mod source;
 // PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod warm;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope
@@ -620,6 +675,13 @@ pub(crate) enum AdmittedTarget {
         /// The upload completed.
         upload_id: UploadId,
     },
+    /// S4.6 tagging slice 2: a unary PutObjectTagging or DeleteObjectTagging of `MetadataTarget.generation`, the
+    /// version the lb resolved as current and the `ObjectMetadata` token binds. The op and the tags are read from the
+    /// Dispatch's target.
+    Metadata {
+        /// The generation whose tag set is written while it is still current.
+        generation: InternalGenerationId,
+    },
 }
 
 /// PILOT multipart: `UploadTarget.op`.
@@ -984,11 +1046,17 @@ pub(crate) fn admit(
             (TargetKind::Complete, Some(px::target_identity::Kind::Complete(t))) => {
                 (&t.bucket, &t.key, &t.generation, None, None)
             }
+            // S4.6 tagging slice 2: a unary PutObjectTagging or DeleteObjectTagging of the version the lb resolved as
+            // current; it moves no byte
+            (TargetKind::Metadata, Some(px::target_identity::Kind::Metadata(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, None)
+            }
             _ => return Err(structure()),
         };
     let delete = kind == TargetKind::Delete;
     let upload = kind == TargetKind::Upload;
     let complete = kind == TargetKind::Complete;
+    let metadata = kind == TargetKind::Metadata;
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -1039,6 +1107,14 @@ pub(crate) fn admit(
         }
         // validate_target admits no other op
         Some(px::target_identity::Kind::Upload(_)) => return Err(structure()),
+        // S4.6: PutObjectTagging 27, DeleteObjectTagging 28, so a token for one never admits the other
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_TAGGING => {
+            Some(authority::op::PUT_OBJECT_TAGGING)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_DELETE_TAGGING => {
+            Some(authority::op::DELETE_OBJECT_TAGGING)
+        }
+        Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
     if expected_operation.is_some_and(|op| claim.operation != op) {
@@ -1073,7 +1149,7 @@ pub(crate) fn admit(
     // B3: an unresolved GET's length is not known until it resolves, so it asks for the whole object; only a token
     // bound to [0, u64::MAX) admits it, and the range served is cut from the resolved length (SEAM-14 INV-AUZ-68)
     let range = match (declared_len, target_range) {
-        _ if delete || upload || complete => ByteRange::new(0, 0),
+        _ if delete || upload || complete || metadata => ByteRange::new(0, 0),
         _ if unresolved => ByteRange::new(0, u64::MAX),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
@@ -1085,8 +1161,12 @@ pub(crate) fn admit(
     // Write grant
     // a Complete carries an ObjectPublish token, ops exactly PUBLISH (SEAM-14 §3.15 CapOps table), paid from a Write
     // grant
+    // S4.6: a tag write carries an ObjectMetadata token, ops exactly TAG (SEAM-14 kind 14, nv-stx7's OK), paid from a
+    // Write grant
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if metadata {
+        (CapOps::TAG, CreditClass::Write)
     } else if complete {
         (CapOps::PUBLISH, CreditClass::Write)
     } else if upload || declared_len.is_some() {
@@ -1120,6 +1200,10 @@ pub(crate) fn admit(
     // Complete names its kind: only an ObjectPublish token publishes an assembly
     // SEAM-14 INV-AUZ-31: a token of another kind never admits a Complete
     if complete && cap.header().kind != CapKind::ObjectPublish {
+        return Err(capability_invalid(AdmitCheck::Capability));
+    }
+    // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
+    if metadata && cap.header().kind != CapKind::ObjectMetadata {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
@@ -1223,6 +1307,8 @@ pub(crate) fn admit(
         ) {
             // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
             _ if delete => AdmittedTarget::Delete { generation },
+            // S4.6: the tag write's own transaction checks the head still names `generation`, as the DELETE's does
+            _ if metadata => AdmittedTarget::Metadata { generation },
             // PILOT multipart: no version is named, so no W1 read; the part's and the upload's own transactions check the
             // upload record
             (Some(declared_len), Some(px::target_identity::Kind::Part(t))) => {
@@ -1287,6 +1373,13 @@ pub(crate) fn admit(
                             .user_metadata
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
+                            .collect(),
+                        // S4.6, PutTarget 7, re-checked by validate_envelope's tag rule; the ObjectTags body checks it
+                        // once more at encode
+                        tags: t
+                            .tags
+                            .iter()
+                            .map(|e| (e.key.clone(), e.value.clone()))
                             .collect(),
                     },
                     _ => PutMetadata::default(),

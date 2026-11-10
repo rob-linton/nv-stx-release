@@ -209,7 +209,7 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "dep.dev_only_artifact"
-message        = "A development-only artifact is refused in production, and a debug-tool artifact must be development-only."
+message        = "A development-only artifact is refused in production."
 status         = "active"
 since          = "0.4"
 source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 14; SEAM-20 §3.6"
@@ -379,3 +379,21 @@ message        = "The work was bound to a development epoch that is no longer cu
 status         = "active"
 since          = "1.0"
 source         = "(ADMIN §5.2 L200; DIST §2.1 L55); SEAM-19 §3.21, §6; SEAM-17 §3.8; SEAM-20 §3.6 (row owed to the docs PR)"
+
+# S1.7 PR-1, code first (SEAM-19 owner ruling Q5 of 10 November 2026: register it in the code PR; the SEAM-19 §6 row
+# exists, the SEAM-20 §3.6 row goes to the docs PR): kind `stale_generation` with its §3.3 default retry `refresh`,
+# because SEAM-19 §6 says "retry after re-reading state" and the caller's expected generation is a stale cached value
+# to re-derive (SEAM-20 §3.3 row 18); effect `none`, because SEAM-19 §6 says "Refused; nothing changed" [ARCH]
+# (ADMIN §1.1 L34): `ActivateGeneration` compares the generation before it touches the link.
+[[code]]
+name           = "DEP_GENERATION_CONFLICT"
+ordinal        = 28
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "dep.generation_conflict"
+message        = "The expected generation is not the current one; nothing changed. Re-read the state and retry."
+status         = "active"
+since          = "1.0"
+source         = "(ADMIN §1.1 L34); SEAM-19 §3.17 step 3, §6; SEAM-20 §3.3, §3.6 (row owed to the docs PR)"

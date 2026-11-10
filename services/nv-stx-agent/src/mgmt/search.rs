@@ -18,12 +18,12 @@ use std::time::Duration;
 use nv_stx_auth::session::{Restriction, VerifiedSession};
 use nv_stx_errors::{auz, err};
 use nv_stx_metadata::broker::{
-    self, ANSWER_MAX, BrokerAnswer, BrokerOp, BrokerRequest, FRAME_HEADER_LEN, REQUEST_MAX,
-    SearchKeyPrefix,
+    self, ANSWER_MAX, BrokerAnswer, BrokerOp, BrokerRequest, CONTENT_TYPE_MAX, FRAME_HEADER_LEN,
+    REQUEST_MAX, SearchKeyPrefix,
 };
 use nv_stx_mgmt_api::search::{
-    PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, SearchHitView, SearchPageView, SearchRequest, cursor_bytes,
-    cursor_text,
+    PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, SearchHitView, SearchPageView, SearchRequest,
+    SearchWatermarkView, cursor_bytes, cursor_text,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, TenantId};
@@ -114,6 +114,12 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
                 .ok_or_else(malformed)?,
         ),
     };
+    // S4.2 (d): the content-type filter is 1..=1,024 bytes when present (the broker request's bound)
+    let content_type = match r.content_type {
+        None => None,
+        Some(c) if !c.is_empty() && c.len() <= CONTENT_TYPE_MAX => Some(c),
+        Some(_) => return Err(malformed()),
+    };
     Ok(BrokerRequest {
         // SEAM-03 INV-MD-02: the verified session's principal, never a body field
         principal: v.principal_id,
@@ -124,6 +130,7 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
             key_prefix: r.key_prefix.into_bytes(),
             page_size,
             cursor,
+            content_type,
         }),
     })
 }
@@ -170,6 +177,10 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
             let view = SearchPageView {
                 hits,
                 next_cursor: p.next.as_deref().map(cursor_text),
+                watermark: p.watermark.map(|w| SearchWatermarkView {
+                    snapshot_ts: w.snapshot_ts.to_string(),
+                    frontier: w.frontier.iter().map(u64::to_string).collect(),
+                }),
             };
             serde_json::to_vec(&view).map_or_else(
                 |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),

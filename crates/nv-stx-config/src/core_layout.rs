@@ -14,7 +14,7 @@
 //! group from {`root`, `nvstx-agent`} and age `-`. A root-owned path under a listed path the agent owns is refused,
 //! so a root-owned directory never sits under one another uid can rename.
 //!
-//! The `sysusers.d` subset is `g`, `u` and `m` lines for the four §3.4 names, every id field `-`. The one `u` line
+//! The `sysusers.d` subset is `g`, `u` and `m` lines for the five §3.4 names, every id field `-`. The one `u` line
 //! is `nvstx-agent`, with home [`AGENT_HOME`] and shell `-`; its GECOS may be a quoted string. A `g` line names one
 //! of [`AGENT_GROUPS`] (or the agent's own group), and an `m` line adds `nvstx-agent` to one of [`AGENT_GROUPS`].
 
@@ -54,16 +54,24 @@ pub const ROOT_ACCOUNT: &str = "root";
 /// The agent's account, and its primary group of the same name (SEAM-19 §3.4).
 pub const AGENT_ACCOUNT: &str = "nvstx-agent";
 
-/// The groups the core fragment creates for the agent to join (SEAM-19 §3.4): `nvstx-admin`, `nvstx-recovery` and
-/// `nvstx-mdadmin`.
-pub const AGENT_GROUPS: [&str; 3] = ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"];
+/// The groups the core fragment creates for the agent to join (SEAM-19 §3.4): `nvstx-admin`, `nvstx-recovery`,
+/// `nvstx-mdadmin` and `nvstx-svcadmit`. The agent joins `nvstx-svcadmit` only so it can give the service-admission
+/// socket `agent/svcadmit.sock` (SEAM-12 0x0008) its group without `CAP_CHOWN`; supervised role accounts join it from
+/// their own release's fragment, never from the core's.
+pub const AGENT_GROUPS: [&str; 4] = [
+    "nvstx-admin",
+    "nvstx-recovery",
+    "nvstx-mdadmin",
+    "nvstx-svcadmit",
+];
 
-/// Every name the core `sysusers.d` fragment may mention: the agent and its three groups.
-pub const CORE_ACCOUNT_NAMES: [&str; 4] = [
+/// Every name the core `sysusers.d` fragment may mention: the agent and its four groups.
+pub const CORE_ACCOUNT_NAMES: [&str; 5] = [
     AGENT_ACCOUNT,
     "nvstx-admin",
     "nvstx-recovery",
     "nvstx-mdadmin",
+    "nvstx-svcadmit",
 ];
 
 /// The agent's home directory (SEAM-19 §3.4, §3.9).
@@ -188,7 +196,7 @@ pub enum FragmentRule {
     Age,
     /// A root-owned listed path under a listed path that root does not own.
     RootUnderNonRootParent,
-    /// A `sysusers.d` name outside the four the core may declare, or in the wrong position.
+    /// A `sysusers.d` name outside the five the core may declare, or in the wrong position.
     UnknownAccount,
     /// A `sysusers.d` id field other than `-`.
     IdPinned,

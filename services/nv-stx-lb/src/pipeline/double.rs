@@ -148,6 +148,8 @@ pub(crate) struct Double {
     pub(crate) plan_metadata: Option<bool>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
+    pub(crate) resolve_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
     /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
@@ -156,6 +158,8 @@ pub(crate) struct Double {
     pub(crate) list_requests: Mutex<Vec<ListRequest>>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
+    /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
+    pub(crate) not_after_ms: Option<u64>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -298,6 +302,8 @@ pub(crate) const PLAN_CONTENT_TYPE: &str = "image/jpeg";
 /// With [`Double::serving_plan_with_metadata`]: the version's stored user metadata, in stored (ascending) order.
 pub(crate) const PLAN_USER_METADATA: [(&str, &str); 2] =
     [("camera", "x100v"), ("color", "blue sky")];
+/// With [`Double::serving_plan_with_metadata`] (S4.6): the version's stored tag set, ascending by key.
+pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b")];
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
@@ -316,10 +322,18 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
                     value: v.as_bytes().to_vec(),
                 })
                 .collect();
+            plan.tags = PLAN_TAGS
+                .iter()
+                .map(|(k, v)| nv_stx_metadata::lb_adapter::TagEntry {
+                    key: k.as_bytes().to_vec(),
+                    value: v.as_bytes().to_vec(),
+                })
+                .collect();
         }
         Some(false) => {
             plan.content_type.clear();
             plan.user_metadata.clear();
+            plan.tags.clear();
         }
         None => {}
     }
@@ -418,10 +432,12 @@ impl Double {
             serves_plan: false,
             plan_metadata: None,
             resolve_refusals: Vec::new(),
+            resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
             policy_document: None,
+            not_after_ms: None,
         }
     }
 
@@ -519,6 +535,11 @@ impl Double {
                     .filter(|(m, _)| *m == RESOLVE_READ)
                     .count()
                     - 1;
+                self.resolve_versions.lock().unwrap().push(
+                    wire::decode_resolve_read(body)
+                        .expect("harness: the lb's ResolveRead")
+                        .version,
+                );
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None => resolved_plan(body, self.plan_metadata),
@@ -620,7 +641,7 @@ impl Double {
                         actions.clone(),
                     )
                 }),
-            not_after_ms: NOT_AFTER_MS,
+            not_after_ms: self.not_after_ms.unwrap_or(NOT_AFTER_MS),
             // the principal's facts (#719): the double's membership (Active unless a test says otherwise), read at
             // PrincipalMirror generation 1, which ReadPolicyState below answers unless `mirror_generation` moved it
             principal_kind: PrincipalKind::LocalUser,

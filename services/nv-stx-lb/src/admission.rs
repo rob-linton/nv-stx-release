@@ -1,6 +1,7 @@
-//! The bed admission files, read and checked at load (SEAM-13 §3.15a, 0.22; WP-D0-16 P5-3c-1). Built only with the
-//! `bed-file-identity` feature: a production build has no `identity.files` table (SEAM-19 §3.10, INV-DEP-41) and links
-//! no unsigned-trust-root decoder (INV-ID-56).
+//! The lb's own identity: the bed admission files, read and checked at load (SEAM-13 §3.15a, 0.22; WP-D0-16 P5-3c-1),
+//! or (P3a of the product data path, every build) the product `identity.store` ([`load_product`]: the signed SEAM-13
+//! §3.4 trust bundle). The bed parts are built only with the `bed-file-identity` feature: a production build has no
+//! `identity.files` table (SEAM-19 §3.10, INV-DEP-41) and links no unsigned-trust-root decoder (INV-ID-56).
 //!
 //! [`load`] runs after the configuration parses and before the lb binds or sends any HELLO. In order:
 //! 1. the service certificate chain (PEM) gives the leaf, and the leaf its SPKI;
@@ -17,74 +18,166 @@
 //! bytes. The check is refusal-only (§3.15a): storage's §3.15 checks 5-6 at HELLO stay the gate, and nothing here is
 //! cached as an authority.
 
+#[cfg(feature = "bed-file-identity")]
 use std::io::Read as _;
+#[cfg(feature = "bed-file-identity")]
 use std::path::Path;
 
+use nv_stx_identity::cert::{CertificateDer, TrustAnchor, UnixTime};
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::decision::signers::{
     AdmissionSigners, SIGNERS_FILE_CAP, SignersError, decode_admission_signers,
 };
-use nv_stx_identity::decision::{DecisionError, DecisionKind, VerifyContext, verify_decision};
-use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+use nv_stx_identity::decision::{DecisionError, MemberKey};
+use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::keystore::Pkcs8KeyStore;
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
+use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
+use nv_stx_identity::trust::{Capability, Plane, VerifiedTrustBundle};
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::AdmissionGeneration;
-use nv_stx_types::id::{AdmissionId, NodeId};
+use nv_stx_types::id::AdmissionId;
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+#[cfg(feature = "bed-file-identity")]
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+#[cfg(feature = "bed-file-identity")]
 use rustix::io::Errno;
+#[cfg(feature = "bed-file-identity")]
+use rustls::pki_types::PrivatePkcs8KeyDer;
+#[cfg(feature = "bed-file-identity")]
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+#[cfg(feature = "bed-file-identity")]
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::config::{IdentityFiles, KeyFileFacts, LbConfigError, UidView, check_key_facts, field};
+#[cfg(feature = "bed-file-identity")]
+use crate::config::{IdentityFiles, KeyFileFacts, UidView, check_key_facts};
+use crate::config::{IdentityStore, LbConfigError, field};
 
 /// The largest admission decision (SEAM-13 §3.10 and §3.15a: at most 4,096 bytes; SEAM-08 `MAX_ADMISSION_RESULT`).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const ADMISSION_RESULT_CAP: usize = 4096;
 /// The largest service-key file read (a P-256 PKCS#8 PEM is about 240 bytes).
+#[cfg(feature = "bed-file-identity")]
 const KEY_FILE_CAP: usize = 4096;
 /// The largest service certificate chain read.
+#[cfg(feature = "bed-file-identity")]
 const CERT_CHAIN_CAP: usize = 64 * 1024;
 /// The one key name of the lb's [`Pkcs8KeyStore`].
 pub(crate) const SERVICE_KEY_NAME: &str = "service";
 /// The lb's peer audience (SEAM-13 §3.15a: "the lb's peer audience").
 pub(crate) const PEER_AUDIENCE: &str = "peers";
+/// SEAM-13 §3.15a: until a `TrustBundle` exists, both sides of a bed session send and sign with generation 1.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The clock the load-time check reads, named in its log line (SEAM-13 §3.15a: the system clock, bed only).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const CLOCK_SOURCE: &str = "system-bed";
 
+#[cfg(feature = "bed-file-identity")]
 const K_RESULT: &str = "identity.files.admission_result";
+#[cfg(feature = "bed-file-identity")]
 const K_SIGNERS: &str = "identity.files.admission_signers";
+#[cfg(feature = "bed-file-identity")]
 const K_CERT: &str = "identity.files.service_cert_chain";
+#[cfg(feature = "bed-file-identity")]
 const K_KEY: &str = "identity.files.service_key";
 
-/// What the load-time check produced, for the storage session (P5-3c-2). Holds no secret in its `Debug`.
-pub(crate) struct BedIdentity {
+/// What storage's decision is verified under at HELLO_ACK: the trust domain and cluster, the admission-sign members'
+/// keys (uncompressed P-256 points), and whether a development decision is refused. From the bed's signers file, or
+/// from the signed trust bundle ([`load_product`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PeerTrust {
+    pub(crate) trust_domain: String,
+    pub(crate) cluster_id: [u8; 16],
+    members: Vec<([u8; 16], Vec<u8>)>,
+    pub(crate) require_production: bool,
+}
+
+impl PeerTrust {
+    /// The bed's signers file as peer trust: development decisions accepted (its domain is always `dev-*`).
+    #[cfg(feature = "bed-file-identity")]
+    fn bed(signers: &AdmissionSigners) -> PeerTrust {
+        PeerTrust {
+            trust_domain: signers.trust_domain().to_owned(),
+            cluster_id: *signers.cluster_id(),
+            members: signers
+                .member_keys()
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-56: the bed's signers file is a dev-* trust root; its decisions are development ones
+            require_production: false,
+        }
+    }
+
+    /// The member keys a decision is tried against.
+    pub(crate) fn member_keys(&self) -> Vec<MemberKey<'_>> {
+        self.members
+            .iter()
+            .map(|(id, point)| MemberKey {
+                member_id: *id,
+                public_key: point,
+            })
+            .collect()
+    }
+}
+
+/// The clock the lb's identity checks read: Unix milliseconds and webpki's time, `None` when unreadable. The bed's is
+/// [`bed_clock`] (the system clock, §3.15a); a product identity takes SEAM-06 trusted time (P8), never the system clock.
+pub(crate) type Clock = fn() -> Option<(u64, UnixTime)>;
+
+/// The bed's clock (SEAM-13 §3.15a "Bed-only exception"): [`system_now_ms`].
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn bed_clock() -> Option<(u64, UnixTime)> {
+    let ms = system_now_ms().ok()?;
+    Some((
+        ms,
+        UnixTime::since_unix_epoch(std::time::Duration::from_millis(ms)),
+    ))
+}
+
+/// The lb's verified identity, for the storage session (P5-3c-2). Holds no secret in its `Debug`.
+pub(crate) struct Identity {
     /// The decision bytes, sent verbatim as HELLO `admission_result` (§3.15a).
     pub(crate) admission_result: Vec<u8>,
     /// Derived from the verified payload, never configured (§3.15a).
     pub(crate) admission_ref: AdmissionRef,
     /// The decision's `not_after_ms`.
     pub(crate) not_after_ms: u64,
-    /// The signers file, for the HELLO_ACK check of storage's decision (§3.15a).
-    pub(crate) signers: AdmissionSigners,
+    /// What storage's decision is verified under at HELLO_ACK (§3.15a; the bundle's members for a product identity).
+    pub(crate) peers: PeerTrust,
+    /// The clock every check reads (§3.15a's bed clock, or the product's trusted time).
+    pub(crate) clock: Clock,
+    /// How the clock is named in logs.
+    pub(crate) clock_label: &'static str,
+    /// The trust-bundle generation the lb sends and signs with, and expects of storage (the bed's 1).
+    pub(crate) bundle_generation: u64,
     /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof.
-    pub(crate) service_key: Pkcs8KeyStore,
+    pub(crate) service_key: Box<dyn ServiceKeyStore + Send + Sync>,
     /// The service certificate chain, leaf first (HELLO `service_cert_chain`).
     pub(crate) service_cert_chain: Vec<CertificateDer<'static>>,
 }
 
-impl core::fmt::Debug for BedIdentity {
+impl core::fmt::Debug for Identity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // SEAM-13 INV-ID-14: the key store prints its name only; no decision or certificate bytes either
-        f.debug_struct("BedIdentity")
+        f.debug_struct("Identity")
             .field("admission_ref", &self.admission_ref)
             .field("not_after_ms", &self.not_after_ms)
             .field("admission_result_len", &self.admission_result.len())
-            .field("service_key", &self.service_key)
+            .field("clock", &self.clock_label)
             .field("certificates", &self.service_cert_chain.len())
             .finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// The system clock in Unix milliseconds: the bed's load-time clock (SEAM-13 §3.15a), never SEAM-06 trusted time.
 ///
 /// # Errors
@@ -103,6 +196,7 @@ pub(crate) fn system_now_ms() -> Result<u64, LbConfigError> {
         .ok_or(field(K_RESULT, "the system clock is before the Unix epoch"))
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// Opens `p` without following a final symlink and without blocking on a FIFO, then `fstat`s the descriptor: the
 /// checks then judge the file actually opened, never a path that could be swapped between a check and the read.
 pub(crate) fn open_regular(
@@ -131,6 +225,7 @@ pub(crate) fn open_regular(
     Ok((std::fs::File::from(fd), facts))
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// Reads at most `cap` bytes of an opened file; one byte more is a refusal (never truncated).
 pub(crate) fn read_bounded(
     f: std::fs::File,
@@ -151,6 +246,7 @@ pub(crate) fn read_bounded(
     Ok(bytes)
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// A private file: [`open_regular`], then the key-file rule on the opened descriptor ([`check_key_facts`]: mode 0600
 /// or tighter, owned by the lb's uid, ownership established), then a bounded read.
 fn read_private(
@@ -167,6 +263,7 @@ fn read_private(
     read_bounded(f, cap, key, too_large)
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// SEAM-13 §3.15a's load-time check of the bed admission files (module documentation), at `now_ms` on the system
 /// clock ([`system_now_ms`]), with the private files judged against `uids`.
 ///
@@ -176,7 +273,7 @@ pub(crate) fn load(
     files: &IdentityFiles,
     uids: UidView,
     now_ms: u64,
-) -> Result<BedIdentity, LbConfigError> {
+) -> Result<Identity, LbConfigError> {
     // 1. The service certificate chain: regular file, bounded, PEM, leaf first.
     let (f, _) = open_regular(&files.service_cert_chain, K_CERT)?;
     let pem = read_bounded(f, CERT_CHAIN_CAP, K_CERT, "larger than 65536 bytes")?;
@@ -281,20 +378,25 @@ pub(crate) fn load(
         },
     };
     let not_after_ms = d.common.not_after_ms;
-    Ok(BedIdentity {
+    Ok(Identity {
         admission_result: decision_bytes.to_vec(),
         admission_ref,
         not_after_ms,
-        signers,
-        service_key,
+        peers: PeerTrust::bed(&signers),
+        clock: bed_clock,
+        clock_label: CLOCK_SOURCE,
+        bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+        service_key: Box::new(service_key),
         service_cert_chain: chain,
     })
 }
 
+#[cfg(feature = "bed-file-identity")]
 /// The rule of a malformed signers file (`SignersError::Malformed`).
 const SIGNERS_MALFORMED: &str = "malformed (not the canonical SEAM-13 §3.15a map, or a trust domain other than \
                                  dev- followed by 1 to 16 of [a-z0-9])";
 
+#[cfg(feature = "bed-file-identity")]
 /// The rule a refused signers file broke (`SignersError`, SEAM-13 §3.15a).
 fn signers_rule(e: SignersError) -> &'static str {
     match e {
@@ -343,7 +445,201 @@ pub(crate) fn decision_rule(e: DecisionError) -> &'static str {
     }
 }
 
+/// The `identity.store.*` key a [`service_identity::LoadError`] input names.
+fn store_key(input: &str) -> &'static str {
+    match input {
+        "trust_bundle" => "identity.store.trust_bundle",
+        "service_cert_chain" => "identity.store.service_cert_chain",
+        "key_store" => "identity.store.key_store",
+        "admission_result" => "identity.store.admission_result",
+        "endpoint_ca" => "identity.store.endpoint_ca",
+        "endpoint_cert_chain" => "identity.store.endpoint_cert_chain",
+        "endpoint_alias" => "identity.store.endpoint_alias",
+        _ => "identity.store",
+    }
+}
+
+/// P4b of the product data path: the `lb.s3` endpoint certificate from `[identity.store]`'s `endpoint_*` keys at
+/// `clock`'s time (SEAM-13 §3.18, the interim `EndpointIdentity`; `nv_stx_identity::endpoint`, refusal-only): the CA
+/// under its pin, the leaf to that CA for serverAuth and covering the alias, the key store's named key the leaf's.
+/// `None` when the store names no endpoint. The resolver answers only its alias (SEAM-12 INV-NET-25) and goes into
+/// nv-stx-net's `tls.s3` configuration unchanged. `clock` is the product start's synchronised kernel clock (S1.23, P8:
+/// `kernel_time::kernel_identity_now`).
+///
+/// # Errors
+/// [`LbConfigError::Store`] naming the refused `identity.store.*` key; a field error without trusted time.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(
+        dead_code,
+        reason = "a bed start serves the bed resolver's identity.files certificate"
+    )
+)]
+pub(crate) fn load_endpoint(
+    store: &IdentityStore,
+    clock: Clock,
+) -> Result<Option<EndpointResolver>, LbConfigError> {
+    let Some(ep) = &store.endpoint else {
+        return Ok(None);
+    };
+    let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
+    let src = EndpointSource {
+        endpoint_ca_spki_sha256: ep.ca_spki_sha256,
+        endpoint_ca: ep.ca.clone(),
+        endpoint_cert_chain: ep.cert_chain.clone(),
+        key_store: store.key_store.clone(),
+        endpoint_key_name: ep.key_name.clone(),
+        endpoint_alias: ep.alias.clone(),
+    };
+    EndpointResolver::load(&src, now_ms)
+        .map(Some)
+        .map_err(|e| LbConfigError::Store {
+            key: store_key(e.input),
+            reason: e.reason,
+            id_code: e.code.as_str(),
+        })
+}
+
+/// P3a of the product data path: loads and checks the lb's own product identity from `[identity.store]` at `clock`'s
+/// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root, the
+/// lb's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's admission-sign
+/// members for role `Lb`. Gives the identity, the svc-plane anchors (minus retired CAs) storage's chain is verified
+/// to, and the verified bundle (S1.23 P11: the lb's catalog door verifies the metadata catalog under its root pin and
+/// checks its trust domain and cluster). Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is the
+/// product start's synchronised kernel clock (S1.23, P8), which the identity keeps for storage's HELLO_ACK.
+///
+/// # Errors
+/// The first refusal, naming its `identity.store` key (exit 78).
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+pub(crate) fn load_product(
+    store: &IdentityStore,
+    clock: Clock,
+    clock_label: &'static str,
+) -> Result<(Identity, Vec<TrustAnchor<'static>>, VerifiedTrustBundle), LbConfigError> {
+    let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
+    let src = ServiceIdentitySource {
+        root_spki_sha256: store.root_spki_sha256,
+        trust_bundle: store.trust_bundle.clone(),
+        service_cert_chain: store.service_cert_chain.clone(),
+        key_store: store.key_store.clone(),
+        key_name: SERVICE_KEY_NAME.to_owned(),
+        admission_result: store.admission_result.clone(),
+        // a named residual: the held generation is not persisted yet (p3-plan "Config")
+        min_bundle_generation: 0,
+    };
+    // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
+    let si = service_identity::load(&src, ServiceRole::Lb, now_ms).map_err(|e| {
+        LbConfigError::Store {
+            key: store_key(e.input),
+            reason: e.reason,
+            id_code: e.code.as_str(),
+        }
+    })?;
+    let bundle = si.bundle();
+    // SEAM-13 INV-ID-12: a retired CA anchors no peer (plane_anchors drops it)
+    let anchors = bundle
+        .plane_anchors(Plane::Svc)
+        .map_err(|_| field("identity.store.trust_bundle", "no usable svc plane"))?;
+    let chain: Vec<CertificateDer<'static>> = si
+        .chain()
+        .iter()
+        .map(|c| CertificateDer::from(c.clone()))
+        .collect();
+    let leaf = chain.first().ok_or(field(
+        "identity.store.service_cert_chain",
+        "holds no certificate",
+    ))?;
+    // the store is reopened so the session owns its key; A4 is checked again on the reopened store
+    let keystore = FileKeyStore::open(&store.key_store)
+        .map_err(|_| field("identity.store.key_store", "cannot be opened"))?;
+    let key_spki = keystore
+        .public_key_spki(SERVICE_KEY_NAME)
+        .map_err(|_| field("identity.store.key_store", "holds no key `service`"))?;
+    // SEAM-13 INV-ID-08: the key that signs the lb's proofs is the key its certificate and decision bind
+    if leaf_spki(leaf.as_ref()).as_deref() != Some(key_spki.as_slice()) {
+        return Err(field(
+            "identity.store.key_store",
+            "is not the key of the service certificate's leaf",
+        ));
+    }
+    let admission_ref = AdmissionRef {
+        admission: AdmissionId::from_bytes(si.admission_id()).map_err(|_| {
+            field(
+                "identity.store.admission_result",
+                "an all-zero admission id",
+            )
+        })?,
+        generation: AdmissionGeneration::new(si.admission_generation())
+            .ok_or(field("identity.store.admission_result", "generation 0"))?,
+        service: ServiceInstanceRef {
+            node: si.node_id(),
+            role: ServiceRole::Lb,
+        },
+    };
+    let peers = PeerTrust {
+        trust_domain: bundle.trust_domain().to_owned(),
+        cluster_id: bundle.cluster_id(),
+        members: bundle
+            .member_keys(Capability::AdmissionSign)
+            .iter()
+            .map(|k| (k.member_id, k.public_key.to_vec()))
+            .collect(),
+        // SEAM-13 INV-ID-17: a development decision only in a dev-* domain
+        require_production: !names::is_dev_trust_domain(bundle.trust_domain()),
+    };
+    // the decision's not_after, for the start log: the decision just verified, verified again under the same members
+    let not_after_ms = {
+        let keys = peers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let ctx = VerifyContext {
+            trust_domain: &peers.trust_domain,
+            cluster_id: peers.cluster_id,
+            audience: PEER_AUDIENCE,
+            expected_kind: DecisionKind::Service,
+            now_ms,
+            member_keys: &keys,
+            require_production: peers.require_production,
+            is_revoked: &never,
+            presented_spki_sha256: leaf_spki_sha256(leaf.as_ref()),
+        };
+        verify_decision(si.admission_result(), &ctx)
+            .map(|v| v.decision.common.not_after_ms)
+            .map_err(|e| field("identity.store.admission_result", decision_rule(e)))?
+    };
+    tracing::info!(
+        generation = si.admission_generation(),
+        bundle_generation = bundle.generation(),
+        clock = clock_label,
+        "lb product identity verified at load (refusal-only precheck)"
+    );
+    Ok((
+        Identity {
+            admission_result: si.admission_result().to_vec(),
+            admission_ref,
+            not_after_ms,
+            peers,
+            clock,
+            clock_label,
+            bundle_generation: bundle.generation(),
+            service_key: Box::new(keystore),
+            service_cert_chain: chain,
+        },
+        anchors,
+        bundle.clone(),
+    ))
+}
+
+// P3a: the product identity, at an injected clock (every build); its world is shared with the session's product tests
+#[cfg(test)]
+pub(crate) mod product_tests;
+
+// the bed admission files' tests and fixtures (the session's tests use the fixtures too, and so does the product start
+// test's storage acceptor: its in-memory key store)
 #[cfg(test)]
 pub(crate) mod fixtures;
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod tests;

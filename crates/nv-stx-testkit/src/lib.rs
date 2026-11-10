@@ -5,7 +5,8 @@
 //! `cargo xtask evidence validate` applies (WP-M0-03 task 1); [`guard`] the `card-guard` rules (task 3); [`runner`]
 //! the driver-side runner (task 5); [`publish`] evidence publication (task 6); [`secrets`] the deny patterns shared
 //! with `cargo xtask check-secrets`; [`native_absence`] the CT-FFI-11 oracle (no shim, vendor library, pinned
-//! memory or device context in a process).
+//! memory or device context in a process); [`ports`] the flocked loopback port claim for a test whose child binds a
+//! port it is handed.
 #![forbid(unsafe_code)]
 
 /// The build record (`nv-stx.workspace.build-record.v1`): since SEAM-01 0.15 it lives in the one build pipeline,
@@ -14,6 +15,7 @@ pub use nv_stx_build::record as build_record;
 pub mod evidence;
 pub mod guard;
 pub mod native_absence;
+pub mod ports;
 pub mod publish;
 pub mod runner;
 pub mod secrets;

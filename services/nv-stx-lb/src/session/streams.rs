@@ -137,6 +137,13 @@ impl Body {
     }
 
     /// Its consumer decoded it as a `WindowPosted`: object payload, dropped without the wipe.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's GET decodes windows; CP-021 builds only"
+        )
+    )]
     pub(crate) fn payload(&mut self) {
         self.payload = true;
     }
@@ -217,6 +224,8 @@ enum Command {
         end_stream: bool,
         /// (P5-3d-2) A unary call's forwarded budget: storage must end the stream within it plus [`ANSWER_GRACE`].
         answer_within: Option<Duration>,
+        /// A Dispatch's stream: storage's answer is due soon, so the session polls for it after the REQUEST.
+        poll: bool,
         reply: oneshot::Sender<Result<(u64, mpsc::Receiver<Item>), OpenError>>,
     },
     Credit {
@@ -250,6 +259,13 @@ enum Class {
     Secret(Arc<Zeroizing<Vec<u8>>>),
     /// A PUT window's encoded `WindowPosted` only: a plain allocation, freed when the last handle drops, never pooled
     /// or reused for another stream, request or namespace, and not wiped per frame.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's PUT posts windows; CP-021 builds only"
+        )
+    )]
     Payload(Arc<Vec<u8>>),
 }
 
@@ -257,6 +273,13 @@ impl EventBody {
     /// A PUT window's encoded `WindowPosted`: object payload bytes only, never an envelope, a permit, a grant or any
     /// other control event (those come through `From<Zeroizing<Vec<u8>>>`, which is always secret). Called only by
     /// `PutStream::post`.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's PUT posts windows; CP-021 builds only"
+        )
+    )]
     pub(crate) fn payload(window_event: Vec<u8>) -> EventBody {
         EventBody(Class::Payload(Arc::new(window_event)))
     }
@@ -346,7 +369,9 @@ impl Client {
     }
 
     /// Opens a stream and sends `envelope` (an encoded `Envelope`) as its `REQUEST`; with `end_stream` the lb's half
-    /// closes on it. Returns once the frame is sent, or the refusal.
+    /// closes on it. Returns once the frame is sent, or the refusal. This is a Dispatch's open: after the REQUEST the
+    /// session polls briefly for storage's answer (`Sock::arm_poll`), which a META call ([`Client::open_unary`]) does
+    /// not.
     ///
     /// # Errors
     /// [`OpenError`]: the machine's refusal, an envelope over `max_frame_body`, or a session that ended.
@@ -355,7 +380,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, end_stream, None).await
+        self.open_within(envelope, end_stream, None, true).await
     }
 
     /// (P5-3d-2) A unary call ([`Client::open`] with `end_stream`) whose forwarded budget is `budget`: storage must end
@@ -370,7 +395,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         budget: Duration,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, true, Some(budget)).await
+        self.open_within(envelope, true, Some(budget), false).await
     }
 
     async fn open_within(
@@ -378,6 +403,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
         answer_within: Option<Duration>,
+        poll: bool,
     ) -> Result<Stream, OpenError> {
         let (reply, answer) = oneshot::channel();
         self.commands
@@ -385,6 +411,7 @@ impl Client {
                 envelope,
                 end_stream,
                 answer_within,
+                poll,
                 reply,
             })
             .await
@@ -400,7 +427,8 @@ impl Client {
     }
 }
 
-#[cfg(test)]
+// the bed's session and META tests (their harness is the bed's)
+#[cfg(all(test, feature = "bed-file-identity"))]
 impl Client {
     /// Resolves once the session task has ended (its command queue is gone). Lets a test hold every credit back
     /// until the session has acted on all of storage's frames.
@@ -661,7 +689,16 @@ async fn run(
                 Ok(())
             }
             Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
-            Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
+            Wake::Frame(p) => {
+                let fed = frame(&mut r.conn, &mut routes, p).await;
+                if fed.is_ok() {
+                    // storage's next packet (a stream's next window) or the client's next request is likely soon: the
+                    // receive polls briefly instead of parking, which keeps this worker out of C6 for either (the
+                    // Dispatch window's tail, bounded the same way; ab36, XO 9 November 2026)
+                    r.conn.sock.arm_tail();
+                }
+                fed
+            }
             Wake::Tick => {
                 let now = r.conn.now();
                 // a packet received from storage since the last tick is a frame received for liveness, even
@@ -748,9 +785,14 @@ async fn command(
             envelope,
             end_stream,
             answer_within,
+            poll,
             reply,
         } => {
             let opened = open(conn, &envelope, end_stream).await?;
+            if poll && opened.is_ok() {
+                // a Dispatch went out: storage's answer is due, so the next receives spin briefly for it
+                conn.sock.arm_poll();
+            }
             let answer = opened.map(|id| {
                 let (tx, rx) = mpsc::channel(depth);
                 routes.insert(id, tx);

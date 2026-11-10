@@ -72,36 +72,13 @@ fn unmapped() -> bool {
         .is_none()
 }
 
-/// A port for `lb.s3`, free when picked and outside the kernel's ephemeral range. A port-0 probe hands out an ephemeral
-/// port, and once the probe's listener closes, a parallel test's own port-0 bind or outbound connect can be given the
-/// same port before the lb binds it: the lb then exits 78 (train-20261107T043221Z, l10, hypothesis nv-stx5). Outside
-/// `ip_local_port_range` the kernel never hands a port out on its own, so only another explicit pick could collide, and
-/// picks are random over the whole span used.
+/// A port for `lb.s3`, claimed and held until this test binary exits (`nv_stx_testkit::ports`). The old random pick
+/// below the ephemeral range was not a reservation: a parallel pick could take the port before the lb bound it, and
+/// the lb then exited 78 (train run 0954, l10, testing #1554). No claimable port is NO DATA.
 fn free_port() -> u16 {
-    use std::hash::BuildHasher as _;
-    let range =
-        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
-    let mut bounds = range.split_whitespace().map(|v| v.parse::<u16>().ok());
-    let (first, last) = match (bounds.next().flatten(), bounds.next().flatten()) {
-        (Some(f), Some(l)) => (f, l),
-        _ => (32_768, 60_999),
-    };
-    // below the ephemeral range when it leaves room there (Linux's default 32768-60999), else above it
-    let (lo, hi) = if first > 11_000 {
-        (10_000u16, first)
-    } else {
-        (last.saturating_add(1).min(65_000), 65_535)
-    };
-    // RandomState is seeded from OS randomness per process, so parallel test processes pick independently
-    let seed = std::collections::hash_map::RandomState::new();
-    for i in 0u32..1_000 {
-        let pick = seed.hash_one(i) % u64::from(hi - lo);
-        let port = lo + u16::try_from(pick).expect("below the range width");
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("harness: no free port in {lo}..{hi}");
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for lb.s3 (NO DATA): {e}"))
+        .keep()
 }
 
 /// What storage does in a case.
@@ -119,6 +96,10 @@ enum Storage {
     /// [`Storage::Meta`]. The report is the second session's.
     #[cfg(feature = "provider-cp-021")]
     LostThenMeta(Arc<double::Double>),
+    /// q81: as [`Storage::LostThenMeta`], but storage is gone for the given time between the two (its socket removed,
+    /// so every connect is refused), as a stopped storage is. The report is the second session's.
+    #[cfg(feature = "provider-cp-021")]
+    AwayThenMeta(Arc<double::Double>, Duration),
 }
 
 /// One bed: its files, config, notification socket and storage side.
@@ -237,6 +218,19 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
                 d.respond(seen.method, &seen.namespace, &seen.body)
             }));
             let both = acceptor::spawn_then(&sock, st, first, then);
+            let second =
+                std::thread::spawn(move || both.join().expect("harness: the acceptor thread").1);
+            (Some(second), None)
+        }
+        #[cfg(feature = "provider-cp-021")]
+        Storage::AwayThenMeta(d, away) => {
+            let first = Script::conformant(&st);
+            let mut then = Script::meta(&st, Vec::new());
+            then.policy_state = true;
+            then.responder = Some(Arc::new(move |seen: &acceptor::MetaSeen, _| {
+                d.respond(seen.method, &seen.namespace, &seen.body)
+            }));
+            let both = acceptor::spawn_away_then(&sock, st, first, away, then);
             let second =
                 std::thread::spawn(move || both.join().expect("harness: the acceptor thread").1);
             (Some(second), None)
@@ -741,17 +735,31 @@ fn a_session_lost_after_ready_is_re_established_and_the_lb_still_serves() {
     let _ = c.storage_report();
 }
 
-/// #830 review MED-1: a session lost after READY that cannot be re-established (storage closes its only session and
-/// accepts no other, as a rotated storage certificate would leave it) is retried only within the lb's re-establish
-/// budget (30 s). Then READY is withdrawn (`STOPPING=1`) and the lb exits 75, so its supervisor restarts it; it never
-/// stays READY and failing. Before the budget it is still running (the bounded retry of
-/// `a_session_lost_after_ready_is_re_established_and_the_lb_still_serves`).
+/// q81 (XO, 9 November 2026; replaces #830 review MED-1's exit 75): storage goes away after READY for longer than the
+/// lb's 30 s degraded point (its socket removed, so every re-establish attempt is refused), then comes back.
+/// - DENY (no outage answer is a refused connection or a success): throughout the outage the lb runs, never withdraws
+///   READY (no `STOPPING=1`) and answers every request on `lb.s3` with an S3 503 carrying `Retry-After`; it reports
+///   itself degraded through `STATUS=`.
+/// - ALLOW (served again with no restart): once storage is back, the same lb process re-forms the session and
+///   `HEAD /own` is 200, its `STATUS=` back to serving, and a stop still ends it with 0.
 #[cfg(feature = "provider-cp-021")]
 #[test]
-fn a_session_not_re_established_within_its_budget_withdraws_ready_and_is_75() {
+fn a_storage_outage_past_the_degraded_point_is_answered_503_and_served_again_without_a_restart() {
+    use double::{Cred, CredState, Double};
+    const AWAY: Duration = Duration::from_secs(40);
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
     let mut c = case(
         "l18",
-        Storage::Acceptor(Fault::None, After::Close),
+        Storage::AwayThenMeta(Arc::clone(&d), AWAY),
         free_port(),
     );
     let mut lb = c.spawn();
@@ -760,23 +768,94 @@ fn a_session_not_re_established_within_its_budget_withdraws_ready_and_is_75() {
     }
     assert!(c.ready(&mut lb, START_WAIT), "READY=1 first");
     let lost_at = Instant::now();
-    std::thread::sleep(Duration::from_secs(5));
-    assert!(
-        matches!(lb.0.try_wait(), Ok(None)),
-        "still retrying within the budget"
+    let end = lost_at + AWAY + Duration::from_secs(30);
+    let mut notes = Vec::new();
+    let mut outage = 0usize;
+    let mut last_503 = Duration::ZERO;
+    loop {
+        while let Some(m) = c.message(Duration::from_millis(1)) {
+            notes.push(m);
+        }
+        assert!(
+            matches!(lb.0.try_wait(), Ok(None)),
+            "the lb never exits for a storage outage ({:?} in; notes {notes:?})",
+            lost_at.elapsed()
+        );
+        let r = exchange(
+            &c,
+            ServerName::try_from(NAME).expect("name"),
+            &signed_request("HEAD", "/own", SECRET),
+        );
+        let resp = r.response.unwrap_or_else(|e| {
+            panic!(
+                "a refused or broken connection {:?} into the outage: {e}",
+                lost_at.elapsed()
+            )
+        });
+        let head = split(&resp).0;
+        let status = head.lines().next().unwrap_or_default().to_owned();
+        if status.starts_with("HTTP/1.1 200 ") {
+            break;
+        }
+        assert!(
+            status.starts_with("HTTP/1.1 503 "),
+            "an outage answer is an S3 503 ({:?} in): {head}",
+            lost_at.elapsed()
+        );
+        // harness: the client cannot see the instant the lb marks the session lost (storage closes it at once after
+        // READY), so an answer within the first second may race that marking; every later one must carry the hint
+        assert!(
+            lost_at.elapsed() < Duration::from_secs(1)
+                || head
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("retry-after: ")),
+            "an outage 503 carries Retry-After ({:?} in): {head}",
+            lost_at.elapsed()
+        );
+        outage += 1;
+        last_503 = lost_at.elapsed();
+        assert!(
+            Instant::now() < end,
+            "never served again within {:?} of storage's return: notes {notes:?}",
+            end - lost_at - AWAY
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let served_at = lost_at.elapsed();
+    while let Some(m) = c.message(Duration::from_millis(200)) {
+        notes.push(m);
+    }
+    eprintln!(
+        "lb_ready: l18: {outage} outage answers, the last {last_503:?} and served again {served_at:?} after the loss; \
+         notes {notes:?}"
     );
+    assert!(
+        served_at >= AWAY,
+        "served only once storage was back: {served_at:?}"
+    );
+    assert!(
+        last_503 > Duration::from_secs(35),
+        "503s are answered past the 30 s point (where the lb used to exit), not only before it: {last_503:?}"
+    );
+    assert!(
+        !notes.iter().any(|m| m.contains("STOPPING=1")),
+        "READY is never withdrawn for an outage: {notes:?}"
+    );
+    let degraded = notes
+        .iter()
+        .position(|m| m.starts_with("STATUS=degraded"))
+        .unwrap_or_else(|| panic!("STATUS= reports degraded: {notes:?}"));
+    assert!(
+        notes[degraded..].iter().any(|m| m == "STATUS=serving"),
+        "STATUS= reports serving again after degraded: {notes:?}"
+    );
+    sigterm(&lb);
     assert_eq!(
-        c.message(Duration::from_secs(45)).as_deref(),
-        Some("STOPPING=1"),
-        "READY is withdrawn once the budget is spent"
+        exit(&mut lb, Duration::from_secs(10)),
+        0,
+        "a stop still ends the lb"
     );
-    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 75);
-    assert!(
-        lost_at.elapsed() >= Duration::from_secs(25),
-        "not before the budget: {:?}",
-        lost_at.elapsed()
-    );
-    assert_eq!(c.storage_report().finish_verified, Some(true));
+    let _ = c.storage_report();
 }
 
 /// L4 DENY: a bad admission file is 78 before anything connects: no HELLO, so no session and no bind; never READY.

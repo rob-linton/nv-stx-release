@@ -33,6 +33,9 @@ pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 pub enum OperationKind {
     /// Code 1: verification of a completed package upload (SEAM-17 §3.14.2).
     UploadComplete,
+    /// Code 2: a system installation's activation, `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3; S1.7
+    /// PR-2, code first, the seam row in the PR body): SEAM-19 §3.17 steps 1-4 through the helper.
+    PluginInstallation,
 }
 
 impl OperationKind {
@@ -40,6 +43,7 @@ impl OperationKind {
     pub const fn code(self) -> u64 {
         match self {
             OperationKind::UploadComplete => 1,
+            OperationKind::PluginInstallation => 2,
         }
     }
 
@@ -47,6 +51,7 @@ impl OperationKind {
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
             1 => Some(OperationKind::UploadComplete),
+            2 => Some(OperationKind::PluginInstallation),
             _ => None,
         }
     }

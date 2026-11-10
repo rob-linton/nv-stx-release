@@ -27,6 +27,9 @@
 //!   secrets read by name, the flat kit, the fsp01 hosts line added and removed, warp by the S3 name, both arm
 //!   directories removed, the lb stderr and storage's spool kept in `keep/` (plan 1(b)); DENY a wildcard lb, a storage TCP row and a PD row off loopback at `listener.*`, and a TiKV
 //!   binary that is not the pin at the gate.
+//! - **The receive-side sampler (`card_netcpu`, XO 8 Nov 2026):** PRESERVE absent = no sampler; `{}` = one per iperf3
+//!   reading and measured window, reads only under `$R`, no sudo; the digest on a hand-computed fixture. DENY an
+//!   unknown member; unavailable, cut or garbled text gives nulls, never 0 or an exception.
 //! - **Oracles from the product types:** every definition the driver wrote deserialises into
 //!   `nv_stx_testkit::guard::RunDefinition` and passes `validate_definition` with the operator's margin 2 and the
 //!   D40 rules; every stub guard result deserialises into `GuardResult`, so the driver judges the real result shape;
@@ -1586,6 +1589,92 @@ fn deny_nproc_7_stops_before_staging() {
     product_shapes(&b, false);
 }
 
+/// The operator's core-count ramp (XO GO, 9 November 2026), ALLOW: `online_cores` 10 on a ramped card (no
+/// `nr_cpus`, 16 present, cpu0-9 online, bf3-cpu-limit still at 8) runs the whole session, and its label says the
+/// count and that it is not comparable with the 8-core records.
+#[test]
+fn allow_a_ramp_session_at_10_cores_runs_and_says_so() {
+    let b = Bed::new(
+        "ramp10",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(
+        l["label"],
+        "MinIO arm only; 10 cores, not comparable with 8-core records; EX-D0-16 NOT met by this record"
+    );
+    assert_eq!(steps(&l, "pre").len(), 1, "{l}");
+}
+
+/// The ramp, DENY: a ramped card under a plan that does not say so (the default 8) stops at `pre.cmdline`, and a plan
+/// for 10 cores on a card with 12 online stops at `pre.nproc`; neither stages anything.
+#[test]
+fn deny_a_core_count_the_plan_does_not_name_stops_before_staging() {
+    let b = Bed::new(
+        "ramp-unnamed",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.cmdline"), "{l}");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    let b = Bed::new(
+        "ramp-12-for-10",
+        json!({"ramp_cores": 12, "modes": {"nproc": 12}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
+    assert!(b.stop_detail().contains("nproc=12"), "the injection fired");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+}
+
+/// The ramp's records (XO GO, 9 November 2026: the core-ramp table goes to the operator): an nv-stx session at
+/// `online_cores` 10 says 10 cores everywhere it states a count. `plan` and `rows` name 10 cores and the ramp label,
+/// the ledger's `pre` records nproc 10, the comparison note keeps MinIO's 8 cores as MinIO's and names this arm's 10,
+/// and the summary records 10 and qualifies for nothing (EX-D0-16 is an 8-core comparison).
+#[test]
+fn preserve_a_ramp_sessions_records_follow_its_online_cores() {
+    let b = Bed::new(
+        "ramp10-rec",
+        json!({"arm": "nvstx", "ramp_cores": 10, "modes": {"nproc": 10}, "config": {"online_cores": 10}}),
+    );
+    let cfg = b.p("config.json");
+    let label = "nv-stx arm; 10 cores, not comparable with 8-core records; PD+TiKV co-located; not an EX-D0-16 pair";
+    for cmd in ["plan", "rows"] {
+        let o = b.driver(&[cmd, "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o));
+        let t = String::from_utf8_lossy(&o.stdout);
+        assert!(t.contains("10 cores"), "{cmd}: {t}");
+        assert!(!t.contains("8 cores"), "{cmd} names no 8-core count: {t}");
+        if cmd == "rows" {
+            assert!(t.contains(label), "{t}");
+        }
+    }
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(l["label"], label, "{l}");
+    assert_eq!(steps(&l, "pre")[0]["nproc"], 10, "{l}");
+    let note = l["comparison_note"].as_str().unwrap();
+    assert!(
+        note.starts_with("MinIO (g1-20261106-r1) had the card's 8 cores to itself; this arm ran on 10 online cores")
+            && note.ends_with("10 cores, not comparable with 8-core records"),
+        "{note}"
+    );
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["online_cores"], 10, "{s}");
+    assert_eq!(s["qualifies"], json!([]), "{s}");
+    assert_eq!(s["label"], label, "{s}");
+    assert_eq!(s["comparison_note"], note, "{s}");
+}
+
 /// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.
 #[test]
 fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
@@ -1637,11 +1726,14 @@ fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("HARNESS: the driver starts");
+    // A harness bound, not a product check. Under the train's parallel load a whole stub session takes 100-160 s
+    // (backstop of 9 November 2026 at 61d385cfa), so the tier can start after 120 s. The driver ending first is still
+    // caught at once by the check below.
     let t0 = std::time::Instant::now();
     while !b.p("stub/shared/defs/t1-iperf.json").exists() {
         assert!(
-            t0.elapsed().as_secs() < 120,
-            "HARNESS: the tier never started"
+            t0.elapsed().as_secs() < 600,
+            "HARNESS: the tier never started within 600 s"
         );
         assert!(
             child.try_wait().unwrap().is_none(),
@@ -2610,6 +2702,40 @@ fn preserve_an_nvstx_session_counts_and_tears_down() {
     product_shapes(&b, true);
 }
 
+/// R4 (XO, 8 November 2026): each GET window of the nv-stx arm records `proc_io`, the `/proc/<pid>/io` bytes of the
+/// lb, storage, PD and TiKV (by nvstx.pids) between the window's start and end. PRESERVE: storage's read is the bytes
+/// the stub client moved, TiKV's its metadata bytes, and the lb's 0 (readable, unchanged). DENY: PD's file is
+/// unreadable, so its fields are null, never 0.
+#[test]
+fn preserve_an_nvstx_get_window_records_proc_io_and_an_unreadable_one_is_null() {
+    let b = Bed::new(
+        "nvprocio",
+        json!({"arm": "nvstx", "config": {"tiers": get_tier()}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        let io = &s["proc_io"];
+        // the stub client's GET: 0.5 GB/s for the 1 s window, read from the drive by storage
+        assert_eq!(io["storage"]["read_bytes"], json!(500_000_000), "{s}");
+        assert_eq!(io["storage"]["write_bytes"], json!(0), "{s}");
+        assert_eq!(
+            io["tikv"],
+            json!({"read_bytes": 4096, "write_bytes": 512}),
+            "{s}"
+        );
+        assert_eq!(io["lb"], json!({"read_bytes": 0, "write_bytes": 0}), "{s}");
+        assert_eq!(
+            io["pd"],
+            json!({"read_bytes": null, "write_bytes": null}),
+            "an unreadable file is null, never 0: {s}"
+        );
+    }
+}
+
 /// DENY: the nv-stx arm's listener rows. A wildcard lb bind, a TCP row of storage (unix sockets only), and a PD row
 /// on the SF address stop at `listener.*`; the teardown still completes and removes both directories and the hosts
 /// line.
@@ -3251,5 +3377,418 @@ fn rejudge_subtracts_the_disk_bytes_from_the_rdma_counter() {
         );
         assert_ne!(o.status.code(), Some(0), "{bad}: {}", text(&o));
         assert!(text(&o).contains("--nvmeof"), "{bad}: {}", text(&o));
+    }
+}
+
+/// The first line of the receive-side sampler's card script (`netcpu_script`): how a transcript entry is known to be
+/// one (the bed's path is never searched for the word).
+const NETCPU_MARK: &str = "# netcpu: the card receive-side sampler";
+
+/// The card scripts of the session's transcript that are the receive-side sampler.
+fn netcpu_scripts(b: &Bed) -> Vec<String> {
+    let t = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/transcript.jsonl"))).unwrap();
+    t.lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["host"] == "card" && c["kind"] == "script")
+        .filter_map(|c| c["what"].as_str().map(str::to_owned))
+        .filter(|w| w.contains(NETCPU_MARK))
+        .collect()
+}
+
+fn netcpu_raw(b: &Bed) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(b.p(&format!("outbox/{SESSION}/raw")))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-netcpu.txt"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The receive-side sampler (XO order, 8 November 2026), PRESERVE: with `card_netcpu` absent nothing samples. No
+/// sampler script runs, no ledger step, window row or raw file carries `netcpu`, and `plan` does not name it.
+#[test]
+fn preserve_card_netcpu_absent_runs_no_sampler() {
+    let b = Bed::new("rxs-off", json!({}));
+    let cfg = b.p("config.json");
+    let o = b.driver(&["plan", "--config", cfg.to_str().unwrap()], true);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        !String::from_utf8_lossy(&o.stdout).contains("card_netcpu"),
+        "{}",
+        text(&o)
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert!(netcpu_scripts(&b).is_empty(), "no sampler script ran");
+    assert!(steps(&l, "netcpu").is_empty(), "{l}");
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for w in &scored {
+        assert!(w.get("netcpu").is_none(), "no netcpu key: {w}");
+    }
+    assert!(netcpu_raw(&b).is_empty(), "{:?}", netcpu_raw(&b));
+}
+
+/// PRESERVE: with `card_netcpu: {}` one sampler runs through each iperf3 reading (the three L readings before the tier,
+/// -R, the three after) and each measured window: nine, each with ticks = the run's seconds + 5. Every script reads
+/// only under "$R" and holds no sudo. Each run's raw text is kept and its digest is in the ledger step `netcpu`, and on
+/// each window row. The digest read the stub card: the SF's device and PCI parent from its device link, the two mlx5
+/// IRQ lines (not arch_timer) with their affinity, both rx queues' counters from `ethtool -S`, and the threads of
+/// tikv-server, iperf3 and an nvme kworker by their END processor (not sshd's).
+#[test]
+fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
+    let b = Bed::new("rxs-on", json!({"config": {"card_netcpu": {}}}));
+    let cfg = b.p("config.json");
+    let o = b.driver(&["plan", "--config", cfg.to_str().unwrap()], true);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("netcpu (card_netcpu)"),
+        "{}",
+        text(&o)
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scripts = netcpu_scripts(&b);
+    assert_eq!(scripts.len(), 9, "7 iperf3 readings and 2 windows");
+    for s in &scripts {
+        assert!(!s.contains("sudo"), "no sudo: {s}");
+        let rest = s
+            .replace("\"$R\"/proc", "")
+            .replace("\"$R/proc", "")
+            .replace("\"$R/sys", "");
+        assert!(
+            !rest.contains("/proc") && !rest.contains("/sys"),
+            "every read under $R: {s}"
+        );
+        // iperf_seconds 1 and window_s 1: 6 ticks
+        assert!(s.contains(" N=6 "), "{s}");
+    }
+    let nc = steps(&l, "netcpu");
+    let mut ids: Vec<&str> = nc.iter().map(|s| s["run_id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [
+            "t1-iperf",
+            "t1-iperf-post",
+            "t1-iperf-post-b",
+            "t1-iperf-post-c",
+            "t1-iperf-pre-b",
+            "t1-iperf-pre-c",
+            "t1-iperf-r",
+            "t1-minio-1-1048576-c4-w0",
+            "t1-minio-1-1048576-c4-w1",
+        ],
+        "{l}"
+    );
+    assert!(nc.iter().all(|s| s["decision"] == "ok"), "{l}");
+    let mut raw: Vec<String> = ids.iter().map(|i| format!("{i}-netcpu.txt")).collect();
+    raw.sort();
+    assert_eq!(netcpu_raw(&b), raw);
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in nc
+        .iter()
+        .map(|s| &s["netcpu"])
+        .chain(scored.iter().map(|w| &w["netcpu"]))
+    {
+        assert_eq!(s["schema"], "nv-stx.d37.netcpu-digest.v1", "{s}");
+        assert_eq!(s["device"], "mlx5_core.sf.2", "{s}");
+        assert_eq!(s["pci"], "0000:03:00.0", "{s}");
+        assert_eq!(s["samples"], 7, "{s}");
+        assert_eq!(s["cores"].as_object().unwrap().len(), 8, "{s}");
+        assert_eq!(s["net_rx"].as_object().unwrap().len(), 8, "{s}");
+        let irqs: Vec<&String> = s["irqs"].as_object().unwrap().keys().collect();
+        assert_eq!(irqs, ["45", "46"], "{s}");
+        assert_eq!(s["irqs"]["45"]["effective"], "1", "{s}");
+        assert_eq!(
+            s["irqs"]["46"]["name"], "ITS-MSI 1572865 Edge mlx5_sf3@pci:0000:03:00.0",
+            "{s}"
+        );
+        assert_eq!(s["ethtool"], "ok", "{s}");
+        let q: Vec<&String> = s["rx_queues"]["queues"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(q, ["0", "1"], "{s}");
+        assert_eq!(
+            s["threads"],
+            json!({"cpu0": {"nvme": 0}, "cpu1": {"tikv": 0}, "cpu2": {"iperf3": 0}, "cpu3": {"tikv": 0}}),
+            "{s}"
+        );
+        assert_eq!(s["threads_truncated"], false, "{s}");
+    }
+}
+
+/// The fixed sample the digest test reads: 2 cpus, ticks 3 (4 samples 1 s apart by /proc/uptime), 2 rx queues, 2 IRQs,
+/// three tikv-server threads and one iperf3 thread. Hand-computed: cpu0 busy 120 of 300 jiffies (40 %), softirq 24
+/// (8 %); cpu1 255 of 300 (85 %), softirq 30 (10 %). NET_RX cpu0 +2000 (25 %; 500, 1000, 500 per s), cpu1 +6000
+/// (75 %; 2000, 2500, 1500 per s). Threads by their END cpu: cpu0 iperf3 120 and tikv 5 (thread 302 moved from cpu1),
+/// cpu1 tikv 80 + 40. So cpu0 passes the NET_RX bar but its tikv share is 5 / 300; cpu1 (120 / 300 = 40 %) is the
+/// overlap. Counting iperf3 as a contender would wrongly add cpu0 (125 / 300).
+const NETCPU_FIXTURE: &str = "\
+netcpu v1 iface=enp3s0f0s0 ticks=3 device=mlx5_core.sf.2 pci=0000:03:00.0
+eth start rx_packets 1000
+eth start rx_out_of_buffer 10
+eth start rx_discards_phy 3
+eth start rx0_packets 500
+eth start rx0_bytes 50000
+eth start rx0_xdp_drop 0
+eth start rx0_buff_alloc_err 1
+eth start rx1_packets 500
+eth start rx1_bytes 50000
+eth start rx1_xdp_drop 0
+eth start rx1_buff_alloc_err 0
+eth start rx_vport_rdma_unicast_bytes 7
+ethdone start
+irqhdr start CPU0       CPU1
+irq start 45 0-1 0 |   100   0  ITS-MSI 1572864 Edge  mlx5_comp0@pci:0000:03:00.0
+irq start 46 0-1 1 |   0   500  ITS-MSI 1572865 Edge  mlx5_comp1@pci:0000:03:00.0
+irqdone start
+thr start tikv-server 300 300 1 1000 500 tikv-server
+thr start tikv-server 300 301 1 200 100 raftstore-0
+thr start tikv-server 300 302 1 10 0 grpc-server-0
+thr start iperf3 400 400 0 50 50 iperf3
+thrdone start 4
+softirqhdr CPU0       CPU1
+stat 0 500.25 cpu0 100 0 50 800 0 10 40 0 0 0
+stat 0 500.25 cpu1 200 0 100 600 0 20 80 0 0 0
+softirq 0 500.25 NET_RX:       1000       2000
+stat 1 501.25 cpu0 120 0 60 860 0 12 48 0 0 0
+stat 1 501.25 cpu1 250 0 120 615 0 25 90 0 0 0
+softirq 1 501.25 NET_RX:       1500       4000
+stat 2 502.25 cpu0 140 0 70 920 0 14 56 0 0 0
+stat 2 502.25 cpu1 300 0 140 630 0 30 100 0 0 0
+softirq 2 502.25 NET_RX:       2500       6500
+stat 3 503.25 cpu0 160 0 80 980 0 16 64 0 0 0
+stat 3 503.25 cpu1 350 0 160 645 0 35 110 0 0 0
+softirq 3 503.25 NET_RX:       3000       8000
+samplesdone 4
+eth end rx_packets 7000
+eth end rx_out_of_buffer 790
+eth end rx_discards_phy 3
+eth end rx0_packets 900
+eth end rx0_bytes 90000
+eth end rx0_xdp_drop 0
+eth end rx0_buff_alloc_err 1
+eth end rx1_packets 5500
+eth end rx1_bytes 550000
+eth end rx1_xdp_drop 2
+eth end rx1_buff_alloc_err 7
+eth end rx_vport_rdma_unicast_bytes 7
+ethdone end
+irqhdr end CPU0       CPU1
+irq end 45 0-1 0 |   2100   0  ITS-MSI 1572864 Edge  mlx5_comp0@pci:0000:03:00.0
+irq end 46 0-1 1 |   0   6500  ITS-MSI 1572865 Edge  mlx5_comp1@pci:0000:03:00.0
+irqdone end
+thr end tikv-server 300 300 1 1060 520 tikv-server
+thr end tikv-server 300 301 1 230 110 raftstore-0
+thr end tikv-server 300 302 0 13 2 grpc-server-0
+thr end iperf3 400 400 0 140 80 iperf3
+thrdone end 4
+netcpu done
+";
+
+/// `netcpu_digest` over NETCPU_FIXTURE: the exact busy and softirq shares, NET_RX deltas and rates, queue drop deltas,
+/// the IRQ affinity map, per-cpu thread ticks and the overlap. DENY: an `ethtool=unavailable` text gives `rx_queues:
+/// null` (never 0) and keeps the rest; a text cut before its samples end, one garbled sample, junk and empty text
+/// give nulls, never an exception.
+#[test]
+fn netcpu_digest_on_a_hand_computed_fixture() {
+    use std::io::Write as _;
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import json, re, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         t = sys.stdin.read()\n\
+         na = re.sub(r'^eth start .*\\n', '', t, flags=re.M).replace('ethdone start', 'eth start ethtool=unavailable rc=1\\nethdone start')\n\
+         cases = {{'full': t, 'unavailable': na, 'cut': t[:t.index('samplesdone')], \
+         'garbled': t.replace('stat 2 502.25 cpu0 140', 'stat 2 502.25 cpu0 x40'), \
+         'junk': 'junk\\nstat 1\\nirq start a b c d\\nthr start x\\nsamplesdone z\\nirqhdr start CPU0\\n', 'empty': ''}}\n\
+         print(json.dumps({{k: m.netcpu_digest(v) for k, v in cases.items()}}))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("HARNESS: python3 runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(NETCPU_FIXTURE.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let d = &v["full"];
+    assert_eq!(d["ticks"], 3, "{d}");
+    assert_eq!(d["samples"], 4, "{d}");
+    assert_eq!(d["rate_basis"], "uptime", "{d}");
+    assert_eq!(d["seconds"], json!(3.0), "{d}");
+    assert_eq!(
+        d["cores"],
+        json!({"cpu0": {"busy_pct": 40.0, "softirq_pct": 8.0, "jiffies": 300},
+               "cpu1": {"busy_pct": 85.0, "softirq_pct": 10.0, "jiffies": 300}}),
+        "{d}"
+    );
+    assert_eq!(
+        d["net_rx"],
+        json!({"cpu0": {"delta": 2000, "share_pct": 25.0, "max_per_s": 1000.0, "median_per_s": 500.0},
+               "cpu1": {"delta": 6000, "share_pct": 75.0, "max_per_s": 2500.0, "median_per_s": 2000.0}}),
+        "{d}"
+    );
+    assert_eq!(d["ethtool"], "ok", "{d}");
+    assert_eq!(
+        d["rx_queues"],
+        json!({"queues": {"0": {"packets": 400, "drops": {"rx0_buff_alloc_err": 0, "rx0_xdp_drop": 0}},
+                          "1": {"packets": 5000, "drops": {"rx1_buff_alloc_err": 7, "rx1_xdp_drop": 2}}},
+               "rx_out_of_buffer": 780, "rx_discards_phy": 0}),
+        "{d}"
+    );
+    assert_eq!(
+        d["irqs"],
+        json!({"45": {"name": "ITS-MSI 1572864 Edge mlx5_comp0@pci:0000:03:00.0", "affinity": "0-1",
+                      "effective": "0", "affinity_changed": false, "delta": {"cpu0": 2000, "cpu1": 0}},
+               "46": {"name": "ITS-MSI 1572865 Edge mlx5_comp1@pci:0000:03:00.0", "affinity": "0-1",
+                      "effective": "1", "affinity_changed": false, "delta": {"cpu0": 0, "cpu1": 6000}}}),
+        "{d}"
+    );
+    assert_eq!(
+        d["threads"],
+        json!({"cpu0": {"iperf3": 120, "tikv": 5}, "cpu1": {"tikv": 120}}),
+        "{d}"
+    );
+    assert_eq!(d["overlap"], json!(["cpu1"]), "{d}");
+    let u = &v["unavailable"];
+    assert_eq!(u["ethtool"], "unavailable", "{u}");
+    assert!(
+        u["rx_queues"].is_null(),
+        "unavailable is null, never 0: {u}"
+    );
+    assert_eq!(u["overlap"], json!(["cpu1"]), "the other parts stand: {u}");
+    let c = &v["cut"];
+    for k in ["cores", "net_rx", "rx_queues", "irqs", "threads", "overlap"] {
+        assert!(c[k].is_null(), "cut: {k}: {c}");
+    }
+    let g = &v["garbled"];
+    for k in ["cores", "net_rx", "overlap"] {
+        assert!(g[k].is_null(), "garbled sample: {k}: {g}");
+    }
+    assert_eq!(g["threads"], d["threads"], "{g}");
+    for case in ["junk", "empty"] {
+        let j = &v[case];
+        for k in ["cores", "net_rx", "rx_queues", "irqs", "threads", "overlap"] {
+            assert!(j[k].is_null(), "{case}: {k}: {j}");
+        }
+    }
+}
+
+/// The digests of NETCPU_FIXTURE variants, each made by a Python expression over the fixture text `t`.
+fn netcpu_variants(cases: &[(&str, &str)]) -> Value {
+    use std::io::Write as _;
+    let dir = driver().parent().unwrap().to_owned();
+    let body: String = cases.iter().map(|(k, e)| format!("{k:?}: {e}, ")).collect();
+    let code = format!(
+        "import json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\nt = sys.stdin.read()\n\
+         print(json.dumps({{k: m.netcpu_digest(v) for k, v in {{{body}}}.items()}}))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("HARNESS: python3 runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(NETCPU_FIXTURE.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+/// XO ruling on #1504 (review M1): per-cpu iowait may go backwards (proc(5)). In the fixture, cpu1 takes 75 % of NET_RX
+/// with tikv busy on it. When its iowait reads 5 at the start and 0 at the end, the digest still keeps cpu1 (295
+/// jiffies) and `overlap` still names it. The old all-fields monotonic check dropped cpu1 and read `[]`, a false
+/// "refuted". DENY: when a busy field goes backwards on that NET_RX cpu, the test is undecidable, so `overlap` is
+/// null, never `[]`.
+#[test]
+fn netcpu_iowait_going_backwards_never_reads_a_false_refuted() {
+    let v = netcpu_variants(&[
+        (
+            "iowait",
+            "t.replace('stat 0 500.25 cpu1 200 0 100 600 0 20 80', 'stat 0 500.25 cpu1 200 0 100 600 5 20 80')",
+        ),
+        (
+            "busyback",
+            "t.replace('stat 3 503.25 cpu1 350 0 160', 'stat 3 503.25 cpu1 150 0 160')",
+        ),
+    ]);
+    let d = &v["iowait"];
+    assert_eq!(d["cores"]["cpu1"]["jiffies"], 295, "{d}");
+    assert_eq!(d["overlap"], json!(["cpu1"]), "{d}");
+    let d = &v["busyback"];
+    assert_eq!(d["cores"]["cpu1"]["jiffies"], Value::Null, "{d}");
+    assert_eq!(
+        d["overlap"],
+        Value::Null,
+        "undecidable, never [] (refuted): {d}"
+    );
+}
+
+/// XO ruling on #1504 (review M2): a kworker's comm follows its last workqueue, so a long-lived kworker can match only
+/// at the end snapshot. In the fixture variant, `kworker/0:1H-nvme_tcp_wq` on cpu0 with 100000 lifetime ticks and a
+/// starttime of 400 s, before the 500 s start snapshot, is skipped (threads_unbaselined 1). It never makes cpu0, with
+/// its 25 % of NET_RX, a false overlap. The old "from 0" count put 100000 nvme ticks on cpu0. ALLOW control: a thread
+/// that really started after the start snapshot (starttime 501 s) counts its ticks from 0.
+#[test]
+fn netcpu_a_thread_without_a_baseline_never_makes_a_false_overlap() {
+    let v = netcpu_variants(&[(
+        "kworker",
+        "t.replace('thrdone start 4', 'thrdone start 4\\nclktck 100\\nthrup start 500.0', 1)\
+           .replace('thrdone end 4', 'thr end kworker/0:1H-nvme_tcp_wq 900 900 0 90000 10000 st=40000 kworker\\n\
+thr end iperf3 401 401 0 20 10 st=50100 iperf3\\nthrdone end 6', 1)",
+    )]);
+    let d = &v["kworker"];
+    assert_eq!(d["threads_unbaselined"], 1, "{d}");
+    assert_eq!(d["threads"]["cpu0"].get("nvme"), None, "{d}");
+    assert_eq!(d["threads"]["cpu0"]["iperf3"], json!(120 + 30), "{d}");
+    assert_eq!(d["overlap"], json!(["cpu1"]), "{d}");
+}
+
+/// DENY: `card_netcpu` takes no members, so an unknown one (or a value that is not an object) is refused by the config
+/// check before anything runs.
+#[test]
+fn deny_an_unknown_card_netcpu_member_is_refused() {
+    for (tag, v, want) in [
+        (
+            "member",
+            json!({"iface": "enp3s0f0s1"}),
+            "card_netcpu takes no members (unknown: iface)",
+        ),
+        ("bool", json!(true), "card_netcpu not"),
+    ] {
+        let b = Bed::new(&format!("rxs-{tag}"), json!({"config": {"card_netcpu": v}}));
+        let cfg = b.p("config.json");
+        let o = b.driver(&["plan", "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(3), "{tag}: {}", text(&o));
+        assert!(text(&o).contains(want), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
     }
 }

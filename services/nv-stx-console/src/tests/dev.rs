@@ -36,6 +36,7 @@ use std::net::SocketAddr;
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_types::id::NodeId;
 
+use super::dev_openapi;
 use super::{PASSWORD, ask, client, code, login, node_token};
 use crate::store::tests::scratch;
 use crate::store::{
@@ -73,6 +74,9 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         revision: 0,
         revoked_credential_floor: 0,
         pending_delegation: None,
+        desired: None,
+        desired_receipt: None,
+        desired_state_revision_seen: None,
     }
 }
 
@@ -922,7 +926,7 @@ fn every_d_route_answers_only_the_sessions_creator() {
             (format!("{base}/builds/1/cancel"), serde_json::json!({}), 200),
             (
                 format!("{base}/runs"),
-                serde_json::json!({"scenario": "s3/put-get", "seed": 7, "heartbeat": {"source": "driver"}}),
+                serde_json::json!({"scenario": "s3/put-get", "seed": "7", "heartbeat": {"source": "driver"}}),
                 201,
             ),
             (format!("{base}/runs/1/cancel"), serde_json::json!({}), 200),
@@ -1069,11 +1073,12 @@ fn a_run_record_is_family_0xc017_and_round_trips() {
         submitted_unix_ms: 1,
         finished_unix_ms: Some(2),
     };
-    let (ty, payload) = Rec::Run(r.clone()).encode().unwrap();
+    let (ty, version, payload) = Rec::Run(r.clone()).encode().unwrap();
     assert_eq!(ty, 0xC017);
-    assert_eq!(Rec::decode(0xC017, &payload), Some(Rec::Run(r)));
-    assert_eq!(Rec::decode(0xC016, &payload), None);
-    assert_eq!(Rec::decode(0xC018, &payload), None);
+    assert_eq!(version, 1);
+    assert_eq!(Rec::decode(0xC017, version, &payload), Some(Rec::Run(r)));
+    assert_eq!(Rec::decode(0xC016, version, &payload), None);
+    assert_eq!(Rec::decode(0xC018, version, &payload), None);
     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(v["outcome"], "HarnessFailure");
 }
@@ -1120,10 +1125,12 @@ fn a_scenario_is_one_code_and_one_name_of_the_allowed_bytes() {
 /// the console only records.
 /// - DENY: no credential or a node token is 401; another principal's session is the concealed 404 on all four routes;
 ///   a session without `runs` is `CON_ACTION_NOT_DELEGATED`; a card the session did not pin is `CON_TARGET_MISMATCH`;
-///   a heartbeat timeout or run cap outside 1-1800 s, a bad scenario, a bad seed, a missing heartbeat, an unknown
-///   member and bad cards are malformed. None writes anything (the journal's length is unchanged).
+///   a heartbeat timeout or run cap outside 1-1800 s, a bad scenario, a missing seed or heartbeat, an unknown member
+///   and bad cards are malformed; a seed in any form but the decimal string (a JSON number, `null`, a sign, a leading
+///   zero, above `u64::MAX`) is 422 `MGT_FIELD_INVALID` on `seed` (nv-stx3's SEAM-17 ruling). None writes anything
+///   (the journal's length is unchanged).
 /// - ALLOW: the creator submits (201, `requested`, defaults 15 s and 600 s, all the session's cards, no outcome), at
-///   both ends of the bounds; shows and lists; cancels (200 `cancelled`) and a repeat answers the same record with
+///   both ends of the bounds, the seed's decimal string coming back unchanged from create and detail; shows and lists; cancels (200 `cancelled`) and a repeat answers the same record with
 ///   nothing written; a finished run is `ERR_OPERATION_NOT_CANCELLABLE`; a session stop ends its pending runs in the
 ///   same batch and leaves the finished and cancelled ones; all of it survives a store reopen.
 #[test]
@@ -1230,7 +1237,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         let runs = |ds: &str| format!("/dev/v1/sessions/{ds}/runs");
         let run = serde_json::json!({
             "scenario": "s3/put-get",
-            "seed": 42,
+            "seed": "42",
             "heartbeat": {"source": "driver"},
         });
         let empty = serde_json::json!({});
@@ -1274,32 +1281,57 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
             .collect();
         let mut bad = Vec::new();
         for t in [0, 1801] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver", "timeout_s": t}}));
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "run_cap_s": t}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "timeout_s": t}}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "run_cap_s": t}));
         }
         for s in ["", "s3", "s3/a/b", "/s3/a", "-s3/a", ".s3/a", "s3/..", "S3/put", "s3/put get"] {
-            bad.push(serde_json::json!({"scenario": s, "seed": 1, "heartbeat": {"source": "driver"}}));
+            bad.push(serde_json::json!({"scenario": s, "seed": "1", "heartbeat": {"source": "driver"}}));
         }
-        bad.push(serde_json::json!({"scenario": format!("s3/{}", "a".repeat(126)), "seed": 1, "heartbeat": {"source": "driver"}}));
-        for seed in [serde_json::json!(-1), serde_json::json!("1"), serde_json::json!(1.5), serde_json::Value::Null] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": seed, "heartbeat": {"source": "driver"}}));
-        }
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "ssh"}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"timeout_s": 15}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver", "x": 1}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "outcome": "Pass"}));
+        bad.push(serde_json::json!({"scenario": format!("s3/{}", "a".repeat(126)), "seed": "1", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1"}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "ssh"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"timeout_s": 15}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "x": 1}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "outcome": "Pass"}));
         for cards in [
             serde_json::json!([]),
             serde_json::json!([card_a, card_a]),
             serde_json::json!(["not-a-node"]),
             serde_json::json!(seventeen),
         ] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "cards": cards}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "cards": cards}));
         }
         for b in &bad {
             let (st, body) = ask(post(&runs(&mine), Some(&admin), b)).await.unwrap();
             assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{b}: {body}");
+        }
+        // DENY: a seed in any form but its decimal string is the field problem seed (nv-stx3's SEAM-17 ruling): a JSON
+        // number (in range or not), null, a sign, a leading zero, a fraction or exponent, a space, above u64::MAX
+        for seed in [
+            serde_json::json!(42),
+            serde_json::json!(0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("01"),
+            serde_json::json!("00"),
+            serde_json::json!("-1"),
+            serde_json::json!("+1"),
+            serde_json::json!("1.5"),
+            serde_json::json!("1e3"),
+            serde_json::json!(" 1"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!("99999999999999999999"),
+            serde_json::json!("100000000000000000000"),
+        ] {
+            let b = serde_json::json!({"scenario": "s3/put-get", "seed": seed, "heartbeat": {"source": "driver"}});
+            let (st, body) = ask(post(&runs(&mine), Some(&admin), &b)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (422, "MGT_FIELD_INVALID"), "{b}: {body}");
+            assert_eq!(super::trust::field(&body), "seed", "{b}: {body}");
+            assert_eq!(val(&body)["field_errors"][0]["pointer"], "/seed", "{body}");
         }
         assert_eq!(journal(), before, "a refused D/runs request writes nothing");
         assert_eq!(
@@ -1319,7 +1351,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         assert_eq!(first["seq"], 1);
         assert_eq!(first["state"], "requested");
         assert_eq!(first["scenario"], "s3/put-get");
-        assert_eq!(first["seed"], 42);
+        assert_eq!(first["seed"], "42");
         assert_eq!(first["cards"], serde_json::json!([card_a, card_b]));
         assert_eq!(first["heartbeat"], serde_json::json!({"source": "driver", "timeout_s": 15}));
         assert_eq!(first["run_cap_s"], 600);
@@ -1336,7 +1368,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
             Some(&admin),
             &serde_json::json!({
                 "scenario": longest,
-                "seed": u64::MAX,
+                "seed": "18446744073709551615",
                 "cards": [card_b],
                 "heartbeat": {"source": "session", "timeout_s": 1800},
                 "run_cap_s": 1800,
@@ -1347,16 +1379,19 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         assert_eq!(st, 201, "{body}");
         let second = val(&body);
         assert_eq!(second["seq"], 2);
-        assert_eq!(second["seed"], u64::MAX);
+        assert_eq!(second["seed"], "18446744073709551615");
         assert_eq!(second["cards"], serde_json::json!([card_b]));
         assert_eq!(second["heartbeat"], serde_json::json!({"source": "session", "timeout_s": 1800}));
         assert_eq!(second["run_cap_s"], 1800);
+        // the seed's decimal string round-trips through the store: detail answers the create's record
+        let (st, body) = ask(get(&format!("{}/2", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, second.clone()));
         let (st, body) = ask(post(
             &runs(&mine),
             Some(&admin),
             &serde_json::json!({
                 "scenario": "cp-021/multipart.copy_v2",
-                "seed": 0,
+                "seed": "0",
                 "heartbeat": {"source": "driver", "timeout_s": 1},
                 "run_cap_s": 1,
             }),
@@ -1365,6 +1400,9 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         .unwrap();
         assert_eq!(st, 201, "{body}");
         assert_eq!(val(&body)["seq"], 3);
+        assert_eq!(val(&body)["seed"], "0");
+        let (_, detail) = ask(get(&format!("{}/3", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!(val(&detail)["seed"], "0");
         let (st, _) = ask(get(&format!("{}/99", runs(&mine)), Some(&admin))).await.unwrap();
         assert_eq!(st, 404);
 
@@ -1456,5 +1494,313 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         assert_eq!(of(&theirs), vec![(1, RunState::Requested, None)]);
     })
     .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A body-less request of any method.
+fn call(method: &str, path: &str, auth: Option<&str>) -> String {
+    let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
+    format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
+}
+
+/// nv-stx3's ruling (1), 10 November 2026: the session view (`GET D` and the list) renders each pinned
+/// `development_epoch` as its canonical decimal string, a JSON string, exact at `u64::MAX`; the stored record keeps
+/// the number.
+#[test]
+fn the_session_view_renders_each_pinned_development_epoch_as_a_decimal_string() {
+    let d = scratch("dev-epoch-text");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let a = NodeId::from_bytes([0x61; 16]).unwrap().to_text();
+    let z = NodeId::from_bytes([0x62; 16]).unwrap().to_text();
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&a, &["dev"])),
+                    Rec::Device(device(&z, &["dev"])),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [a, z],
+                "workspace": "ws-epoch",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        // the pins D/start writes from each card's HELLO (tests/channel.rs drives start itself)
+        let pins = vec![(a.clone(), 7_u64), (z.clone(), u64::MAX)];
+        let pinned: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&ds).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    development_epochs: pins.clone(),
+                    state: DevSessionState::Active,
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(pinned.is_ok());
+
+        let (st, one) = ask(get(&format!("/dev/v1/sessions/{ds}"), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{one}");
+        let (st, list) = ask(get("/dev/v1/sessions", Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{list}");
+        for view in [val(&one), val(&list)["items"][0].clone()] {
+            let rendered = view["development_epochs"].as_array().unwrap().clone();
+            assert_eq!(rendered.len(), pins.len(), "{view}");
+            for (r, (node, epoch)) in rendered.iter().zip(&pins) {
+                assert_eq!(r["node_id"], node.as_str());
+                let text = &r["development_epoch"];
+                assert!(text.is_string(), "a JSON string, not a number: {r}");
+                assert_eq!(text.as_str(), Some(epoch.to_string().as_str()), "{r}");
+            }
+        }
+        assert_eq!(
+            val(&one)["development_epochs"][1]["development_epoch"],
+            "18446744073709551615"
+        );
+        // the stored record keeps the numbers
+        assert_eq!(
+            held.store()
+                .read(|e| e.session(&ds).map(|x| x.development_epochs.clone()))
+                .unwrap(),
+            Some(pins.clone())
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// nv-stx3's ruling (2), 10 November 2026 (INV-MGT-34), and ruling (a) on #1798, through the real route. The planned
+/// rows are every operation `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage`, read from the
+/// document here as in the code, never a hand list. The refusal order is 401, 403, the concealed 404, then 501.
+///
+/// - ALLOW: the session's creator, a console administrator, gets 501 `unsupported_feature` / `ERR_FEATURE_PLANNED` on
+///   every planned `D/…` row, and nothing is written; a served operation (`GET D/builds`) still answers its 200, to a
+///   console.read-only administrator too.
+/// - DENY: an unknown `/dev/v1` path, or a planned path under a method it does not list, is the concealed 404; no
+///   session is the 401 (authentication before the planned answer); console.read-only holds no planned row (403
+///   `AUZ_DENIED`); another creator's session and an unknown session are the concealed 404; none writes anything.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
+    use crate::store::ConsoleRole;
+    use nv_stx_types::id::PrincipalId;
+    let d = scratch("dev-planned");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x63; 16]).unwrap().to_text();
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> =
+            s.transact(|_| Ok((vec![Rec::Device(device(&card, &["dev"]))], ())));
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let principal = PrincipalId::parse_text(
+            val(&body)["session"]["principal"]["principal_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [card],
+                "workspace": "ws-planned",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let base = format!("/dev/v1/sessions/{ds}");
+        // every operation the document marks planned (`x-nv-stx-stage`), read from the document itself, never a hand
+        // list (nv-stx3's ruling (a) on #1798), under the session `s`
+        let doc: serde_json::Value = serde_json::from_str(dev_openapi::DOC).unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let planned = |s: &str| -> Vec<(String, String)> {
+            dev_openapi::operations(&doc)
+                .into_iter()
+                .filter(|(_, _, op)| dev_openapi::planned(op))
+                .map(|(m, t, _)| {
+                    let path = dev_openapi::concrete(&t, s, &card, &digest);
+                    (m, path)
+                })
+                .collect()
+        };
+        assert!(
+            !planned(&ds).is_empty(),
+            "the document marks no planned operation"
+        );
+        // a served operation, unaffected by the planned answer: the session's builds (a console.read-only row)
+        let served = format!("{base}/builds");
+        let concealed = |st: u16, out: &str, what: &str| {
+            assert_eq!(
+                (st, val(out)["code"].clone(), code(out)),
+                (404, serde_json::json!("not_found"), String::new()),
+                "{what}: {out}"
+            );
+        };
+        let before = journal();
+
+        // ALLOW: the creator, a console administrator: 501 unsupported_feature on every planned row
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
+            assert_eq!(
+                (st, val(&out)["code"].clone(), code(&out)),
+                (
+                    501,
+                    serde_json::json!("unsupported_feature"),
+                    "ERR_FEATURE_PLANNED".to_owned()
+                ),
+                "{method} {path}: {out}"
+            );
+        }
+        // ALLOW (PRESERVE): a served operation is unaffected, its own 200 for the creator
+        let (st, out) = ask(call("GET", &served, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "GET {served}: {out}");
+
+        // DENY: an unknown path, and a planned path under a method it does not list, stay the concealed 404; the whole
+        // debug-sessions family is retired (q78, docs PR #1637), so every path of it is unknown, never planned
+        for (method, path) in [
+            ("POST", format!("{base}/debug-sessions")),
+            ("GET", format!("{base}/debug-sessions")),
+            ("GET", format!("{base}/debug-sessions/1")),
+            ("POST", format!("{base}/debug-sessions/1/attach")),
+            ("POST", format!("{base}/debug-sessions/1/stop")),
+            ("GET", format!("{base}/no-such-family")),
+            ("POST", format!("{base}/runs/1/no-such-action")),
+            ("PUT", format!("{base}/runs")),
+            ("DELETE", format!("{base}/reset")),
+            ("GET", "/dev/v1/no-such-collection".to_owned()),
+        ] {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        assert_eq!(
+            journal(),
+            before,
+            "a planned or unknown D/ request writes nothing"
+        );
+
+        // DENY: no session is the 401, before the planned answer (the served operation too)
+        for (method, path) in planned(&ds)
+            .into_iter()
+            .chain([("GET".to_owned(), served.clone())])
+        {
+            let (st, out) = ask(call(&method, &path, None)).await.unwrap();
+            assert_eq!(
+                (st, code(&out).as_str()),
+                (401, "AUZ_TOKEN_INVALID"),
+                "{method} {path}: {out}"
+            );
+        }
+
+        // DENY: console.read-only holds no planned row (no ROUTE_ACTIONS row: console.admin only), the 403 before the
+        // planned answer; PRESERVE: it still reads the served D/builds (a read row)
+        held.store()
+            .set_role(principal, ConsoleRole::ReadOnly)
+            .unwrap();
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
+            assert_eq!(
+                (st, code(&out).as_str()),
+                (403, "AUZ_DENIED"),
+                "{method} {path}: {out}"
+            );
+        }
+        let (st, out) = ask(call("GET", &served, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "read-only GET {served}: {out}");
+        held.store()
+            .set_role(principal, ConsoleRole::Admin)
+            .unwrap();
+
+        // DENY: an unknown session and another creator's session are the concealed 404
+        for (method, path) in planned("ds_unknown") {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        let other = "pr_".to_owned() + &"c".repeat(26);
+        let moved: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&ds).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    created_by: other.clone(),
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(moved.is_ok());
+        let after_move = journal();
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        assert_eq!(
+            journal(),
+            after_move,
+            "a concealed D/ request writes nothing"
+        );
+        server.abort();
+    });
     let _ = std::fs::remove_dir_all(&d);
 }

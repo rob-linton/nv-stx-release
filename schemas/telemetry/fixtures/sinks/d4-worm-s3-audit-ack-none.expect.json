@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"TEL_AUDIT_SINK_UNQUALIFIED","path":"sinks[0]","basis":"S2 (ii): an R2 kind carrying audit without audit_ack durable (SEAM-18 §3.32: only sinks declaring durable acknowledgment receive audit)"}

@@ -76,53 +76,46 @@
 use std::fmt;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use crate::catalog::{Catalog, DocumentError, duplicate, field};
 use crate::lb_adapter::{
     EndpointDirectory, FencedFacts, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
-    PrincipalFacts, ServiceAssignments,
+    ServiceAssignments,
 };
 use crate::record_value::Row;
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use nv_stx_auth::AuthError;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, RingSecretSealer};
 use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener, SecretSealer};
-use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
     PolicyStripeKey, STRIPES, StripeScope,
 };
-use nv_stx_metadata::lb_adapter::{MembershipFact, ReadAudit};
 use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord};
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcIdsError, ProcessIds};
-use nv_stx_types::generation::{
-    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
-    ProviderProfileGeneration,
-};
+use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{
-    BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, InstanceId,
-    NamespaceId, NamespaceProfileId, NodeId, PrincipalId, SecurityDomainId, TenantId,
+    BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, NodeId, PrincipalId,
+    SecurityDomainId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
-use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
-use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
-use serde::Deserialize;
+use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 use zeroize::Zeroizing;
 
-/// The schema name the file must carry.
-pub const SCHEMA: &str = "nv-stx.bed-metadata-source.v1";
-/// The largest file accepted.
-pub const MAX_FILE_LEN: u64 = 64 * 1024;
+// (S1.23 P6) the v1 document's parser and its rows live in the product `catalog` module; the bed adds the `dev-*` gate
+// and the ring key files
+pub use crate::catalog::{
+    CatalogPoolRow as BedPoolRow, DefaultBucketProfile, MAX_FILE_LEN, MAX_POOLS, SCHEMA,
+    SourceError as BedSourceError,
+};
 /// A ring key file is exactly this many raw bytes.
 pub const RING_KEY_LEN: usize = 32;
-/// The most `pools[]` rows a file may list. It equals nv-stx-storage's `config::MAX_POOLS` (the storage node's pool
-/// bound); D9 E2b adds the cross-crate equality test in storage, which can see both.
-pub const MAX_POOLS: usize = 16;
 
 /// Marks the bed source in a binary: a build without the feature must not contain it (the storage artifact check,
 /// D9-1b, looks for these bytes in both halves).
@@ -159,323 +152,20 @@ impl DevTrustDomain {
     }
 }
 
-/// Why the bed source refuses to start. Each refusal names a key and a rule, never a value; the caller exits 78.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BedSourceError {
-    /// The trust-domain gate (C2).
-    Identity(IdCode),
-    /// The file cannot be read, or is larger than [`MAX_FILE_LEN`].
-    File { path: PathBuf, rule: &'static str },
-    /// The JSON does not parse as the schema, or names an unknown key. The parser's position only, never a value.
-    Shape { line: usize, column: usize },
-    /// A field breaks its rule.
-    Field {
-        key: &'static str,
-        rule: &'static str,
-    },
-    /// A ring key file breaks its rule.
-    KeyFile { path: PathBuf, rule: &'static str },
-}
-
-impl BedSourceError {
-    /// The SEAM-19 rule name of a configuration refusal (the storage precedent, `config.rs`), or the SEAM-13 code
-    /// name of a trust-domain refusal.
-    pub fn rule(&self) -> &'static str {
-        match self {
-            Self::Identity(c) => c.as_str(),
-            Self::Shape { .. } => "DEP_CONFIG_UNKNOWN_KEY",
-            Self::File { .. } | Self::Field { .. } | Self::KeyFile { .. } => "DEP_CONFIG_INVALID",
-        }
-    }
-}
-
-impl fmt::Display for BedSourceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Identity(c) => write!(
-                f,
-                "the node's trust domain refuses the bed source: {}",
-                c.as_str()
-            ),
-            Self::File { path, rule } | Self::KeyFile { path, rule } => {
-                write!(f, "`{}`: {rule}", path.display())
-            }
-            Self::Shape { line, column } => write!(
-                f,
-                "not a {SCHEMA} document, or an unknown key (line {line}, column {column})"
-            ),
-            Self::Field { key, rule } => write!(f, "`{key}`: {rule}"),
-        }
-    }
-}
-
-impl std::error::Error for BedSourceError {}
-
-fn field(key: &'static str, rule: &'static str) -> BedSourceError {
-    BedSourceError::Field { key, rule }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    schema: String,
-    trust_domain: String,
-    cluster: String,
-    #[serde(default)]
-    endpoints: Vec<EndpointRow>,
-    #[serde(default)]
-    assignments: Vec<AssignmentRow>,
-    #[serde(default)]
-    namespaces: Vec<NamespaceRow>,
-    #[serde(default)]
-    token_root: Vec<TokenRootRow>,
-    #[serde(default)]
-    token_root_active: Option<u32>,
-    #[serde(default)]
-    s3_credential_seal: Vec<SealRow>,
-    /// (S1.14 task 3) The `s3_credential_seal` member new secrets are sealed under, as `token_root_active` names the
-    /// token ring's; absent means the bed seals nothing (a create is refused `AUZ_DEPENDENCY_UNAVAILABLE`).
-    #[serde(default)]
-    s3_credential_seal_active: Option<u32>,
-    #[serde(default)]
-    holders: Vec<HolderRow>,
-    #[serde(default)]
-    pools: Vec<PoolRow>,
-}
-
-/// One `pools[]` row (SEAM-03 0.28): every key required, no default (a missing key is a shape refusal).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolRow {
-    node: String,
-    mount: String,
-    pool: String,
-    fs_uuid: String,
-    attachment: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HolderRow {
-    node: String,
-    instance: String,
-    instance_generation: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EndpointRow {
-    endpoint: String,
-    generation: u64,
-    tenant: String,
-    namespace: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AssignmentRow {
-    node: String,
-    tenant: String,
-    namespace: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamespaceRow {
-    tenant: String,
-    namespace: String,
-    tenant_mirror: u64,
-    #[serde(default)]
-    principal_mirrors: Vec<PrincipalMirrorRow>,
-    #[serde(default)]
-    owner: Option<String>,
-    default_bucket_profile: String,
-    /// SEAM-03 0.25 (OD-MD-36): required, with every field explicit; no serde default anywhere in it (C3).
-    namespace_authority: NamespaceAuthorityRow,
-}
-
-/// The namespace-authority stand-in of one namespace (SEAM-03 0.25 §3.16 item (e), OD-MD-36). Every field is required:
-/// a missing one is a load error, never a code default (lane nv-stx8's C3).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamespaceAuthorityRow {
-    /// `NamespaceProfileId` canonical text (`np_…`).
-    profile_id: String,
-    profile_version: u64,
-    /// `trusted-infrastructure`; `confidential-namespace` refuses the file (SEAM-02 INV-DM-11).
-    trust_class: String,
-    namespace_epoch: u64,
-    /// 1..=65535.
-    storage_format_version: u64,
-    /// The lowercase hex of the exact DM-CBE `Selection<ProviderRef>` bytes (`0001` for the explicit none).
-    authz_selection: String,
-    /// `not-required` or `required`.
-    read_audit: String,
-    storage_provider_profile_generation: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrincipalMirrorRow {
-    principal: String,
-    generation: u64,
-    /// (SEAM-03 0.32) Required. `Option` only so that a missing value is refused by its field name with the fix (a
-    /// pre-0.32 file names the re-seed), never as a bare shape error and never as a default.
-    #[serde(default)]
-    kind: Option<String>,
-    /// (0.32) Required: `system` or `tenant:<TenantId>` of the row's own tenant.
-    #[serde(default)]
-    home: Option<String>,
-    /// (0.32) Required: `active` or `inactive`.
-    #[serde(default)]
-    membership: Option<String>,
-}
-
-/// One row's principal facts (SEAM-03 0.32 §3.16 item (e)), checked at load so the source never holds what the adapter
-/// would have to refuse: every value explicit, a tenant home only of the row's own tenant (SEAM-02 INV-DM-30).
-fn principal_facts_of(
-    m: &PrincipalMirrorRow,
-    scope: &NamespaceScope,
-) -> Result<PrincipalFacts, BedSourceError> {
-    const KIND: &str = "namespaces[].principal_mirrors[].kind";
-    const HOME: &str = "namespaces[].principal_mirrors[].home";
-    const MEMBERSHIP: &str = "namespaces[].principal_mirrors[].membership";
-    // SEAM-03 INV-MD-38 OD-MD-29: (0.32) every fact is stated explicitly; a missing one refuses the file and names the
-    // fix, never a default
-    let kind = match m.kind.as_deref() {
-        None => {
-            return Err(field(
-                KIND,
-                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"kind\": \"local-user\" for the \
-                 seed tool's principal",
-            ));
-        }
-        Some("local-user") => PrincipalKind::LocalUser,
-        Some("service-account") => PrincipalKind::ServiceAccount,
-        Some("mapped-external") => PrincipalKind::MappedExternal,
-        Some("service-identity") => PrincipalKind::ServiceIdentity,
-        Some("node-maintenance") => PrincipalKind::NodeMaintenance,
-        Some(_) => {
-            return Err(field(
-                KIND,
-                "is not one of local-user, service-account, mapped-external, service-identity, node-maintenance",
-            ));
-        }
-    };
-    let home = match m.home.as_deref() {
-        None => {
-            return Err(field(
-                HOME,
-                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"home\": \"tenant:<the row's \
-                 tenant>\" for the seed tool's principal",
-            ));
-        }
-        Some("system") => PrincipalHome::System,
-        Some(h) => match h.strip_prefix("tenant:").map(str::parse::<TenantId>) {
-            Some(Ok(t)) if t == scope.tenant => PrincipalHome::Tenant(t),
-            // SEAM-02 INV-DM-30: a tenant principal belongs to its own tenant; a row naming another is a
-            // configuration error the adapter must never serve
-            Some(Ok(_)) => {
-                return Err(field(
-                    HOME,
-                    "names another tenant than the row's namespace (SEAM-02 INV-DM-30)",
-                ));
-            }
-            _ => {
-                return Err(field(HOME, "is not system or tenant:<canonical TenantId>"));
-            }
-        },
-    };
-    let membership = match m.membership.as_deref() {
-        None => {
-            return Err(field(
-                MEMBERSHIP,
-                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"membership\": \"active\" for \
-                 the seed tool's principal",
-            ));
-        }
-        Some("active") => MembershipFact::Active,
-        Some("inactive") => MembershipFact::Inactive,
-        Some(_) => return Err(field(MEMBERSHIP, "is not one of active, inactive")),
-    };
-    Ok(PrincipalFacts {
-        kind,
-        home,
-        membership,
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenRootRow {
-    key_id: u32,
-    state: String,
-    not_after_ms: u64,
-    key_file: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SealRow {
-    key_id: u32,
-    key_file: PathBuf,
-}
-
 /// One `cp019-token-root` ring member: `(key_id, state, not_after_ms, key)`.
 type RingMember = (u32, RingKeyState, u64, Zeroizing<[u8; RING_KEY_LEN]>);
 
-/// A namespace's default bucket profile. v1 has exactly one value, the explicit `none` (SEAM-07 OD-S3-28 (a): no
-/// compression binding, no encryption profile); a missing or other value refuses the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DefaultBucketProfile {
-    /// Explicit `none`.
-    None,
-}
-
-struct NamespaceFacts {
-    scope: NamespaceScope,
-    tenant_mirror: NonZeroU64,
-    /// `(principal, mirror generation, facts)`: (0.32) the generation fences the facts of the same row.
-    principal_mirrors: Vec<(PrincipalId, NonZeroU64, PrincipalFacts)>,
-    owner: Option<PrincipalId>,
-    default_bucket_profile: DefaultBucketProfile,
-    authority: NamespaceAuthorityStandIn,
-}
-
-/// One XFS pool's registration on the bed, a `pools[]` row (SEAM-03 0.28 §3.16 item (e), OD-MD-29 item (11)). The
-/// loader has checked every field; D9 E2b pairs it with storage's own `pools` and checks the declared attachment
-/// against the observed one (never CP-019's check).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive] // only the loader builds one
-pub struct BedPoolRow {
-    /// The storage node that opens the pool: a `holders[]` node, the same for every row on the bed.
-    pub node: NodeId,
-    /// The mount path, absolute in its one normalized spelling; it pairs with storage's `pools` entry.
-    pub mount: PathBuf,
-    /// The pool's ID, never zero.
-    pub pool: nv_stx_types::id::PoolId,
-    /// The filesystem UUID, never all zero.
-    pub fs_uuid: [u8; 16],
-    /// The declared attachment class (SEAM-04 §3.10): `DpuPcie`, `DpuHba` or `HostExported`, never `Unknown`.
-    pub attachment: nv_stx_format::desc::AttachmentClass,
-}
-
-/// The bed's stand-ins, loaded from one file under a verified development trust domain (see the module note).
+/// The bed's stand-ins, loaded from one file under a verified development trust domain (see the module note): the
+/// document's [`Catalog`] plus the ring members from its key files.
 pub struct BedConfigSource {
+    catalog: Catalog,
     trust_domain: DevTrustDomain,
-    cluster: ClusterId,
-    endpoints: Vec<(EndpointId, EndpointGeneration, NamespaceScope)>,
-    assignments: Vec<(NodeId, NamespaceScope)>,
-    namespaces: Vec<NamespaceFacts>,
     token_root: Vec<RingMember>,
     token_root_active: Option<u32>,
     seal: RingSecretOpener,
     seal_key_ids: Vec<u32>,
     sealer: RingSecretSealer,
     seal_active: Option<u32>,
-    holders: Vec<(NodeId, InstanceRef)>,
-    pools: Vec<BedPoolRow>,
-    pool_node: Option<NodeId>,
 }
 
 impl fmt::Debug for BedConfigSource {
@@ -483,9 +173,7 @@ impl fmt::Debug for BedConfigSource {
         // key bytes are never rendered: ring members show their IDs only
         f.debug_struct("BedConfigSource")
             .field("trust_domain", &self.trust_domain)
-            .field("endpoints", &self.endpoints.len())
-            .field("assignments", &self.assignments.len())
-            .field("namespaces", &self.namespaces.len())
+            .field("catalog", &self.catalog)
             .field(
                 "token_root",
                 &self
@@ -496,243 +184,8 @@ impl fmt::Debug for BedConfigSource {
             )
             .field("s3_credential_seal", &self.seal_key_ids)
             .field("s3_credential_seal_active", &self.seal_active)
-            .field("pools", &self.pools.len())
             .finish_non_exhaustive()
     }
-}
-
-fn parse_id<T: core::str::FromStr>(s: &str, key: &'static str) -> Result<T, BedSourceError> {
-    s.parse()
-        .map_err(|_| field(key, "is not a canonical ID of its kind"))
-}
-
-fn scope_of(
-    tenant: &str,
-    namespace: &str,
-    key: &'static str,
-) -> Result<NamespaceScope, BedSourceError> {
-    Ok(NamespaceScope {
-        tenant: parse_id::<TenantId>(tenant, key)?,
-        namespace: parse_id::<NamespaceId>(namespace, key)?,
-    })
-}
-
-fn generation(g: u64, key: &'static str) -> Result<NonZeroU64, BedSourceError> {
-    // SEAM-02 INV-DM-22: a generation is never 0
-    NonZeroU64::new(g).ok_or_else(|| field(key, "is 0; a generation starts at 1"))
-}
-
-/// Lowercase hex, two characters per byte, nothing else.
-fn lower_hex(s: &str) -> Option<Vec<u8>> {
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let (pairs, rest) = s.as_bytes().as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    pairs
-        .iter()
-        .map(|p| Some((nibble(p[0])? << 4) | nibble(p[1])?))
-        .collect()
-}
-
-/// One namespace's authority stand-in, checked by the SEAM-03 0.25 "Wire form v1" field rules at load, so the source
-/// never holds what the adapter's answer check would refuse.
-fn authority_of(r: &NamespaceAuthorityRow) -> Result<NamespaceAuthorityStandIn, BedSourceError> {
-    let gen0 = |key: &'static str| field(key, "is 0; a generation starts at 1");
-    // SEAM-03 INV-MD-34 OD-MD-36: a baseline broker answers only trusted-infrastructure (SEAM-02 INV-DM-11); the
-    // confidential class refuses the file rather than load a view the adapter would refuse on every read
-    let trust_class = match r.trust_class.as_str() {
-        t if t == TrustClass::TrustedInfrastructure.as_str() => TrustClass::TrustedInfrastructure,
-        t if t == TrustClass::ConfidentialNamespace.as_str() => {
-            return Err(field(
-                "namespaces[].namespace_authority.trust_class",
-                "is the confidential class, which a baseline broker refuses (SEAM-02 INV-DM-11)",
-            ));
-        }
-        _ => {
-            return Err(field(
-                "namespaces[].namespace_authority.trust_class",
-                "is not trusted-infrastructure",
-            ));
-        }
-    };
-    // SEAM-03 INV-MD-38 OD-MD-36: read audit is stated explicitly; there is no default and no "unspecified"
-    let read_audit = match r.read_audit.as_str() {
-        "not-required" => ReadAudit::NotRequired,
-        "required" => ReadAudit::Required,
-        _ => {
-            return Err(field(
-                "namespaces[].namespace_authority.read_audit",
-                "is not one of not-required, required",
-            ));
-        }
-    };
-    Ok(NamespaceAuthorityStandIn {
-        profile_id: parse_id::<NamespaceProfileId>(
-            &r.profile_id,
-            "namespaces[].namespace_authority.profile_id",
-        )?,
-        profile_version: ProfileVersion::new(r.profile_version)
-            .ok_or_else(|| gen0("namespaces[].namespace_authority.profile_version"))?,
-        trust_class,
-        namespace_epoch: NamespaceEpoch::new(r.namespace_epoch)
-            .ok_or_else(|| gen0("namespaces[].namespace_authority.namespace_epoch"))?,
-        storage_format_version: u16::try_from(r.storage_format_version)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| {
-                field(
-                    "namespaces[].namespace_authority.storage_format_version",
-                    "is not 1..=65535",
-                )
-            })?,
-        authz_selection: lower_hex(&r.authz_selection)
-            .and_then(|b| Selection::<ProviderRef>::from_cbe_slice(&b).ok())
-            .ok_or_else(|| {
-                field(
-                    "namespaces[].namespace_authority.authz_selection",
-                    "is not the lowercase hex of one DM-CBE Selection<ProviderRef>",
-                )
-            })?,
-        read_audit,
-        storage_provider_profile_generation: ProviderProfileGeneration::new(
-            r.storage_provider_profile_generation,
-        )
-        .ok_or_else(|| {
-            gen0("namespaces[].namespace_authority.storage_provider_profile_generation")
-        })?,
-    })
-}
-
-fn duplicate<T: PartialEq>(items: &[T]) -> bool {
-    items
-        .iter()
-        .enumerate()
-        .any(|(i, a)| items[..i].contains(a))
-}
-
-// SEAM-03 OD-MD-29: (11) the bed pool registration; leaves with the InfraCatalog Pool 0x08 / Node 0x07 records
-
-/// The longest `pools[].mount` accepted, in bytes (`PATH_MAX` less its NUL).
-const MAX_MOUNT_LEN: usize = 4095;
-
-/// A mount path in its one normalized spelling: absolute, not `/`, no control character (NUL, newline, tab, ...), at
-/// most [`MAX_MOUNT_LEN`] bytes, and no empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the
-/// raw `/`-split text, because `Path::components` silently drops an interior `.` and repeated or trailing separators.
-/// Stricter than storage's `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate
-/// and nesting checks. A space or a backslash stays legal (both are path bytes); log lines render the mount escaped.
-fn bed_mount(s: &str) -> Option<PathBuf> {
-    let rest = s.strip_prefix('/')?;
-    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.chars().any(char::is_control) {
-        return None;
-    }
-    if rest
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return None;
-    }
-    Some(PathBuf::from(s))
-}
-
-/// A filesystem UUID in its canonical text: lowercase hex in groups of 8-4-4-4-12 joined by `-`, never all zero.
-fn bed_fs_uuid(s: &str) -> Option<[u8; 16]> {
-    let groups: Vec<&str> = s.split('-').collect();
-    if groups.iter().map(|g| g.len()).ne([8, 4, 4, 4, 12]) {
-        return None;
-    }
-    let id: [u8; 16] = lower_hex(&groups.concat())?.try_into().ok()?;
-    (id != [0; 16]).then_some(id)
-}
-
-/// The declared attachment: exactly one of the SEAM-04 §3.10 names a check can compare. `unknown` is refused, never
-/// mapped: a declared class is what E2b checks the observed one against.
-fn bed_attachment(s: &str) -> Option<nv_stx_format::desc::AttachmentClass> {
-    use nv_stx_format::desc::AttachmentClass;
-    match s {
-        "dpu-pcie" => Some(AttachmentClass::DpuPcie),
-        "dpu-hba" => Some(AttachmentClass::DpuHba),
-        "host-exported" => Some(AttachmentClass::HostExported),
-        _ => None,
-    }
-}
-
-/// The `pools[]` rows, each parsed in file order, then refused as a whole for a count above [`MAX_POOLS`], a repeated
-/// pool or fs UUID, an equal or nested mount, a node that is not a holder, or a second node. Returns the rows and the
-/// one node they name (`None` for no rows). Every refusal names the key and the rule, never a value.
-fn pools_of(
-    rows: &[PoolRow],
-    holders: &[(NodeId, InstanceRef)],
-) -> Result<(Vec<BedPoolRow>, Option<NodeId>), BedSourceError> {
-    let pools = rows
-        .iter()
-        .map(|r| {
-            Ok(BedPoolRow {
-                node: parse_id::<NodeId>(&r.node, "pools[].node")?,
-                mount: bed_mount(&r.mount).ok_or_else(|| {
-                    field(
-                        "pools[].mount",
-                        "is not an absolute path in its one normalized spelling",
-                    )
-                })?,
-                pool: parse_id::<nv_stx_types::id::PoolId>(&r.pool, "pools[].pool")?,
-                fs_uuid: bed_fs_uuid(&r.fs_uuid).ok_or_else(|| {
-                    field(
-                        "pools[].fs_uuid",
-                        "is not a non-zero lowercase 8-4-4-4-12 UUID",
-                    )
-                })?,
-                attachment: bed_attachment(&r.attachment).ok_or_else(|| {
-                    field(
-                        "pools[].attachment",
-                        "is not one of dpu-pcie, dpu-hba, host-exported",
-                    )
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>, BedSourceError>>()?;
-    if pools.len() > MAX_POOLS {
-        return Err(field("pools", "lists more than 16 rows"));
-    }
-    let ids: Vec<_> = pools.iter().map(|p| p.pool).collect();
-    if duplicate(&ids) {
-        return Err(field("pools[].pool", "is listed twice"));
-    }
-    let uuids: Vec<_> = pools.iter().map(|p| p.fs_uuid).collect();
-    if duplicate(&uuids) {
-        return Err(field("pools[].fs_uuid", "is listed twice"));
-    }
-    // SEAM-04 INV-PF-10: no pool root lies under another (component-wise, as storage's `pools` rule)
-    let nested = pools.iter().enumerate().any(|(i, a)| {
-        pools[..i]
-            .iter()
-            .any(|b| a.mount.starts_with(&b.mount) || b.mount.starts_with(&a.mount))
-    });
-    if nested {
-        return Err(field(
-            "pools[].mount",
-            "repeats or nests another row's mount",
-        ));
-    }
-    if pools
-        .iter()
-        .any(|p| !holders.iter().any(|(n, _)| *n == p.node))
-    {
-        return Err(field("pools[].node", "is not a node in holders[]"));
-    }
-    // the bed's single-node limit (lane nv-stx's Q1 ruling): it goes when E4/E5 dispatch by locator
-    let node = pools.first().map(|p| p.node);
-    if pools.iter().any(|p| Some(p.node) != node) {
-        return Err(field(
-            "pools[].node",
-            "names a second node; the bed's rows name one node",
-        ));
-    }
-    Ok((pools, node))
 }
 
 /// Reads one ring key file: an absolute path to a regular file (not a symlink), mode 0600 or tighter, owned by this
@@ -1136,7 +589,17 @@ pub async fn seed_credential_in<T: SeedTxn>(
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
         None
     } else {
-        Some(namespace_stripe_rows(&rec.scope, s)?)
+        // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
+        // accepted); CP-019's check refuses a stripe-0 creation without it. An existing namespace gets none (no backfill)
+        let mut rows = namespace_stripe_rows(&rec.scope, s)?;
+        rows.push(crate::backup_coverage::creation_row(&rec.scope)?);
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::row_reads(&rows)? {
+            let v = txn.get(&key).await?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_rows(&rows, &stored)?;
+        Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
     let mirror = principal_mirror_row(txn, rec).await?;
@@ -1362,6 +825,540 @@ pub async fn seed_bucket(
     }
 }
 
+/// One bed binding to write (WP-D1-07 task 3): the bucket's first binding, generation 1, `Enabled` and `Active`, with
+/// the bucket's binding-set head row at generation 1 (SEAM-03 §3.6.11 R22, R23). Every ID is drawn by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingSeed {
+    /// The bucket's namespace.
+    pub scope: NamespaceScope,
+    /// The bucket, which must already exist in `scope` (`bed-seed-bucket`).
+    pub bucket: BucketId,
+    pub binding: nv_stx_types::id::BindingId,
+    pub installation: nv_stx_types::id::InstallationId,
+    /// The release the binding pins: the dev gate's `release_digest` on a bed.
+    pub release_digest: [u8; 32],
+    pub schema_digest: [u8; 32],
+    /// The hooks, in strictly increasing hook order (R22).
+    pub subscriptions: Vec<nv_stx_metadata::records::plugin_binding::Subscription>,
+}
+
+/// What the binding seed did. Only `Written` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingSeedOutcome {
+    /// The binding at generation 1 and the bucket's head row at generation 1.
+    Written,
+    /// The bucket already has a head row (it has been bound before); nothing was written. This seed writes a
+    /// bucket's first binding only.
+    AlreadyBound,
+    /// The namespace has no such bucket; nothing was written.
+    BucketAbsent,
+}
+
+/// The two rows of a bucket's first binding, `(key, value)`, owned by its namespace, checked by CP-019's own
+/// write-set rule ([`crate::authority::check_plugin_binding_coupling`]) before anything is written.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a binding the R22 rules refuse (no subscription, an unoffered mode, ...); the codecs'
+/// refusals.
+pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
+    use crate::authority::{BindingWrite, check_plugin_binding_coupling};
+    use nv_stx_metadata::authority::{PluginBindingKey, Record};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, EffectiveState, PluginBinding,
+    };
+    let s = &seed.scope;
+    let binding = PluginBinding {
+        binding_id: seed.binding.as_bytes().to_vec(),
+        generation: 1,
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        installation_id: seed.installation.as_bytes().to_vec(),
+        installation_generation: 1,
+        release_digest: seed.release_digest.to_vec(),
+        schema_digest: seed.schema_digest.to_vec(),
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: seed.subscriptions.clone(),
+        order: 1,
+    };
+    let head = BindingSetHead {
+        binding_set_generation: 1,
+    };
+    let kb = PluginBindingKey::binding(seed.bucket, seed.binding, 1)?.encode_in(s)?;
+    let kh = PluginBindingKey::head(seed.bucket).encode_in(s)?;
+    let (mut bb, mut bh) = (Vec::new(), Vec::new());
+    binding.encode_body(&mut bb)?;
+    head.encode_body(&mut bh)?;
+    // SEAM-03 INV-MD-38: R22/R23, the binding is written only with its bucket's head row
+    check_plugin_binding_coupling([
+        BindingWrite {
+            key: &kb,
+            put: Some((PluginBinding::SCHEMA_ID, PluginBinding::SCHEMA_VERSION, &bb)),
+        },
+        BindingWrite {
+            key: &kh,
+            put: Some((
+                BindingSetHead::SCHEMA_ID,
+                BindingSetHead::SCHEMA_VERSION,
+                &bh,
+            )),
+        },
+    ])?;
+    let vb = crate::record_value::encode_owned(s, &kb, &binding)?;
+    let vh = crate::record_value::encode_owned(s, &kh, &head)?;
+    Ok(vec![(kb, vb), (kh, vh)])
+}
+
+/// The ID and time of the `binding.changed` event a bed binding write emits. The bed tool draws both: CP-019 mints no
+/// ID (SEAM-03 INV-MD-59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingEvent {
+    pub id: nv_stx_types::id::OutboxEventId,
+    /// Advisory wall time in nanoseconds (SEAM-03 §3.6.6: ordering uses `commit_order`).
+    pub time_ns: i64,
+}
+
+/// Appends one `binding.changed` event carrying `data` to `scope`'s outbox partition 0 (a bucket-level event, SEAM-03
+/// §3.12), in the transaction of the binding write it describes (SEAM-16 §3.18.4). It takes the partition head's
+/// `next_order` and rewrites the head at its stored revision plus one, so a concurrent writer of the head conflicts at
+/// commit. Its `policy_generation` is the namespace's NsPolicy stripe 0.
+async fn emit_binding_changed<T: BindingChangeTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+    event: BindingEvent,
+    data: &nv_stx_metadata::records::plugin_binding::BindingChanged,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::authority::{OutboxEventKey, OutboxPartitionHeadKey};
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::outbox::{OutboxEvent, OutboxPartitionHead, event_type};
+    let data = data.encode()?;
+    let sk = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(scope)?;
+    let policy_generation = match txn.get(&sk).await? {
+        Some(v) => {
+            crate::authority::decode_record::<PolicyStripe>(&sk, &v)?
+                .record
+                .policy_generation
+        }
+        // SEAM-03 INV-MD-38: a namespace holding a bucket has its stripes; none here is malformed, never generation 1
+        None => {
+            return Err(MdCodecError::ValueMalformed(
+                "a namespace with a bucket has no NsPolicy stripe 0",
+            )
+            .into());
+        }
+    };
+    let hk = OutboxPartitionHeadKey { partition: 0 }.encode_in(scope)?;
+    let (order, revision) = match txn.get(&hk).await? {
+        Some(v) => {
+            let h = crate::authority::decode_record::<OutboxPartitionHead>(&hk, &v)?;
+            (h.record.next_order, Some(h.revision))
+        }
+        None => (1, None),
+    };
+    let overflow = || {
+        MdError::from(MdCodecError::ValueMalformed(
+            "outbox head next_order exhausted",
+        ))
+    };
+    let next_order = order.checked_add(1).ok_or_else(overflow)?;
+    let ek = OutboxEventKey {
+        partition: 0,
+        commit_order: order,
+        event: event.id,
+    }
+    .encode_in(scope)?;
+    let body = OutboxEvent {
+        id: event.id.as_bytes().to_vec(),
+        r#type: event_type(EventClass::BindingChanged),
+        time_ns: event.time_ns,
+        partition: 0,
+        commit_order: order,
+        commit_id: Vec::new(),
+        policy_generation,
+        trace_id: Vec::new(),
+        data: data.to_vec(),
+    };
+    let head = OutboxPartitionHead {
+        next_order,
+        last_event_id: event.id.as_bytes().to_vec(),
+    };
+    let ev = crate::record_value::encode_owned(scope, &ek, &body)?;
+    // SEAM-03 INV-MD-31: the event at the head's next order, the head advanced past it at its revision plus one
+    let hv = match revision {
+        None => crate::record_value::encode_owned(scope, &hk, &head)?,
+        Some(r) => {
+            let r = r.checked_add(1).ok_or_else(|| {
+                MdError::from(MdCodecError::ValueMalformed("record_revision overflows"))
+            })?;
+            crate::record_value::encode_owned_at(scope, &hk, &head, r)?
+        }
+    };
+    txn.insert(ek, ev).await?;
+    txn.put(hk, hv).await?;
+    Ok(())
+}
+
+/// [`seed_binding`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
+///
+/// # Errors
+/// As [`seed_binding`].
+pub async fn seed_binding_in<T: BindingChangeTxn>(
+    txn: &mut T,
+    seed: &BindingSeed,
+    event: BindingEvent,
+) -> Result<BindingSeedOutcome, MdError> {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingChanged, BindingSetHead, DesiredState, DisableMode,
+    };
+    // every row is built and checked before the store is touched
+    let rows = binding_rows(seed)?;
+    let rk = BucketRecordKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-03: only a bucket of this namespace is bound; the record passes the §3.5 owner check
+    match txn.get(&rk).await? {
+        None => return Ok(BindingSeedOutcome::BucketAbsent),
+        Some(v) => {
+            crate::authority::decode_record::<BucketRecord>(&rk, &v)?;
+        }
+    }
+    let hk = PluginBindingKey::head(seed.bucket).encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-38: R23, a bound bucket's head row is advanced from its stored value by a writer that can
+    // overwrite; this seed inserts only, so it binds a never-bound bucket and reports any other
+    if let Some(v) = txn.get(&hk).await? {
+        crate::authority::decode_record::<BindingSetHead>(&hk, &v)?;
+        return Ok(BindingSeedOutcome::AlreadyBound);
+    }
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
+    // Rule (SEAM-16 §3.18.4): the binding's creation emits binding.changed in its own transaction
+    let changed = BindingChanged {
+        bucket: seed.bucket,
+        binding: seed.binding,
+        binding_generation: 1,
+        binding_set_generation: 1,
+        desired: DesiredState::Enabled,
+        disable_mode: DisableMode::Unspecified,
+    };
+    emit_binding_changed(txn, &seed.scope, event, &changed).await?;
+    Ok(BindingSeedOutcome::Written)
+}
+
+/// Writes a bucket's first binding, with its `binding.changed` event, in one TiKV transaction (bed tooling only, like
+/// [`seed_bucket`]).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the R22/R23 checks or for malformed stored state (a namespace
+/// without its NsPolicy stripe 0 included), or the store's failure class; nothing is written.
+pub async fn seed_binding(
+    client: &tikv_client::TransactionClient,
+    seed: &BindingSeed,
+    event: BindingEvent,
+) -> Result<BindingSeedOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match seed_binding_in(&mut txn, seed, event).await {
+        Ok(BindingSeedOutcome::Written) => match txn.commit().await {
+            Ok(_) => Ok(BindingSeedOutcome::Written),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
+/// [`SeedTxn`] with the overwrite, delete and bounded range read a binding change needs (bed tooling only, like
+/// [`SeedTxn`]: TiKV's optimistic transaction, or the tests' in-memory double).
+pub trait BindingChangeTxn: SeedTxn {
+    /// Writes `value` at `key`, over any stored value.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> impl Future<Output = Result<(), MdError>>;
+    /// Deletes `key`.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn delete(&mut self, key: Vec<u8>) -> impl Future<Output = Result<(), MdError>>;
+    /// At most `limit` rows of `[start, end)` in key order, read in this transaction.
+    ///
+    /// # Errors
+    /// The store's failure class (never a short answer).
+    fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Row>, MdError>>;
+}
+
+impl BindingChangeTxn for tikv_client::Transaction {
+    async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), MdError> {
+        tikv_client::Transaction::put(self, key, value)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+    async fn delete(&mut self, key: Vec<u8>) -> Result<(), MdError> {
+        tikv_client::Transaction::delete(self, key)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<Row>, MdError> {
+        let pairs = tikv_client::Transaction::scan(self, start..end, limit)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
+    }
+}
+
+/// A change of one binding's desired state (SEAM-16 §3.7.3). On a bed nothing runs under a binding between two tool
+/// runs, so the effective state follows at once: `Enable` is `Active`, `Disable` is `Disabled` (a product writer moves
+/// through `Pending`, `Draining` or `Cancelling` instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingChange {
+    Enable,
+    /// With its SEAM-16 disable mode (`Drain` or `Cancel`).
+    Disable(nv_stx_metadata::records::plugin_binding::DisableMode),
+}
+
+/// What a binding change did. Only `Changed` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingChangeOutcome {
+    /// The binding's next generation replaced its current row, and the bucket's head row advanced.
+    Changed {
+        generation: u64,
+        binding_set_generation: u64,
+    },
+    /// The binding already had that desired state (and disable mode); nothing was written.
+    Unchanged { generation: u64 },
+    /// The bucket has no such binding (or has never been bound); nothing was written.
+    BindingAbsent,
+    /// The namespace has no such bucket; nothing was written.
+    BucketAbsent,
+}
+
+/// The next generation of `current` under `change`, or `None` when `current` already is that state.
+fn next_binding(
+    current: &nv_stx_metadata::records::plugin_binding::PluginBinding,
+    change: BindingChange,
+) -> Result<Option<nv_stx_metadata::records::plugin_binding::PluginBinding>, MdError> {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, EffectiveState};
+    let (desired, mode, effective) = match change {
+        BindingChange::Enable => (DesiredState::Enabled, 0, EffectiveState::Active),
+        BindingChange::Disable(m) => (DesiredState::Disabled, m as i32, EffectiveState::Disabled),
+    };
+    if current.desired_state == desired as i32 && current.disable_mode == mode {
+        return Ok(None);
+    }
+    let generation = current.generation.checked_add(1).ok_or_else(|| {
+        MdError::from(MdCodecError::ValueMalformed("binding generation overflows"))
+    })?;
+    Ok(Some(
+        nv_stx_metadata::records::plugin_binding::PluginBinding {
+            generation,
+            desired_state: desired as i32,
+            disable_mode: mode,
+            effective_state: effective as i32,
+            reason: 0,
+            ..current.clone()
+        },
+    ))
+}
+
+/// [`change_binding`]'s reads and writes in `txn`; the caller commits only a `Changed` outcome.
+///
+/// The change keeps one live row per binding: it inserts the next generation, deletes the current one and advances
+/// the bucket's head row (R23), all checked by CP-019's write-set rule first, and appends its `binding.changed` event
+/// (`event`) to the namespace's outbox partition 0. A reader of the bucket therefore never sees two generations of one
+/// binding.
+///
+/// # Errors
+/// As [`change_binding`].
+pub async fn change_binding_in<T: BindingChangeTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    binding: nv_stx_types::id::BindingId,
+    change: BindingChange,
+    event: BindingEvent,
+) -> Result<BindingChangeOutcome, MdError> {
+    use crate::authority::{BindingWrite, check_plugin_binding_coupling};
+    use nv_stx_metadata::authority::{PluginBindingKey, Record};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingChanged, BindingSetHead, DesiredState, DisableMode, PluginBinding,
+    };
+    if matches!(change, BindingChange::Disable(DisableMode::Unspecified)) {
+        return Err(MdCodecError::ValueMalformed("a disable names its mode").into());
+    }
+    let rk = BucketRecordKey { bucket }.encode_in(scope)?;
+    // SEAM-03 INV-MD-03: only a bucket of this namespace is changed; the record passes the §3.5 owner check
+    match txn.get(&rk).await? {
+        None => return Ok(BindingChangeOutcome::BucketAbsent),
+        Some(v) => {
+            crate::authority::decode_record::<BucketRecord>(&rk, &v)?;
+        }
+    }
+    // the binding's rows: generations sort newest first (inv_u64), the newest at the generation-u64::MAX key
+    let start = PluginBindingKey::binding(bucket, binding, u64::MAX)?.encode_in(scope)?;
+    let mut end = PluginBindingKey::binding(bucket, binding, 1)?.encode_in(scope)?;
+    end.push(0);
+    let rows = txn.scan(start, end, 2).await?;
+    let hk = PluginBindingKey::head(bucket).encode_in(scope)?;
+    let head = match txn.get(&hk).await? {
+        Some(v) => Some(crate::authority::decode_record::<BindingSetHead>(&hk, &v)?),
+        None => None,
+    };
+    let (ck, current, head) = match (rows.as_slice(), head) {
+        ([], _) => return Ok(BindingChangeOutcome::BindingAbsent),
+        // SEAM-03 INV-MD-38: R23, a binding under a bucket with no head row is malformed, never unbound
+        (_, None) => {
+            return Err(
+                MdCodecError::ValueMalformed("a binding under a bucket with no head row").into(),
+            );
+        }
+        ([(k, v)], Some(h)) => (
+            k.clone(),
+            crate::authority::decode_record::<PluginBinding>(k, v)?.record,
+            h,
+        ),
+        // SEAM-03 INV-MD-38: this writer keeps one live row per binding; two are refused, never guessed between
+        _ => {
+            return Err(MdCodecError::ValueMalformed(
+                "a binding has more than one live generation",
+            )
+            .into());
+        }
+    };
+    let Some(next) = next_binding(&current, change)? else {
+        return Ok(BindingChangeOutcome::Unchanged {
+            generation: current.generation,
+        });
+    };
+    let set_generation = head
+        .record
+        .binding_set_generation
+        .checked_add(1)
+        .ok_or_else(|| {
+            MdError::from(MdCodecError::ValueMalformed(
+                "binding_set_generation overflows",
+            ))
+        })?;
+    // SEAM-03 INV-MD-38: §3.5, a rewrite stamps the stored record_revision plus one
+    let head_revision = head
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| MdError::from(MdCodecError::ValueMalformed("record_revision overflows")))?;
+    let new_head = BindingSetHead {
+        binding_set_generation: set_generation,
+    };
+    let nk = PluginBindingKey::binding(bucket, binding, next.generation)?.encode_in(scope)?;
+    let (mut nb, mut hb) = (Vec::new(), Vec::new());
+    next.encode_body(&mut nb)?;
+    new_head.encode_body(&mut hb)?;
+    // SEAM-03 INV-MD-38: R22/R23, the binding change is written only with its bucket's head row
+    check_plugin_binding_coupling([
+        BindingWrite {
+            key: &nk,
+            put: Some((PluginBinding::SCHEMA_ID, PluginBinding::SCHEMA_VERSION, &nb)),
+        },
+        BindingWrite {
+            key: &ck,
+            put: None,
+        },
+        BindingWrite {
+            key: &hk,
+            put: Some((
+                BindingSetHead::SCHEMA_ID,
+                BindingSetHead::SCHEMA_VERSION,
+                &hb,
+            )),
+        },
+    ])?;
+    let nv = crate::record_value::encode_owned(scope, &nk, &next)?;
+    let hv = crate::record_value::encode_owned_at(scope, &hk, &new_head, head_revision)?;
+    let (desired, disable_mode) = match change {
+        BindingChange::Enable => (DesiredState::Enabled, DisableMode::Unspecified),
+        BindingChange::Disable(m) => (DesiredState::Disabled, m),
+    };
+    let changed = BindingChanged {
+        bucket,
+        binding,
+        binding_generation: next.generation,
+        binding_set_generation: set_generation,
+        desired,
+        disable_mode,
+    };
+    txn.insert(nk, nv).await?;
+    txn.delete(ck).await?;
+    txn.put(hk, hv).await?;
+    // Rule (SEAM-16 §3.18.4): every binding lifecycle transaction emits binding.changed in the same transaction
+    emit_binding_changed(txn, scope, event, &changed).await?;
+    Ok(BindingChangeOutcome::Changed {
+        generation: next.generation,
+        binding_set_generation: set_generation,
+    })
+}
+
+/// Changes one binding's desired state in one TiKV transaction (bed tooling only, like [`seed_binding`]). Two
+/// concurrent changes of a bucket both write its head row, so one of them fails at commit and writes nothing.
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the R22/R23 checks or for malformed stored state (a binding without
+/// a head row, two live generations of one binding), or the store's failure class; nothing is written.
+pub async fn change_binding(
+    client: &tikv_client::TransactionClient,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    binding: nv_stx_types::id::BindingId,
+    change: BindingChange,
+    event: BindingEvent,
+) -> Result<BindingChangeOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match change_binding_in(&mut txn, scope, bucket, binding, change, event).await {
+        Ok(out @ BindingChangeOutcome::Changed { .. }) => match txn.commit().await {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
 fn ring_state(s: &str) -> Result<RingKeyState, BedSourceError> {
     match s {
         "active" => Ok(RingKeyState::Active),
@@ -1392,22 +1389,7 @@ impl BedConfigSource {
         domain: &DevTrustDomain,
         uids: UidView,
     ) -> Result<Self, BedSourceError> {
-        let bad = |rule| BedSourceError::File {
-            path: path.to_path_buf(),
-            rule,
-        };
-        let md = std::fs::metadata(path).map_err(|_| bad("cannot be read"))?;
-        if md.len() > MAX_FILE_LEN {
-            return Err(bad("is larger than 64 KiB"));
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take(MAX_FILE_LEN + 1).read_to_end(&mut bytes))
-            .map_err(|_| bad("cannot be read"))?;
-        if bytes.len() as u64 > MAX_FILE_LEN {
-            return Err(bad("is larger than 64 KiB"));
-        }
-        Self::from_json_with(&bytes, domain, uids)
+        Self::from_json_with(&crate::catalog::read_bounded(path)?, domain, uids)
     }
 
     /// [`load`](Self::load) over bytes already read (the file checks aside).
@@ -1428,103 +1410,17 @@ impl BedConfigSource {
         domain: &DevTrustDomain,
         uids: UidView,
     ) -> Result<Self, BedSourceError> {
-        let file: File = serde_json::from_slice(bytes).map_err(|e| BedSourceError::Shape {
-            line: e.line(),
-            column: e.column(),
-        })?;
-        if file.schema != SCHEMA {
-            return Err(field("schema", "is not nv-stx.bed-metadata-source.v1"));
-        }
-        // a second check, never the gate: the gate is the verified domain the caller holds
-        if file.trust_domain != domain.as_str() {
-            return Err(field(
-                "trust_domain",
-                "differs from the node's verified trust domain",
-            ));
-        }
-        let cluster = parse_id::<ClusterId>(&file.cluster, "cluster")?;
-        let endpoints = file
-            .endpoints
-            .iter()
-            .map(|r| {
-                let g = generation(r.generation, "endpoints[].generation")?;
-                Ok((
-                    parse_id::<EndpointId>(&r.endpoint, "endpoints[].endpoint")?,
-                    EndpointGeneration::new(g.get())
-                        .ok_or_else(|| field("endpoints[].generation", "is 0"))?,
-                    scope_of(&r.tenant, &r.namespace, "endpoints[].namespace")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, BedSourceError>>()?;
-        // one current generation per endpoint: two rows would make the answer depend on list order
-        let ids: Vec<_> = endpoints.iter().map(|(e, ..)| *e).collect();
-        if duplicate(&ids) {
-            return Err(field("endpoints[].endpoint", "is listed twice"));
-        }
-        let assignments = file
-            .assignments
-            .iter()
-            .map(|r| {
-                Ok((
-                    parse_id::<NodeId>(&r.node, "assignments[].node")?,
-                    scope_of(&r.tenant, &r.namespace, "assignments[].namespace")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, BedSourceError>>()?;
-        let namespaces = file
-            .namespaces
-            .iter()
-            .map(|r| {
-                let scope = scope_of(&r.tenant, &r.namespace, "namespaces[].namespace")?;
-                let principal_mirrors = r
-                    .principal_mirrors
-                    .iter()
-                    .map(|m| {
-                        Ok((
-                            parse_id::<PrincipalId>(
-                                &m.principal,
-                                "namespaces[].principal_mirrors[].principal",
-                            )?,
-                            generation(
-                                m.generation,
-                                "namespaces[].principal_mirrors[].generation",
-                            )?,
-                            principal_facts_of(m, &scope)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, BedSourceError>>()?;
-                let principals: Vec<_> = principal_mirrors.iter().map(|(p, ..)| *p).collect();
-                if duplicate(&principals) {
-                    return Err(field(
-                        "namespaces[].principal_mirrors[].principal",
-                        "is listed twice",
-                    ));
-                }
-                // SEAM-07 OD-S3-28: v1 knows only the explicit none; anything else is refused, never read as none
-                if r.default_bucket_profile != "none" {
-                    return Err(field(
-                        "namespaces[].default_bucket_profile",
-                        "is not the explicit none",
-                    ));
-                }
-                Ok(NamespaceFacts {
-                    scope,
-                    tenant_mirror: generation(r.tenant_mirror, "namespaces[].tenant_mirror")?,
-                    principal_mirrors,
-                    owner: r
-                        .owner
-                        .as_deref()
-                        .map(|o| parse_id::<PrincipalId>(o, "namespaces[].owner"))
-                        .transpose()?,
-                    default_bucket_profile: DefaultBucketProfile::None,
-                    authority: authority_of(&r.namespace_authority)?,
+        let (catalog, file) = Catalog::parse_unsigned(bytes, |td| {
+            // a second check, never the gate: the gate is the verified domain the caller holds
+            if td == domain.as_str() {
+                Ok(())
+            } else {
+                Err(DocumentError::Field {
+                    key: "trust_domain",
+                    rule: "differs from the node's verified trust domain",
                 })
-            })
-            .collect::<Result<Vec<_>, BedSourceError>>()?;
-        let scopes: Vec<_> = namespaces.iter().map(|n| n.scope).collect();
-        if duplicate(&scopes) {
-            return Err(field("namespaces[].namespace", "is listed twice"));
-        }
+            }
+        })?;
         let token_ids: Vec<u32> = file.token_root.iter().map(|r| r.key_id).collect();
         if duplicate(&token_ids) {
             return Err(field("token_root[].key_id", "is listed twice"));
@@ -1577,48 +1473,15 @@ impl BedConfigSource {
             .map_err(|_| field("s3_credential_seal_active", "is not a usable key"))?;
         let seal = RingSecretOpener::new(members)
             .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;
-        // (0.22) the ResolveRead holder map: node -> storage instance; optional (none gives zero candidates and the
-        // LB falls back), each node and each instance at most once
-        let holders = file
-            .holders
-            .iter()
-            .map(|r| {
-                Ok((
-                    parse_id::<NodeId>(&r.node, "holders[].node")?,
-                    InstanceRef {
-                        id: parse_id::<InstanceId>(&r.instance, "holders[].instance")?,
-                        generation: InstanceGeneration::new(
-                            generation(r.instance_generation, "holders[].instance_generation")?
-                                .get(),
-                        )
-                        .ok_or_else(|| field("holders[].instance_generation", "is 0"))?,
-                    },
-                ))
-            })
-            .collect::<Result<Vec<_>, BedSourceError>>()?;
-        let hn: Vec<_> = holders.iter().map(|(n, _)| *n).collect();
-        // an instance is its id (the generation is only its fence): the same instance at two generations is listed twice
-        let hi: Vec<_> = holders.iter().map(|(_, i)| i.id).collect();
-        if duplicate(&hn) || duplicate(&hi) {
-            return Err(field("holders[]", "lists a node or an instance twice"));
-        }
-        // (0.28) the pool rows, after the holders they must name
-        let (pools, pool_node) = pools_of(&file.pools, &holders)?;
         Ok(Self {
+            catalog,
             trust_domain: domain.clone(),
-            cluster,
-            endpoints,
-            assignments,
-            namespaces,
             token_root,
             token_root_active: file.token_root_active,
             seal,
             seal_key_ids,
             sealer,
             seal_active: file.s3_credential_seal_active,
-            holders,
-            pools,
-            pool_node,
         })
     }
 
@@ -1627,112 +1490,103 @@ impl BedConfigSource {
         &self.trust_domain
     }
 
+    /// The document's stand-ins, the same [`Catalog`] a product build loads signed.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
     /// The cluster's `authority_id` for sealed tokens (OD-MD-29 stand-in).
     pub fn cluster(&self) -> ClusterId {
-        self.cluster
+        self.catalog.cluster()
     }
 
     /// The bed's pool registrations (`pools[]`, OD-MD-29 item (11)), in file order; empty when the file lists none.
     pub fn pools(&self) -> &[BedPoolRow] {
-        &self.pools
+        self.catalog.pools()
     }
 
     /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
     pub fn pool_node(&self) -> Option<NodeId> {
-        self.pool_node
+        self.catalog.pool_node()
+    }
+
+    /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read
+    /// may be sent to. Storage's option (A) refuses to start when it is more than one (its read barrier is per process).
+    pub fn holder_count(&self) -> usize {
+        self.catalog.holder_count()
+    }
+
+    /// The storage nodes the bed names as record holders (`holders[]`), in file order: q90's DeleteBucket fences every
+    /// other one's window row.
+    pub fn holder_nodes(&self) -> Vec<NodeId> {
+        self.catalog.holder_nodes()
     }
 
     /// The namespaces `node` holds a ServiceAssignment for (`assignments[]`, OD-MD-29 stand-in), in file order: the
     /// bed's expansion of a `pool` service scope (D9-4 pilot). Empty for a node the file does not assign.
-    // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from, never a wider set
     pub fn assigned_namespaces(&self, node: &NodeId) -> Vec<NamespaceScope> {
-        self.assignments
-            .iter()
-            .filter(|(n, _)| n == node)
-            .map(|(_, s)| *s)
-            .collect()
+        self.catalog.assigned_namespaces(node)
+    }
+
+    /// Every namespace the file lists (`namespaces[]`), in file order, whatever `assignments[]` says (see
+    /// [`Catalog::namespaces`]).
+    pub fn namespaces(&self) -> Vec<NamespaceScope> {
+        self.catalog.namespaces()
     }
 
     /// The namespace's default bucket profile, or `None` for a namespace the file does not list (OD-MD-29 stand-in;
     /// read by CreateBucket once that path exists).
     pub fn default_bucket_profile(&self, scope: &NamespaceScope) -> Option<DefaultBucketProfile> {
-        self.facts(scope).map(|n| n.default_bucket_profile)
+        self.catalog.default_bucket_profile(scope)
     }
 
     /// The marker's length (keeps the marker referenced by the source's own code).
     pub fn marker_len() -> usize {
         BED_SOURCE_MARKER.len()
     }
-
-    fn facts(&self, scope: &NamespaceScope) -> Option<&NamespaceFacts> {
-        // SEAM-03 INV-MD-02: keyed by the whole (tenant, namespace) scope, never by the namespace ID alone
-        self.namespaces.iter().find(|n| n.scope == *scope)
-    }
 }
 
 impl EndpointDirectory for BedConfigSource {
     fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
-        self.endpoints
-            .iter()
-            .find(|(id, gen_, _)| id == e && *gen_ == g)
-            .map(|(_, _, s)| *s)
+        self.catalog.namespace_of(e, g)
     }
 }
 
 impl ServiceAssignments for BedConfigSource {
     fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool {
-        self.assignments
-            .iter()
-            .any(|(node, s)| *node == peer.node && s == scope)
+        self.catalog.is_assigned(peer, scope)
     }
 }
 
 impl crate::lb_adapter::seal::Sealed for BedConfigSource {}
 
+// SEAM-03 INV-MD-61 OD-MD-29: every guard stand-in is the catalog's, the one parser's rows
 impl GuardStandIns for BedConfigSource {
     fn principal_mirror(
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
     ) -> Option<NonZeroU64> {
-        self.facts(scope)?
-            .principal_mirrors
-            .iter()
-            .find(|(p, ..)| p == principal)
-            .map(|(_, g, _)| *g)
+        self.catalog.principal_mirror(scope, principal)
     }
-    // SEAM-03 INV-MD-02 OD-MD-29: (0.32) only the asked namespace's row of that principal, never another namespace's
-    // SEAM-03 INV-MD-16: (0.32 §12 D13) the facts and the generation come from that one tuple, never two lookups
     fn principal_facts(
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
     ) -> Option<FencedFacts> {
-        self.facts(scope)?
-            .principal_mirrors
-            .iter()
-            .find(|(p, ..)| p == principal)
-            .map(|(_, g, f)| FencedFacts {
-                facts: *f,
-                mirror_generation: *g,
-            })
+        self.catalog.principal_facts(scope, principal)
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
-        self.facts(scope).map(|n| n.tenant_mirror)
+        self.catalog.tenant_mirror(scope)
     }
     fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
-        self.facts(scope)?.owner
+        self.catalog.namespace_owner(scope)
     }
     fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
-        self.facts(scope).map(|n| n.authority.clone())
+        self.catalog.namespace_authority(scope)
     }
-    // SEAM-03 INV-MD-02 OD-MD-29: (0.30) only the asked scope's endpoint rows, matched on the whole (tenant, namespace)
     fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
-        self.endpoints
-            .iter()
-            .filter(|(_, _, s)| s == scope)
-            .map(|(e, g, _)| (*e, *g))
-            .collect()
+        self.catalog.endpoints_of(scope)
     }
 }
 
@@ -1755,10 +1609,7 @@ impl TokenRootRing for BedConfigSource {
 // SEAM-03 INV-MD-33 OD-MD-29: (0.22) the ResolveRead holder map of the bed; a hint, never authority
 impl HolderDirectory for BedConfigSource {
     fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
-        self.holders
-            .iter()
-            .find(|(n, _)| n == node)
-            .map(|(_, i)| *i)
+        self.catalog.instance_of(node)
     }
 }
 

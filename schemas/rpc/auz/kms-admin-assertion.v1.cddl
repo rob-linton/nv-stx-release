@@ -1,0 +1,70 @@
+x-nv-stx-seam: SEAM-14
+x-nv-stx-seam-version: 1.0
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-14 §3.20.1 `KmsAdminAssertion` v1 (OD-AUZ-27 (a); WP-D3-14 task 6 slice 3a; written by the SEAM-14 owner's
+; order with its first code). Codec and payload checks: crates/nv-stx-auth/src/assertion.rs. Signer check (SEAM-13
+; §3.19.1 `authz-assertion`, CT-ID-52): crates/nv-stx-identity/src/signing.rs. Consumer: nv-stx-kms-core
+; `admin::verify_admin_request`.
+;
+; Envelope (§3.20.1 "Form"; SEAM-13 §3.19.1 "Encoding"): an untagged COSE_Sign1 under SEAM-02 §3.16b
+; `nvstx-dcbor-v1`: protected header { 1 (alg) => -7 (ES256), 3 (content type) =>
+; "application/nvstx-kms-admin-assertion+cbor;v=1", 33 (x5chain) => [signer leaf DER, its `svc` issuing CA DER] },
+; unprotected header empty, external_aad empty, signature the fixed 64-byte r || s. The payload below is the embedded
+; bstr, itself a `nvstx-dcbor-v1` item.
+;
+; Choices this file makes where §3.20.1 names a field but not its bytes, each [PROPOSED] (SEAM-14 owner, WP-D3-14
+; task 6 slice 3a):
+; - [PROPOSED] Integer map keys 1-13 in the §3.20.1 field order (key 13 `member` after the §3.20.1 fields). Every key but 9 is required; an unknown key, a
+;   duplicate key (the dcbor profile refuses it), a wrong type or an out-of-range value refuses the whole payload.
+; - [PROPOSED] IDs are the SEAM-02 16-byte forms, never zero: principal_id a `PrincipalId` (kind 0x000F),
+;   session_id the session's `CredentialId` (kind 0x0018; SEAM-14 §3.7 sessions are credentials), approval_id a
+;   `KmsApprovalId` (0x0074), member_id a `KmsMemberId` (0x0070), tenant and namespace a `TenantId` and `NamespaceId`.
+; - [PROPOSED] roles are the SEAM-14 §3.9 built-in role names as text (`namespace.key-admin`, `system.kms-admin`,
+;   `node.kms-officer`, `system.security-admin`, ...), 1 to 16 of them, strictly ascending by their UTF-8 bytes (so
+;   the array has one encoding and no duplicate), each 1 to 64 bytes of [a-z0-9._-].
+; - [PROPOSED] authority is SEAM-02 §3.6 `AuthorityScope` as [wire value, ID]: 1 node (NodeId), 2 cluster
+;   (ClusterId). Wire value 3 (console) is refused: no console authority mints a KMS assertion (§3.20.1 "Minted by").
+; - [PROPOSED] audience is the SEAM-17 text form `kms:<authority_id>` (SEAM-17 §3.21.3), with the `KeyAuthorityId`
+;   (kind 0x0062) in its SEAM-02 canonical text (`ka_` and 26 lowercase Crockford base32), 33 bytes in all.
+; - [PROPOSED] op is the SEAM-22 §3.19 op code, at most 0xFFFF.
+; - op_digest is SHA-256 over `KmsAdminRequest.op_body` exactly as carried (§3.20.1 "Payload").
+; - [PROPOSED] scope mirrors `KmsAdminRequest.scope` (SEAM-22 §3.19 oneof): [1] fleet, [2, member_id] one member,
+;   [3, tenant, namespace] one namespace.
+; - [PROPOSED] ttl_ms is 1 to 60000 (§3.20.1 caps it at 60 000); the assertion is valid on trusted time from
+;   issued_at_ms (inclusive) to issued_at_ms + ttl_ms (exclusive).
+; - nonce is 16 bytes (§3.20.1); the KMS refuses a nonce it has seen within the assertion's lifetime. [PROPOSED] (SEAM-14
+;   owner decision, 9 Nov 2026, WP-D3-14 task 6 slice 3b) the KMS persists every nonce that passed verification in its
+;   state store (SEAM-22 family 0x41) with its monotonic high-water time and seeds its replay set from it at start, so a
+;   restart does not reopen a window.
+; - [PROPOSED] member (key 13, required; SEAM-14 owner decision, 9 Nov 2026, WP-D3-14 task 6 slice 3b) is the
+;   `KmsMemberId` (0x0070) of the one KMS member the assertion is for. The audience names the whole authority, so the
+;   member binding is what makes a second member of the same authority refuse it (AUZ_TOKEN_INVALID, as audience).
+; - [PROPOSED] the payload is at most 1024 bytes, and the whole COSE_Sign1 at most 8192 bytes.
+
+kms-admin-assertion = {
+  1 => bstr .size 16,                   ; principal_id: PrincipalId
+  2 => [1*16 role-name],                ; roles: strictly ascending, no duplicate
+  3 => bstr .size 16,                   ; session_id: the session's CredentialId
+  4 => authority,
+  5 => tstr .size 33,                   ; audience: "kms:" + KeyAuthorityId text
+  6 => uint .le 65535,                  ; op: SEAM-22 §3.19 op code
+  7 => bstr .size 32,                   ; op_digest: SHA-256(op_body)
+  8 => scope,
+  ? 9 => bstr .size 16,                 ; approval_id: KmsApprovalId, only when executing an approved request
+  10 => uint,                           ; issued_at_ms: Unix milliseconds on the minter's trusted time
+  11 => 1..60000,                       ; ttl_ms
+  12 => bstr .size 16,                  ; nonce
+  13 => bstr .size 16,                  ; member: KmsMemberId of the one KMS member it is for
+}
+
+role-name = tstr .regexp "[a-z0-9._-]{1,64}"
+
+authority = node-authority / cluster-authority
+node-authority = [1, node_id: bstr .size 16]
+cluster-authority = [2, cluster_id: bstr .size 16]
+
+scope = fleet-scope / member-scope / namespace-scope
+fleet-scope = [1]
+member-scope = [2, member_id: bstr .size 16]
+namespace-scope = [3, tenant_id: bstr .size 16, namespace_id: bstr .size 16]
