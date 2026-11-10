@@ -45,6 +45,7 @@
 
 mod api;
 mod log_sink;
+mod release_keys;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -669,6 +670,45 @@ pub(crate) fn prepare_serving(
         }
         api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
     })?;
+    // SEAM-23 INV-CON-48: no console key may be a release key; their points are taken once, here, for this check and
+    // every PUT /v1/system/trust (K9, K10)
+    let mut points: release_keys::ConsolePoints = [("", [0; 65]); 4];
+    let names = [
+        TLS_KEY,
+        ANCHOR_KEY,
+        api::issuer::DEVICE_CA_KEY,
+        api::issuer::DESIRED_STATE_KEY,
+    ];
+    for (slot, name) in points.iter_mut().zip(names) {
+        let spki = keys.public_key_spki(name).map_err(|e| key_failure(&e))?;
+        let point = release_keys::p256_point(&spki).ok_or_else(|| {
+            Failure(
+                EX_CONFIG,
+                format!("console key store: the {name} key is not an uncompressed ECDSA P-256 key"),
+            )
+        })?;
+        *slot = (name, point);
+    }
+    let stored = store
+        .trust()
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    if let Some((name, key_id)) = stored
+        .as_ref()
+        .and_then(|t| release_keys::first_release_collision(&points, &t.policy))
+    {
+        tracing::error!(
+            f.key = name,
+            f.key_id = %key_id,
+            "console: the stored trust policy lists a console key as a release-signing key; refusing to serve"
+        );
+        return Err(Failure(
+            EX_CONFIG,
+            format!(
+                "console trust policy: trust key {key_id} is the console's own {name} key, which can never sign \
+                 releases (SEAM-23 INV-CON-48); refusing to serve"
+            ),
+        ));
+    }
     // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
     // OPTIONAL client certificate verified under the device-management CA's subject and key
     let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
@@ -685,6 +725,7 @@ pub(crate) fn prepare_serving(
         issuer,
         packages,
         state_dir.to_path_buf(),
+        points,
     )
     .ok_or_else(|| {
         Failure(

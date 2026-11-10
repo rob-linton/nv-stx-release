@@ -301,6 +301,9 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
+        (kinds::EXT_INSTALLATION_FAILED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -373,6 +376,9 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
+        Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
+        Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -718,6 +724,21 @@ fn error_code_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// The fields every `ext.installation.*` member shares: the hosted instance (1-64 bytes, `[a-z][a-z0-9-]*`), the
+/// 32-byte `ArtifactDigest` and a generation of at least 1. `code` is checked per kind by the caller.
+fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditCodecError> {
+    let i = c.instance.as_bytes();
+    ensure(
+        i.len() <= 64
+            && i.first().is_some_and(u8::is_ascii_lowercase)
+            && i.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
+        "details.instance",
+    )?;
+    ensure(c.artifact.len() == 32, "details.artifact")?;
+    ensure(c.generation >= 1, "details.generation")
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -915,6 +936,14 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+            installation_change_ok(c)?;
+            ensure(c.code.is_empty(), "details.code")
+        }
+        Details::ExtInstallationFailed(c) => {
+            installation_change_ok(c)?;
+            ensure(error_code_ok(&c.code), "details.code")
         }
         Details::RpcRequestRejected(r) => {
             ensure(
