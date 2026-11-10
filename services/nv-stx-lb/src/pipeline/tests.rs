@@ -8820,3 +8820,42 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
 }
+
+/// nv-stx2's card profile (10 November 2026), the DeleteObjects bucket hint: the hint decides nothing.
+/// PRESERVE: the owner's first DeleteObjects is decided on two reads (discovery, decision) and accepted (with no EXEC
+/// client, the not-ready 503 at `Stage::Authorized`), which writes the hint.
+/// DENY: the bucket's owner changes before the owner's second DeleteObjects; its first entry takes the hint (one read,
+/// the 3rd ReadPolicyState), sees the new owner in that read's own answer and the whole request is 403, never accepted
+/// on the first request's facts.
+#[test]
+fn delete_objects_on_a_bucket_hint_is_refused_when_the_owner_changed() {
+    let mut changed = world();
+    // the second request's one hinted read (the 3rd ReadPolicyState) answers the bucket owned by another principal
+    changed.tweaks = vec![(2, double::Tweak::Owner(OTHER))];
+    let req = || {
+        (
+            delete_objects("own", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+            DEL_BODY.to_vec(),
+        )
+    };
+    let (a, d, _) = answers_with_bodies("p-dobj-hint", changed, vec![req(), req()]);
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (503, Stage::Authorized),
+        "PRESERVE the owner's first request: accepted, got {:?}",
+        a[0].code.name()
+    );
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the DeleteObjects after the owner changed",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_eq!(a[1].stage, Stage::Authz);
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        3,
+        "2 for the first request, then 1 on the hint"
+    );
+}
