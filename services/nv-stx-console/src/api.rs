@@ -261,8 +261,13 @@ impl Console {
             resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
         // slice 3a R3: an import still pending at open was interrupted by a restart; it fails, and the console does not
-        // start if that cannot be recorded
-        .filter(|c| crate::store::import_op::sweep_interrupted(&c.store, enroll::now_ms()).is_ok())
+        // start if that cannot be recorded. A store refused by the same-boot poison marker keeps the process up
+        // without reading or writing its state (every handler answers 503 until a reboot replays it), so it is not
+        // swept here: the sweep runs at the open that replays it.
+        .filter(|c| {
+            c.store.refused()
+                || crate::store::import_op::sweep_interrupted(&c.store, enroll::now_ms()).is_ok()
+        })
     }
 
     /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
