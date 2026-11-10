@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -310,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_POLICY_SET, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
@@ -377,6 +379,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -386,6 +389,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtRecoveryPolicySet(_) => kinds::MGT_RECOVERY_POLICY_SET,
         Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
@@ -812,6 +816,20 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.policy_class",
             )
         }
+        Details::MgtRecoveryPolicySet(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // SEAM-18 INV-TEL-07: digests only, 32 bytes each, at most the policy's 8 keys
+            ensure(
+                !m.key_ids.is_empty()
+                    && m.key_ids.len().is_multiple_of(32)
+                    && m.key_ids.len() <= 256,
+                "details.key_ids",
+            )
+        }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.principal_id), "details.principal_id")?;
@@ -872,9 +890,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConBindingRemoved(c) => {
             ensure(id16(&c.binding_id), "details.binding_id")?;
-            ensure(id16(&c.claim_id), "details.claim_id")?;
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
-            ensure((1..=8).contains(&c.cause), "details.cause")
+            // (SEAM-23 §3.7.3) a local unregister names no claim; a claim failure names its claim and cause. The two
+            // forms never mix, so a failed claim cannot pass for an unregister or the reverse
+            if c.initiator == 0 {
+                ensure(id16(&c.claim_id), "details.claim_id")?;
+                ensure((1..=8).contains(&c.cause), "details.cause")?;
+                ensure(c.from_state == 0, "details.from_state")?;
+                ensure(
+                    c.credential_generation == 0,
+                    "details.credential_generation",
+                )?;
+                ensure(!c.unchanged, "details.unchanged")
+            } else {
+                ensure(c.initiator == 1, "details.initiator")?;
+                ensure(c.claim_id.is_empty(), "details.claim_id")?;
+                ensure(c.cause == 0, "details.cause")?;
+                ensure(matches!(c.from_state, 1 | 3 | 4), "details.from_state")?;
+                ensure(c.unchanged == (c.from_state == 4), "details.unchanged")
+            }
         }
         Details::ConDevSessionInvalidated(c) => {
             ensure(id16(&c.node_id), "details.node_id")?;
@@ -952,6 +986,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoReplayRecordQuarantined(q) => {
+            ensure(id16(&q.segment_id), "details.segment_id")?;
+            ensure(q.reason_code != 0, "details.reason_code")?;
+            // both identities name the record's decoded OBJECT_META, or neither does (a scan-level quarantine)
+            ensure(
+                q.commit_id.is_empty() == q.internal_generation.is_empty()
+                    && opt_len(&q.commit_id, 16)
+                    && opt_len(&q.internal_generation, 16)
+                    && (q.commit_id.is_empty()
+                        || (id16(&q.commit_id) && id16(&q.internal_generation))),
+                "details.commit_id",
+            )
         }
         Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
             installation_change_ok(c)?;
