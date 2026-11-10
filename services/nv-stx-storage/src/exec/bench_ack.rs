@@ -253,6 +253,18 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. The answer
+/// is yes on every node of a bed that names more than one storage node, whatever this node's own write mode. A node
+/// whose PUTs all take two-sync still serves reads, DELETEs, Completes and DeleteBucket that must wait on another
+/// node's answered, unpublished PUTs. That node may have hit the start's automatic fallback (unreadable versioning,
+/// writer-lock acquire) or have one-sync off. Without a window, [`cross_node_barrier`] and [`fence_nodes`] would pass
+/// those requests: a stale read, or a DeleteBucket over a pending PUT. Such a node's row lists nothing ([`BenchAck::admit`]
+/// gives it no place), so it never holds another node.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn starts_window(_ack: &BenchAck, holders: usize) -> bool {
+    holders > 1
+}
+
 /// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
 /// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
 /// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,

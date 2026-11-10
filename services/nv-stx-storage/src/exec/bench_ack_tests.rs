@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
-    read_barrier, versioned_buckets, writer_lock_multi_node_fallback,
+    read_barrier, starts_window, versioned_buckets, writer_lock_multi_node_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -83,6 +83,26 @@ fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     assert!(ack.admit(bucket(1), b"k").is_some());
     ack.two_sync_process("test: another reason");
     assert!(ack.admit(bucket(2), b"other").is_none());
+}
+
+/// q90 (nv-stx8's finding, 10 November 2026). DENY: a node whose own PUTs all take two-sync still starts its window on
+/// a multi-node bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass
+/// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
+/// and one-sync off. ALLOW: one storage node needs no window. Red with the old start condition (`object_meta() &&
+/// !two_sync_everywhere()`).
+#[test]
+fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
+    let fallback = object_meta_gate(None, true).expect("on");
+    fallback.two_sync_process("test: versioning unread within the PD timeout");
+    let off = BenchAck::default();
+    for ack in [&fallback, &off] {
+        for holders in [2, 3, 16] {
+            assert!(starts_window(ack, holders));
+        }
+        assert!(!starts_window(ack, 1));
+    }
+    // its own row never lists a bucket: the fallback node takes no place
+    assert!(fallback.admit(bucket(1), b"k").is_none());
 }
 
 /// A writer-lock transaction's deadline `secs` from now.
