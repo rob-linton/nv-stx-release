@@ -32,8 +32,11 @@ pub mod health;
 pub mod inventory;
 /// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
 pub mod logs;
+/// The `0x0042` IdempotencyRecord host-journal payload codec (SEAM-17 §3.6; SEAM-20 §3.16 record fields).
+pub mod idempotency;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+pub mod jcs;
 pub mod meta;
 /// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
 pub mod metrics;
@@ -53,11 +56,16 @@ pub mod pcfg;
 /// The node's package staging reservations (SEAM-17 §3.12 node routes):
 /// `GET /v1/system/nodes/{node_id}/reservations`.
 pub mod reservations;
+// WP-D1-18 slice 1a: the 0x8012 RecoveryPolicy payload and the policy route's wire types (SEAM-17 §3.19)
+pub mod recovery;
 /// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
 /// `GET /v1/system/nodes/{node_id}/resource-policy`.
 pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// The supervisor-channel (SCC) messages of `schemas/rpc/mgmt/v1/service-control.proto` (SEAM-17 §3.21.1), first
+/// slice: `Hello`/`HelloAck` with the per-launch instance-token check, and the `KmsAdmin`/`KmsAdminResult` relay.
+pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
 /// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.

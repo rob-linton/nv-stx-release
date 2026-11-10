@@ -579,6 +579,11 @@ async fn route<S: AsyncRead + Unpin>(
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
+    // SEAM-17 INV-MGT-03: a Recovery row is agent.recovery.local's (§3.19; recovery_https is not implemented), so a node
+    // session asking for it here is misdirected (421), before any handler; a recovery token never reaches this point
+    if matches!(row.class, RouteClass::Recovery { .. }) {
+        return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
+    }
     // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
     // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
     // a caller without the row's role learns nothing about the family.
@@ -758,6 +763,9 @@ fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
         listeners.push("agent.admin.local".to_owned());
+    }
+    if host.recovery.login.is_bound() {
+        listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
     Some(discovery::Readiness::empty_host(

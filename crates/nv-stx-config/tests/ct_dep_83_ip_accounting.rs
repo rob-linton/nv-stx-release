@@ -1,5 +1,5 @@
 //! CT-DEP-83: IP accounting on every shipped core unit (SEAM-19 §3.5, INV-DEP-67). Every `.service`, `.socket` and
-//! `.slice` file under `packaging/core/systemd/` sets `IPAccounting=yes` exactly once, in its own type section
+//! `.slice` file under `packaging/core/systemd/` and `packaging/console/systemd/` sets `IPAccounting=yes` exactly once, in its own type section
 //! (`[Service]`, `[Socket]`, `[Slice]`), and no `.path` or `.timer` unit names it: those units have no cgroup. The
 //! oracle is the file text read against that unit-type rule, never a list of the files this change edited. A unit
 //! type the rule does not name fails the test, so a new kind of unit gets a decision rather than a silent pass.
@@ -9,6 +9,29 @@ use std::path::{Path, PathBuf};
 
 fn unit_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core/systemd")
+}
+
+/// The console package's units (WP-D3-29 task 8); its slices are the core's files.
+fn console_unit_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/console/systemd")
+}
+
+/// The sorted unit file names in `dir`.
+fn unit_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("harness: {} is not readable (NO DATA): {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every rule violation among the units in `dir`.
+fn violations(dir: &Path, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter_map(|n| check(n, &std::fs::read_to_string(dir.join(n)).unwrap()).err())
+        .collect()
 }
 
 /// The section a unit type's `IPAccounting=` belongs in, or `None` for a type without a cgroup.
@@ -66,26 +89,27 @@ fn check(name: &str, text: &str) -> Result<(), String> {
 
 #[test]
 fn ct_dep_83_every_core_service_and_slice_accounts_ip() {
-    let mut names: Vec<String> = std::fs::read_dir(unit_dir())
-        .unwrap_or_else(|e| {
-            panic!(
-                "harness: {} is not readable (NO DATA): {e}",
-                unit_dir().display()
-            )
-        })
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
+    let names = unit_names(&unit_dir());
     let count = |ext: &str| names.iter().filter(|n| n.ends_with(ext)).count();
     // Non-vacuity: the core ships the agent, the helper and the updater, their two path units and nine slices.
     assert!(
         count(".service") >= 3 && count(".slice") >= 9 && count(".path") >= 2,
         "harness: the core unit set is not the one shipped (NO DATA): {names:?}"
     );
-    let bad: Vec<String> = names
-        .iter()
-        .filter_map(|n| check(n, &std::fs::read_to_string(unit_dir().join(n)).unwrap()).err())
-        .collect();
+    let bad = violations(&unit_dir(), &names);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The same rule over the console package's own units (packaging/console/systemd).
+#[test]
+fn ct_dep_83_every_console_unit_accounts_ip() {
+    let names = unit_names(&console_unit_dir());
+    // Non-vacuity: the console package ships nv-stx-console.service.
+    assert!(
+        names.iter().any(|n| n == "nv-stx-console.service"),
+        "harness: the console unit set is not the one shipped (NO DATA): {names:?}"
+    );
+    let bad = violations(&console_unit_dir(), &names);
     assert!(bad.is_empty(), "{bad:#?}");
 }
 

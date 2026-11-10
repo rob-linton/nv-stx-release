@@ -1,0 +1,391 @@
+//! `console dev sessions …` (WP-D1-04) through the console harness of [`super`] (the in-process `console-tls-v1`
+//! server that records every byte it is sent and answers what the test scripts, with the problem documents the real
+//! `nv-stx-console` renders for the same refusals).
+//!
+//! - ALLOW: create sends exactly `{cards, workspace, permitted_operations, external_test_endpoints, ttl_s}` and a 201
+//!   exits 0 with the view printed; list, show and stop send their routes and the bearer.
+//! - DENY: stop by another administrator is the concealed 404 (the router's owner rule), exit 5; a card without `dev`
+//!   is `CON_ACTION_NOT_DELEGATED`, exit 4; an unknown card or session, and a console that is not `pdk`, are the
+//!   concealed 404, exit 5; a lost answer to create or stop is 12; every malformed argument is 2 with no connection.
+
+use std::io::Read as _;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+use super::{Fixture, no_connection, serve_script};
+use crate::remote::EXIT_USAGE;
+
+const ND1: &str = "nd_00000000000000000000000001";
+const ND2: &str = "nd_00000000000000000000000002";
+const DS: &str = "ds_00000000000000000000000001";
+const VIEW: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"created","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
+const ITEMS: &str = r#"{"items":[{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"created","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}]}"#;
+const STOPPED: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"stopped","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
+/// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (SEAM-20 INV-ERR-06).
+const CONCEALED: &str = "{\"type\":\"urn:nv-stx:problem:not_found\",\"title\":\"Not found\",\"status\":404,\
+\"code\":\"not_found\",\"detail\":\"The resource does not exist.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+/// `CON_ACTION_NOT_DELEGATED`: the card's binding does not delegate `dev`.
+const NOT_DELEGATED: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\
+\"status\":403,\"code\":\"permission_denied\",\"detail_code\":\"CON_ACTION_NOT_DELEGATED\",\
+\"detail\":\"The action group is not delegated.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// The head and the body a request sent.
+fn sent(got: &[u8]) -> (String, String) {
+    let text = String::from_utf8(got.to_vec()).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+fn json(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap()
+}
+
+const CREATE: [&str; 10] = [
+    "console",
+    "dev",
+    "sessions",
+    "create",
+    "--card",
+    ND1,
+    "--workspace",
+    "ws-lab-1",
+    "--operations",
+    "builds",
+];
+
+/// Serves one connection that reads the whole request (head and `Content-Length` body), then closes without an
+/// answer: the request reached the console and its answer was lost.
+fn serve_and_drop(l: &TcpListener, cfg: &Arc<ServerConfig>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l = l.try_clone().unwrap();
+    let cfg = Arc::clone(cfg);
+    std::thread::spawn(move || {
+        let (tcp, _) = l.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut got = Vec::new();
+        let mut b = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\n") {
+            match tls.read(&mut b) {
+                Ok(1) => got.push(b[0]),
+                _ => break,
+            }
+        }
+        let len = String::from_utf8_lossy(&got)
+            .to_ascii_lowercase()
+            .split("\r\n")
+            .find_map(|h| h.strip_prefix("content-length: ").map(str::to_owned))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut rest = vec![0u8; len];
+        if len > 0 && tls.read_exact(&mut rest).is_ok() {
+            got.extend_from_slice(&rest);
+        }
+        tls.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls);
+        let _ = tx.send(got);
+    });
+    rx
+}
+
+/// ALLOW: create sends `POST /dev/v1/sessions` with the bearer and exactly the console's `CreateRequest` (`ttl_s` only
+/// when `--ttl` is given, the cards in canonical form and in order); the 201's view is printed and the exit is 0.
+#[test]
+fn dev_sessions_create_sends_the_exact_body_and_prints_the_view() {
+    let f = Fixture::new("ds-create");
+    let mut full: Vec<&str> = CREATE.to_vec();
+    full.extend([
+        "--card",
+        ND2,
+        "--endpoint-allow",
+        "https://test.example:9000/x",
+        "--endpoint-allow",
+        "10.0.0.1:443",
+        "--ttl",
+        "3600",
+    ]);
+    let cases = [
+        (
+            full,
+            serde_json::json!({
+                "cards": [ND1, ND2],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+                "external_test_endpoints": ["https://test.example:9000/x", "10.0.0.1:443"],
+                "ttl_s": 3600,
+            }),
+        ),
+        (
+            {
+                let mut v = CREATE.to_vec();
+                v[9] = "builds,artifacts,dev.capabilities.get";
+                v
+            },
+            serde_json::json!({
+                "cards": [ND1],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds", "artifacts", "dev.capabilities.get"],
+                "external_test_endpoints": [],
+            }),
+        ),
+    ];
+    for (verb, want) in cases {
+        let got = serve_script(&f.l, &f.cfg, vec![(201, VIEW)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{VIEW}\n"), "{verb:?}");
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with("POST /dev/v1/sessions HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nContent-Type: application/json\r\n"),
+            "{head}"
+        );
+        assert_eq!(json(&body), want, "{verb:?}");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// ALLOW: list, show and stop (by the session's creator) send their routes with the bearer; stop's body is the `{}`
+/// the console takes; each 200 is printed and exits 0.
+#[test]
+fn dev_sessions_list_show_and_stop_send_their_routes() {
+    let f = Fixture::new("ds-verbs");
+    assert_eq!(json(ITEMS)["items"][0], json(VIEW));
+    for (verb, line, body, answer) in [
+        (
+            vec!["console", "dev", "sessions", "list"],
+            "GET /dev/v1/sessions HTTP/1.1".to_owned(),
+            "",
+            ITEMS,
+        ),
+        (
+            vec!["console", "dev", "sessions", "show", DS],
+            format!("GET /dev/v1/sessions/{DS} HTTP/1.1"),
+            "",
+            VIEW,
+        ),
+        (
+            vec!["console", "dev", "sessions", "stop", DS],
+            format!("POST /dev/v1/sessions/{DS}/stop HTTP/1.1"),
+            "{}",
+            STOPPED,
+        ),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, answer)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{answer}\n"), "{verb:?}");
+        let (head, sent_body) = sent(&got.recv().unwrap());
+        assert!(head.starts_with(&line), "{head}");
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+            "{head}"
+        );
+        assert_eq!(sent_body, body, "{verb:?}");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// DENY: what the console refuses never exits 0. Stop by another administrator is the router's owner rule, the
+/// concealed 404 (exit 5), the same answer as an unknown session; a card whose binding lacks `dev` is
+/// `CON_ACTION_NOT_DELEGATED` (4); a card the console has not registered is the concealed 404 (5); a console that is
+/// not `pdk` answers every `/dev/v1` route with the concealed 404 (5).
+#[test]
+fn dev_session_refusals_exit_by_their_problem() {
+    let f = Fixture::new("ds-deny");
+    let stop = ["console", "dev", "sessions", "stop", DS];
+    let show = ["console", "dev", "sessions", "show", DS];
+    let list = ["console", "dev", "sessions", "list"];
+    for (verb, status, problem, exit, needle) in [
+        (&stop[..], 404, CONCEALED, 5, "not_found"),
+        (&show[..], 404, CONCEALED, 5, "not_found"),
+        (
+            &CREATE[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (&CREATE[..], 404, CONCEALED, 5, "not_found"),
+        (&list[..], 404, CONCEALED, 5, "not_found"),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(status, problem)]);
+        let (code, out, err) = f.call(&f.pin, verb);
+        assert_eq!(code, exit, "{verb:?}: {err}");
+        assert!(err.contains(&format!("HTTP {status}")), "{err}");
+        assert!(out.contains(needle), "{out}");
+        let _ = got.recv().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// DENY: a create or a stop whose answer was lost after the request went out is `outcome_unknown` (12), never 0 and
+/// never "nothing done", and stderr says the session may have been created or stopped; a lost list is a read (13).
+#[test]
+fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
+    let f = Fixture::new("ds-lost");
+    for (verb, exit, what) in [
+        (&CREATE[..], 12, Some("may have created the session")),
+        (
+            &["console", "dev", "sessions", "stop", DS][..],
+            12,
+            Some("may have stopped the session"),
+        ),
+        (&["console", "dev", "sessions", "list"][..], 13, None),
+    ] {
+        let got = serve_and_drop(&f.l, &f.cfg);
+        let (code, out, err) = f.call(&f.pin, verb);
+        assert_eq!(code, exit, "{verb:?}: {err}");
+        assert!(out.is_empty(), "{verb:?}");
+        assert!(err.contains("no response"), "{err}");
+        match what {
+            Some(w) => assert!(err.contains(w), "{err}"),
+            None => assert!(!err.contains("may have"), "{err}"),
+        }
+        assert!(!got.recv().unwrap().is_empty(), "the request went out");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// DENY: every argument outside the console's bounds and forms, an ID that could reshape the path, and the create
+/// options on any other verb are usage errors (2) before any connection.
+#[test]
+fn dev_session_arguments_are_checked_before_any_connection() {
+    /// `CREATE` with `extra` appended.
+    fn with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        CREATE
+            .iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .collect()
+    }
+    /// `CREATE` with word `i` replaced by `s`.
+    fn replace(i: usize, s: &str) -> Vec<&str> {
+        let mut v: Vec<&str> = CREATE.to_vec();
+        v[i] = s;
+        v
+    }
+    let f = Fixture::new("ds-opts");
+    let seventeen: Vec<String> = (1..=17).map(|n| format!("nd_{n:026}")).collect();
+    let mut too_many_cards: Vec<&str> = CREATE[..4].to_vec();
+    for c in &seventeen {
+        too_many_cards.extend(["--card", c.as_str()]);
+    }
+    too_many_cards.extend(["--workspace", "ws", "--operations", "builds"]);
+    let ops65 = vec!["op"; 65].join(",");
+    let ws65 = "w".repeat(65);
+    let ep257 = "e".repeat(257);
+    let mut too_many_endpoints = CREATE.to_vec();
+    for _ in 0..17 {
+        too_many_endpoints.extend(["--endpoint-allow", "h:1"]);
+    }
+    let bad: Vec<Vec<&str>> = vec![
+        // cards: none, not an ID, a path, a duplicate, 17
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--workspace",
+            "ws",
+            "--operations",
+            "builds",
+        ],
+        replace(5, "nd_x"),
+        replace(5, "../registered-devices"),
+        replace(5, "nd_00000000000000000000000001?x=1"),
+        with(&["--card", ND1]),
+        too_many_cards,
+        // workspace: missing, capitals, a space, 65 bytes, twice
+        CREATE
+            .iter()
+            .take(6)
+            .copied()
+            .chain(["--operations", "builds"])
+            .collect(),
+        replace(7, "WS"),
+        replace(7, "ws lab"),
+        replace(7, &ws65),
+        with(&["--workspace", "ws-2"]),
+        // operations: missing, a capital, an empty name, 65 of them
+        CREATE.iter().take(8).copied().collect(),
+        replace(9, "Builds"),
+        replace(9, "builds,,artifacts"),
+        replace(9, &ops65),
+        // endpoints: too long, a space, a control byte, empty, 17
+        with(&["--endpoint-allow", &ep257]),
+        with(&["--endpoint-allow", "a b"]),
+        with(&["--endpoint-allow", "a\tb"]),
+        with(&["--endpoint-allow", ""]),
+        too_many_endpoints,
+        // ttl: below and above the range, a sign, not a number, twice
+        with(&["--ttl", "59"]),
+        with(&["--ttl", "86401"]),
+        with(&["--ttl", "+60"]),
+        with(&["--ttl", "1h"]),
+        with(&["--ttl", "60", "--ttl", "60"]),
+        // session IDs: not an ID, a path, a reshaped path or query
+        vec!["console", "dev", "sessions", "show", "ds_x"],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "show",
+            "../../v1/system/registered-devices",
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "stop",
+            "ds_00000000000000000000000001/builds",
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "stop",
+            "ds_00000000000000000000000001?x=1",
+        ],
+        vec!["console", "dev", "sessions", "show", ND1],
+        // the create options on another verb
+        vec!["console", "dev", "sessions", "list", "--card", ND1],
+        vec!["console", "dev", "sessions", "show", DS, "--ttl", "60"],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "stop",
+            DS,
+            "--workspace",
+            "ws",
+        ],
+        vec!["console", "devices", "list", "--operations", "builds"],
+        vec!["console", "groups", "list", "--endpoint-allow", "h:1"],
+        // other verbs' options on these, and no or an unknown verb
+        with(&["--if-match", "1"]),
+        with(&["--reason", "x"]),
+        vec!["console", "dev", "sessions", "list", "--user-code", "ABCD"],
+        vec!["console", "dev", "sessions"],
+        vec!["console", "dev", "sessions", "reset", DS],
+        vec!["console", "dev", "sessions", "show"],
+    ];
+    for verb in bad {
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
+        assert!(out.is_empty(), "{verb:?}");
+        assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
