@@ -13,13 +13,15 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "12"
+REFERENCE_VERSION = "13"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
 # SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
 # reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
 # reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
 # run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
 # (abis-platform-release.json, a run's "abi_basis": "platform_release").
+# reference v13 (PR/agent-supplied-deps, append-only): step 7 with a non-empty dependency set. A plugin, a profile pinning
+# that plugin's digest, and the card fixture with that digest installed (platform-fixture-dependency.json).
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -1390,9 +1392,7 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         # ---- step 13: anti-rollback
         floor = max(policy["anti_rollback"].get(m["name"], 0), fr["min_security_version"].get(m["name"], 0))
         if m["security_version"] < floor: raise Reject("DEP_ROLLBACK_REFUSED", 13, f"security_version below {floor}")
-    # ---- step 14: development-only artifacts; a debug-tool is development-only in both modes (INV-DEP-57, 0.11)
-    if m["artifact_kind"] == "debug-tool" and not m["development_only"]:
-        raise Reject("DEP_DEV_ONLY_ARTIFACT", 14, "a debug-tool artifact must be development_only")
+    # ---- step 14: development-only artifacts
     if prod and m["development_only"]: raise Reject("DEP_DEV_ONLY_ARTIFACT", 14, "development_only artifact")
     return {"expect": "ok", "artifact_digest": digest, "signature_status": sig_status, "provenance_status": prov_status,
             "signers": signers, "builder": builder, "platform_match": sorted(set(matched))}
@@ -1432,7 +1432,7 @@ def policy(cls, keys=True, fixture_key_in_pre_release=False):
     pub_keys = [key_entry(PUB_KID, PUB_PK)] if keys or fixture_key_in_pre_release else []
     return {"schema": "nv-stx.trust-policy.v1", "policy_class": cls, "generation": 1, "roots": [],
             "publishers": [{"publisher_id": "fixture-publisher", "keys": pub_keys,
-                            "allowed_kinds": ["core", "debug-tool"], "allowed_classes": ["core", "debug-tool"]}] if pub_keys else [],
+                            "allowed_kinds": ["core"], "allowed_classes": ["core"]}] if pub_keys else [],
             "builders": [{"builder_id": FIXTURE_BUILDER, "keys": [key_entry(BLD_KID, BLD_PK)],
                           "allowed_source_repos": [FIXTURE_REPO]}] if keys else [],
             "freshness": {"sequence": 1, "issued_at_s": NOW - 3600, "expires_at_s": NOW + 7 * 86400, "revoked_digests": [],
@@ -1584,7 +1584,7 @@ class Art:
     def files(self):
         rec = self.record if self.record is not None else build_record(self.ep)
         out = [("bin/nv-stxctl-fixture", self.ep, "0555", self.ep_zstd)]
-        if self.record is not NO_RECORD:  # a debug-tool carries no build record (SEAM-19 0.11 §3.14)
+        if self.record is not NO_RECORD:  # an artifact with no build-record file (records = [])
             out.append(("share/build-record.nv-stxctl-fixture.json", rec, "0444", False))
         out += [("share/sbom.cdx.json", jcs({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}), "0444", False),
                 ("share/config.schema.json", self.config, "0444", False)]
@@ -1654,20 +1654,7 @@ class Art:
 
 
 DEL = object()
-NO_RECORD = object()  # Art(record=NO_RECORD): no build-record file (a debug-tool, SEAM-19 0.11)
-# a debug-tool recipe stand-in: the manifest's lockfile_sha256 is its SHA-256 and source_tree_sha256 its upstream digest
-DEBUG_RECIPE = jcs({"schema": "nv-stx.pdk.debug-tool-recipe.v0", "name": "gdbserver", "artifact_kind": "debug-tool",
-                    "upstream": {"version": "18.1", "sha256": "88" * 32}})
-
-
-def debug_tool_art(**kw):
-    """A `debug-tool` with records = [] and the §3.14 0.11 build mapping; kw overrides Art knobs."""
-    patch = {"artifact_kind": "debug-tool", "execution_class": "debug-tool", "development_only": True,
-             "build": {"source_revision": REV, "source_tree_sha256": "88" * 32,
-                       "lockfile_sha256": hashlib.sha256(DEBUG_RECIPE).hexdigest(), "records": []}}
-    patch.update(kw.pop("manifest_patch", {}))
-    return Art(record=NO_RECORD, files_extra=[("share/debug-tool-recipe.json", DEBUG_RECIPE, "0444", False)],
-               manifest_patch=patch, **kw)
+NO_RECORD = object()  # Art(record=NO_RECORD): no build-record file
 
 
 def assemble(entries, end=None):
@@ -1881,16 +1868,10 @@ def cases():
     add("dev-only-production", "signed with provenance, development_only true", assemble(a[0]),
         [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14),
          dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], a[1])
-    # ---- CT-DEP-70: debug-tool packages (records = [], the 0.11 build mapping, INV-DEP-57)
-    a = debug_tool_art(sign=True, provenance=True).build()
-    add("debug-tool-development", "a debug-tool with no build record and the mapped build strings, development_only true",
-        assemble(a[0]),
-        [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified"),
-         dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14)], a[1])
-    a = debug_tool_art(sign=True, provenance=True, manifest_patch={"development_only": False}).build()
-    add("debug-tool-not-dev-only", "the same debug-tool with development_only false, signed by a key allowed debug-tool",
-        assemble(a[0]),
-        [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14), dict(dev, expect="DEP_DEV_ONLY_ARTIFACT", step=14)], a[1])
+    # ---- operator ruling q78: `debug-tool` is a retired artifact_kind (never reused); both verifiers refuse it at step 3
+    a = Art(sign=True, provenance=True, manifest_patch={"artifact_kind": "debug-tool"}).build()
+    add("retired-kind-debug-tool", "artifact_kind debug-tool, retired by operator ruling q78: refused at step 3 in both modes",
+        assemble(a[0]), [dict(prod, expect=MANIFEST, step=3), dict(dev, expect=MANIFEST, step=3)], a[1])
     a = Art(manifest_patch={"target": lambda t: dict(t, glibc_max="2.40")}).build()
     add("target-glibc-too-new", "glibc_max 2.40 on a 2.39 card", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
     # ---- SEAM-19 0.32 §3.15 "Version facts" (CT-DEP-11): the node's kernel and glibc facts are read strictly. Each run
@@ -2215,7 +2196,41 @@ def cases():
               dict(dev, expect="DEP_ABI_INCOMPATIBLE", step=6),
               dict(PASS8[0], platform=WORKER_HOST_PLATFORM_FILE)])):
         add(name, desc, assemble(a[0]), runs, a[1])
+    # v13 (append-only): SEAM-19 §3.15 step 7 with a non-empty set. The plugin differs from plugin-v10-v12-pass in its
+    # release_id alone; the profile pins its digest. DENY: the card fixture lists nothing installed, so the profile is
+    # DEP_DEPENDENCY_MISSING at step 7. ALLOW: the same bytes on the card fixture with the plugin's digest installed
+    a = plugin(release_id=DEP_PLUGIN_RELEASE)
+    add(DEP_PLUGIN_CASE, "a bucket plugin, the dependency dependency-supplied-profile pins (v13): admitted with or "
+        "without itself installed", assemble(a[0]), PASS8 + [dict(PASS8[0], platform=DEP_PLATFORM_FILE)], a[1])
+    a = Art(manifest_patch={"artifact_kind": "profile", "execution_class": "profile", "release_id": DEP_PROFILE_RELEASE,
+                            "dependencies": [{"name": "nv-stx-fixture", "artifact_kind": "plugin",
+                                              "artifact_digest": dependency_digest(a[1])}]}).build()
+    add("dependency-supplied-profile", "a profile pinning dependency-supplied-plugin's digest (v13): refused at step 7 "
+        "on a node without it, admitted on one that has it", assemble(a[0]),
+        [dict(dev, expect="DEP_DEPENDENCY_MISSING", step=7),
+         dict(dev, platform=DEP_PLATFORM_FILE, expect="ok", signature_status="not_required_development",
+              provenance_status="unverified")], a[1])
     return out
+
+
+# v13: the dependency pair's release IDs, case name and platform file (the card fixture with the plugin installed)
+DEP_PLUGIN_RELEASE, DEP_PROFILE_RELEASE = "fixture-dep-plugin-0.3.0", "fixture-dep-profile-0.3.0"
+DEP_PLUGIN_CASE, DEP_PLATFORM_FILE = "dependency-supplied-plugin", "platform-fixture-dependency.json"
+_DEP_DIGEST = []
+
+
+def dependency_digest(digest):
+    """v13: records the dependency plugin's digest as cases() builds it, for the platform file."""
+    _DEP_DIGEST[:] = [digest]
+    return digest
+
+
+def dependency_files():
+    """v13: the card fixture with dependency-supplied-plugin installed; every other fact is the card fixture's."""
+    if not _DEP_DIGEST: cases()
+    return {DEP_PLATFORM_FILE: dict(PLATFORM, note="the card fixture with dependency-supplied-plugin installed "
+                                    "(installed_dependencies lists its digest); not a measurement",
+                                    installed_dependencies=list(_DEP_DIGEST))}
 
 
 def ceilings_files():
@@ -2284,6 +2299,8 @@ def generate(d):
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     for name, c in abi_files().items():  # v12
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
+    for name, c in dependency_files().items():  # v13
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
     for name, desc, blob, runs in cases():
@@ -2335,6 +2352,9 @@ def check(d):
     for name, c in abi_files().items():  # v12: so are the ABI-basis files
         with open(os.path.join(d, name), "rb") as f:
             if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ABI facts (regenerate)")
+    for name, c in dependency_files().items():  # v13: and the dependency platform file
+        with open(os.path.join(d, name), "rb") as f:
+            if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's dependency facts (regenerate)")
     names = sorted(n[:-len(".expect.json")] for n in os.listdir(d) if n.endswith(".expect.json") and n != "policies.expect.json")
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()

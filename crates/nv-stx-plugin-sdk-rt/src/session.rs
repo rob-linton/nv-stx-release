@@ -211,6 +211,7 @@ impl<T: Transport> WorkerSession<'_, T> {
                 Ok(()) => proto::hook_result::Result::Ack(proto::Ack {}),
                 Err(e) => proto::hook_result::Result::Error(e),
             },
+            (Some(Handler::Candidate(f)), proto::hook_input::Input::Candidate(c)) => f(c),
             // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
             // never treats as success.
             (None, _) => refuse("no handler registered for this hook"),

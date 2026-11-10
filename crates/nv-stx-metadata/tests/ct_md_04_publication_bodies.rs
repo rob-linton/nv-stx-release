@@ -102,6 +102,7 @@ fn head_object() -> ObjectHead {
             etag: b"\"abc\"".to_vec(),
             last_modified_ns: T0,
             storage_class: 1,
+            tso_ordered: false,
         }),
         head_revision: 9,
         last_commit_id: b(0x63, 16),
@@ -141,6 +142,8 @@ fn version_object() -> ObjectVersion {
         payload_sha256: vec![],
         // B4: absent, the bytes are in the manifest's records
         inline_payload: vec![],
+        // q87 MP2: absent, not a Complete's version
+        upload_id: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
@@ -215,6 +218,7 @@ fn positive(f: &Fixture) {
                     etag: vec![],
                     last_modified_ns: T0,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: 10,
                 ..head_object()
@@ -420,6 +424,50 @@ fn writers_are_held_to_the_reader_rules() {
         },
     ];
     for v in cases {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    // q87 MP2 field 23 ALLOW: a manifest version linked to its upload round-trips, and its link reads back exactly
+    let linked = ObjectVersion {
+        upload_id: b(0x5C, 16),
+        ..version_object()
+    };
+    let bytes = encode_body(&linked).unwrap();
+    let back: ObjectVersion = decode_body(&bytes).unwrap();
+    assert_eq!(back.upload_link(), Some([0x5C; 16]));
+    assert_eq!(version_object().upload_link(), None);
+    // (the inline body of the third DENY is valid without its link, so the link alone is what it refuses)
+    assert!(
+        encode_body(&ObjectVersion {
+            manifest_root: None,
+            inline_payload: b(0x11, 5),
+            logical_length: 5,
+            payload_sha256: b(0x22, 32),
+            ..version_object()
+        })
+        .is_ok()
+    );
+    // DENY: a short, zero or root-less link is refused by the writer and the reader alike
+    for v in [
+        ObjectVersion {
+            upload_id: b(0x5C, 15),
+            ..version_object()
+        },
+        ObjectVersion {
+            upload_id: vec![0; 16],
+            ..version_object()
+        },
+        ObjectVersion {
+            upload_id: b(0x5C, 16),
+            manifest_root: None,
+            inline_payload: b(0x11, 5),
+            logical_length: 5,
+            payload_sha256: b(0x22, 32),
+            ..version_object()
+        },
+    ] {
         assert!(matches!(
             encode_body(&v),
             Err(MdCodecError::ValueMalformed(_))
@@ -684,6 +732,8 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
         ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),
         ns(0x19, ObjectVersionOrder::SCHEMA_ID, "ObjectVersionOrder"),
+        // #1140 R20: the ReadLease body (CP-019's `read_lease::READ_LEASE_SCHEMA_ID`, which this crate cannot link)
+        ns(0x1A, 0x0313, "ReadLease"),
         // 0.13: the inline ManifestPage (SEAM-04's page body, verbatim) and RecordDirectory
         ns(0x20, 0x0401, "SEAM-04 page body"),
         ns(0x22, 0x0307, "RecordDirectoryEntry"),
@@ -704,7 +754,16 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x71, 0x0310, "OutboxPartitionHead"),
         // WP-D0-11 (e) slice 2: the audit-sealer's cursor (outbox.v1.proto) and the R1 batch (SEAM-18's body, verbatim)
         ns(0x72, 0x0311, "OutboxConsumer"),
+        // WP-D1-07 task 3 (R22, R23): the PluginBinding bodies (plugin-binding.v1.proto; no Rust codec yet)
+        ns(0x80, 0x0318, "PluginBinding"),
+        ns(0x80, 0x0319, "BindingSetHead"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
+        // #1655 slice 5, 0x0323 since #1766: the JobIdempotencyIndex entry body (job.v1.proto)
+        ns(
+            0x86,
+            nv_stx_metadata::records::job::JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID,
+            "JobIdempotencyEntry",
+        ),
         ns(0x90, 0x1201, "AuditBatch"),
         // #1284: the deployment-domain GC coordination bodies (deployment-gc.v1.proto)
         dep(0x02, 0x0314, "SafePoint"),

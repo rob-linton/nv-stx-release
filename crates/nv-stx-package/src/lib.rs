@@ -33,6 +33,7 @@ pub mod error;
 pub mod extension;
 pub mod json;
 pub mod manifest;
+pub mod pinned;
 pub mod tar;
 pub mod trust;
 pub mod verify;
@@ -46,8 +47,9 @@ pub use extension::ceilings::{
 pub use manifest::{ArtifactManifest, DeploymentProfile, TargetTriple};
 pub use trust::{PolicyClass, PolicyInvalid, TrustPolicy};
 pub use verify::{
-    AbiBasis, AdmissionMode, DiscardSink, PlatformFacts, ProvenanceStatus, SignatureStatus,
-    StagingSink, VerificationPolicy, Verified, verify_slice, verify_stream,
+    AbiBasis, AdmissionMode, DiscardSink, PlatformFacts, Precheck, PrecheckPolicy,
+    ProvenanceStatus, SignatureStatus, StagingSink, StepResult, TARGET_STEPS, VerificationPolicy,
+    Verified, verify_slice, verify_stream, verify_target_independent,
 };
 pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 

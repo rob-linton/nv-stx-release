@@ -134,7 +134,13 @@ fn binding_expect(b: &ConsoleBinding) -> String {
         ),
         format!("state={}", b.state.code()),
         format!("ch={}", u8::from(b.channel_enabled)),
-        format!("dr={}", opt(b.last_desired_revision)),
+        format!(
+            "dr={}",
+            b.last_desired_revision.map_or_else(
+                || "-".to_owned(),
+                |d| format!("{}/{}", d.revision, hex(&d.digest))
+            )
+        ),
         format!("rf={}", opt(b.revoked_credential_floor)),
         format!("floor={floor}"),
         format!("clamps={clamps}"),

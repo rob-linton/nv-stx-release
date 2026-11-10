@@ -745,6 +745,68 @@ Descriptor admission (in addition to SEAM-16 §3.19.1 provider admission) [PROPO
    credential references.
 5. Budget fits (§3.10); otherwise `NVP_INTEGRATION_UNFIT`.
 
+#### 3.11.1 Sub-types, wire spellings and the untyped-sub-tree rule
+
+**As built** (`crates/nv-stx-platform/src/descriptor.rs`, #1570, CT-NVP-14; XO ruling of 8 November 2026, option (a))
+[PROPOSED]:
+
+- **One entry point.** `SoftwareIntegrationDescriptor::admit(bytes, ceiling)` runs, in order: the 64 KiB bound on the
+  raw bytes before parsing, the strict parse (an unknown, missing or duplicated field, a wrong type and trailing
+  non-whitespace are refused), the field rules, then admission step 4 for the installation's ceiling. The type is not
+  `Deserialize` outside the crate and cannot be built from a struct literal, so no caller holds a descriptor that
+  skipped a step. Every refusal is `NVP_DESCRIPTOR_INVALID` (§6).
+- **Untyped security-relevant sub-trees are refused when filled.** Until a code PR types them, `dependencies`,
+  `known_incompatibilities`, `credentials`, `tenant_projection` and `extensions` must be absent or empty; a descriptor
+  that fills one is refused (`Untyped`). Because `credentials` cannot be filled, step 4 refuses `KubernetesApi` and
+  `BmcSession` on a system installation for now.
+- **The other untyped sub-trees are bounded and recorded, never interpreted.** `operations`, `budget`, `coverage`,
+  `evidence` and each `platforms[].evidence` are held as opaque JSON, each element at most 8 KiB serialized, lists at
+  most 32. Nothing dispatches from `operations` until `SupportedOperation` is typed (INV-NVP-35).
+- **Wire spellings.** Field names and enum labels are the Rust names in snake_case (`controller_api`, `tech_preview`,
+  `early_access`, `bf4_stx`, `nic_mode`, `dpf_managed`, `bluefield_resident`, `not_allowed`, `pass_through`,
+  `host_memory_dma`, `kubernetes_api`, `root_helper`). `Privilege` and `PlatformDeployment` are internally tagged by
+  `kind`, and every variant is a struct variant, field-less ones included (`{"kind": "net_admin"}`); a unit variant would
+  let serde drop unknown fields. `ImmutableRef` is `{"kind": "digest" | "commit", "value": ...}`: a digest is
+  `sha256:` + 64 lower-case hex, a commit 40 lower-case hex. `source_date` is `YYYY-MM-DD`.
+
+**Shapes for the typing PR** (the fields the §3.11 table names but does not shape) [PROPOSED]. Each is
+`deny_unknown_fields`, struct variants only, bounded as written; none states a vendor fact, and vendor values stay
+"qualify in M0" per descriptor:
+
+```rust
+pub struct Dependency {                        // ≤ 32 per descriptor
+    pub on: DependencyTarget,                  // Integration { id: IntegrationId } | PlatformService { name ≤ 64 }
+    pub version: Option<BoundedString<64>>,    // a version range in the vendor's own notation; None = any
+    pub required: bool,                        // false = optional: absence degrades, never refuses
+}
+pub struct SupportedOperation {                // ≤ 32; the §3.16 allowlist
+    pub id: LifecycleOpId,                     // the closed §3.16 catalogue, unique in the descriptor; an unknown
+                                               // value is refused at parse (§5), never a free-form or vendor name
+                                               // (INV-NVP-35)
+    pub correlation_support: CorrelationSupport, // ClientCorrelation | TargetScan | None (§3.16)
+    pub resources: Vec<SelectorPattern>,       // ≤ 8; each must fall inside owned_resources
+}
+pub enum CoveragePath { Covered {}, Partial { reason: BoundedString<256> }, NotCovered {}, NotApplicable {}, Unknown {} }
+pub struct PathCoverageDecl { pub path: CoveredPath, pub coverage: CoveragePath, pub bypass: Option<BoundedString<256>> }
+                                               // `coverage.inspection` holds exactly the five §3.23 paths, each once
+pub struct EvidenceRef {                       // ≤ 32 per list
+    pub run_record: Digest,                    // sha256 of a committed run record
+    pub claim: BoundedString<128>,
+    pub uri: Option<BoundedString<512>>,
+    pub date: IsoDate,
+}
+pub struct ManifestExtension {                 // ≤ 16 keys, key [a-z0-9.-]{3,64}
+    pub critical: bool,                        // true and unknown to this build ⇒ installation rejected (§5)
+    pub value: serde_json::Value,              // ≤ 4 KiB serialized; recorded, never interpreted
+}
+```
+
+The table's shapes stand for the rest, with these bounds: `Incompatibility.reason` ≤ 256 and `ref` an `EvidenceRef`;
+`CredentialRequirement.name` `[a-z0-9-]{1,64}`, `bound_destination` ≤ 128 naming a configured destination (never a URL
+with credentials), `permitted_ops` ≤ 32 `LifecycleOpId`s, each listed in `operations`; `TenantProjection` ≤ 32 field paths from the
+closed §3.12 `IntegrationStatus` set. A typing PR lifts the "refused when filled" rule only for the sub-tree it types,
+with its golden cases, and CT-NVP-14 keeps one refusal per sub-tree still untyped.
+
 ### 3.12 Integration state model and projections
 
 [ARCH] Inspection distinguishes available, installed, running, admitted and qualified state for each named node and
@@ -1480,8 +1542,10 @@ L358). Routes are registered by SEAM-17; NVP supplies bodies [PROPOSED where mar
   `Registry::snapshot()` reads the records and the generation under one read lock. On a card today that is one record:
   `clock-servo/system`, owned by `platform-os`, with nv-stx delegated `observe`.
 - **Fields.** `node_id` and `registry_generation`.
-  - `owners`: every owner id a record or delegation names, ascending by number, without 0. Only 1 `nv-stx` and 2
-    `platform-os` carry a name; the others are null.
+  - `owners`: every owner id a record or delegation names, ascending by number, without 0. The §3.4 well-known ids carry
+    their name: 1 `nv-stx`, 2 `operator-manual`, 3 `platform-os` (`nv_stx_mgmt_api::ownership::owner_name`, #1577); the
+    others are null. The M0 clock servo's owner is 3, as `nv_stx_types::platform::OwnerId::PLATFORM_OS` and the
+    committed fsp01 registry (`tests/benchmarks/m0/platform/fsp01-registry.v0.json`) record it.
   - `records`: sorted by `PlatformResourceKind::name()`, then by resource, compared as byte strings. Each record has
     `kind`, `resource`, `generation`, `state`, `owner_id` and `delegations {delegate_id, rights, active}`.
 - **Encoding.** u64 values are decimal strings. `rights` is one closed snake_case word (`observe|use|own`); future quota
@@ -1937,14 +2001,14 @@ S3 mapping follows SEAM-20 §3.20 by kind (for example `permission_denied` ⇒ `
 |---|---|---|---|---|
 | OD-NVP-01 | Where is ownership authoritative? MVP §6 L424 limits the shared infrastructure catalog to "only the minimum" ownership/routing/placement/budget/health records and does not name platform resource ownership, so a catalog family needs explicit acceptance | (a) node journal only; (b) infra catalog only; (c) cluster-desired in infra `0x10` + node-local enforced registry in the journal; (d) cluster-desired ownership only as a section of the signed `S/config` desired configuration (CP-023), with no new catalog family, + node-local enforced registry | Interim (M0 freeze, 6 November 2026): (c), §3.6, if the M0 review accepts platform ownership as a record "needed to operate the appliance" under MVP §6 L424 (it is placement-adjacent: CP-014/CP-015 cannot place without it); otherwise (d). Both keep the node registry as the only enforcement source, work without TiKV and on KMS/ingress cards, and never import the journal as cluster authority (MVP §20 L1418) | M0 (with SEAM-03, SEAM-19, SEAM-06 OD-LK-08, which has the same L424 question) |
 | OD-NVP-02 | Which nv-stx process hosts the adapters? NVI §3 L123 requires the existing SDK/provider host and forbids a second integration daemon but never names the process | (a) nv-stx-agent supervises process-mode providers and holds authority; (b) providers inside nv-stx-storage/nv-stx-lb; (c) a separate integration daemon | Interim (M0 freeze, 6 November 2026): (a): node lifecycle and service lifecycle are node-agent duties (MVP §3 L170); providers stay outside the management host's failure boundary (ADMIN §1.1 L44; CPD §1 L45); (b) couples vendor failures to data services; (c) is forbidden (NVI §3 L123). SEAM-06 §3.15.1 lists the `ClockQualitySource` adapter under nv-stx-agent; under (a) the agent forwards from the `nv-stx-provider@nvi-08-*` process | M0, decided jointly with SEAM-19 DEP (units), SEAM-11 TOP (inventory/offline-safety caller) and SEAM-17 MGT (routes) |
-| OD-NVP-03 | Management surface for ownership | (a) new node subresource `/resource-ownership` + `S/config` section; (b) fold into `/resource-policy`; (c) only via adapter installation configuration | **Closed in draft (2 November 2026, WP-M0-04, SEAM-26 0.4): (a).** Ownership exists without any adapter (operator-manual, platform-os), so it needs its own surface, not an adapter's configuration (c) and not `/resource-policy` (b), which carries placement and budget policy. SEAM-17 already registers the routes as node-authority routes requested by this seam (SEAM-17 §3.20; CLI `node ownership`), so no SEAM-17 change is needed; SEAM-17's owner confirms as co-owner in review. Generic core: served on both profiles, with only the generic kinds on `generic-host` (§3.31) | M0 (with SEAM-17); closed in draft 2 November 2026 |
+| OD-NVP-03 | Management surface for ownership | (a) new node subresource `/resource-ownership` + `S/config` section; (b) fold into `/resource-policy`; (c) only via adapter installation configuration | **Closed (8 November 2026, WP-M0-07 task 8 Gate A confirmation): (a)**, settled by the frozen 1.0 text, §3.26 "Management, CLI and console projections" and SEAM-17 §3.20 (the co-owner's confirmation is recorded there: "confirmed by this seam's owner on #265"), as built on main (`system.nodes.resource_ownership.get`, #1260); closed in draft 2 November 2026 (WP-M0-04, SEAM-26 0.4). Ownership exists without any adapter (operator-manual, platform-os), so it needs its own surface, not an adapter's configuration (c) and not `/resource-policy` (b), which carries placement and budget policy. SEAM-17 already registers the routes as node-authority routes requested by this seam (SEAM-17 §3.20; CLI `node ownership`), so no SEAM-17 change is needed; SEAM-17's owner confirms as co-owner in review. Generic core: served on both profiles, with only the generic kinds on `generic-host` (§3.31) | M0 (with SEAM-17); closed in draft 2 November 2026 |
 | OD-NVP-04 | Adapter crate location and naming | `providers/nvi-NN-<name>/`; `plugins/`; `providers/platform-*` | Interim (M0 freeze, 6 November 2026): `providers/nvi-NN-<name>/`, package `nv-stx-nvi-NN-<name>`, `link-mode = "process"` | M0 (with SEAM-01) |
 | OD-NVP-05 | Granularity of `DeviceLifecycle` | one record per card with component sub-delegations; one per component | Interim (M0 freeze, 6 November 2026): One per card; components only as sub-delegations from that owner (prevents two owners racing on one card) | M0 |
 | OD-NVP-06 | Effect of a non-firmware matrix dimension change on readiness | block data readiness; demote claims and alarm | Interim (M0 freeze, 6 November 2026): Demote claims and alarm; firmware/BSP/security changes block via SEAM-13 re-admission | M0 |
 | OD-NVP-07 | Proposal approval defaults and approval route | auto; operator-approval; disabled; route via `/v1/operations/{id}` action vs `S/maintenance-jobs` | Interim (M0 freeze, 6 November 2026): All classes `Disabled` by default; administrator may set `OperatorApproval`, and `Auto` only for `AddDenial`/`RequireStepUp`; proposals listed as operations of kind `platform.enforcement-proposal`, approved or rejected through SEAM-17's `POST /v1/operations/{operation_id}/approve` and `/reject` (SEAM-17 §3.12) | M0 (with SEAM-17, SEAM-14) |
 | OD-NVP-08 | Cluster-wide propagation of advice | node-local only; replicate via CP-023; AUZ policy change | Node-local; cluster-wide only via AUZ policy change or an approved `AddDenial` proposal | M1 |
 | OD-NVP-09 | Is the nv-stx release a matrix dimension? | yes; no | Interim (M0 freeze, 6 November 2026): Yes (stricter; any component change re-qualifies) | M0 |
-| OD-NVP-10 | Baseline observation mechanism | operator declaration + on-request local read; automatic discovery | **Closed in draft (2 November 2026, WP-M0-04, SEAM-26 0.4): (a).** An operator declaration plus an on-request, bounded local read of systemd units, cgroup memory and, where a kubelet runs, static-pod manifest files; no vendor API, Kubernetes API, network scan or automatic discovery (NVI §3 L138; ADMIN §9.7 L368). The fsp01 probe of 31 October 2026 measured the baseline exactly this way, read-only (`evidence/runs/m0-fsp01-probe-20261101-s1/`). Generic core for the mechanism; the DTS static-pod read is `bluefield` content (§3.10, §3.31) | M0; closed in draft 2 November 2026 |
+| OD-NVP-10 | Baseline observation mechanism | operator declaration + on-request local read; automatic discovery | **Closed (8 November 2026, WP-M0-07 task 8 Gate A confirmation): (a)**, settled by the frozen 1.0 text, §3.10 "Platform baseline and coexistence accounting", and measured that way on fsp01 (`evidence/runs/m0-fsp01-probe-20261101-s1/`); closed in draft 2 November 2026 (WP-M0-04, SEAM-26 0.4). An operator declaration plus an on-request, bounded local read of systemd units, cgroup memory and, where a kubelet runs, static-pod manifest files; no vendor API, Kubernetes API, network scan or automatic discovery (NVI §3 L138; ADMIN §9.7 L368). The fsp01 probe of 31 October 2026 measured the baseline exactly this way, read-only (`evidence/runs/m0-fsp01-probe-20261101-s1/`). Generic core for the mechanism; the DTS static-pod read is `bluefield` content (§3.10, §3.31) | M0; closed in draft 2 November 2026 |
 | OD-NVP-11 | Freshness/expiry when the wall clock is unqualified (fsp01 clock > 1 year behind) | wall clock; monotonic receipt ages | Interim (M0 freeze, 6 November 2026): Monotonic receipt-age for expiry and replay windows; vendor timestamps advisory while LK time is unqualified | M0 (with SEAM-06) |
 | OD-NVP-12 | Owners whose API lacks client correlation IDs | allow with target scan; disable automation | Interim (M0 freeze, 6 November 2026): Declare `correlation_support`; `None` ⇒ operator-observed workflow only | M0 per adapter |
 | OD-NVP-13 | Matrix row storage and signing | signed artifacts distributed by console and imported into `S/qualification-manifests`; CP-023 records only | Interim (M0 freeze, 6 November 2026): Signed artifacts + import (aligns with OD-MGT-23) | M0 (with SEAM-17, SEAM-23) |
@@ -2100,4 +2164,6 @@ change (MVP §4 L349). [PROPOSED] A change to this seam changes, in the same com
 | 0.4 | 2 November 2026 | WP-M0-04 Gate A, lane nv-stx8 (SEAM-26 owner), stacked on 0.3 (#260); held for review. Three open decisions are closed at their recommended defaults and placed on the §3.31 split. **OD-NVP-03** closed in draft (a): node `/resource-ownership` and the `S/config` ownership section; generic core; SEAM-17 already registers the routes, so no SEAM-17 change; co-owner confirmation in review. **OD-NVP-10** closed in draft (a): operator declaration plus an on-request, bounded local read; generic core for the mechanism, the DTS static-pod read `bluefield` content (§3.10). **OD-NVP-17** closed on evidence: no external controller on fsp01, so `platform-os` owns the kubelet and DTS pod; `bluefield` only (§3.28, with the probe and upgrade records cited). §3.31 gains a placement table; §3.26 route rows cite OD-NVP-03. `tests/benchmarks/m0/platform` regenerated (the DTS qualify row records the closure). No INV or CT is added, and no ID is renumbered or retired; no [ARCH] statement changes. `SEAM_VERSION` 0.4 |
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 17 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | #1260 (S1.6 S6j; ruling by lane nv-stx8, SEAM-26 owner): §3.26 states the resource-ownership GET body, view v1 (`node_id`, `registry_generation`, ordered `owners` and `records` with `delegations {delegate_id, rights, active}`; decimal-string u64s; closed `rights` word `observe\|use\|own`; append-only wire words; `ETag` the registry generation), and that as built the GET needs `node.admin` (the `node.read-only` read is owed). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | Docs PR by lane nv-stx8 (SEAM-26 owner), on the XO's order. New §3.11.1 records the descriptor as built (#1570, CT-NVP-14): one `admit()` entry point; under the XO ruling of 8 November 2026, option (a), the five security-relevant untyped sub-trees (`dependencies`, `known_incompatibilities`, `credentials`, `tenant_projection`, `extensions`) are refused when filled, and `KubernetesApi`/`BmcSession` are refused on a system installation for that reason; the other untyped sub-trees are bounded (8 KiB each) and recorded; the wire spellings (snake_case; struct variants only). It also gives the shapes still owed to the typing PR (`Dependency`, `SupportedOperation`, `CoveragePath`, `PathCoverageDecl`, `EvidenceRef`, `ManifestExtension`) and bounds for the table's shapes. §3.26 view v1 names the §3.4 well-known owners 1 `nv-stx`, 2 `operator-manual`, 3 `platform-os` (#1577), replacing "2 `platform-os`". Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | WP-M0-07 task 8 Gate A confirmation (XO ruling: "closed in draft" does not count for the gate): §12 OD-NVP-03 (a) and OD-NVP-10 (a) move from closed in draft to Closed. The frozen texts settle them: §3.26 with SEAM-17 §3.20, where the co-owner confirmed on #265, and §3.10 with the fsp01 probe. Main serves the ownership GET (#1260). Clarified in place at 1.0. No section, ID, code or default changed |
 <!-- nv-stx:seam-changelog end -->

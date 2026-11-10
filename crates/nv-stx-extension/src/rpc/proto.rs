@@ -152,11 +152,31 @@ pub struct CommittedInput {
     pub user_metadata: BTreeMap<String, String>,
 }
 
+/// What an `object.pre-publish` gate sees of the exact candidate; no body handle.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CandidateInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// Candidate length in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// Content type.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub user_metadata: BTreeMap<String, String>,
+}
+
 /// Hook input.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1, 2")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -171,6 +191,9 @@ pub mod hook_input {
         /// `object.committed` observers.
         #[prost(message, tag = "2")]
         Committed(super::CommittedInput),
+        /// `object.pre-publish` gates.
+        #[prost(message, tag = "3")]
+        Candidate(super::CandidateInput),
     }
 }
 
@@ -235,11 +258,30 @@ pub struct WorkerError {
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Ack {}
 
+/// One proposed custom metadata entry; the name is the author's suffix, never a full header name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetadataProposal {
+    /// Name suffix.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Value.
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// `object.pre-publish`: publish, proposing these custom metadata entries (possibly none).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrePublish {
+    /// The proposed entries, in order.
+    #[prost(message, repeated, tag = "1")]
+    pub metadata: Vec<MetadataProposal>,
+}
+
 /// Hook result.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookResult {
     /// The result.
-    #[prost(oneof = "hook_result::Result", tags = "1, 5, 15")]
+    #[prost(oneof = "hook_result::Result", tags = "1, 3, 5, 15")]
     pub result: Option<hook_result::Result>,
 }
 
@@ -251,6 +293,9 @@ pub mod hook_result {
         /// A metadata gate decision.
         #[prost(message, tag = "1")]
         Decision(super::Decision),
+        /// An `object.pre-publish` proposal.
+        #[prost(message, tag = "3")]
+        Prepublish(super::PrePublish),
         /// An observer's acknowledgement.
         #[prost(message, tag = "5")]
         Ack(super::Ack),

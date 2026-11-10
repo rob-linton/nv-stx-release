@@ -1,20 +1,22 @@
 //! DOCA known-answer probe (WP-M0-09 task 2, MASTER_PLAN S0.9; SEAM-10 §9 M0): test tooling, not a product binary.
 //!
 //! Usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec CP012.txt] [--lz4 CP010.txt]
-//!                [--rounds N]
+//!                [--deflate deflate-vectors.v1.txt] [--rounds N]
 //!
 //! Prints one JSON line per KAT outcome (`kat::Outcome`) and a final `{"kind":"summary",...}` line on stdout. The
 //! delegation gate runs in two halves, and nothing is opened unless both pass (exit 3): `kat::Delegation::admits`
 //! before the shim is loaded (the record names `--device` and a `fn/<bdf>` function), then `binds` after discovery
 //! (the device's PCI address is that BDF). The null backend (`nvstx_null0`) is the off-card positive control:
 //! `simulated` comes from the runtime's engine support states (SEAM-10 INV-FFI-28), never from the device name.
-//! Exit 0 when every EC case encodes and recovers to its known answer and every accepted, non-negative LZ4 vector
-//! matches; 1 on a failure or quarantined memory; 2 (NO DATA) when there is no failure but a task never completed
+//! Exit 0 when every EC case encodes and recovers to its known answer and every accepted, non-negative LZ4 or DEFLATE
+//! vector matches; 1 on a failure or quarantined memory; 2 (NO DATA) when there is no failure but a task never completed
 //! within the poll bound. A refused LZ4 form is recorded, not a failure (OD-FFI-15 is the question); a negative that
 //! decodes to the plaintext is a failure. Each completion is matched to its task by correlation; one for an earlier,
 //! timed-out task is counted in `late_completions`, never credited to the next.
 
 mod kat;
+// `--pool-bytes TOTAL[:REGION]`: the registered-pool probe against the memlock budget (pool.rs).
+mod pool;
 
 use std::error::Error;
 use std::io::Write as _;
@@ -48,7 +50,7 @@ fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec FILE] [--lz4 FILE] [--rounds N]";
+    let usage = "usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec FILE] [--lz4 FILE] [--deflate FILE] [--rounds N]";
     if args.len() < 3 {
         return Err(usage.into());
     }
@@ -59,12 +61,19 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         return not_available(device, &why);
     }
     let rounds: u32 = opt(&args, "--rounds").map_or(Ok(5000), str::parse)?;
+    let pool_spec = opt(&args, "--pool-bytes")
+        .map(pool::parse_spec)
+        .transpose()?;
     let ec = match opt(&args, "--ec") {
         Some(p) => Some(kat::ec_cases(&std::fs::read_to_string(p)?)?),
         None => None,
     };
     let lz4 = match opt(&args, "--lz4") {
         Some(p) => Some(kat::lz4_vectors(&std::fs::read_to_string(p)?)?),
+        None => None,
+    };
+    let deflate = match opt(&args, "--deflate") {
+        Some(p) => Some(kat::deflate_vectors(&std::fs::read_to_string(p)?)?),
         None => None,
     };
 
@@ -97,6 +106,11 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut all = Vec::new();
     let mut skipped = Vec::new();
     let mut late = 0u32;
+    let pool_out =
+        pool_spec.map(|(total, region)| pool::run_pool(&dev, total, region, &pool::read_budget));
+    if let Some(p) = &pool_out {
+        writeln!(std::io::stdout().lock(), "{}", serde_json::to_string(p)?)?;
+    }
     if let Some((cases, skip)) = &ec {
         all.extend(kat::run_ec(
             &dev,
@@ -110,34 +124,47 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     if let Some(v) = &lz4 {
         all.extend(kat::run_lz4(&dev, v, rounds, &mut late)?);
     }
+    if let Some(v) = &deflate {
+        all.extend(kat::run_deflate(&dev, v, rounds, &mut late)?);
+    }
     let out = std::io::stdout();
     let mut out = out.lock();
     for o in &all {
         writeln!(out, "{}", serde_json::to_string(o)?)?;
     }
     let score = kat::score(&all, ctx.quarantined_bytes());
-    let accepted_forms: std::collections::BTreeSet<&str> = all
-        .iter()
-        .filter(|o| o.kind == "lz4" && o.accepted && o.matches && !kat::is_negative(o))
-        .filter_map(|o| o.case.split('/').next())
-        .collect();
+    let accepted = |kind: &str| -> std::collections::BTreeSet<String> {
+        all.iter()
+            .filter(|o| o.kind == kind && o.accepted && o.matches && !kat::is_negative(o))
+            .filter_map(|o| o.case.split('/').next().map(str::to_owned))
+            .collect()
+    };
     let summary = serde_json::json!({
         "kind": "summary",
         "device": device,
         "pci_bdf": seen.pci_bdf,
         "simulated": seen.simulated,
         "delegation_record": delegation.record,
-        "ec_outcomes": all.iter().filter(|o| o.kind != "lz4").count(),
+        "ec_outcomes": all.iter().filter(|o| !kat::is_decompress(o)).count(),
         "ec_failed": score.ec_failed,
         "ec_block_size_multiple": seen.ec_granularity,
         "ec_skipped": skipped.iter().map(|(n, w)| format!("{n}: {w}")).collect::<Vec<_>>(),
         "lz4_outcomes": all.iter().filter(|o| o.kind == "lz4").count(),
         "lz4_wrong_output": score.lz4_wrong_output,
-        "lz4_forms_accepted": accepted_forms,
+        "lz4_forms_accepted": accepted("lz4"),
+        "deflate_outcomes": all.iter().filter(|o| o.kind == "deflate").count(),
+        "deflate_wrong_output": score.deflate_wrong_output,
+        "deflate_levels_accepted": accepted("deflate"),
         "no_data": score.no_data,
         "late_completions": late,
         "quarantined_bytes": ctx.quarantined_bytes(),
     });
     writeln!(out, "{summary}")?;
-    Ok(std::process::ExitCode::from(score.exit))
+    // the pool line: a registration refused after the budget admitted it is a failure; an unreadable budget NO DATA
+    let exit = match &pool_out {
+        Some(p) if p.failed => 1,
+        Some(p) if p.no_data && score.exit == 0 => 2,
+        _ => score.exit,
+    };
+    Ok(std::process::ExitCode::from(exit))
 }

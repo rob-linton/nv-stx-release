@@ -20,7 +20,9 @@ use nv_stx_types::id::OperationId;
 use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 
-use super::{Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update};
+use super::{
+    Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update, refusal_line,
+};
 use crate::accounts::AgentIds;
 use crate::prepare::ChildStatus;
 use crate::{EX_CONFIG, EX_SOFTWARE};
@@ -364,6 +366,26 @@ fn a_malformed_misnamed_or_untrusted_request_is_refused_and_removed() {
     assert_refused_untouched(&f, &r, "DEP_HELPER_REFUSED", false);
 }
 
+/// Operator ruling q78 DENY: an older peer's `helper-request.v1` naming the retired `launch_debugger` verb is refused
+/// with its own `ERR_UNSUPPORTED` (never the generic `DEP_HELPER_REFUSED` shape refusal), exit 78, before anything is
+/// read or run, and the request is removed. The ALLOW half is `a_matching_core_installs_and_the_agent_restarts`.
+#[test]
+fn a_retired_launch_debugger_request_is_unsupported() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let pin = artifact_digest(&m);
+    let old_peer = serde_json::to_vec(&json!({
+        "schema": REQUEST_SCHEMA, "request_id": OP, "node_id": ND, "journal_seq": 7,
+        "expected_development_epoch": 1,
+        "action": {"verb": "launch_debugger", "target_pid": 4242}
+    }))
+    .unwrap();
+    let mut f = Fake::with(&deb, &m, &pin);
+    f.queue = Some((request_name(), Ok(old_peer)));
+    let r = core_update(&mut f).unwrap_err();
+    assert_refused_untouched(&f, &r, "ERR_UNSUPPORTED", false);
+}
+
 /// Fail closed after the boundary: dpkg's failure is `failed`, never `installed`, and the agent is not restarted;
 /// dpkg's 2 (lock or database) is transient.
 #[test]
@@ -643,4 +665,29 @@ fn every_run_leaves_no_request_in_the_queue() {
     s.file("run/nv-stx/updater/queue/op_zzz.json", b"{}", 0o600);
     assert_eq!(core_update(&mut p), Ok(Done::Installed));
     assert!(s.queue_is_empty());
+}
+
+/// A refusal's stderr line (what journald files under the updater unit; the helper installs no subscriber) carries
+/// its code, class, exit status and the detail, so a refusal is diagnosable on the host (S1.2 x86 attempt 4).
+#[test]
+fn a_refusal_line_carries_the_code_and_the_detail() {
+    let detail = ".deb file /usr/lib/systemd/system/x.timer is outside the core's install paths";
+    let line = refusal_line(&Refusal::refused("DEP_ARTIFACT_LAYOUT_INVALID", detail));
+    assert_eq!(
+        line,
+        format!(
+            "nv-stx-helper core-update: result=refused code=DEP_ARTIFACT_LAYOUT_INVALID transient=false \
+             exit={EX_CONFIG} detail={detail}"
+        )
+    );
+    let line = refusal_line(&Refusal::transient(
+        "DEP_HELPER_FAILED",
+        "dpkg ran out of time",
+    ));
+    assert!(
+        line.contains(&format!(
+            "transient=true exit={EX_SOFTWARE} detail=dpkg ran out of time"
+        )),
+        "{line}"
+    );
 }

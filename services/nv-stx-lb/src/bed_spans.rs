@@ -34,6 +34,29 @@
 //!   last window confirmed sent, before the permit) and `exec.completed` (the permit sent to storage's `Completed`);
 //!   the permit's signing and sends are `exec.finish` less the two.
 //!
+//! GET child entries (R4 instrumented cell, lane nv-stx4, XO ruling of 8 November 2026: split an uncached 1 MiB GET's
+//! time into named parts). A `GetObject` line carries its classes inside the root line, as `"children"`: an object
+//! keyed by class name whose value is `[calls, duration_ns]`, or `[calls, duration_ns, failed]` when a call failed,
+//! the same fold as a child line (calls counted, time summed) without the per-line IDs. One line per GET, because a
+//! child line per class (about 280 bytes each, 13 to 17 classes) would take a c1 window of about 2,800 GETs to about
+//! 12 MB, and the span file holds 4 MiB at most (2 MiB right after a rotation); inline, a GET line is about 640 bytes,
+//! about 1.8 MB a window. Beside the classes above, a GET records:
+//! - `lb.grant.cached` (the grant answered from the 5 s grant cache) or `lb.grant.fetched` (one C2
+//!   `meta.lookup_credential` and its checks), timed in `signing::LbSigningKeyProvider::grant_for`, inside `lb.authn`;
+//!   a PUT's body grant counts there too;
+//! - `lb.policy.cached` (the policy state answered from the 2 s policy cache) or `lb.policy.fetched` (C2
+//!   `meta.read_policy_state`, one or two calls), the read alone, inside `lb.authz`;
+//! - `meta.resolve_read`: the C2 `ResolveRead` round trip, where it still runs (a resolved GET, a HEAD, a DELETE);
+//! - `lb.capability`: the GET's read capability minted;
+//! - `exec.slot`, `exec.reserve`, `exec.dispatch` as for a PUT; `exec.accepted`, the Dispatch sent to storage's
+//!   `Accepted` (failed when storage answered before `Accepted`); `exec.stream`, `Accepted` to storage's `StreamEnd`;
+//!   `exec.tail`, the `StreamEnd` to its `Completed` handled (the last window written and flushed);
+//! - `lb.reply_head`: the response head's write (a streamed GET: written with its first window; a cuObject direct GET:
+//!   the `200` with `x-amz-rdma-reply` after the last RDMA write);
+//! - `rdma.write`: each RDMA write of a cuObject direct GET into the client's region, `calls` the writes and
+//!   `duration_ns` their summed submit-to-ready time (`pipeline::direct::DirectSink`). A GET served over TLS has none,
+//!   so its count is the oracle that a cuObject GET used RDMA.
+//!
 //! Placement (`ExecPool::pick`, one atomic step) is not timed. Classes overlap where named above, so the lb's own
 //! share is the root less the storage half, never a sum of its children. The collector is per request task and open
 //! only while spans are attached ([`collect`]); outside it a [`Timer`] reads no clock and records nothing. At most
@@ -96,12 +119,39 @@ fn op_name<O: fmt::Debug>(op: Option<O>) -> String {
     }
 }
 
-/// The step classes one request may record (module doc); a further class is not recorded.
-pub(crate) const CHILD_OPS: usize = 16;
+/// The step classes one request may record (module doc); a further class is not recorded. A GET with both caches
+/// missed, a refused cached decision and a cuObject transfer records 17, so 24 leaves room.
+pub(crate) const CHILD_OPS: usize = 24;
 
 /// The operations whose answer lines are followed by their child lines (module doc); every other operation's request
-/// still collects, but writes its root line only.
+/// still collects, but writes its root line only, unless [`INLINE_CHILD_OPS`] names it.
 const CHILD_SPAN_OPS: &[&str] = &["PutObject"];
+
+/// The operations whose classes ride inside their own root line as `"children"` (module doc: one line per GET).
+const INLINE_CHILD_OPS: &[&str] = &["GetObject"];
+
+/// `line` (one root line, ending in `}`) with `children` inside it as `"children":{"<class>":[calls,duration_ns]}`,
+/// `failed` appended to a class's array only when non-zero; `line` unchanged when there is no child.
+pub(crate) fn with_children(mut line: String, children: &[Child]) -> String {
+    use std::fmt::Write as _;
+    if children.is_empty() || !line.ends_with('}') {
+        return line;
+    }
+    line.pop();
+    line.push_str(",\"children\":{");
+    for (i, c) in children.iter().enumerate() {
+        // class names are the call sites' plain lowercase dotted literals: nothing needs JSON escaping
+        let ns = u64::try_from(c.duration.as_nanos()).unwrap_or(u64::MAX);
+        let sep = if i == 0 { "" } else { "," };
+        let _ = if c.failed == 0 {
+            write!(line, "{sep}\"{}\":[{},{ns}]", c.op, c.calls)
+        } else {
+            write!(line, "{sep}\"{}\":[{},{ns},{}]", c.op, c.calls, c.failed)
+        };
+    }
+    line.push_str("}}");
+    line
+}
 
 /// One step class of a request, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +293,7 @@ impl SpanSink {
     }
 
     /// Records one answered request that took `took` from its head's first byte, and after a [`CHILD_SPAN_OPS`]
-    /// operation's line its `children`, as one queued write, if its trace is kept: the root sampled or forced it
+    /// operation's line its `children` (inside an [`INLINE_CHILD_OPS`] operation's line), as one queued write, if its trace is kept: the root sampled or forced it
     /// (`root.flags`), or it ended in an error and the second's error cap has room.
     #[allow(
         clippy::disallowed_methods,
@@ -272,6 +322,9 @@ impl SpanSink {
         let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
         let op = op_name(op);
         let mut l = line(request, &op, start, took, http_status, code);
+        if INLINE_CHILD_OPS.contains(&op.as_str()) {
+            l = with_children(l, children);
+        }
         l.push('\n');
         if CHILD_SPAN_OPS.contains(&op.as_str()) {
             for c in children {
@@ -365,7 +418,7 @@ mod tests {
             flags.dev_forced,
             "the stage spool (dev trust domain) forces every span"
         );
-        // a GET's collected classes are not written: its spool keeps one line per request
+        // a GET's collected classes ride inside its root line: its spool keeps one line per request
         sink.record_answer(
             &at(flags),
             Some(Op::GetObject),
@@ -379,6 +432,10 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains("\"op\":\"GetObject\"") && text.contains("\"duration_ns\":5000,"),
+            "{text}"
+        );
+        assert!(
+            text.contains(",\"children\":{\"meta.resolve_read\":[1,1000000]}}"),
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -486,6 +543,71 @@ mod tests {
         assert!(child_line(&rid(), &c, 7).ends_with(",\"failed\":1,\"status\":\"FAILED\"}"));
     }
 
+    /// R4: a GET's classes ride inside its root line as `[calls, duration_ns]` (`failed` appended only when non-zero),
+    /// and a cache-hit GET's line stays within the spool budget: 2,810 GETs a minute (the R4 w01 c1 rate) at this size
+    /// fit in the 2 MiB a span file holds right after its rotation.
+    #[test]
+    fn a_get_line_carries_its_classes_inline_within_the_spool_budget() {
+        let cls = |op: &'static str, calls: u32, ns: u64, failed: u32| Child {
+            op,
+            first: Instant::now(),
+            duration: Duration::from_nanos(ns),
+            calls,
+            failed,
+        };
+        let root = line(
+            &rid(),
+            "GetObject",
+            1_762_600_000_000_000_000,
+            21_350_000,
+            200,
+            None,
+        );
+        assert_eq!(
+            with_children(root.clone(), &[]),
+            root,
+            "no class: unchanged"
+        );
+        let l = with_children(
+            root.clone(),
+            &[
+                cls("lb.authn", 1, 812_345, 0),
+                cls("exec.accepted", 1, 9_000_000, 1),
+            ],
+        );
+        assert!(
+            l.ends_with(",\"status\":\"200\",\"children\":{\"lb.authn\":[1,812345],\"exec.accepted\":[1,9000000,1]}}"),
+            "{l}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap();
+        assert_eq!(v["children"]["lb.authn"], serde_json::json!([1, 812_345]));
+        // the classes of a direct GET that hit both caches, at plausible durations
+        let typical = [
+            cls("lb.grant.cached", 1, 4_100, 0),
+            cls("lb.sigv4", 1, 61_000, 0),
+            cls("lb.authn", 1, 92_000, 0),
+            cls("lb.policy.cached", 1, 3_900, 0),
+            cls("lb.authz", 1, 41_000, 0),
+            cls("lb.capability", 1, 38_000, 0),
+            cls("exec.slot", 1, 2_100, 0),
+            cls("exec.reserve", 1, 410_000, 0),
+            cls("exec.dispatch", 1, 52_000, 0),
+            cls("exec.accepted", 1, 7_712_000, 0),
+            cls("lb.reply_head", 1, 31_000, 0),
+            cls("exec.stream", 1, 3_120_000, 0),
+            cls("exec.tail", 1, 610_000, 0),
+            cls("rdma.write", 18, 1_020_000, 0),
+        ];
+        let l = with_children(root, &typical);
+        assert!(serde_json::from_str::<serde_json::Value>(&l).is_ok(), "{l}");
+        let per_window = (l.len() + 1) * 2_810;
+        assert!(
+            per_window < 2 << 20,
+            "{} bytes a GET, {per_window} a window: {l}",
+            l.len() + 1
+        );
+    }
+
     /// A class's calls fold into one line (counts and time summed, the first call's start kept), distinct classes get
     /// their own lines, and past CHILD_OPS classes a new class is dropped while known ones still fold.
     #[test]
@@ -513,16 +635,17 @@ mod tests {
             (lookup.calls, lookup.failed, lookup.duration, lookup.first),
             (2, 1, Duration::from_millis(5), t0)
         );
-        const NAMES: [&str; 16] = [
-            "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13",
-            "c14", "c15",
-        ];
-        for n in NAMES {
+        // CHILD_OPS more classes than the two held: the last ones go past the bound
+        let names: Vec<&'static str> = (0..CHILD_OPS)
+            .map(|i| &*Box::leak(format!("c{i}").into_boxed_str()))
+            .collect();
+        for &n in &names {
             fold(&mut v, n, t0, Duration::from_millis(1), true);
         }
         assert_eq!(v.len(), CHILD_OPS);
+        let last = *names.last().unwrap();
         assert!(
-            !v.iter().any(|c| c.op == "c15"),
+            !v.iter().any(|c| c.op == last),
             "a class past the bound is dropped"
         );
         fold(&mut v, "lb.sigv4", t0, Duration::from_millis(1), true);

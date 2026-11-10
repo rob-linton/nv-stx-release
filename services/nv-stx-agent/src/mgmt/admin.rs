@@ -1,10 +1,13 @@
 //! `agent.admin.local` (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 §3.21, OD-DEP-13): the root-only Unix socket and
 //! its two routes, `POST /local/v1/development/enable` and `POST /local/v1/development/disable`. Nothing else is
 //! served here, and neither route exists on `agent.mgmt`, `agent.mgmt.local`, the console channel, `/dev/v1` or MCP.
+//! An attempt on either path elsewhere, by any method, is refused as an unknown route there and audited
+//! `dev.mode.refused` (action 5 or 6): on `agent.mgmt` for a verified session ([`super::session`]), on
+//! `agent.mgmt.local` for every peer ([`super::local`]) (WP-D1-04 task 6).
 //!
 //! - **Socket.** `<runtime_dir>/agent/admin.sock`, mode 0600, the agent's own group, bound through
 //!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The spec is the registry row
-//!   0x0006 built by hand (no generated `LISTENERS` table exists yet).
+//!   0x0006 of nv-stx-net's generated `LISTENERS` table.
 //! - **Peer.** The uid is the sealed `PeerCred` `bind_unix`'s accept returns (SEAM-12 INV-NET-39), never a header or a
 //!   body field: only uid 0 reaches a transition (SEAM-19 INV-DEP-15).
 //! - **Order** (as CT-MGT-77 on `agent.mgmt.local`): head refusals for every peer (400); then a non-root peer gets 403
@@ -39,6 +42,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,10 +50,8 @@ use nv_stx_errors::map::problem::ParamValue;
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
 use nv_stx_net::error::NetError;
-use nv_stx_net::plane::NetworkPlane;
-use nv_stx_net::registry::{
-    EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
-};
+use nv_stx_net::registry::{ListenerId, ListenerSpec, ListenerTransport};
+use nv_stx_types::ArtifactDigest;
 use serde::Deserialize;
 
 use super::listener::{request_id, request_line};
@@ -57,16 +59,28 @@ use super::local::{
     Headers, MAX_HEAD_BYTES, parse_headers, problem_body_with, reason, response, response_with,
     valid_idempotency_key,
 };
-use super::package::{PackageHost, Reprovision};
+use super::package::{CoreUpdateRefusal, PackageHost, Reprovision};
 use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
 
-/// The socket file under the runtime directory (SEAM-12 0x0006, SEAM-19 §3.9).
-pub(crate) const SOCKET: &str = "agent/admin.sock";
+/// SEAM-12 listener 0x0006 `agent.admin.local`; its socket path and mode are the generated registry row's.
+pub(crate) const ADMIN_LOCAL: ListenerId = ListenerId(0x0006);
 /// `development enable`.
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
+/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable), whatever
+/// the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an attempt (WP-D1-04 task 6).
+pub(crate) fn development_action(path: &str) -> Option<u32> {
+    match path {
+        ENABLE_PATH => Some(ACTION_ENABLE),
+        DISABLE_PATH => Some(ACTION_DISABLE),
+        _ => None,
+    }
+}
+
+/// `core update` (WP-D1-03): plan, journal and queue a core upgrade to a staged core.
+pub(crate) const CORE_UPDATE_PATH: &str = "/local/v1/core/update";
 /// `trust reprovision` (S1.6 S6-R27).
 pub(crate) const REPROVISION_PATH: &str = "/local/v1/trust/reprovision";
 /// The request-body cap (two short text members).
@@ -100,31 +114,31 @@ pub(crate) struct TrustRoute<'a> {
     pub(crate) initial_pid_ns: bool,
 }
 
-/// SEAM-12 row 0x0006 `agent.admin.local`: `agent/admin.sock`, mode 0600, the binder's own group.
-pub(crate) fn spec() -> ListenerSpec {
-    ListenerSpec {
-        id: ListenerId(0x0006),
-        name: "agent.admin.local",
-        service: ServiceKind::Agent,
-        plane: NetworkPlane::Local,
-        transport: ListenerTransport::UnixStream,
-        default_port: None,
-        default_socket: Some(SOCKET),
-        socket_mode: Some(0o600),
-        tls_policy: None,
-        preauth: PreAuthClass::Local,
-        enabled_when: EnableCondition::HostEnabled,
-    }
+/// SEAM-12 row 0x0006 `agent.admin.local` (`agent/admin.sock`, mode 0600, the binder's own group), read from
+/// nv-stx-net's generated `LISTENERS` table (WP-D0-16 P4a-2); `None` only if the registry lost the row.
+pub(crate) fn spec() -> Option<&'static ListenerSpec> {
+    nv_stx_net::registry::listener(ADMIN_LOCAL)
 }
 
 /// Binds `<runtime_dir>/agent/admin.sock` (the `agent/` directory must exist, be this process's and be closed to
 /// group and other writes; `agent.mgmt.local`'s bind creates it first).
 ///
 /// # Errors
-/// `bind_unix`'s refusal.
+/// `bind_unix`'s refusal. A registry without the row, or a row that is no Unix stream socket with a path, is
+/// `SocketModeInvalid`: §3.3.1 is the one source of the mode, and a socket the registry does not state is never bound.
 pub(crate) fn bind(runtime_dir: &Path) -> Result<UnixListenerHandle, NetError> {
     // SEAM-12 INV-NET-05: the registry row's path and mode, through the binder
-    bind_unix(&spec(), &BindPlan::Unix { path: SOCKET }, runtime_dir, None)
+    let Some((spec, path)) = spec()
+        .filter(|s| s.transport == ListenerTransport::UnixStream)
+        .and_then(|s| Some((s, s.default_socket?)))
+    else {
+        tracing::error!(
+            listener = "agent.admin.local",
+            "the SEAM-12 listener registry has no Unix stream row 0x0006 with a socket path; not bound"
+        );
+        return Err(NetError::SocketModeInvalid);
+    };
+    bind_unix(spec, &BindPlan::Unix { path }, runtime_dir, None)
 }
 
 /// Serves the socket on the calling thread until the process ends.
@@ -220,6 +234,13 @@ struct EnableBody {
     #[serde(default)]
     disposable_data_area: Option<String>,
     reason: String,
+}
+
+/// The `core update` body: the staged core's artifact digest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreUpdateBody {
+    artifact: String,
 }
 
 /// The disable body.
@@ -319,11 +340,11 @@ fn handle(
         let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
         return reprovision(input, rest, method, query, &headers, peer, dev, trust);
     }
-    let action = match target {
-        ENABLE_PATH => ACTION_ENABLE,
-        DISABLE_PATH => ACTION_DISABLE,
-        _ => ACTION_UNROUTED,
-    };
+    if target == CORE_UPDATE_PATH {
+        let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
+        return core_update(input, rest, method, &headers, peer, dev, trust);
+    }
+    let action = development_action(target).unwrap_or(ACTION_UNROUTED);
     // 2. a non-root peer, before its body is read: refused and audited (SEAM-19 INV-DEP-15, SEAM-17 OD-MGT-13)
     if peer.uid != 0 {
         dev.refuse_peer(peer, action);
@@ -482,6 +503,83 @@ fn reprovision(
             field,
             params,
         } => Err(Answer::Params(code, field, params)),
+    }
+}
+
+/// `POST /local/v1/core/update` after the head (WP-D1-03): root only, as the development routes, then the staged
+/// core's plan (`PackageHost::start_core_update`). 202 with the upgrade's ID and record seq when the request is queued.
+fn core_update(
+    input: &mut impl Read,
+    rest: &[u8],
+    method: &str,
+    headers: &Headers,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Result<Reply, Answer> {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    // as R27-e: outside the initial pid namespace SO_PEERCRED's uid is not this host's
+    // TODO(SEAM-17): the route's own audit_code; refused peers are audited as `unrouted` (1) until it is registered
+    if !trust.initial_pid_ns || peer.uid != 0 {
+        dev.refuse_peer(peer, ACTION_UNROUTED);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
+    // uid 0 only from here
+    if method != "POST" {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Answer::Status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    if declared > MAX_BODY_BYTES {
+        return Err(Answer::Status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    match headers.all("idempotency-key").as_slice() {
+        [] => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED, None)),
+        [k] if valid_idempotency_key(k) => {}
+        _ => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_INVALID, None)),
+    }
+    let mut body = rest.to_vec();
+    let mut chunk = [0u8; 4096];
+    while body.len() < declared {
+        let n = input.read(&mut chunk).map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    }
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| malformed())?;
+    if !value.is_object() {
+        return Err(malformed());
+    }
+    let b: CoreUpdateBody = serde_json::from_value(value).map_err(|_| malformed())?;
+    let digest = ArtifactDigest::from_str(&b.artifact)
+        .map_err(|_| Answer::Problem(mgt::MGT_FIELD_INVALID, Some("artifact")))?;
+    let Some(packages) = trust.packages else {
+        return Err(Answer::Problem(err::ERR_DEPENDENCY_UNAVAILABLE, None));
+    };
+    let queue = Path::new(nv_stx_config::core_update::UPDATER_QUEUE_DIR);
+    match packages.start_core_update(&digest, queue, packages.upgrade_sources()) {
+        Ok(s) => serde_json::to_vec(&serde_json::json!({
+            "upgrade_id": s.upgrade_id.to_text(),
+            "journal_seq": s.journal_seq,
+            "state": "started",
+            "request": s.request.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()),
+        }))
+        .map(Reply::Accepted)
+        .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
+        Err(CoreUpdateRefusal::Code(c) | CoreUpdateRefusal::Plan { code: c, .. }) => {
+            Err(Answer::Problem(c, None))
+        }
     }
 }
 

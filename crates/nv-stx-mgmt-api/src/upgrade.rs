@@ -10,10 +10,11 @@
 //! Slice 4b: `plan_checks()`, the six plan checks over SEAM-19 §3.15's steps 1-14 (nv-stx rulings Q1-Q8).
 
 use crate::Problem;
+use crate::config::DesiredGeneration;
 use crate::meta::ResourceMeta;
 use nv_stx_errors::map::problem::ProblemReconcileKind;
 use nv_stx_errors::{Effect, ErrorKind};
-use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
+use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::OperationId;
 use nv_stx_types::{ArtifactDigest, ArtifactKind, ServiceRole};
 use serde::{Deserialize, Serialize};
@@ -375,7 +376,11 @@ pub struct UpgradePlanRequest {
     /// SEAM-19's journal `core_generation`, carried as a canonical decimal string (INV-DM-22 form).
     #[serde(with = "decimal_u64")]
     pub expected_core_generation: u64,
-    pub expected_config_generation: ConfigGeneration,
+    /// The node's desired-config generation as `GET /v1/system/config` reports it (XO ruling on SEAM-17, 9 November
+    /// 2026): always present (a missing field is refused at decode), a canonical decimal string, and an explicit `"0"`
+    /// means "no config applied yet", which matches only a node that has applied none. Every other value is a
+    /// SEAM-02 `ConfigGeneration`.
+    pub expected_config_generation: DesiredGeneration,
     pub expected_development_epoch: DevelopmentEpoch,
     pub drain: DrainPolicy,
 }
@@ -541,6 +546,9 @@ mod decimal_u64 {
 /// `meta.kind` of every core-upgrade resource (Q2).
 pub const CORE_UPGRADE_KIND: &str = "core_upgrade";
 
+/// The core-upgrade collection: `POST` plans, `/{upgrade_id}` reads, `/{upgrade_id}/start` starts (SEAM-17 §3.15).
+pub const UPGRADES_PATH: &str = "/v1/system/upgrades";
+
 /// `GET /v1/system/upgrades/{upgrade_id}`: the management projection of SEAM-19 §3.18's `CoreUpgrade` record.
 ///
 /// `ResourceMeta` is flattened into the object (Q1, SEAM-17 §3.4), so no field here may share a name with one of its
@@ -667,7 +675,8 @@ pub struct PlanFacts {
     pub development_acceptance: bool,
     /// The node's current values, compared with the request's three expected ones.
     pub loaded_core_generation: u64,
-    pub config_generation: ConfigGeneration,
+    /// `0` while the node has applied no desired config (`GET /v1/system/config`'s `generation`).
+    pub config_generation: DesiredGeneration,
     pub development_epoch: DevelopmentEpoch,
     /// The roles running now; lb, storage and kms are the data roles a `not_required` drain refuses.
     pub running_roles: Vec<ServiceRole>,
@@ -766,7 +775,8 @@ fn generations_failure(req: &UpgradePlanRequest, facts: &PlanFacts) -> Option<St
     if req.expected_config_generation != facts.config_generation {
         differ.push(format!(
             "expected_config_generation: expected {}, current {}",
-            req.expected_config_generation, facts.config_generation
+            req.expected_config_generation.get(),
+            facts.config_generation.get()
         ));
     }
     if req.expected_development_epoch != facts.development_epoch {
@@ -1008,6 +1018,46 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.drain, DrainPolicy::Required { deadline_s: 1 });
+    }
+
+    /// XO ruling on SEAM-17 (9 November 2026): `expected_config_generation` must be present, and an explicit `"0"` is
+    /// "no config applied yet". ALLOW: `"0"` decodes as 0 and re-encodes as `"0"` byte for byte (the console's echo is
+    /// representable). DENY: a missing field, `null`, a number, `"00"` and `"-1"` are refused at decode.
+    #[test]
+    fn expected_config_generation_is_present_and_zero_is_explicit() {
+        let text = request_json("core", r#"{"mode":"not_required"}"#).replace(
+            r#""expected_config_generation":"12""#,
+            r#""expected_config_generation":"0""#,
+        );
+        let r: UpgradePlanRequest = serde_json::from_str(&text).unwrap();
+        assert_eq!(r.expected_config_generation.get(), 0);
+        assert_eq!(r.validate(), Ok(()));
+        assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        for bad in [
+            text.replace(r#""expected_config_generation":"0","#, ""),
+            text.replace(
+                r#""expected_config_generation":"0""#,
+                r#""expected_config_generation":null"#,
+            ),
+            text.replace(
+                r#""expected_config_generation":"0""#,
+                r#""expected_config_generation":0"#,
+            ),
+            text.replace(
+                r#""expected_config_generation":"0""#,
+                r#""expected_config_generation":"00""#,
+            ),
+            text.replace(
+                r#""expected_config_generation":"0""#,
+                r#""expected_config_generation":"-1""#,
+            ),
+        ] {
+            assert_ne!(bad, text);
+            assert!(
+                serde_json::from_str::<UpgradePlanRequest>(&bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1310,7 +1360,7 @@ mod tests {
             steps: std::array::from_fn(|_| StepOutcome::Pass),
             development_acceptance: false,
             loaded_core_generation: 7,
-            config_generation: ConfigGeneration::new(12).unwrap(),
+            config_generation: DesiredGeneration::new(12),
             development_epoch: DevelopmentEpoch::new(3).unwrap(),
             running_roles: vec![ServiceRole::Agent],
         }
@@ -1442,14 +1492,21 @@ mod tests {
         f.loaded_core_generation = 8;
         assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(core));
         let mut f = verified();
-        f.config_generation = ConfigGeneration::new(13).unwrap();
+        f.config_generation = DesiredGeneration::new(13);
         assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(config));
+        // a node with no applied config (0) differs from a request for 12
+        let mut f = verified();
+        f.config_generation = DesiredGeneration::new(0);
+        assert_eq!(
+            detail_of(&plan_checks(&r, &f), "generations"),
+            Some("expected_config_generation: expected 12, current 0")
+        );
         let mut f = verified();
         f.development_epoch = DevelopmentEpoch::new(4).unwrap();
         assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(epoch));
         let mut f = verified();
         f.loaded_core_generation = 8;
-        f.config_generation = ConfigGeneration::new(13).unwrap();
+        f.config_generation = DesiredGeneration::new(13);
         f.development_epoch = DevelopmentEpoch::new(4).unwrap();
         let all = format!("{core}; {config}; {epoch}");
         assert_eq!(
