@@ -4,17 +4,20 @@
 //!
 //! - `POST /v1/system/deployment-jobs` (`Idempotency-Key`, `console:jobs.run`), body
 //!   `{"artifact": "sha256:…", "targets": {"devices": ["nd_…"]}, "action": "stage"}`: exactly one device and the
-//!   `stage` action in this slice; groups, roles, several devices or another action are `ERR_UNSUPPORTED`. A replay by
-//!   the same administrator with the same body answers the same job; another body under the key is
-//!   `ERR_IDEMPOTENCY_KEY_REUSED`.
+//!   `stage` or `core_upgrade` action (WP-D1-02 task 6, SEAM-23 §3.19; with an optional `"drain": bool`, default
+//!   `true`); groups, roles, several devices or another action are `ERR_UNSUPPORTED`. No `action` is `stage` (a core
+//!   upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another kind, or a
+//!   plugin-installation action (`install`, `update`, `set_state`) of a core, is `MGT_FIELD_INVALID` with nothing
+//!   recorded and nothing sent (INV-CON-31; [`action_for`]). A replay by the same administrator with the same body
+//!   answers the same job; another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`.
 //! - `GET /v1/system/deployment-jobs` and `GET …/{dj}` (`console:jobs.run`): the jobs, each with its per-card rollouts
 //!   and their counts; `GET …/{dj}/devices` (`console:jobs.read`, a read): one job's per-card rollout states.
 //!
 //! Fail-closed create (the XO's rules of 9 November 2026), in order:
 //! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and [`target_refusal`] again
 //!    here): else `AUZ_DENIED`. The card is registered and neither removed nor revoked (`CON_TARGET_INELIGIBLE`), and
-//!    its binding delegates the artifact kind's channel group (`packages`, or `core_upgrade` for `core`;
-//!    `CON_ACTION_NOT_DELEGATED`). Any of these refuses the request with **no job recorded** and nothing sent.
+//!    its binding delegates the artifact kind's channel group (`packages`, or `core_upgrade` for `core` and for every
+//!    `core_upgrade` job; `CON_ACTION_NOT_DELEGATED`). Any of these refuses the request with **no job recorded** and nothing sent.
 //! 2. **Artifact** ([`artifact_refusal`]): a cache entry for the digest (`0xC00D`), its recorded precheck `verified`
 //!    ([`precheck_refusal`]: no failed step; steps 2-4, 9-11 and 14 passed; steps 5-8 are the card's and never
 //!    re-decided; the signature `verified`, or `not_required_development` on a PDK console with visibility
@@ -31,7 +34,7 @@ use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
-use nv_stx_errors::{ErrorCode, auz, con, dep, err};
+use nv_stx_errors::{ErrorCode, auz, con, dep, err, mgt};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeploymentJobId, NodeId, PrincipalId};
 use serde::{Deserialize, Serialize};
@@ -82,6 +85,54 @@ struct CreateBody {
     targets: Targets,
     #[serde(default)]
     action: Option<String>,
+    /// `core_upgrade` only (SEAM-23 §3.18.1 `CoreUpgrade { drain }`); default `true`.
+    #[serde(default)]
+    drain: Option<bool>,
+}
+
+/// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
+const STAGE: &str = "stage";
+const CORE_UPGRADE: &str = super::rollout::upgrade::ACTION;
+/// The plugin-installation actions (`JobAction::Install`, `Update`, `SetState`): not run yet, and never for a core.
+const PLUGIN_ACTIONS: [&str; 3] = ["install", "update", "set_state"];
+
+/// The action a create runs and why one is refused before anything is recorded (SEAM-23 INV-CON-31, SEAM-17
+/// INV-MGT-16): the requested `action` (absent: `stage`, as before; a core upgrade is always asked for by name)
+/// against the cached artifact's `kind` (`None` when the digest is not cached).
+/// - `core_upgrade` takes only a `core` artifact, and a plugin-installation action never one: `MGT_FIELD_INVALID`
+///   (SEAM-17 §3.15's refusal of a non-core `artifact_kind`), checked before any other rule so the reason is the kind.
+/// - `install`, `update` and `set_state` are later slices: `ERR_UNSUPPORTED`, as is any other action.
+/// - `drain` belongs to `core_upgrade` only: `MGT_FIELD_INVALID` beside another action.
+pub(crate) fn action_for(
+    action: Option<&str>,
+    kind: Option<&str>,
+    drain: Option<bool>,
+) -> Result<&'static str, ErrorCode> {
+    let core = kind == Some("core");
+    let action = match action {
+        None => STAGE,
+        Some(a) if a == STAGE => STAGE,
+        Some(a) if a == CORE_UPGRADE => {
+            // a cached artifact of another kind is never a core upgrade (an uncached one is recorded failed later)
+            if kind.is_some_and(|k| k != "core") {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            CORE_UPGRADE
+        }
+        Some(a) if PLUGIN_ACTIONS.contains(&a) => {
+            // SEAM-23 INV-CON-31: a core never goes through plugin installation
+            return Err(if core {
+                mgt::MGT_FIELD_INVALID
+            } else {
+                err::ERR_UNSUPPORTED
+            });
+        }
+        Some(_) => return Err(err::ERR_UNSUPPORTED),
+    };
+    if drain.is_some() && action != CORE_UPGRADE {
+        return Err(mgt::MGT_FIELD_INVALID);
+    }
+    Ok(action)
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +259,15 @@ struct RolloutView<'a> {
     attempt: u16,
     verified_bytes: u64,
     updated_at: Option<Rfc3339Millis>,
+    /// `core_upgrade`: the card's `CoreUpgrade` operation (`op_…`), once planned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upgrade_id: Option<&'a str>,
+    /// `core_upgrade`: the loaded core the card reported after its restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaded_digest: Option<&'a str>,
+    /// `core_upgrade`: when the card's channel went away after the start (the reconnect timeout runs from here).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disconnected_at: Option<Rfc3339Millis>,
 }
 
 fn rollout_view(r: &DeviceRollout) -> RolloutView<'_> {
@@ -220,6 +280,11 @@ fn rollout_view(r: &DeviceRollout) -> RolloutView<'_> {
         attempt: r.attempt,
         verified_bytes: r.verified_bytes,
         updated_at: Rfc3339Millis::from_unix_millis(r.updated_unix_ms),
+        upgrade_id: r.upgrade_id.as_deref(),
+        loaded_digest: r.loaded_digest.as_deref(),
+        disconnected_at: r
+            .disconnected_unix_ms
+            .and_then(Rfc3339Millis::from_unix_millis),
     }
 }
 
@@ -230,6 +295,8 @@ struct JobView<'a> {
     artifact: &'a str,
     artifact_kind: &'a str,
     action: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drain: Option<bool>,
     targets: &'a [String],
     desired_generation: u64,
     state: &'a str,
@@ -251,6 +318,7 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &'a [DeviceRollout]) -> JobView<
         artifact: &j.artifact,
         artifact_kind: &j.artifact_kind,
         action: &j.action,
+        drain: j.drain,
         targets: &j.targets,
         desired_generation: j.desired_generation,
         state: &j.state,
@@ -283,7 +351,7 @@ pub(super) async fn create(
     body: Vec<u8>,
 ) -> Answer {
     let c = Arc::clone(c);
-    tokio::task::spawn_blocking(move || create_blocking(&c, &principal, &key, &body))
+    super::audit::blocking(move || create_blocking(&c, &principal, &key, &body))
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
@@ -307,8 +375,8 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
     {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
-    // this slice: one device, the stage action (several cards, selectors and the other actions are later slices)
-    let action = req.action.as_deref().unwrap_or("stage");
+    // this slice: one device, the stage or core_upgrade action (several cards, selectors and the other actions are
+    // later slices)
     let [node] = req.targets.devices.as_slice() else {
         return Answer::Problem(
             if req.targets.devices.is_empty()
@@ -322,7 +390,7 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
             None,
         );
     };
-    if action != "stage" || !req.targets.groups.is_empty() || !req.targets.roles.is_empty() {
+    if !req.targets.groups.is_empty() || !req.targets.roles.is_empty() {
         return Answer::Problem(err::ERR_UNSUPPORTED, None);
     }
     let request_sha = hex(digest(&SHA256, body).as_ref());
@@ -357,8 +425,29 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
         })
         .ok()
         .flatten();
+    // the action against the kind (INV-CON-31): refused with nothing recorded and nothing sent
+    let action = match action_for(req.action.as_deref(), kind.as_deref(), req.drain) {
+        Ok(a) => a,
+        Err(code) => {
+            tracing::info!(
+                f.node_id = %node,
+                f.artifact = %req.artifact,
+                f.action = req.action.as_deref().unwrap_or(""),
+                f.kind = kind.as_deref().unwrap_or(""),
+                f.code = %code_name(code),
+                "console: deployment job refused for its action; nothing recorded"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
+    // a core upgrade's card check is the core_upgrade group's, also for a digest the cache does not hold
+    let group_kind = if action == CORE_UPGRADE {
+        "core"
+    } else {
+        kind.as_deref().unwrap_or("")
+    };
     // rule 1, the card: refused with nothing recorded and nothing sent
-    if let Some(code) = target_refusal(c, principal, node, kind.as_deref().unwrap_or("")) {
+    if let Some(code) = target_refusal(c, principal, node, group_kind) {
         tracing::info!(
             f.node_id = %node,
             f.code = %code_name(code),
@@ -382,6 +471,7 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
         artifact: req.artifact.clone(),
         artifact_kind: kind.unwrap_or_default(),
         action: action.to_owned(),
+        drain: (action == CORE_UPGRADE).then(|| req.drain.unwrap_or(true)),
         targets: vec![node.clone()],
         desired_generation: 1,
         state: job_state.to_owned(),
@@ -401,6 +491,11 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
         attempt: 1,
         verified_bytes: 0,
         updated_unix_ms: now,
+        staged_unix_ms: None,
+        upgrade_id: None,
+        upgrade_started: false,
+        loaded_digest: None,
+        disconnected_unix_ms: None,
     };
     let written = c.store.transact(|e: &Enrollment| {
         // a concurrent create under the same key won: answer its job

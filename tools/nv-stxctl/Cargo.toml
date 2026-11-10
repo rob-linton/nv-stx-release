@@ -41,6 +41,8 @@ rustix = { workspace = true, features = ["termios"] }
 rustix = { workspace = true, features = ["termios", "pty"] }
 # WP-D1-14 slice 7: the console e2e packs a real `.nvx` (the dev packer's path) to upload
 nv-stx-package = { workspace = true }
+# Tests only: console_e2e claims the port it hands `serve --listen` through the shared flocked claim (ports)
+nv-stx-testkit = { workspace = true }
 
 [lints]
 workspace = true

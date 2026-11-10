@@ -2,7 +2,8 @@
 //! here on their own. `schemas/config/net-listeners.v1.toml` is the generator's input, parsed by `toml` rather than
 //! by the generator, so a renderer bug shows as a mismatch. SEAM-12 §3.3 and §3.3.1 are the independent oracle: a
 //! wrong value in the TOML (and so in the table and in `cargo xtask codegen --check`, which only compares the two)
-//! fails here against the seam document's row.
+//! fails here against the seam document's row. A local row §3.3.1 does not list yet but that has a mode (0x0005
+//! `svc.supervisor`) is held to SEAM-19 §3.9, the owner of `/run/nv-stx/` modes that §3.3.1 restates.
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -15,9 +16,9 @@ use std::path::PathBuf;
 use nv_stx_net::plane::NetworkPlane;
 use nv_stx_net::registry::{
     EnableCondition, LISTENERS, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass,
-    ServiceKind, listener, listener_by_name,
+    ServiceKind, listener, listener_by_name, role_service_token,
 };
-use nv_stx_types::topology::DeploymentRole;
+use nv_stx_types::topology::{DeploymentRole, ServiceRole};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -72,8 +73,84 @@ fn service_binary(s: &ServiceKind) -> &'static str {
         ServiceKind::Console => "nv-stx-console",
         ServiceKind::Verifier => "nv-stx-verifier",
         ServiceKind::Frontend => "nv-stx-frontend",
+        // the binaries in the parentheses are held to the Binder's role table below
+        ServiceKind::RoleService => "Each role service (",
         other => panic!("extend CT-NET-05 for {other:?}"),
     }
+}
+
+/// The roles a §3.3 `Each role service (nv-stx-a, nv-stx-b, ...)` cell names, as `<role>` tokens (`nv-stx-kms` →
+/// `kms`), sorted.
+fn role_services_named(cell: &str) -> Vec<String> {
+    let inner = cell
+        .strip_prefix("Each role service (")
+        .and_then(|r| r.split_once(')'))
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| panic!("no role list in {cell}"));
+    let mut v: Vec<String> = inner
+        .split(", ")
+        .map(|b| {
+            b.strip_prefix("nv-stx-")
+                .unwrap_or_else(|| panic!("{b} in {cell}"))
+                .to_owned()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// SEAM-19 §3.9's `/run/nv-stx/` entry citing `SEAM-12 {id}`: (its first word, the octal after `socket`). The source
+/// of a local socket's mode for a row SEAM-12 §3.3.1 does not list yet (SEAM-19 owns paths and modes; §3.3.1
+/// restates them).
+fn seam19_socket_mode(id: &str) -> (String, u32) {
+    let doc = read("PLANS/architecture/seams/SEAM-19-deployment-runtime.md");
+    let run = doc
+        .lines()
+        .position(|l| l.starts_with("/run/nv-stx/ "))
+        .expect("SEAM-19 §3.9 /run/nv-stx/");
+    let cites: Vec<&str> = doc
+        .lines()
+        .skip(run + 1)
+        .take_while(|l| l.starts_with(' '))
+        .filter(|l| l.contains(&format!("SEAM-12 {id})")) || l.contains(&format!("SEAM-12 {id},")))
+        .collect();
+    assert_eq!(
+        cites.len(),
+        1,
+        "one SEAM-19 §3.9 entry cites {id}: {cites:?}"
+    );
+    seam19_line(cites[0])
+}
+
+/// One SEAM-19 §3.9 line: its first word and the one octal after the word `socket`.
+fn seam19_line(line: &str) -> (String, u32) {
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')' || c == ';')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let modes: Vec<u32> = words
+        .windows(2)
+        .filter(|w| w[0] == "socket")
+        .map(|w| u32::from_str_radix(w[1], 8).unwrap_or_else(|e| panic!("{line}: {e}")))
+        .collect();
+    assert_eq!(modes.len(), 1, "one `socket 0NNN` in {line}");
+    (words[0].to_owned(), modes[0])
+}
+
+/// The SEAM-19 reader is not vacuous: it reads 0x0005's own line, and a line with another path and mode reads as
+/// those.
+#[test]
+fn the_seam19_mode_reader_reads_what_seam19_says() {
+    assert_eq!(
+        seam19_socket_mode("0x0005"),
+        ("supervisor/<role>/supervisor.sock".to_owned(), 0o660)
+    );
+    assert_eq!(
+        seam19_line(
+            "  x/<role>/y.sock     dir <role account>:nvstx-agent 0750, socket 0640 (§3.7; SEAM-12 0x0099)"
+        ),
+        ("x/<role>/y.sock".to_owned(), 0o640)
+    );
 }
 
 fn preauth_name(p: PreAuthClass) -> &'static str {
@@ -111,6 +188,7 @@ fn ids_are_unique_sorted_and_looked_up() {
     assert!(listener_by_name("lb.s3.nonexistent").is_none());
     // the WP-D0-16 P4a-2 rows, under their §3.3 IDs
     for (id, name) in [
+        (0x0005, "svc.supervisor"),
         (0x0006, "agent.admin.local"),
         (0x0010, "lb.s3"),
         (0x0021, "storage.rpc.local"),
@@ -183,6 +261,7 @@ fn the_table_matches_the_toml() {
             EnableCondition::ProviderInstalled(p) => format!("provider-installed:{p}"),
             EnableCondition::ProfileSelected(p) => format!("profile-selected:{p}"),
             EnableCondition::AssignmentInstalled => "assignment-installed".to_owned(),
+            EnableCondition::RoleServiceInstalled => "role-service-installed".to_owned(),
             EnableCondition::Reserved => "reserved".to_owned(),
         };
         assert_eq!(s("enabled_when"), Some(enabled.as_str()));
@@ -242,13 +321,37 @@ fn the_table_matches_the_seam_12_rows() {
                 r[7].contains(&format!("{} installed", p.to_ascii_uppercase())),
                 "{ctx}"
             ),
+            EnableCondition::RoleServiceInstalled => {
+                assert_eq!(r[7], "A role service is installed on the node", "{ctx}")
+            }
             other => panic!("extend CT-NET-05 for {other:?}"),
         }
+        // a per-role row: the roles §3.3 names are exactly the roles whose `<role>` the Binder resolves
+        if l.service == ServiceKind::RoleService {
+            let mut resolved: Vec<String> = ServiceRole::ALL
+                .iter()
+                .filter_map(|r| role_service_token(*r).map(str::to_owned))
+                .collect();
+            resolved.sort();
+            assert_eq!(role_services_named(&r[2]), resolved, "{ctx}");
+        }
         assert_eq!(r[8], format!("`{}`", preauth_name(l.preauth)), "{ctx}");
-        // §3.3.1 is the one source of a local socket's mode: absent there, `None` here (the unix Binder refuses it)
-        let mode = modes.iter().find(|m| m[0] == id).map(|m| {
-            u32::from_str_radix(&m[4], 8).unwrap_or_else(|e| panic!("§3.3.1 {id} mode: {e}"))
-        });
-        assert_eq!(l.socket_mode, mode, "{ctx}");
+        // §3.3.1 is the source of a local socket's mode. A row it does not list yet has `None` (the unix Binder
+        // refuses it), or the mode SEAM-19 §3.9 (the owner of /run/nv-stx/ paths and modes, which §3.3.1 restates)
+        // states in its entry citing the row, for the same path
+        match modes.iter().find(|m| m[0] == id) {
+            Some(m) => {
+                let want = u32::from_str_radix(&m[4], 8)
+                    .unwrap_or_else(|e| panic!("§3.3.1 {id} mode: {e}"));
+                assert_eq!(l.socket_mode, Some(want), "{ctx}");
+            }
+            None => {
+                if let Some(mode) = l.socket_mode {
+                    let (path, want) = seam19_socket_mode(&id);
+                    assert_eq!(Some(path.as_str()), l.default_socket, "{ctx}: SEAM-19 path");
+                    assert_eq!(mode, want, "{ctx}: SEAM-19 §3.9 mode");
+                }
+            }
+        }
     }
 }
