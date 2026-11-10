@@ -284,6 +284,35 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. The answer
+/// is yes on every node of a bed that names more than one storage node, whatever this node's own write mode. A node
+/// whose PUTs all take two-sync still serves reads, DELETEs, Completes and DeleteBucket that must wait on another
+/// node's answered, unpublished PUTs. That node may have hit the start's automatic fallback (unreadable versioning,
+/// writer-lock acquire) or have one-sync off. Without a window, [`cross_node_barrier`] and [`fence_nodes`] would pass
+/// those requests: a stale read, or a DeleteBucket over a pending PUT. Such a node's row lists nothing ([`BenchAck::admit`]
+/// gives it no place), so it never holds another node.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn starts_window(_ack: &BenchAck, holders: usize) -> bool {
+    holders > 1
+}
+
+/// q90 (pilot review HIGH on the windowless fix): a node with one-sync off has no `BenchAck` ([`object_meta_gate`]
+/// answers `None`), so on a multi-node bed it would still wait on no other node. It gets a reader-only one instead:
+/// every PUT of the process takes two-sync (no place, so its row never lists a bucket, and no early answer), and the
+/// exec start sets its window ([`starts_window`]). One storage node, or a `BenchAck` already present, is left as is.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<Arc<BenchAck>> {
+    if ack.is_some() || holders <= 1 {
+        return ack;
+    }
+    let ack = Arc::new(BenchAck::default());
+    ack.two_sync_process(
+        "one-sync is off on a multi-node bed: this node's PUTs take two-sync and its reads wait on the other nodes' \
+         windows",
+    );
+    Some(ack)
+}
+
 /// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
 /// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
 /// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,

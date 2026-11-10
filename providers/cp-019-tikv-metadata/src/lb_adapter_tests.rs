@@ -3236,6 +3236,68 @@ mod policy_state {
         );
     }
 
+    /// S1.23 P6 slice 2 (lane nv-stx8's OD-MD-36 conditions 1 and 5), through the real `ReadPolicyState`: a product
+    /// build without a catalog (`ProductStandIns::None`) refuses `MD_VALUE_MALFORMED` before any read, exactly as
+    /// `NoStandIns`; with a catalog it answers the catalog's `namespace_authority` view. (The catalog's signature,
+    /// pin, domain and floor are `catalog_tests.rs`'s; here it is parsed in-crate.)
+    #[test]
+    fn p6_product_stand_ins_refuse_without_a_catalog_and_answer_with_one() {
+        use crate::catalog::{Catalog, ProductStandIns};
+        let _g = callsite_lock();
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&r).unwrap();
+        let m = seeded();
+        let adapter = |guards: ProductStandIns| {
+            LbAdapter::new(AdapterPorts {
+                endpoints: Endpoints,
+                assignments: Both,
+                store: &m,
+                guards,
+                opener: (),
+                clock: (),
+                ring: (),
+                holders: (),
+                cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            })
+        };
+        let e = run(adapter(ProductStandIns::None).read_policy_state(&lb(), &bytes)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 0, "no read");
+        let s = scope(0x11, 0x22);
+        let doc = serde_json::json!({
+            "schema": crate::catalog::SCHEMA,
+            "trust_domain": "prod",
+            "cluster": nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap().to_text(),
+            "namespaces": [{
+                "tenant": s.tenant.to_text(),
+                "namespace": s.namespace.to_text(),
+                "tenant_mirror": 2,
+                "default_bucket_profile": "none",
+                "namespace_authority": {
+                    "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                    "profile_version": 2,
+                    "trust_class": "trusted-infrastructure",
+                    "namespace_epoch": 3,
+                    "storage_format_version": 1,
+                    "authz_selection": "0001",
+                    "read_audit": "not-required",
+                    "storage_provider_profile_generation": 5,
+                },
+            }],
+        });
+        let (cat, _) = Catalog::parse(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+        let with = adapter(ProductStandIns::Catalog(std::sync::Arc::new(cat)));
+        let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
+            &run(with.read_policy_state(&lb(), &bytes)).unwrap(),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(
+            ans.namespace_authority,
+            stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
+        );
+    }
+
     /// C1 both halves: the product path (`NoStandIns`: no test-doubles, no bed source) answers a registered `MD_*`
     /// refusal before any read and never stand-in values; the sealed fixture path answers the view.
     #[test]

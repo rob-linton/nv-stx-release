@@ -259,7 +259,9 @@ impl LimitTerms {
     }
 }
 
-/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range.
+/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range. Built in every
+/// configuration: besides the `serde` codec, `bucket::parse_if_match` reads it (#1873 gated it on `serde` while it
+/// was the only caller).
 pub(crate) fn parse_decimal(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let canonical = match b {

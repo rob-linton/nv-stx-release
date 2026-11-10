@@ -230,7 +230,7 @@ pub(super) async fn route(
 }
 
 async fn blocking(f: impl FnOnce() -> Answer + Send + 'static) -> Answer {
-    tokio::task::spawn_blocking(f)
+    super::audit::blocking(f)
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
