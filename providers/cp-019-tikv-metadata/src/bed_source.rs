@@ -1509,7 +1509,7 @@ impl BedConfigSource {
     /// The storage nodes the bed names as record holders (`holders[]`), in file order: q90's DeleteBucket fences every
     /// other one's window row.
     pub fn holder_nodes(&self) -> Vec<NodeId> {
-        self.catalog.holder_nodes()
+        self.holders.iter().map(|(n, _)| *n).collect()
     }
 
     /// The namespaces `node` holds a ServiceAssignment for (`assignments[]`, OD-MD-29 stand-in), in file order: the
