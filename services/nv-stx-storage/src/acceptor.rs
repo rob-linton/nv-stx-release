@@ -2795,7 +2795,7 @@ fn answer_exec(
 
 /// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
 /// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn send_then_answered(
     send: impl FnOnce(&proto::ResponseEnvelope) -> bool,
     exec: &mut dyn ExecConn,
@@ -5136,10 +5136,10 @@ mod tests {
     }
 
     /// An exec connection that only records when its answer hook runs.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     struct OrderExec(Arc<std::sync::Mutex<Vec<&'static str>>>);
 
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     impl ExecConn for OrderExec {
         fn reserve(
             &mut self,
@@ -5163,7 +5163,7 @@ mod tests {
     }
 
     /// SEAM-18 §3.7 (nv-stx3's ruling 4): the S1 hand-over runs after the answer was sent, also when the send failed.
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     #[test]
     fn an_exec_answer_is_sent_before_it_is_handed_to_the_audit() {
         for ok in [true, false] {
