@@ -36,6 +36,8 @@ pub mod secrets;
 // `bed-files` code
 pub mod service_identity;
 pub mod service_peer;
+/// Signing use `authz-assertion`: the `KmsAdminAssertion` signer check (§3.19.1, INV-ID-49, CT-ID-52).
+pub mod signing;
 // WP-D3-17 B3 (q74 (c)): the agent.svcadmit.local codec, shared by nv-stx-agent and its supervised services
 pub mod svcadmit;
 pub mod tls;

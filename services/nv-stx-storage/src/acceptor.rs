@@ -83,7 +83,7 @@ use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts
 use crate::own_admission::{self, FeedChecked, verify_with_feed};
 use nv_stx_identity::revocation::client::FeedClient;
 #[cfg(feature = "bed-file-identity")]
-use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedMember};
+use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
@@ -686,43 +686,66 @@ impl Identity {
         Ok((ident, si))
     }
 
-    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
-    /// storage's own `svc` leaf and key, the trust bundle's anchors for the verifier's leaf, and the signers file's
-    /// member keys for the feed's signature. From then on [`verify_lb`] refuses a revoked lb decision and, while the feed
-    /// is stale, every new session. Time is [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) with storage's own `svc`
+    /// leaf and key and the trust bundle's anchors for each verifier's leaf. Its first snapshot is the SEAM-13 §3.3
+    /// item 8 restart read over `identity.feed.voters` (XO rulings D1-D3 of 9 Nov 2026): each voter is read at its own
+    /// address under a server check naming its node, and under its own key from the signers file. The voters must name
+    /// exactly the signers file's members, so n is the bundle's. From then on [`verify_lb`] refuses a revoked lb
+    /// decision and, while the feed is stale (until the read completes included), every new session. Time is
+    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
-        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
-        let tls = client::svc_leaf_client_config(
-            store,
-            KEY_NAME,
-            &self.chain,
-            self.anchors.clone(),
-            &self.peers.trust_domain,
-        )
-        .map_err(|e| refused("identity.feed", e))?;
         // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
-        let members = self
-            .peers
-            .members
-            .iter()
-            .map(|(id, point)| FeedMember {
-                member_id: *id,
+        let keys = &self.peers.members;
+        // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+        if cfg.voters.len() != keys.len()
+            || keys
+                .iter()
+                .any(|(id, _)| !cfg.voters.iter().any(|v| v.member_id == *id))
+        {
+            return Err(refused(
+                "identity.feed.voters",
+                "must name each admission_signers member exactly once",
+            ));
+        }
+        let mut voters = Vec::with_capacity(cfg.voters.len());
+        for v in &cfg.voters {
+            let (_, point) = keys
+                .iter()
+                .find(|(id, _)| *id == v.member_id)
+                .ok_or_else(|| {
+                    refused("identity.feed.voters", "a member the signers file lacks")
+                })?;
+            let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
+            let tls = client::svc_leaf_client_config(
+                store,
+                KEY_NAME,
+                &self.chain,
+                self.anchors.clone(),
+                &self.peers.trust_domain,
+                v.node,
+            )
+            .map_err(|e| refused("identity.feed", e))?;
+            voters.push(FeedVoter {
+                member_id: v.member_id,
+                node: v.node,
+                addr: v.addr,
                 public_key: point.clone(),
-            })
-            .collect();
+                tls,
+            });
+        }
         let client = FeedClient::spawn(FeedClientConfig {
-            verifier: cfg.verifier,
-            tls,
-            members,
+            voters,
             trust_domain: self.peers.trust_domain.clone(),
             cluster_id: cfg.cluster_id,
+            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            max_staleness_ms: cfg.max_staleness_ms,
             max_skew_ms: cfg.max_skew_ms,
             now_ms: bed_feed_clock,
         })
         .map_err(|e| refused("identity.feed", e))?;
         tracing::info!(
-            verifier = %cfg.verifier,
+            voters = cfg.voters.len(),
             max_staleness_ms = cfg.max_staleness_ms,
             clock = "system-bed",
             "storage revocation feed client started"
@@ -1536,6 +1559,25 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
 
+thread_local! {
+    /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
+    static PLACEMENT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This session thread took a REQUEST: one unit of load, once until [`placement_release`].
+fn placement_hold() {
+    if !PLACEMENT_HELD.with(|h| h.replace(true)) {
+        nv_stx_runtime::placement::enter();
+    }
+}
+
+/// This session thread waits (or its session ends): the unit it held, if any, is given back.
+fn placement_release() {
+    if PLACEMENT_HELD.with(|h| h.replace(false)) {
+        nv_stx_runtime::placement::leave();
+    }
+}
+
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
 /// hold off the drain budget).
 const TIMER_DEFER: Duration = Duration::from_secs(1);
@@ -1702,11 +1744,22 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
-        self.recv_or_wake(stop, None)
+        // inside a Dispatch (its window and event waits) the thread still holds its REQUEST: no placement release
+        self.recv_inner(stop, None, false)
     }
 
-    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call). The Ready
+    /// loop's wait for the next frame: the thread holds no request while it waits, so its placement unit is released.
     fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
+        self.recv_inner(stop, wake, true)
+    }
+
+    fn recv_inner(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+    ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1729,6 +1782,10 @@ impl Conn {
                 let timer = self.session.poll(now);
                 if self.exec(timer) {
                     return Recv::Closed;
+                }
+                // nothing waiting in the Ready loop: this thread is about to wait, so it holds no load
+                if idle_wait && !waiting {
+                    placement_release();
                 }
                 match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
                     Ok((_, true)) => return Recv::Wake,
@@ -1770,6 +1827,13 @@ impl Conn {
             let limits = self.session.decode_limits();
             let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
                 .map(|(h, _)| h);
+            // Quiet placement (SEAM-19 §3.10): a REQUEST makes this session thread one unit of load until it next waits
+            if decoded
+                .as_ref()
+                .is_ok_and(|h| h.frame_type() == FrameType::Request)
+            {
+                placement_hold();
+            }
             match decoded {
                 Ok(h) => return Recv::Frame(h, n),
                 Err(e) => {
@@ -1810,6 +1874,8 @@ impl Drop for Conn {
     /// REQUEST behind HELLO_FINISH, SEAM-08 rule 15). So: shut our write side (the peer reads our last frame, then
     /// EOF), discard what is queued (bounded, non-blocking), and wipe the buffer.
     fn drop(&mut self) {
+        // a session that ends while holding a request gives its unit of quiet-placement load back
+        placement_release();
         let _ = rustix::net::shutdown(&self.sock, rustix::net::Shutdown::Write);
         for _ in 0..64 {
             match rustix::net::recv(

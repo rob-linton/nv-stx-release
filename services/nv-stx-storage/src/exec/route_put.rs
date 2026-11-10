@@ -200,8 +200,13 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a IndexFeed>,
 );
 
-impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
-    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
+    /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
+    async fn publish_within(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: Option<nv_stx_errors::Deadline>,
+    ) -> Result<PublishOutcome, NvStxError> {
         let fp = self.2.and_then(|f| f.at(&req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
@@ -228,7 +233,14 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             None => req,
         };
         let t = super::spans::Timer::start();
-        let out = publication::publish(self.0, req).await;
+        let out = match deadline {
+            None => publication::publish(self.0, req).await,
+            // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed (option (A): it has answered)
+            Some(d) => {
+                let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(req.ctx, d);
+                publication::publish_in(self.0, &scope, req).await
+            }
+        };
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -260,6 +272,12 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             reclaimer.note(req.ctx, cap);
         }
         Ok(out)
+    }
+}
+
+impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, None).await
     }
 
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
@@ -327,6 +345,31 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         };
         reconcile::marker_state(self.0, ctx, commit_id, &target).await
     }
+    #[cfg(feature = "bed-config-source")]
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, Some(deadline)).await
+    }
+    #[cfg(feature = "bed-config-source")]
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed
+        let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(ctx, deadline);
+        reconcile::marker_state_in(self.0, &scope, commit_id, &target).await
+    }
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
@@ -380,6 +423,24 @@ impl Publish for MdBackground {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         self.port().marker(ctx, put, commit_id).await
+    }
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish_until(req, deadline).await
+    }
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        self.port()
+            .marker_until(ctx, put, commit_id, deadline)
+            .await
     }
 }
 
@@ -632,6 +693,10 @@ where
         // E3b-2 HIGH-2 fix: the order is place (above), then the view (its TSO, read with no lock held), then the
         // commit time issued from that TSO under the BenchAck lock (`Slot::issue`); every exit without an answer drops
         // the slot, which releases the place
+        // D36 (q66): the permit's re-run is this write's metadata wait on the early-ack path too (option (A) 1-sync is
+        // on by default in every bed-config-source build, q76), as `permit_over_reads` is on the normal path; the
+        // background publication runs on its own unarmed thread and is never counted
+        let waiting = super::warm::awaiting();
         let early = a.rt.block_on(put.permit_early_with(
             a.session,
             a.reads,
@@ -641,6 +706,7 @@ where
             Instant::now(),
             |order_ts| slot.issue(order_ts),
         ));
+        drop(waiting);
         match early {
             Early::Acked(c, job) => {
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
@@ -648,6 +714,7 @@ where
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
                     return BenchStep::Done(Ok(*c));
                 };
+                let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(
@@ -662,10 +729,12 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
-                        return BenchStep::Done(Err(PutFailure {
-                            status: super::put::engine_status(&e),
-                            error: e,
-                        }));
+                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
+                        return BenchStep::Done(Err(super::put::inline_publication_failed(
+                            put.mark_written(),
+                            commit_id,
+                            e,
+                        )));
                     }
                 }
                 return BenchStep::Done(Ok(*c));
@@ -686,6 +755,15 @@ where
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
+            // a refusal after the mark became durable: its commit is withdrawn while `slot` still holds the key's
+            // place, so no DELETE of the key is answered before it (its read barrier waits for the place); the replay
+            // would otherwise publish the mark after that DELETE (a deleted object back at restart)
+            #[cfg(feature = "bed-config-source")]
+            Early::Answer(PutAnswer::Refused(_)) if put.mark_durable() => {
+                let r = a.rt.block_on(put.withdraw_durable_mark(a.publisher));
+                drop(slot);
+                return BenchStep::Done(Err(r.into()));
+            }
             Early::Answer(PutAnswer::Refused(r)) => return BenchStep::Done(Err(r.into())),
             Early::Answer(PutAnswer::Ignored) => return BenchStep::Ignored,
         }
@@ -859,7 +937,9 @@ where
                         return Err(PutFailure { status, error });
                     }
                 };
-                match a.rt.block_on(put.permit_over_reads(
+                // D36 (q66): the permit's re-run and the publication are the write's other metadata wait
+                let waiting = super::warm::awaiting();
+                let answer = a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
@@ -868,7 +948,9 @@ where
                     at_ns,
                     a.publisher,
                     Instant::now(),
-                )) {
+                ));
+                drop(waiting);
+                match answer {
                     PutAnswer::Completed(c) => {
                         a.meters.publish.record(body_bytes, permit_at.elapsed());
                         return Ok(*c);

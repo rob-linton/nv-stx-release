@@ -390,15 +390,49 @@ impl UnitControl for FakeUnits {
     }
 }
 
-/// This test process's own cgroup leaf: the stand-in for `nvstx-worker@<uid>.service`.
+/// The system unit a `/proc/<pid>/cgroup` text puts its process in: the first path component that is not a
+/// `.slice`. Whatever cgroups lie below it (a user manager's `app.slice` and scopes, a runner's own scope) are that
+/// unit's delegated subtree, which R-23 accepts as the unit; `None` for the root or a non-v2 text.
+fn enclosing_unit(text: &str) -> Option<String> {
+    let path = text.trim_end().strip_prefix("0::/")?;
+    path.split('/')
+        .find(|c| !c.ends_with(".slice"))
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+}
+
+/// The system unit this test process runs in (a login session's scope, or the user manager `user@<uid>.service` when
+/// the runner wraps it in `systemd-run --user --scope`): the stand-in for `nvstx-worker@<uid>.service`, whose
+/// delegated sub-cgroups R-23 also accepts. The fake launcher is spawned into this process's cgroup, so it is in the
+/// unit exactly as a worker is in its own.
 fn own_unit() -> String {
     let t = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    let leaf = t.trim_end().rsplit('/').next().unwrap().to_owned();
-    assert!(
-        cgroup_in_unit(&t, &leaf),
-        "this test needs a cgroup v2 leaf under slices: {t:?}"
-    );
-    leaf
+    let unit = enclosing_unit(&t)
+        .unwrap_or_else(|| panic!("this test needs a cgroup v2 path inside a unit: {t:?}"));
+    assert!(cgroup_in_unit(&t, &unit), "{t:?} is not in {unit}");
+    unit
+}
+
+/// The stand-in unit is the enclosing system unit, never the leaf: a test runner under `systemd-run --user --scope`
+/// (the aarch64 ci leg) is inside `user@<uid>.service`, whose own scopes are not under slices only, so its leaf is
+/// not a unit R-23 accepts while the user manager is. DENY: the root, a v1 line, slices only.
+#[test]
+fn the_stand_in_unit_is_the_enclosing_system_unit() {
+    let arm = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1d2c.scope\n";
+    assert_eq!(enclosing_unit(arm).as_deref(), Some("user@1000.service"));
+    assert!(cgroup_in_unit(arm, "user@1000.service"));
+    assert!(!cgroup_in_unit(arm, "run-r1d2c.scope"));
+    let session = "0::/user.slice/user-1000.slice/session-7.scope\n";
+    assert_eq!(enclosing_unit(session).as_deref(), Some("session-7.scope"));
+    assert!(cgroup_in_unit(session, "session-7.scope"));
+    for bad in [
+        "0::/\n",
+        "0::/a.slice/b.slice\n",
+        "1:name=systemd:/x.service\n",
+        "",
+    ] {
+        assert_eq!(enclosing_unit(bad), None, "{bad:?}");
+    }
 }
 
 fn scratch(tag: &str) -> PathBuf {

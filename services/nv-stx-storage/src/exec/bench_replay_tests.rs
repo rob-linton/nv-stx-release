@@ -27,6 +27,7 @@ use nv_stx_identity::decision::{
 };
 use nv_stx_identity::revocation::RevocationView;
 use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_metadata::authority::OutboxEventDraft;
 use nv_stx_types::DomainError;
 
 use crate::acceptor::{OwnAdmission, bed_system_clock};
@@ -253,6 +254,10 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// Every quarantine audit committed: the lent context's scope and principal, and the draft.
+    audits: RefCell<Vec<(NamespaceScope, PrincipalContext, OutboxEventDraft)>>,
+    /// Quarantine audit writes still to fail (a TiKV blip).
+    audit_fails: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -355,6 +360,21 @@ impl ReplayPort for Md {
         } else {
             MarkerState::Absent
         })
+    }
+
+    fn audit_quarantine(
+        &self,
+        scope_ctx: &RequestContext,
+        draft: OutboxEventDraft,
+    ) -> Result<(), NvStxError> {
+        if self.audit_fails.get() > 0 {
+            self.audit_fails.set(self.audit_fails.get() - 1);
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        self.audits
+            .borrow_mut()
+            .push((*scope_ctx.scope(), *scope_ctx.principal(), draft));
+        Ok(())
     }
 }
 
@@ -865,6 +885,30 @@ fn a_withdrawn_commit_is_a_named_loss_never_a_boot_loop() {
     );
 }
 
+/// DENY (the XO, #1722 M1: a DELETE answered 204 is never undone at restart): a PUT refused after its mark became
+/// durable, whose commit exec put withdrew before the answer (its marker `Abandoned`,
+/// `put_tests::one_sync_a_refusal_after_the_mark_withdraws_its_commit_before_the_answer`); then a DELETE of the key
+/// removed its head; then the crash. The replay never publishes the mark: the key stays deleted. ALLOW: the same mark
+/// whose withdrawal could not settle (marker absent, answered outcome-unknown) and no DELETE is published once.
+#[test]
+fn a_put_refused_after_its_mark_stays_deleted_after_a_delete_and_a_crash() {
+    let md = Md::default();
+    let (refused, r) = meta(BUCKET, b"k", 2, 200);
+    md.abandoned.borrow_mut().insert(refused.commit_id);
+    let n = run(&md, vec![(refused, r)]).unwrap();
+    assert_eq!((n.published, n.withdrawn), (0, 1));
+    assert!(
+        md.published.borrow().is_empty(),
+        "never published: the key stays deleted"
+    );
+    assert!(md.heads.borrow().is_empty(), "no head comes back");
+
+    let md = Md::default();
+    let n = run(&md, vec![meta(BUCKET, b"k", 2, 200)]).unwrap();
+    assert_eq!((n.published, n.withdrawn), (1, 0));
+    assert_eq!(md.published.borrow().len(), 1, "published once");
+}
+
 /// The background publications' head-age guard (XO, 8 Nov: last writer wins). Two answered PUTs of one key whose
 /// publications complete in reverse order: the newer publishes first, then the older one is published through
 /// `publish_settled`, whose `HeadOlderThan` guard (G3 on the locked head, modelled here as the publication does) refuses
@@ -896,6 +940,11 @@ fn a_late_older_publication_never_replaces_a_newer_version() {
 
 /// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
 fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+    job_within(m, Duration::from_secs(5))
+}
+
+/// [`job_of`] with its context's deadline `budget` from now.
+fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
     use std::cell::Cell;
     let captured: Cell<Option<Job>> = Cell::new(None);
     struct Capture<'a>(&'a Cell<Option<Job>>);
@@ -937,7 +986,7 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
             Ok(MarkerState::Absent)
         }
     }
-    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let dl = || Deadline::after(Instant::now(), budget);
     let mut ids = || -> Result<EventIds, NvStxError> {
         Ok((
             tid::<AuditEventKind>(1),
@@ -970,12 +1019,17 @@ struct Guarded {
     /// Publications still to refuse with `MD_LEASE_FENCED` (the broker's lapsed MVCC lease after a long quorum loss,
     /// until its renewal re-registers it).
     fenced: std::sync::atomic::AtomicU32,
+    /// The store refuses a transaction whose deadline has passed with `MD_DEADLINE`, as CP-019's `begin` does
+    /// (`TikvAuthority::begin`: `scope.deadline().expired(now)`), once it answers again.
+    deadline_bound: std::sync::atomic::AtomicBool,
 }
 
-impl super::put::Publish for Guarded {
-    async fn publish(
+impl Guarded {
+    /// One publication, as the store sees it within `deadline`.
+    fn publish_at(
         &self,
         req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+        deadline: Deadline,
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
@@ -996,6 +1050,7 @@ impl super::put::Publish for Guarded {
         {
             return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
         }
+        self.begin(deadline)?;
         let mut head = self.head.lock().unwrap();
         let PutCondition::HeadOlderThan(at) = req.put.conditional else {
             panic!("the arm publishes under the head-age guard");
@@ -1012,7 +1067,56 @@ impl super::put::Publish for Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            unversioned: false,
         })
+    }
+
+    /// One marker read, as the store sees it within `deadline`.
+    fn marker_at(&self, deadline: Deadline) -> Result<MarkerState, NvStxError> {
+        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        self.begin(deadline)?;
+        Ok(MarkerState::Absent)
+    }
+
+    /// `MD_DEADLINE` when [`Guarded::deadline_bound`] and `d` has passed.
+    fn begin(&self, d: Deadline) -> Result<(), NvStxError> {
+        if self
+            .deadline_bound
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && d.expired(Instant::now())
+        {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        Ok(())
+    }
+}
+
+impl super::put::Publish for Guarded {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        self.publish_at(req, req.ctx.deadline())
+    }
+
+    async fn publish_until(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+        deadline: Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        self.publish_at(req, deadline)
+    }
+
+    async fn marker_until(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+        deadline: Deadline,
+    ) -> Result<MarkerState, NvStxError> {
+        self.marker_at(deadline)
     }
 
     async fn reconcile(
@@ -1026,14 +1130,11 @@ impl super::put::Publish for Guarded {
 
     async fn marker(
         &self,
-        _: &RequestContext,
+        ctx: &RequestContext,
         _: &nv_stx_object_io::pipeline::engine::PutRequest,
         _: nv_stx_types::id::CommitId,
     ) -> Result<MarkerState, NvStxError> {
-        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
-        }
-        Ok(MarkerState::Absent)
+        self.marker_at(ctx.deadline())
     }
 }
 
@@ -1100,6 +1201,47 @@ fn a_long_quorum_loss_stalls_the_publication_and_never_ends_it() {
     assert!(!transient(
         &NvStxError::builder(io::IO_GENERATION_EXISTS).build()
     ));
+}
+
+/// S6.22 follow-up (XO, 10 November 2026): a quorum loss that outlasts the answered PUT's own deadline still ends
+/// in the publication once the store answers again. The store refuses a transaction whose deadline has passed
+/// (`MD_DEADLINE`, retry class backoff, so `transient`): run under the PUT's spent deadline, every later attempt would
+/// be refused and the publication would never land. DENY: the job's deadline (1 ms) has passed before the store is
+/// back; PRESERVE: it commits exactly once.
+#[test]
+fn a_quorum_loss_past_the_puts_deadline_still_ends_in_the_publication() {
+    use super::bench_ack::publish_settled_with;
+    use std::sync::atomic::Ordering;
+    let job = job_within(meta(BUCKET, b"k", 1, 100), Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(
+        job.ctx.deadline().expired(Instant::now()),
+        "the PUT's own deadline is spent"
+    );
+    let md = std::sync::Arc::new(Guarded::default());
+    md.deadline_bound.store(true, Ordering::SeqCst);
+    md.flaky.store(3, Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bg = std::sync::Arc::clone(&md);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let r = publish_settled_with(&*bg, rt.handle(), &job, Duration::from_millis(5), |_| {
+            Duration::from_micros(50)
+        });
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the publication settles once the store answers, whatever the PUT's deadline")
+        .expect("and commits");
+    assert_eq!(
+        md.flaky.load(Ordering::SeqCst),
+        0,
+        "the outage was waited out"
+    );
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
 }
 
 /// Promotion review H1: after a quorum loss long enough to lapse the broker's MVCC lease, the coordinator fences it
@@ -1511,7 +1653,7 @@ fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_ever
 fn run_quarantining(
     md: &Md,
     metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
-    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
 ) -> Result<Replayed, super::bench_replay::ReplayFailure> {
     run_quarantining_ids(md, metas, quarantine, &Cell::new(0))
 }
@@ -1520,8 +1662,19 @@ fn run_quarantining(
 fn run_quarantining_ids(
     md: &Md,
     metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
-    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
     rng_fails: &Cell<u32>,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    run_quarantining_scan(md, metas, quarantine, rng_fails, &[])
+}
+
+/// [`run_quarantining_ids`] with the scan's own quarantines.
+fn run_quarantining_scan(
+    md: &Md,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &super::bench_replay::Quarantine,
+    rng_fails: &Cell<u32>,
+    scan: &[super::bench_replay::QuarantineAudit],
 ) -> Result<Replayed, super::bench_replay::ReplayFailure> {
     let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
     let mut n = 0u8;
@@ -1545,7 +1698,37 @@ fn run_quarantining_ids(
         &mut ids,
         &mut |_| false,
         quarantine,
+        scan,
     )
+}
+
+/// The decoded audit event of a recorded quarantine draft.
+fn audit_event(d: &OutboxEventDraft) -> nv_stx_telemetry::audit::proto::AuditEvent {
+    nv_stx_telemetry::audit::decode(&d.data)
+        .expect("the draft carries a valid SEAM-18 event")
+        .event()
+        .clone()
+}
+
+/// The quarantine event's details.
+fn quarantined_details(
+    ev: &nv_stx_telemetry::audit::proto::AuditEvent,
+) -> nv_stx_telemetry::audit::proto::IoReplayRecordQuarantined {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoReplayRecordQuarantined(q)) => q.clone(),
+        other => panic!("not a quarantine event: {other:?}"),
+    }
+}
+
+/// The storage replay's system actor (XO condition on the audit slice).
+fn replay_actor() -> nv_stx_telemetry::audit::proto::Actor {
+    use nv_stx_telemetry::audit::proto::{Actor, SystemActor, actor::Actor as Form};
+    Actor {
+        actor: Some(Form::System(SystemActor {
+            service: "storage".into(),
+        })),
+    }
 }
 
 /// XO follow-up to the promotion's review M3: one record the replay can never accept (its principal does not decode,
@@ -1602,6 +1785,139 @@ fn a_poison_record_is_quarantined_after_three_attempts_and_everything_else_publi
     );
     assert!(!floor_may_advance(&n), "its segment stays off the floor");
     assert!(replay_write_gate(Some(&put), true).is_ok(), "writes open");
+    // the quarantine is audited once, by the attempt that ended the replay: the replay is the actor, and with its
+    // principal undecodable the record names no bucket, so the target is the namespace
+    let audits = md.audits.borrow();
+    assert_eq!(audits.len(), 1);
+    let (scope, _, draft) = &audits[0];
+    assert_eq!(*scope, ns(NS));
+    assert_eq!(draft.partition, 0);
+    let ev = audit_event(draft);
+    assert_eq!(ev.actor, Some(replay_actor()));
+    let target = ev.target.clone().unwrap();
+    assert!(target.resource_kind.is_empty() && target.resource_id.is_empty());
+    let d = quarantined_details(&ev);
+    assert_eq!(
+        (d.segment_id.as_slice(), d.offset),
+        (&poison_at.0[..], poison_at.1)
+    );
+    assert_eq!(d.reason_code, io::IO_INTEGRITY_FAILURE.get());
+    assert!(d.commit_id.is_empty() && d.internal_generation.is_empty());
+}
+
+/// XO condition on the audit slice: a scan-level quarantine (a region the scan reached only by resync, no meta of it
+/// decodes) is audited under the scope a decodable meta of its namespace lends, and the event's actor is the storage
+/// replay, never that meta's principal; the target is the namespace. A record quarantined at the replay whose meta
+/// decodes targets its bucket and names its CommitId and generation.
+#[test]
+fn a_scan_level_quarantine_is_audited_with_the_replay_as_actor_and_the_namespace_as_target() {
+    use super::bench_replay::{Quarantine, QuarantineAudit};
+    use nv_stx_errors::pf;
+    let md = Md::default();
+    let lender = meta(BUCKET, b"a", 1, 100);
+    let refused = meta(BUCKET, b"b", 2, 101);
+    let refused_at = (refused.1.locator.segment_id, refused.1.locator.offset);
+    let mut q = Quarantine::new();
+    q.insert(refused_at, pf::PF_FORMAT_UNSUPPORTED);
+    let region = QuarantineAudit {
+        at: ([0x5A; 16], 8192),
+        len: 4096,
+        reason: pf::PF_CHECKSUM_MISMATCH,
+        named: None,
+    };
+    let n = run_quarantining_scan(
+        &md,
+        vec![lender.clone(), refused.clone()],
+        &q,
+        &Cell::new(0),
+        std::slice::from_ref(&region),
+    )
+    .unwrap();
+    assert_eq!((n.published, n.quarantined), (1, 1));
+    let audits = md.audits.borrow();
+    assert_eq!(audits.len(), 2, "one event per quarantine");
+    let lent = PrincipalContext::from_cbe_slice(&lender.0.principal).unwrap();
+    for (scope, principal, draft) in audits.iter() {
+        assert_eq!(*scope, ns(NS));
+        assert_eq!(
+            *principal, lent,
+            "the context is the decodable meta's, for scope only"
+        );
+        let ev = audit_event(draft);
+        assert_eq!(ev.actor, Some(replay_actor()), "never the lent principal");
+        assert!(ev.request_id.is_empty() && ev.trace_id.is_empty());
+        assert_eq!(draft.partition, 0);
+        assert_eq!(draft.commit_id, None);
+    }
+    // the scan's region: the namespace is the target
+    let scan_ev = audit_event(&audits[0].2);
+    let target = scan_ev.target.clone().unwrap();
+    assert!(target.resource_kind.is_empty() && target.resource_id.is_empty());
+    assert_eq!(
+        target.scope.unwrap().namespace_id,
+        ns(NS).namespace.as_bytes().to_vec()
+    );
+    let d = quarantined_details(&scan_ev);
+    assert_eq!(
+        (d.segment_id, d.offset, d.len),
+        (vec![0x5A; 16], 8192, 4096)
+    );
+    assert_eq!(d.reason_code, pf::PF_CHECKSUM_MISMATCH.get());
+    assert!(d.commit_id.is_empty());
+    // the replay's: its meta decodes, so the bucket and its IDs
+    let rec_ev = audit_event(&audits[1].2);
+    let target = rec_ev.target.clone().unwrap();
+    assert_eq!(
+        (target.resource_kind.as_str(), target.resource_id),
+        ("bucket", refused.0.bucket.to_vec())
+    );
+    let d = quarantined_details(&rec_ev);
+    assert_eq!(
+        (d.segment_id.as_slice(), d.offset),
+        (&refused_at.0[..], refused_at.1)
+    );
+    assert_eq!(d.reason_code, pf::PF_FORMAT_UNSUPPORTED.get());
+    assert_eq!(
+        (d.commit_id, d.internal_generation),
+        (refused.0.commit_id.to_vec(), refused.0.generation.to_vec())
+    );
+}
+
+/// XO: a failed audit write keeps the start attempt failed (fail closed, writes at 503), naming no record, so it
+/// never counts toward a quarantine; the next attempt writes it and the replay ends.
+#[test]
+fn a_failed_quarantine_audit_write_fails_the_attempt_and_is_retried() {
+    use super::bench_ack::{replay_until_done, replay_write_gate};
+    use super::bench_replay::Quarantine;
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    md.audit_fails.set(4);
+    let refused = meta(BUCKET, b"b", 2, 101);
+    let mut q = Quarantine::new();
+    q.insert(
+        (refused.1.locator.segment_id, refused.1.locator.offset),
+        io::IO_INTEGRITY_FAILURE,
+    );
+    let metas = vec![meta(BUCKET, b"a", 1, 100), refused];
+    let mut attempts = 0u32;
+    let n = replay_until_done(
+        |_| {
+            attempts += 1;
+            assert!(replay_write_gate(Some(&put), false).is_err());
+            let r = run_quarantining(&md, metas.clone(), &q);
+            if let Err(f) = &r {
+                assert_eq!(f.error.code(), md::MD_AUTHORITY_UNAVAILABLE);
+                assert_eq!(f.record, None, "never the record's own failure");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(attempts, 5, "four failed writes, then the one that lands");
+    assert_eq!(n.quarantined, 1);
+    assert_eq!(md.audits.borrow().len(), 1);
 }
 
 /// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
@@ -2031,6 +2347,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            unversioned: false,
         })
     }
 

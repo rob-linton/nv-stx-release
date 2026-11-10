@@ -30,13 +30,14 @@ use nv_stx_identity::decision::signers::{
 };
 use nv_stx_identity::decision::{DecisionError, MemberKey};
 use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::keystore::Pkcs8KeyStore;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
-use nv_stx_identity::trust::{Capability, Plane};
+use nv_stx_identity::trust::{Capability, Plane, VerifiedTrustBundle};
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::AdmissionGeneration;
 use nv_stx_types::id::AdmissionId;
@@ -59,6 +60,7 @@ use crate::config::{IdentityFiles, KeyFileFacts, UidView, check_key_facts};
 use crate::config::{IdentityStore, LbConfigError, field};
 
 /// The largest admission decision (SEAM-13 §3.10 and §3.15a: at most 4,096 bytes; SEAM-08 `MAX_ADMISSION_RESULT`).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const ADMISSION_RESULT_CAP: usize = 4096;
 /// The largest service-key file read (a P-256 PKCS#8 PEM is about 240 bytes).
 #[cfg(feature = "bed-file-identity")]
@@ -74,8 +76,10 @@ pub(crate) const PEER_AUDIENCE: &str = "peers";
 #[cfg(feature = "bed-file-identity")]
 pub(crate) const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The clock the load-time check reads, named in its log line (SEAM-13 §3.15a: the system clock, bed only).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const CLOCK_SOURCE: &str = "system-bed";
 
+#[cfg(feature = "bed-file-identity")]
 const K_RESULT: &str = "identity.files.admission_result";
 #[cfg(feature = "bed-file-identity")]
 const K_SIGNERS: &str = "identity.files.admission_signers";
@@ -448,28 +452,73 @@ fn store_key(input: &str) -> &'static str {
         "service_cert_chain" => "identity.store.service_cert_chain",
         "key_store" => "identity.store.key_store",
         "admission_result" => "identity.store.admission_result",
+        "endpoint_ca" => "identity.store.endpoint_ca",
+        "endpoint_cert_chain" => "identity.store.endpoint_cert_chain",
+        "endpoint_alias" => "identity.store.endpoint_alias",
         _ => "identity.store",
     }
+}
+
+/// P4b of the product data path: the `lb.s3` endpoint certificate from `[identity.store]`'s `endpoint_*` keys at
+/// `clock`'s time (SEAM-13 §3.18, the interim `EndpointIdentity`; `nv_stx_identity::endpoint`, refusal-only): the CA
+/// under its pin, the leaf to that CA for serverAuth and covering the alias, the key store's named key the leaf's.
+/// `None` when the store names no endpoint. The resolver answers only its alias (SEAM-12 INV-NET-25) and goes into
+/// nv-stx-net's `tls.s3` configuration unchanged. `clock` is the product start's synchronised kernel clock (S1.23, P8:
+/// `kernel_time::kernel_identity_now`).
+///
+/// # Errors
+/// [`LbConfigError::Store`] naming the refused `identity.store.*` key; a field error without trusted time.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(
+        dead_code,
+        reason = "a bed start serves the bed resolver's identity.files certificate"
+    )
+)]
+pub(crate) fn load_endpoint(
+    store: &IdentityStore,
+    clock: Clock,
+) -> Result<Option<EndpointResolver>, LbConfigError> {
+    let Some(ep) = &store.endpoint else {
+        return Ok(None);
+    };
+    let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
+    let src = EndpointSource {
+        endpoint_ca_spki_sha256: ep.ca_spki_sha256,
+        endpoint_ca: ep.ca.clone(),
+        endpoint_cert_chain: ep.cert_chain.clone(),
+        key_store: store.key_store.clone(),
+        endpoint_key_name: ep.key_name.clone(),
+        endpoint_alias: ep.alias.clone(),
+    };
+    EndpointResolver::load(&src, now_ms)
+        .map(Some)
+        .map_err(|e| LbConfigError::Store {
+            key: store_key(e.input),
+            reason: e.reason,
+            id_code: e.code.as_str(),
+        })
 }
 
 /// P3a of the product data path: loads and checks the lb's own product identity from `[identity.store]` at `clock`'s
 /// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root, the
 /// lb's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's admission-sign
-/// members for role `Lb`. Gives the identity and the svc-plane anchors (minus retired CAs) storage's chain is verified
-/// to. Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is
-/// SEAM-06 trusted time (P8); until P8 only tests call this, and a product start refuses (78, OD-LK-25).
+/// members for role `Lb`. Gives the identity, the svc-plane anchors (minus retired CAs) storage's chain is verified
+/// to, and the verified bundle (S1.23 P11: the lb's catalog door verifies the metadata catalog under its root pin and
+/// checks its trust domain and cluster). Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is the
+/// product start's synchronised kernel clock (S1.23, P8), which the identity keeps for storage's HELLO_ACK.
 ///
 /// # Errors
 /// The first refusal, naming its `identity.store` key (exit 78).
 #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a product start runs no session until P8")
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
 )]
 pub(crate) fn load_product(
     store: &IdentityStore,
     clock: Clock,
     clock_label: &'static str,
-) -> Result<(Identity, Vec<TrustAnchor<'static>>), LbConfigError> {
+) -> Result<(Identity, Vec<TrustAnchor<'static>>, VerifiedTrustBundle), LbConfigError> {
     let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
     let src = ServiceIdentitySource {
         root_spki_sha256: store.root_spki_sha256,
@@ -579,6 +628,7 @@ pub(crate) fn load_product(
             service_cert_chain: chain,
         },
         anchors,
+        bundle.clone(),
     ))
 }
 
@@ -586,8 +636,8 @@ pub(crate) fn load_product(
 #[cfg(test)]
 pub(crate) mod product_tests;
 
-// the bed admission files' tests and fixtures (the session's tests use the fixtures too)
-#[cfg(feature = "bed-file-identity")]
+// the bed admission files' tests and fixtures (the session's tests use the fixtures too, and so does the product start
+// test's storage acceptor: its in-memory key store)
 #[cfg(test)]
 pub(crate) mod fixtures;
 #[cfg(feature = "bed-file-identity")]

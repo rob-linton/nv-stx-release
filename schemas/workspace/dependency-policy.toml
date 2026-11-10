@@ -135,10 +135,11 @@ crates = [
   "listenfd", "winapi", "winapi-i686-pc-windows-gnu", "winapi-x86_64-pc-windows-gnu",
   # tracing and loom entries pulled in by the stack's optional/cfg(loom) dependencies (lockfile resolution);
   # since WP-M0-09 task 1 part B3b loom 0.7.2 is also a dev-dependency of nv-stx-nvidia (SEAM-10 lifecycle models),
-  # never a normal dependency. tracing-subscriber 0.3.23 is also a direct, optional dependency of nv-stx-lb and
-  # nv-stx-storage since the XO's ruling of 6 November 2026: the bed's stderr log, in bed builds only (lb
-  # `bed-file-identity`, storage `bed-config-source`), default features off, `std`, `fmt` and `env-filter`; confined to
-  # those two packages in [first-party.confined] below:
+  # never a normal dependency. tracing-subscriber 0.3.23 is also a direct dependency of nv-stx-lb and nv-stx-storage
+  # since the XO's ruling of 6 November 2026 (the bed's stderr log), default features off, `std`, `fmt` and
+  # `env-filter`: nv-stx-lb in every build since S1.23 (the XO ruling of 10 November 2026: the product lb logs its
+  # refusals to stderr), nv-stx-storage still in bed builds only (optional, `bed-config-source`); confined to those two
+  # packages in [first-party.confined] below:
   "tracing-subscriber", "tracing-log", "sharded-slab", "thread_local", "matchers", "nu-ansi-term", "valuable",
   "loom", "generator", "scoped-tls",
   # Deterministic CBOR and COSE_Sign1 (CBOR/COSE qualification; approved by nv-stx as option A in the SEAM-01 review
@@ -365,9 +366,10 @@ num-bigint    = ["nv-stx-cp-023-admin", "nv-stx-mgmt-api"]
 listenfd      = ["nv-stx-provider-sdk"]
 # P3a: nv-stx-storage's and nv-stx-lb's dev edges, for the product-identity tests (a cluster PKI signing the §3.4 bundle)
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb"] }
-# The bed's stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber, in bed builds
-# only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it
-# transitively, under cfg(loom), as a dev-dependency of nv-stx-nvidia.
+# The services' stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber: nv-stx-lb
+# in every build since S1.23 (the XO ruling of 10 November 2026), nv-stx-storage in bed builds only
+# (`bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it transitively, under cfg(loom), as a
+# dev-dependency of nv-stx-nvidia.
 tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 # S1.9 C1b (nv-stx's SEAM-01 ruling (a), 7 November 2026; SEAM-23 §3.8 OD-CON-02): the outbound channel's h2, one
 # full-duplex POST, at the version already in Cargo.lock with default features off. Only the channel's two ends name

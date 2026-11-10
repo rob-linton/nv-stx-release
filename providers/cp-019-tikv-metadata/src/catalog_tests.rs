@@ -16,6 +16,7 @@ use nv_stx_identity::trust::{
     BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256, sign_catalog,
     sign_trust_bundle, verify_trust_bundle,
 };
+use nv_stx_types::id::{ClusterId, NamespaceId, NamespaceProfileId, TenantId};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
     KeyUsagePurpose,
