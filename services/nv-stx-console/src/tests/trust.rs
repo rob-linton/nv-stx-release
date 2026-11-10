@@ -39,7 +39,7 @@ use crate::{TLS_CERT_FILE, init_with_role, prepare};
 const TRUST: &str = "/v1/system/trust";
 
 /// The fixture policy `policy-pre-release-empty.json` with `policy_class` and `generation` set.
-fn policy(class: &str, generation: u64) -> Vec<u8> {
+pub(super) fn policy(class: &str, generation: u64) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/formats/fixtures/artifact/policy-pre-release-empty.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -48,7 +48,7 @@ fn policy(class: &str, generation: u64) -> Vec<u8> {
     serde_json::to_vec(&v).unwrap()
 }
 
-fn put(token: &str, if_match: Option<&str>, body: &[u8]) -> String {
+pub(super) fn put(token: &str, if_match: Option<&str>, body: &[u8]) -> String {
     let im = if_match.map_or_else(String::new, |m| format!("if-match: {m}\r\n"));
     format!(
         "PUT {TRUST} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n{im}\
@@ -58,26 +58,26 @@ fn put(token: &str, if_match: Option<&str>, body: &[u8]) -> String {
     )
 }
 
-fn get(token: &str) -> String {
+pub(super) fn get(token: &str) -> String {
     format!("GET {TRUST} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n")
 }
 
 /// A console of `role` serving over loopback, with its first administrator's session.
-struct Bed {
-    dir: PathBuf,
+pub(super) struct Bed {
+    pub(super) dir: PathBuf,
     addr: SocketAddr,
     console: Arc<Console>,
     principal: PrincipalId,
     http: tokio_rustls::TlsConnector,
-    token: String,
+    pub(super) token: String,
     server: tokio::task::JoinHandle<()>,
 }
 
 /// One answer: the status, the lowercased head and the body.
-struct Got {
-    status: u16,
+pub(super) struct Got {
+    pub(super) status: u16,
     head: String,
-    body: String,
+    pub(super) body: String,
 }
 
 impl Got {
@@ -89,7 +89,7 @@ impl Got {
 }
 
 impl Bed {
-    async fn new(tag: &str, role: u8) -> Self {
+    pub(super) async fn new(tag: &str, role: u8) -> Self {
         let dir = scratch(tag);
         let (_, principal) = init_with_role(
             &dir,
@@ -127,7 +127,7 @@ impl Bed {
         }
     }
 
-    async fn ask(&self, req: String) -> Got {
+    pub(super) async fn ask(&self, req: String) -> Got {
         let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap();
         let mut tls = self
             .http
@@ -161,7 +161,7 @@ impl Bed {
     }
 
     /// The stored generation (0: none) and the audit count: what "writes nothing" compares.
-    fn written(&self) -> (u64, usize) {
+    pub(super) fn written(&self) -> (u64, usize) {
         let g = self
             .console
             .store()
@@ -171,13 +171,13 @@ impl Bed {
         (g, self.trust_audits().len())
     }
 
-    fn end(self) {
+    pub(super) fn end(self) {
         self.server.abort();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -186,7 +186,7 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 /// The single field error's `field_id` of a field problem.
-fn field(body: &str) -> String {
+pub(super) fn field(body: &str) -> String {
     let v = val(body);
     let fe = v["field_errors"].as_array().unwrap();
     assert_eq!(fe.len(), 1, "{body}");
@@ -419,7 +419,7 @@ fn last_seq(dir: &Path) -> u64 {
 }
 
 /// Appends one single-frame `0xC010` batch with `payload` to `dir`'s journal.
-fn append_trust(dir: &Path, payload: Vec<u8>) {
+pub(super) fn append_trust(dir: &Path, payload: Vec<u8>) {
     use std::io::Write as _;
     let bytes = Frame {
         flags: FLAG_BATCH_START | FLAG_BATCH_END,

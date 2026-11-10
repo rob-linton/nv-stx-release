@@ -2211,7 +2211,7 @@ fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head(
         }
     };
     let put = |g: u8, key: &[u8]| -> i64 {
-        let slot = bench.start(b, key, lease).expect("an early place");
+        let slot = bench.start(&ns(1), b, key, lease).expect("an early place");
         let at = ordered_at_ns(mem_tso());
         let mut job = job_of(meta(BUCKET, key, g, at));
         job.committed_at_ns = at;

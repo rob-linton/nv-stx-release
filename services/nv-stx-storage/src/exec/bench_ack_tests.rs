@@ -10,11 +10,18 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_fallback, versioned_buckets, writer_lock_fallback,
+    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
+    read_barrier, reader_only, starts_window, versioned_buckets, writer_lock_multi_node_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
+
+fn scope() -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([2; 16]).unwrap(),
+    }
+}
 
 fn bucket(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -47,54 +54,220 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// Option (A)'s single-node rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: the switch on with more
-/// than one storage node in the bed source sends every PUT of the process to two-sync (no early place, for any bucket);
-/// the start is never refused.
+/// S6.25 slice 1 is single-node: a lock fences only its own node's answered PUTs. DENY: writer-lock acquire on, with
+/// one-sync on and more than one storage node, sends the whole process to two-sync, on its own (it holds when q90
+/// removes the single-node rule). PRESERVE: one storage node keeps one-sync (slice 1's per-key read and fence), and so
+/// does acquire off or one-sync off.
 #[test]
-fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
-    for holders in [2, 3, 16] {
-        assert!(single_node_fallback(true, holders));
+fn s625_writer_lock_acquire_on_more_than_one_node_falls_back_to_two_sync() {
+    for holders in [2, 3, 64] {
+        assert!(writer_lock_multi_node_fallback(true, true, holders));
     }
-    let ack = object_meta_gate(None, true).expect("on");
-    ack.two_sync_process("test: 2 storage nodes");
-    assert!(ack.admit(bucket(1), b"k").is_none());
-    assert!(ack.admit(bucket(2), b"other").is_none());
+    assert!(!writer_lock_multi_node_fallback(true, true, 1));
+    assert!(!writer_lock_multi_node_fallback(true, false, 2));
+    assert!(!writer_lock_multi_node_fallback(false, true, 2));
 }
 
-/// S6.25 interim (XO ruling, 9 November 2026). DENY: writer-lock acquire on with one-sync on sends every PUT of the
-/// process to two-sync (no early place for any bucket or key), so no acknowledged write can meet a lock; the start is
-/// never refused. ALLOW: acquire off (the default) keeps one-sync's early place; with one-sync off nothing applies.
+/// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
+/// more than one storage node the switch keeps one-sync under the cross-node window; one node needs none, and with the
+/// switch off nothing applies. ALLOW: a process with no fallback set takes an early place. DENY (kept): a process
+/// fallback for another reason (writer-lock acquire, unreadable versioning) still sends every PUT to two-sync.
 #[test]
-fn s625_writer_lock_acquire_on_falls_back_to_two_sync() {
-    assert!(writer_lock_fallback(true, true));
-    assert!(!writer_lock_fallback(true, false));
-    assert!(!writer_lock_fallback(false, true));
-    assert!(!writer_lock_fallback(false, false));
+fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
+    for holders in [2, 3, 16] {
+        assert!(cluster_window(true, holders));
+        assert!(!cluster_window(false, holders));
+    }
+    assert!(!cluster_window(true, 1));
     let ack = object_meta_gate(None, true).expect("on");
-    ack.two_sync_process("test: writer-lock acquire on");
-    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(1), b"k").is_some());
+    ack.two_sync_process("test: another reason");
     assert!(ack.admit(bucket(2), b"other").is_none());
-    let default = object_meta_gate(None, true).expect("on");
-    assert!(default.admit(bucket(1), b"k").is_some());
 }
 
-/// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
+/// q90 (nv-stx8's finding, 10 November 2026). DENY: a node whose own PUTs all take two-sync still starts its window on
+/// a multi-node bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass
+/// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
+/// and one-sync off (a reader-only BenchAck). ALLOW: one storage node needs no window. Red with the old start
+/// condition (`object_meta() && !two_sync_everywhere()`), and red without `reader_only` (no BenchAck, no barrier).
+#[test]
+fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
+    let fallback = object_meta_gate(None, true).expect("on");
+    fallback.two_sync_process("test: versioning unread within the PD timeout");
+    // one-sync off: the start's gate gives no BenchAck; a multi-node bed gets a reader-only one (review HIGH)
+    assert!(object_meta_gate(None, false).is_none());
+    let off = reader_only(None, 2).expect("a reader-only BenchAck on a multi-node bed");
+    assert!(reader_only(None, 1).is_none());
+    assert!(Arc::ptr_eq(
+        &reader_only(Some(Arc::clone(&fallback)), 2).unwrap(),
+        &fallback
+    ));
+    for ack in [&*fallback, &*off] {
+        for holders in [2, 3, 16] {
+            assert!(starts_window(ack, holders));
+        }
+        assert!(!starts_window(ack, 1));
+    }
+    // its own row never lists a bucket and nothing is answered early: neither node takes a place
+    assert!(fallback.admit(bucket(1), b"k").is_none());
+    assert!(off.admit(bucket(1), b"k").is_none());
+}
+
+/// A writer-lock transaction's deadline `secs` from now.
+fn lock_deadline(secs: u64) -> nv_stx_errors::Deadline {
+    nv_stx_errors::Deadline::after(Instant::now(), Duration::from_secs(secs))
+}
+
+/// The object key `k` of the fenced lock transactions below.
+fn object_key(k: &[u8]) -> nv_stx_types::name::ObjectKey {
+    nv_stx_types::name::ObjectKey::from_wire_bytes(k).unwrap()
+}
+
+/// S6.25 slice 1 item 2 (SEAM-06 INV-LK-04), PRESERVE: a lock transaction of a key with no answered PUT pending runs at
+/// once (the fence waits for nothing), and while it runs the key is marked (a one-sync PUT of it gets no early place:
+/// it would take two-sync and be checked in its own transaction) and other keys are not (their PUTs stay one-sync).
+/// Once the transaction ended the mark is gone. With no one-sync start at all (`None`) the transaction runs unfenced.
+#[test]
+fn s625_a_lock_txn_with_no_pending_put_of_its_key_is_immediate_and_marks_only_its_key() {
+    use super::serve::fenced_lock_txn;
+    let ack = object_meta_gate(None, true).expect("on");
+    let started = Instant::now();
+    let inside = fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || {
+            Ok((
+                started.elapsed(),
+                ack.admit(bucket(1), b"k").is_none(),
+                ack.admit(bucket(1), b"other").is_some(),
+            ))
+        },
+    )
+    .expect("fence granted")
+    .expect("the transaction's own Ok");
+    let (waited, marked, other_free) = inside;
+    assert!(
+        waited < Duration::from_millis(500),
+        "no pending PUT: immediate ({waited:?})"
+    );
+    assert!(marked, "the key is marked while its lock transaction runs");
+    assert!(other_free, "another key of the bucket is not marked");
+    assert!(
+        ack.admit(bucket(1), b"k").is_some(),
+        "the mark is gone after the transaction"
+    );
+    let ran = fenced_lock_txn(
+        None,
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || Ok(7),
+    )
+    .expect("no start: no fence")
+    .expect("ran");
+    assert_eq!(ran, 7);
+}
+
+/// S6.25 slice 1 item 2, PRESERVE: another key's answered PUT, still pending, is never waited for: the lock
+/// transaction of `k` runs at once beside it (and its place stays queued).
+#[test]
+fn s625_a_lock_txn_never_waits_for_another_keys_pending_put() {
+    use super::serve::fenced_lock_txn;
+    let ack = object_meta_gate(None, true).expect("on");
+    let other = ack.admit(bucket(1), b"other").expect("a place");
+    let elsewhere = ack
+        .admit(bucket(2), b"k")
+        .expect("the same key in another bucket");
+    let started = Instant::now();
+    fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || Ok(()),
+    )
+    .expect("fence granted")
+    .expect("ran");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "never waits for another key's place ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(
+        ack.pending(bucket(1)),
+        1,
+        "the other key's place is untouched"
+    );
+    ack.finish(&other);
+    ack.finish(&elsewhere);
+}
+
+/// S6.25 slice 1 item 2 (plan DENY: "a pending ticket held past READ_BARRIER: the acquire is 503 and no lock record is
+/// written"). An answered PUT of the key whose publication never settles holds its place past [`READ_BARRIER`]: the
+/// lock transaction is refused `MD_AUTHORITY_UNAVAILABLE` (retryable, effect none) after the full barrier, and never
+/// ran, so no lock record was written (the transaction is the record's only writer). The mark is cleared on that exit:
+/// once the publication settled, the key takes places again and its next lock transaction runs.
+#[test]
+fn s625_a_lock_txn_behind_a_pending_put_past_the_read_barrier_is_503_and_writes_nothing() {
+    use super::serve::fenced_lock_txn;
+    use nv_stx_errors::{Effect, RetryClass, md};
+    let ack = object_meta_gate(None, true).expect("on");
+    let pending = ack.admit(bucket(1), b"k").expect("an answered PUT's place");
+    let ran = AtomicBool::new(false);
+    let started = Instant::now();
+    let refused = fenced_lock_txn(
+        Some(&ack),
+        bucket(1),
+        &object_key(b"k"),
+        lock_deadline(30),
+        || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("refused while the answered PUT is pending");
+    assert!(
+        started.elapsed() >= READ_BARRIER,
+        "waited the whole barrier"
+    );
+    assert_eq!(refused.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(refused.retry(), RetryClass::Backoff);
+    assert_eq!(refused.effect(), Effect::None);
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the lock transaction never ran: no lock record"
+    );
+    assert_eq!(
+        ack.pending(bucket(1)),
+        1,
+        "the answered PUT's place is intact"
+    );
+    ack.finish(&pending);
+    assert!(
+        ack.admit(bucket(1), b"k").is_some(),
+        "the mark was cleared on the refusal"
+    );
+}
+
+/// ALLOW: the switch on with one storage node (or none named) needs no cross-node window, and `object_meta_gate` then sets the
 /// 1-sync form with no ceiling and no marker: an eligible PUT takes an early place.
 #[test]
 fn option_a_on_a_single_node_bed_starts() {
     for holders in [0, 1] {
-        assert!(!single_node_fallback(true, holders));
+        assert!(!cluster_window(true, holders));
     }
     let ack = object_meta_gate(None, true).expect("on");
     assert!(ack.object_meta() && ack.one_sync());
     assert!(ack.admit(bucket(1), b"k").is_some());
 }
 
-/// ALLOW: the switch off needs no fallback on a multi-node bed, and `object_meta_gate` leaves no early answer.
+/// ALLOW: the switch off needs no window on a multi-node bed, and `object_meta_gate` leaves no early answer.
 #[test]
 fn option_a_off_on_a_multi_node_bed_starts() {
     for holders in [2, 16] {
-        assert!(!single_node_fallback(false, holders));
+        assert!(!cluster_window(false, holders));
     }
     assert!(object_meta_gate(None, false).is_none());
 }
@@ -208,7 +381,7 @@ fn held_back(k: &px::target_identity::Kind) -> bool {
     let ack = BenchAck::default();
     let t = ack.admit(bucket(9), b"k").unwrap();
     std::thread::scope(|s| {
-        let h = s.spawn(|| read_barrier(&ack, Some(k), Some(bucket(9))));
+        let h = s.spawn(|| read_barrier(&ack, Some(k), Some(bucket(9)), &scope()));
         std::thread::sleep(STILL);
         let held = !h.is_finished();
         ack.finish(&t);
@@ -260,7 +433,8 @@ fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
     assert!(read_barrier(
         &ack,
         Some(&Kind::Read(px::ReadTarget::default())),
-        None
+        None,
+        &scope()
     ));
 }
 
@@ -553,4 +727,305 @@ fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     assert!(!ack.settled_before(ack.floor_epoch(), Duration::ZERO));
     ack.finish(&later);
     assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+}
+
+/// A request deadline `d` from now.
+fn deadline_in(d: Duration) -> nv_stx_errors::Deadline {
+    nv_stx_errors::Deadline::after(Instant::now(), d)
+}
+
+/// E3b-2 HIGH fix, test 2 (starvation; SEAM-05 INV-IO-45). DENY: once a key writer has fenced a key, a stream of one-sync
+/// PUTs of that key takes no early place (`admit` answers `None` for every one of them), so the writer's wait, for the
+/// one answered PUT the key held before the fence, never grows: it completes as soon as that PUT settles, well within
+/// READ_BARRIER. PRESERVE: another key of the bucket keeps taking early places throughout, and the key's own do again
+/// once the fence is dropped (the writer's commit ended).
+#[test]
+fn e3b2_a_key_writer_closes_its_keys_early_places_and_is_never_starved() {
+    use super::bench_ack::fence_key_writer;
+    let ack = Arc::new(BenchAck::default());
+    let answered = ack
+        .admit(bucket(1), b"k")
+        .expect("an answered PUT, unpublished");
+    let writer_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let t0 = Instant::now();
+            let fence = fence_key_writer(
+                Some(&ack),
+                bucket(1),
+                b"k",
+                deadline_in(Duration::from_secs(60)),
+            );
+            writer_done.store(true, Ordering::SeqCst);
+            (fence, t0.elapsed())
+        });
+        // the mark is set once the writer runs: from then on no place for the key (a place taken before it is the
+        // writer's to wait for, released here at once)
+        let set_by = Instant::now() + READ_BARRIER;
+        while let Some(t) = ack.admit(bucket(1), b"k") {
+            ack.finish(&t);
+            assert!(
+                Instant::now() < set_by,
+                "harness: the writer never marked the key"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // DENY: a stream of one-sync PUTs of the key, none placed; PRESERVE: another key's are
+        let storm_until = Instant::now() + STILL;
+        let (mut tried, mut other) = (0u32, 0u32);
+        while Instant::now() < storm_until {
+            assert!(
+                ack.admit(bucket(1), b"k").is_none(),
+                "a one-sync PUT of a fenced key took an early place"
+            );
+            let o = ack
+                .admit(bucket(1), b"other")
+                .expect("another key keeps its early places");
+            ack.finish(&o);
+            tried += 1;
+            other += 1;
+        }
+        assert!(
+            tried > 10 && other == tried,
+            "harness: a stream ran ({tried})"
+        );
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "the writer went ahead of the key's answered PUT"
+        );
+        // the answered PUT settles: the writer completes at once, never starved by the stream
+        let settled_at = Instant::now();
+        ack.finish(&answered);
+        let (fence, waited) = writer.join().unwrap();
+        let fence = fence.expect("granted").expect("a fence");
+        assert!(
+            settled_at.elapsed() < READ_BARRIER && waited < READ_BARRIER,
+            "the writer completed within READ_BARRIER ({waited:?})"
+        );
+        // while the fence lives (the writer's commit), still no early place for the key
+        assert!(ack.admit(bucket(1), b"k").is_none());
+        drop(fence);
+    });
+    // PRESERVE: the writer's commit ended; the key takes early places again
+    let again = ack.admit(bucket(1), b"k").expect("open again");
+    ack.finish(&again);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}
+
+/// E3b-2 HIGH fix, test 3 (timeout; owner condition 1). DENY: behind an answered PUT whose publication never settles,
+/// the key writer is refused with the retryable 503 code the read barrier uses (`MD_AUTHORITY_UNAVAILABLE`, retry
+/// backoff, effect none: nothing written), after `min(READ_BARRIER, its request deadline)`: its own short deadline
+/// when that is shorter, READ_BARRIER when the deadline is longer. Its mark is cleared on that refusal (the Drop
+/// guard), and also when a granted writer panics. PRESERVE: with nothing pending, even an expired deadline is granted at
+/// once.
+#[test]
+fn e3b2_a_writer_behind_a_place_that_never_settles_is_refused_retryable_and_its_mark_cleared() {
+    use super::bench_ack::fence_key_writer;
+    use nv_stx_errors::{Effect, RetryClass};
+    let ack = Arc::new(BenchAck::default());
+    let stuck = ack
+        .admit(bucket(1), b"k")
+        .expect("an answered PUT that never settles");
+    // the writer's own deadline is the bound when it is shorter than READ_BARRIER
+    let t0 = Instant::now();
+    let e = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_millis(150)),
+    )
+    .unwrap_err();
+    let waited = t0.elapsed();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(e.retry(), RetryClass::Backoff, "retryable");
+    assert_eq!(e.effect(), Effect::None, "nothing written");
+    assert!(
+        waited >= Duration::from_millis(140) && waited < READ_BARRIER,
+        "bounded by its deadline ({waited:?})"
+    );
+    // the mark was cleared by the refusal: a PUT of the key takes an early place again
+    let placed = ack.admit(bucket(1), b"k").expect("the mark cleared");
+    ack.finish(&placed);
+    // READ_BARRIER is the bound when the deadline is longer
+    let t0 = Instant::now();
+    let e = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_secs(60)),
+    )
+    .unwrap_err();
+    let waited = t0.elapsed();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert!(
+        waited >= READ_BARRIER && waited < READ_BARRIER + Duration::from_secs(2),
+        "bounded by READ_BARRIER ({waited:?})"
+    );
+    let placed = ack.admit(bucket(1), b"k").expect("the mark cleared");
+    ack.finish(&placed);
+    ack.finish(&stuck);
+    // a granted writer that panics before its commit ends clears its mark too
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _fence = fence_key_writer(
+            Some(&ack),
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_secs(1)),
+        )
+        .unwrap()
+        .expect("granted");
+        assert!(ack.admit(bucket(1), b"k").is_none(), "harness: marked");
+        panic!("a writer's commit panicked");
+    }));
+    assert!(panicked.is_err());
+    let placed = ack
+        .admit(bucket(1), b"k")
+        .expect("the mark cleared by the unwind");
+    ack.finish(&placed);
+    // PRESERVE: nothing pending, an expired deadline is still granted at once; no BenchAck, no fence
+    assert!(
+        fence_key_writer(Some(&ack), bucket(1), b"k", deadline_in(Duration::ZERO))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fence_key_writer(None, bucket(1), b"k", deadline_in(Duration::ZERO))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45; SEAM-05 owner ruling (b): raw TSO stamps): a
+/// one-sync PUT takes its place before its view and its commit time after it (`admit`, then `issue`). A key's
+/// publications run in commit-time order, never place order; a key writer's time, issued through its fence after the
+/// key's places settled, lands later than every one of them when its TSO is later (ALLOW), and an older or equal TSO is
+/// refused, never lifted (DENY; bug-only: PD's TSO is strictly increasing and the fence's is read after the grant).
+#[test]
+fn e3b2_publication_order_is_commit_time_order_and_a_fenced_writer_is_later() {
+    use super::bench_ack::{CommitAt, KeyWriterTimeRefused, fence_key_writer};
+    use super::route_put::tso_ns;
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::ts_at_ms;
+    let ack = Arc::new(BenchAck::default());
+    let late_ts = ts_at_ms(1_762_646_400_000);
+    let early_ts = ts_at_ms(1_762_646_399_000);
+    let writer_ts = ts_at_ms(1_762_646_401_000);
+    let after_ts = ts_at_ms(1_762_646_402_000);
+    // two places of the key, first then second; the second issues first (its view returned first)
+    let first = ack.admit(bucket(1), b"k").unwrap();
+    let second = ack.admit(bucket(1), b"k").unwrap();
+    let t2 = ack.issue(&second, early_ts);
+    assert!(t2 >= tso_ns(early_ts));
+    // the unissued first place is still the front: the issued second waits for it to issue (or be released)
+    assert!(ack.is_turn(&first) && !ack.is_turn(&second));
+    let t1 = ack.issue(&first, late_ts);
+    assert!(t1 > t2, "issue order is commit-time order");
+    // DENY: publication order follows the commit times, second (t2) before first (t1), never place order
+    assert!(
+        ack.is_turn(&second) && !ack.is_turn(&first),
+        "the PUT with the later commit time would publish before the earlier one"
+    );
+    // the first's publication thread waits for the second's to finish
+    let first_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            ack.wait_turn(&first);
+            first_done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(STILL);
+        assert!(!first_done.load(Ordering::SeqCst));
+        ack.finish(&second);
+        waiter.join().unwrap();
+    });
+    assert!(first_done.load(Ordering::SeqCst));
+    ack.finish(&first);
+    let fence = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_secs(1)),
+    )
+    .unwrap()
+    .unwrap();
+    // DENY: an older TSO than the key's last answered stamp is refused, never lifted
+    assert_eq!(
+        fence.issue(CommitAt::Tso(early_ts)),
+        Err(KeyWriterTimeRefused {
+            at: tso_ns(early_ts),
+            answered: t1
+        }),
+        "an older TSO is refused"
+    );
+    // DENY: an equal one too (strictly later only)
+    assert_eq!(
+        fence.issue(CommitAt::Tso(late_ts)),
+        Err(KeyWriterTimeRefused {
+            at: t1,
+            answered: t1
+        }),
+        "an equal TSO is refused"
+    );
+    // ALLOW: a later TSO lands later, as its raw stamp
+    let tc = fence
+        .issue(CommitAt::Tso(writer_ts))
+        .expect("a later TSO is granted");
+    assert_eq!(tc, tso_ns(writer_ts), "the writer's stamp is its raw TSO");
+    assert!(
+        tc > t1 && tc > t2,
+        "the writer's time is later than every answered PUT's"
+    );
+    // DENY while it lives: no one-sync place for the key, so no time either
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    drop(fence);
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    let t3 = ack.issue(&t, after_ts);
+    assert!(t3 > tc);
+    ack.finish(&t);
+}
+
+/// SEAM-05 owner ruling (b), item 2 (SEAM-18 INV-TEL-02, SEAM-05 INV-IO-45): two one-sync PUTs of a key issued out of
+/// stamp order publish in stamp order. The first place reads the earlier TSO but issues last; it still publishes first,
+/// so the later-stamped PUT is never superseded by a lower-stamped later publication. PRESERVE: a PUT of another key is
+/// not held behind them.
+#[test]
+fn ruling_b_one_sync_puts_issued_out_of_stamp_order_publish_in_stamp_order() {
+    use super::route_put::tso_ns;
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::ts_at_ms;
+    let ack = Arc::new(BenchAck::default());
+    let early_ts = ts_at_ms(1_762_646_500_000);
+    let late_ts = ts_at_ms(1_762_646_501_000);
+    let first = ack.admit(bucket(1), b"k").unwrap();
+    let second = ack.admit(bucket(1), b"k").unwrap();
+    let other = ack.admit(bucket(1), b"other").unwrap();
+    // the second issues first, with the later TSO; the unissued first place stays ahead of it
+    let t_late = ack.issue(&second, late_ts);
+    assert_eq!(t_late, tso_ns(late_ts), "a raw stamp, never lifted");
+    assert!(ack.is_turn(&first) && !ack.is_turn(&second));
+    // the first issues last, with the earlier TSO: its raw stamp, lower than the second's
+    let t_early = ack.issue(&first, early_ts);
+    assert_eq!(t_early, tso_ns(early_ts), "a raw stamp, never lifted");
+    assert!(t_early < t_late);
+    // stamp order, not issue order: the first (earlier stamp) publishes first
+    assert!(
+        ack.is_turn(&first) && !ack.is_turn(&second),
+        "a lower-stamped publication would run after the higher-stamped one"
+    );
+    // PRESERVE: another key's PUT is not ordered behind this key's
+    assert!(ack.is_turn(&other));
+    let second_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            ack.wait_turn(&second);
+            second_done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(STILL);
+        assert!(
+            !second_done.load(Ordering::SeqCst),
+            "the later stamp waits for the earlier"
+        );
+        ack.finish(&first);
+        waiter.join().unwrap();
+    });
+    assert!(second_done.load(Ordering::SeqCst));
+    ack.finish(&second);
+    ack.finish(&other);
 }
