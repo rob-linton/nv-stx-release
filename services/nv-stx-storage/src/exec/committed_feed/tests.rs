@@ -481,6 +481,113 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     let _ = std::fs::remove_dir_all(&mount);
 }
 
+/// WP-D1-07 task 3 part 2: a bucket's stored binding records decide its `object.committed` events before the list.
+/// ALLOW: an active observer pinned to the feed's release receives an unlisted bucket's event; a disabled one consumes
+/// the next event with no provider call. DENY: an observer pinned to another release holds the event (no call, the
+/// cursor stays) until its binding changes; it is never dropped (SEAM-16 INV-EXT-18, INV-EXT-39).
+#[test]
+fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
+    use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, DisableMode, EffectiveState, HookMode, PluginBinding,
+        Subscription,
+    };
+    use nv_stx_types::id::BindingId;
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    const DEV: [u8; 32] = [0xD1; 32];
+    const OTHER: [u8; 32] = [0x07; 32];
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let store = |k: Vec<u8>, body: Vec<u8>| {
+        mem.rows.lock().unwrap().insert(k, (1, body));
+    };
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 1,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    store(PluginBindingKey::head(bucket()).encode(&s).unwrap(), head);
+    // the bucket's one binding: an `object.committed` observer pinned to `release`, in the given states
+    let observe = |release: [u8; 32], (d, m): (DesiredState, i32), e: EffectiveState| {
+        let b = PluginBinding {
+            binding_id: vec![1; 16],
+            generation: 1,
+            bucket_id: bucket().as_bytes().to_vec(),
+            installation_id: vec![0x55; 16],
+            installation_generation: 1,
+            release_digest: release.to_vec(),
+            schema_digest: vec![0xCD; 32],
+            desired_state: d as i32,
+            disable_mode: m,
+            effective_state: e as i32,
+            reason: 0,
+            subscriptions: vec![Subscription {
+                hook: 8,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            }],
+            order: 1,
+        };
+        let mut body = Vec::new();
+        b.encode_body(&mut body).unwrap();
+        let k = PluginBindingKey::binding(bucket(), BindingId::from_bytes([1; 16]).unwrap(), 1)
+            .unwrap();
+        store(k.encode(&s).unwrap(), body);
+    };
+    let enabled = (DesiredState::Enabled, 0);
+    let commit = |order: u64, k: &[u8]| {
+        emitted(
+            &mem,
+            P,
+            order,
+            EventClass::ObjectCommitted,
+            committed(k, 0x50 + u8::try_from(order).unwrap(), 1)
+                .encode()
+                .unwrap(),
+        );
+    };
+    let port = Arc::new(Script {
+        package: Some(DEV),
+        ..Script::default()
+    });
+    // the list names another bucket only: without records, this bucket's events would be consumed undelivered
+    let only = GateBuckets::parse(&["other-bucket".to_string()]).unwrap();
+    let f = CommittedFeed::new(Box::new(Port(port.clone())), Arc::default())
+        .with_buckets(Some(Arc::new(only)))
+        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    // ALLOW: the records win over the list: an active observer on this release receives k1
+    observe(DEV, enabled, EffectiveState::Active);
+    commit(1, b"k1");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.skipped, run.retried), (1, 0, 0));
+    assert_eq!(keys(&port), vec![b"k1".to_vec()]);
+    assert_eq!(acked(&mem, &c), 1);
+    // DENY: the observer pinned to another release: k2 is held, with no provider call and no cursor move
+    observe(OTHER, enabled, EffectiveState::Active);
+    commit(2, b"k2");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.skipped, run.retried), (0, 0, 1));
+    assert_eq!(keys(&port).len(), 1);
+    assert_eq!(acked(&mem, &c), 1);
+    // ALLOW (consumed): the binding disabled, k2 is consumed with no provider call and the cursor passes it
+    observe(
+        OTHER,
+        (DesiredState::Disabled, DisableMode::Drain as i32),
+        EffectiveState::Disabled,
+    );
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.skipped, run.retried), (0, 1, 0));
+    assert_eq!(keys(&port).len(), 1);
+    assert_eq!(acked(&mem, &c), 2);
+}
+
 // =====================================================================================================================
 // WP-D2-04 task 2, slice 1: each delivery is one HookDelivery job (Job 0x82, JobQueueIndex 0x83)
 // =====================================================================================================================
