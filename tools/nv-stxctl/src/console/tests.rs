@@ -1247,6 +1247,7 @@ mod grant_writes;
 mod groups;
 mod import;
 mod jobs;
+mod operations;
 mod sources;
 
 const EG: &str = "eg_00000000000000000000000001";
