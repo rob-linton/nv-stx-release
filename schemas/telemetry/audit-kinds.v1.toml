@@ -363,6 +363,22 @@ details_schema = "audit-event.v1.proto#ExtInstallationRemoved"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §1.1 L36 (installation status distinguishes removed); SEAM-16 §3.7.2 (Failed/Staged -> Removed by DELETE)"
 
+# `revoked` (the revoke writer; mirrors `removed`): POST /v1/system/plugin-installations/{installation_id}/revoke
+# revoked an active installation, in the same host-journal batch as its 0x8032 `revoked` record and its
+# plugin_installation operation (A1, J1; no answer before the batch is durable, INV-TEL-02). `action` 77 =
+# `system.plugin_installations.revoke`; the actor is the caller (the node.admin principal, or a binding's console
+# delegate); the target is the installation (resource_kind "plugin_installation", resource_id its 16-byte ID); claim
+# class RuntimeObserved. Details: the installation ID, the artifact digest, the prior effective state and the revocation
+# floor the record holds (key 7); nothing else. A refused revoke (409 or 404) writes no event.
+[[kind]]
+code           = 0x0008000B
+name           = "ext.installation.revoked"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationRevoked"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L172 (revocation fences the release, distinct from disable); SEAM-16 §3.7.2 (Active -> Revoked by revoke)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

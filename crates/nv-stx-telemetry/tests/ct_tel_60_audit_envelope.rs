@@ -614,6 +614,13 @@ impl Flat {
                     f.e(&format!("{p}prior_state"), x.prior_state);
                     f.e(&format!("{p}teardown"), x.teardown);
                 }
+                Some(Details::ExtInstallationRevoked(x)) => {
+                    let p = f.m("details.ext_installation_revoked");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.e(&format!("{p}prior_state"), x.prior_state);
+                    f.u(&format!("{p}revocation_floor"), x.revocation_floor);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);
