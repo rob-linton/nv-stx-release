@@ -877,6 +877,75 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// E4c (multi-node bed): a node with no pool row of its own has nothing to replay, so on its own thread it marks the
+    /// start's replay done (META reads of buckets stop refusing) and, on a multi-node bed, starts its window, but only
+    /// once its own NodeWindow row in every namespace of the bed source lists no bucket. A row that still lists buckets
+    /// is a crashed process that had a pool: its answered, unpublished PUTs need that pool's replay, and this node's own
+    /// reads never wait on its own row, so it stays refused (fail closed, one ERROR line) until that pool is back. A
+    /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn start_without_pool(self: &Arc<Self>) {
+        if self.pool_root.is_some() {
+            return;
+        }
+        let host = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("pool-less-start".into())
+            .spawn(move || host.pool_less_ready());
+        if spawned.is_err() {
+            tracing::error!(
+                "E4c: no thread for the pool-less start; META reads of buckets stay refused"
+            );
+        }
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn pool_less_ready(&self) {
+        use super::node_window::MdWindow;
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            return;
+        };
+        let port = MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        };
+        // main's `ExecSource::window_source`: the bed's (holder count, namespaces); a product source keeps no window
+        let window = self.source.window_source();
+        let namespaces = window.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        loop {
+            match super::node_window::own_rows_clear(&port, node, &namespaces) {
+                Ok(true) => break,
+                Ok(false) => {
+                    tracing::error!(
+                        "E4c: this node has no pool, but its own window row still lists buckets (a crashed process's \
+                         answered PUTs that need its pool's replay); META reads of buckets stay refused"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "E4c: this node's window rows could not be read; retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+        // #1870: every node of a multi-holder bed starts its window, a one-sync-off or two-sync node too (review L1)
+        if let Some(b) = self.bench.as_ref()
+            && let Some((holders, namespaces)) = window
+            && super::bench_ack::starts_window(b, holders)
+        {
+            self.start_window(b, namespaces);
+        }
+        if let Some(b) = self.bench.as_ref() {
+            b.mark_replayed();
+        }
+        self.replayed
+            .store(true, std::sync::atomic::Ordering::Release);
+        tracing::info!(
+            "E4c: this node has no pool of its own; it serves META reads (nothing to replay)"
+        );
+    }
+
     /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
     /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
     /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
