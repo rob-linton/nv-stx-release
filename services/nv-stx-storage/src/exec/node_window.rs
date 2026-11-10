@@ -38,6 +38,9 @@
 //!     before that time. A refresh with `C >= L′` lists the bucket. A node whose row is not visible at the re-read
 //!     (snapshot `>= L′`) can lease only from a later snapshot, which lists the bucket. A down or stalled node
 //!     therefore costs a new listing about one second, never a stale read.
+//!   - **Mixed versions** (XO ruling on review L3). A row with `seen == 0` (a pre-Q4 writer, which does no handshake,
+//!     or a node that has not refreshed yet) turns the fast path off for the whole namespace until it publishes.
+//!     Residual: a pre-Q4 node whose row does not exist yet can list and stamp within one lease of creating it.
 //!   - **Confirmed buckets.** A bucket skips the handshake only after one finished while it stayed listed. A drop
 //!     clears it.
 //!
@@ -175,6 +178,9 @@ struct Cache {
     others: HashSet<[u8; 16]>,
     /// Reads may pass from the cache until this [`WindowClock`] reading.
     lease_until: Option<Duration>,
+    /// Another row at the last refresh's snapshot had never published `seen` (a pre-Q4 writer, which stamps without
+    /// the handshake, or a node that has not refreshed yet): no read passes from the cache (XO ruling on review L3).
+    unpublished_peer: bool,
 }
 
 /// What a listing check found (q90 Q4).
@@ -378,6 +384,7 @@ impl NodeWindows {
         // F2: a lease only from a snapshot that already holds this node's row, so a writer re-reading the rows at or
         // after its L′ sees this node
         let present = read.iter().any(|w| w.node.as_slice() == own);
+        let unpublished_peer = read.iter().any(|w| w.node.as_slice() != own && w.seen == 0);
         let others: HashSet<[u8; 16]> = read
             .iter()
             .filter(|w| w.node.as_slice() != own)
@@ -385,7 +392,12 @@ impl NodeWindows {
             .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
             .collect();
         // the cache before the publish: a writer that reads `seen >= L′` finds the listing already cached here
-        self.cache().entry(*ns).or_default().others = others;
+        {
+            let mut cache = self.cache();
+            let e = cache.entry(*ns).or_default();
+            e.others = others;
+            e.unpublished_peer = unpublished_peer;
+        }
         let published = {
             let mut rows = self.lock();
             let row = rows.entry(*ns).or_default();
@@ -426,12 +438,15 @@ impl NodeWindows {
         }
     }
 
-    /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live and no
-    /// other node's row listed the bucket at its snapshot.
+    /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live, every
+    /// other node's row at its snapshot has published `seen` (a pre-Q4 writer's row has none: it stamps without the
+    /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket.
     pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
         let now = self.clock.now();
         self.cache().get(ns).is_some_and(|c| {
-            c.lease_until.is_some_and(|u| now < u) && !c.others.contains(bucket.as_bytes())
+            c.lease_until.is_some_and(|u| now < u)
+                && !c.unpublished_peer
+                && !c.others.contains(bucket.as_bytes())
         })
     }
 

@@ -403,3 +403,42 @@ fn q90_q4_a_dropped_bucket_is_handshaken_again_when_listed_again() {
     assert!(a.ensure_listed(&ns(), bucket(1), &pa));
     assert!(clock.now() - start >= LEASE + MARGIN);
 }
+
+/// DENY (XO ruling on review L3, mixed versions): a peer row that never published `seen` (a pre-Q4 writer, which
+/// stamps without the handshake) turns the fast path off for the namespace: B's reads, even of buckets no row lists,
+/// take the barrier's metadata calls. ALLOW: once that peer publishes (it runs Q4 and refreshes), B's next refresh
+/// turns it back on. Red without the rule (`!c.unpublished_peer`): B passes from a cache a pre-Q4 writer never waits on.
+#[test]
+fn q90_q4_a_pre_q4_peer_row_forces_the_slow_path() {
+    const C: u8 = 0x0C;
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let b = node(&port, &clock, B);
+    let pb = Places::default();
+    // a Q3 writer's row: no field 6
+    port.inner.lock().unwrap().rows.insert(
+        [C; 16],
+        (
+            NodeWindow {
+                node: vec![C; 16],
+                s: 105,
+                mark: 105,
+                buckets: Vec::new(),
+                epoch: 1,
+                seen: 0,
+            },
+            1,
+        ),
+    );
+    b.refresh(&ns(), &pb);
+    b.refresh(&ns(), &pb);
+    assert!(!b.fast_pass(&ns(), bucket(1)));
+    let before = port.calls();
+    assert!(b.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(port.calls() > before);
+    // the peer upgrades and publishes: the fast path returns at B's next refresh
+    let c = node(&port, &clock, C);
+    c.refresh(&ns(), &pb);
+    assert!(port.row(C).unwrap().seen > 0);
+    b.refresh(&ns(), &pb);
+    assert!(b.fast_pass(&ns(), bucket(1)));
+}
