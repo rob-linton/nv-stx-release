@@ -1,10 +1,10 @@
-//! The bed lb's S3 front end up to "authenticated and authorized" (WP-D0-16 P5-3d-2; plan
-//! `/var/tmp/nvstx-nv-stx8/plan-p5-3d-2.md` D1-D9). Built only with `provider-cp-021` and `bed-file-identity`: the
-//! storage session, its META client and the `lb.s3` listener are bed-only, and without CP-021 the listener keeps
-//! #608's not-ready 503 (SEAM-07 §3.26).
+//! The lb's S3 front end up to "authenticated and authorized" (WP-D0-16 P5-3d-2; plan
+//! `/var/tmp/nvstx-nv-stx8/plan-p5-3d-2.md` D1-D9). Built with `provider-cp-021`, bed or product (S1.23); without CP-021
+//! the listener keeps #608's not-ready 503 (SEAM-07 §3.26).
 //!
 //! Per request, in order (each refusal rendered by CP-021's `render_error`, SEAM-07 §3.22):
-//! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
+//! 1. the endpoint, from the TLS SNI only, in the endpoint directory ([`endpoint`]; no alias: 421). A product build's
+//!    directory is empty until a product endpoint source exists (S1.23 P11), so every product request is 421;
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
 //! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, GetBucketLocation, ListBuckets,
@@ -55,6 +55,8 @@ use crate::signing::LbSigningKeyProvider;
 
 pub(crate) mod authn;
 pub(crate) mod authz;
+/// S1.23 P11: the product endpoint directory from the signed metadata catalog (the lb's one catalog door).
+pub(crate) mod catalog_door;
 pub(crate) mod clock;
 pub(crate) mod connection;
 mod copy;
@@ -81,18 +83,17 @@ mod writer_lock;
 
 #[cfg(test)]
 pub(crate) mod double;
+// the front end's tests run on the bed's session fixtures and endpoint directory; the product start's are in
+// `session/product_tests.rs`
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(
-    not(test),
-    allow(
-        unused_imports,
-        reason = "the product front end constructs it (nv-stx7's lb ungating on #1759); the tests do now"
-    )
-)]
+#[cfg(feature = "bed-file-identity")]
+pub(crate) use clock::BedClock;
+#[cfg(any(not(feature = "bed-file-identity"), test))]
 pub(crate) use clock::SyncedClock;
-pub(crate) use clock::{BedClock, BoottimeClock, HeadClock};
+pub(crate) use clock::{BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
@@ -364,7 +365,7 @@ pub(crate) struct AnswerCode(Option<ErrorCode>);
 
 impl AnswerCode {
     /// The error's code; `None` for a success.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn error(self) -> Option<ErrorCode> {
         self.0
     }
@@ -427,7 +428,7 @@ pub(crate) struct Root {
 
 impl Root {
     /// A root whose trace is neither sampled nor forced.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn unsampled(id: RequestId) -> Self {
         Self {
             id,
@@ -814,8 +815,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             None
         };
         // 4. Qualified time
-        // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
-        // clock
+        // SEAM-06 OD-LK-25: the bed producer (dev trust domain, bed-file-identity) or the product's synced kernel clock;
+        // none, or no synchronised time: 503, never the system clock as a fallback
         let Some(now) = self.clock.as_ref().and_then(HeadClock::now) else {
             return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
         };
@@ -836,7 +837,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let authenticated =
             authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget).await;
         timer.end("lb.authn", authenticated.is_ok());
@@ -990,6 +991,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source,
+                now,
             };
             return match self.copy(c).await {
                 Ok(response) => Answer {
@@ -1015,6 +1017,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source: &pc.source,
+                now,
             };
             return match self.part_copy(c, pc).await {
                 Ok(response) => Answer {
@@ -1061,10 +1064,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // (authz::read_policy_state_hinted)
         let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
-        let authz_timer = crate::bed_spans::Timer::start();
+        let authz_timer = crate::spans::Timer::start();
         let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
         // R4 (bed_spans): the policy-state read alone, named by where it was answered from (the cache or C2)
-        let read_timer = crate::bed_spans::Timer::start();
+        let read_timer = crate::spans::Timer::start();
         let decided = match read.await {
             Ok((answer, cached)) => {
                 read_timer.end(policy_read_class(cached), true);
@@ -1084,7 +1087,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 from_cache = false;
                 let read =
                     authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
-                let read_timer = crate::bed_spans::Timer::start();
+                let read_timer = crate::spans::Timer::start();
                 match read.await {
                     Ok((answer, cached)) => {
                         read_timer.end(policy_read_class(cached), true);
@@ -1246,7 +1249,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
                 // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
                 let body_key = if relay::takes_body(p.op()) {
-                    let timer = crate::bed_spans::Timer::start();
+                    let timer = crate::spans::Timer::start();
                     let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
                     timer.end("lb.body_grant", grant.is_ok());
                     match grant {

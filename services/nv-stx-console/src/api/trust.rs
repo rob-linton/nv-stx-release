@@ -16,8 +16,7 @@
 //!   `fresh`/`stale_after` come from [`crate::store::trust::freshness`].
 
 use nv_stx_auth::session::VerifiedSession;
-use nv_stx_errors::map::problem::FieldError;
-use nv_stx_errors::{ErrorCode, dep, err, mgt};
+use nv_stx_errors::{ErrorCode, dep, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_package::trust::{PolicyClass, TrustPolicy};
 use nv_stx_types::id::PrincipalId;
@@ -92,39 +91,18 @@ fn view(stored: Option<&StoredTrust>, now_ms: u64) -> Option<(u64, Vec<u8>)> {
 
 /// The field problem of `field` (`MGT_FIELD_INVALID`; the field is named, its value never echoed).
 fn field_problem(field: &'static str) -> Answer {
-    let code = mgt::MGT_FIELD_INVALID;
-    let Some((status, body)) = super::problem(code, None) else {
-        return Answer::Problem(err::ERR_INTERNAL, None);
+    let pointer = if field == "policy" {
+        String::new()
+    } else {
+        format!("/{field}")
     };
-    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return Answer::Problem(err::ERR_INTERNAL, None);
+    let constraint = match field {
+        "policy_class" => {
+            "production or pre-release on a production console; unchanged once a policy exists"
+        }
+        _ => "a trust-policy.v1 document that lists no key of this console's own",
     };
-    let fe = FieldError {
-        code: "MGT_FIELD_INVALID".to_owned(),
-        field_id: field.to_owned(),
-        pointer: if field == "policy" {
-            String::new()
-        } else {
-            format!("/{field}")
-        },
-        schema_digest: String::new(),
-        constraint: match field {
-            "policy_class" => {
-                "production or pre-release on a production console; unchanged once a policy exists"
-                    .to_owned()
-            }
-            _ => "a trust-policy.v1 document that lists no key of this console's own".to_owned(),
-        },
-        correction: String::new(),
-    };
-    let (Some(obj), Ok(fe)) = (doc.as_object_mut(), serde_json::to_value(vec![fe])) else {
-        return Answer::Problem(err::ERR_INTERNAL, None);
-    };
-    obj.insert("field_errors".to_owned(), fe);
-    serde_json::to_vec(&doc).map_or_else(
-        |_| Answer::Problem(err::ERR_INTERNAL, None),
-        |b| Answer::ProblemBody(status, b),
-    )
+    super::field_invalid(field, pointer, constraint)
 }
 
 fn audit(actor: PrincipalId, from: u64, next: &StoredTrust, at_unix_ms: u64) -> AuditRecord {

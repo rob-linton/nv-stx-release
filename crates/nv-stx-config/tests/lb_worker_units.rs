@@ -80,9 +80,14 @@ fn the_lb_release_creates_its_worker_socket_directory() {
         .iter()
         .map(|l| l.split_whitespace().collect())
         .collect();
+    // the release's other directories are ct_dep_lb_role_unit's; here, exactly one row names the socket directory
+    let rows: Vec<&Vec<&str>> = fields
+        .iter()
+        .filter(|f| f.get(1) == Some(&"/run/nv-stx/lbworkers"))
+        .collect();
     assert_eq!(
-        fields,
-        [vec![
+        rows,
+        [&vec![
             "d",
             "/run/nv-stx/lbworkers",
             "0711",

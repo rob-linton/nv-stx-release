@@ -14,6 +14,8 @@
 // The §3.7 transaction vocabulary and the §3.8/§3.9 stripe and publication key set (D36 S1a).
 pub mod authority;
 pub mod broker;
+// The `nv-stx.bed-metadata-source.v1` catalog document's one parser (S1.23 P11; CP-019 re-exports it).
+pub mod catalog;
 pub mod crc32c;
 pub mod error;
 pub mod families;

@@ -75,7 +75,7 @@ bench-ack-before-publish = ["bed-config-source"]
 dev-failpoints = []
 
 [dependencies]
-nv-stx-runtime = { workspace = true }
+nv-stx-runtime = { workspace = true, features = ["placement"] }
 nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
 nv-stx-object-io = { workspace = true }
 nv-stx-extension = { workspace = true, features = ["full", "systemd-units"] }
