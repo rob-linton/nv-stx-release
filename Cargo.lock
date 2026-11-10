@@ -1998,6 +1998,11 @@ dependencies = [
 [[package]]
 name = "nv-stx-admission"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-admission",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-agent"
