@@ -281,4 +281,21 @@ mod tests {
         );
         assert!(HostMetrics::new(Smaps(None)).families().is_empty());
     }
+
+    /// S4.22 S0+: the media type the route answers with is the published mapping's `[exposition].content_type`
+    /// (`schemas/telemetry/prometheus-mapping.v1.toml`, SEAM-18 §3.29), read from the file's one `content_type` line.
+    #[test]
+    fn the_route_media_type_is_the_published_mapping() {
+        let mapping = include_str!("../../../../schemas/telemetry/prometheus-mapping.v1.toml");
+        let lines: Vec<&str> = mapping
+            .lines()
+            .filter_map(|l| l.strip_prefix("content_type = "))
+            .collect();
+        assert_eq!(lines.len(), 1, "one content_type line: {lines:?}");
+        let published = lines[0]
+            .strip_prefix('"')
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("a quoted TOML string");
+        assert_eq!(nv_stx_mgmt_api::metrics::CONTENT_TYPE, published);
+    }
 }
