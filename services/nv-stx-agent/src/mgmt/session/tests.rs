@@ -25,6 +25,11 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
+mod g1;
+/// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
+mod g2;
+
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 
@@ -821,10 +826,19 @@ fn served_host_on(
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
-            .with_console(Some(Arc::new(console))),
+            .with_console(Some(Arc::new(console)))
+            // an accepted GET /v1/events stream ends within a quarter second, so a test reading to the end returns
+            .with_event_timing(FAST_EVENTS),
     );
     (poll_rt, h, journal)
 }
+
+/// Event-stream clocks short enough for a test to read a stream to its end.
+const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::StreamTiming {
+    poll: std::time::Duration::from_millis(20),
+    heartbeat: std::time::Duration::from_millis(100),
+    max: std::time::Duration::from_millis(250),
+};
 
 /// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
 /// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
@@ -904,10 +918,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 34 = POST /v1/system/config/export (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3), S4.2
-    // c's POST /v1/search (30), S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
-    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 34, "the routes this host serves: {ops:?}");
+    // 39 = POST /v1/system/config/export (38 + 1) beside S1.6 task 5 group 2's inventory and support bundle (36 + 2),
+    // group 1's reservations, logs and events (33 + 3), WP-D1-03 T6a's core-upgrade plan, view
+    // and start (30 + 3), S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit
+    // (28), S6l's resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT
+    // /v1/system/trust (24)
+    assert_eq!(ops.len(), 39, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
