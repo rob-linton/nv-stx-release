@@ -922,7 +922,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
     // 40 = WP-D1-01 S2.1's LocalOnly DELETE /v1/system/console-bindings/{binding_id} (39 + 1)
-    assert_eq!(ops.len(), 40, "the routes this host serves: {ops:?}");
+    // 41 = S2.2 task 5b's PATCH /v1/system/plugin-installations/{installation_id} (40 + 1)
+    assert_eq!(ops.len(), 41, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 2, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -1067,6 +1068,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if path.contains("{installation_id}") {
+            // S2.2 task 5b's update: a well-formed ID reaches the handler's own checks (here: no Idempotency-Key, 400)
+            let target = path.replace("{installation_id}", "in_01h00000000000000000000035");
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{operation_id}") {
             // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
             let op = complete_one_byte(&h, &bearer, &reserve, 900);
@@ -3073,7 +3078,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
-    assert_eq!(table.len(), 7);
+    // 8: S2.2 task 5b's installation update (PATCH) needs it as well
+    assert_eq!(table.len(), 8);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
