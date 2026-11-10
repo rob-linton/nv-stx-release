@@ -386,6 +386,7 @@ pub(crate) static LOG: LogSink = LogSink::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvstx-lb-log-{tag}-{}", std::process::id()));
