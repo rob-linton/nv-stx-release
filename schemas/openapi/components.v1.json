@@ -74,6 +74,36 @@
           "restricted_host_maintenance": { "type": "boolean" }
         }
       },
+      "AccountCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["login", "password", "roles"],
+        "properties": {
+          "login": { "type": "string" },
+          "password": { "type": "string", "writeOnly": true },
+          "roles": { "type": "array", "items": { "type": "string", "enum": ["node.operator", "node.read-only"] }, "minItems": 1, "maxItems": 2, "uniqueItems": true }
+        }
+      },
+      "AccountView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal_id", "login", "roles", "state", "credential_generation"],
+        "properties": {
+          "principal_id": { "type": "string" },
+          "login": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "state": { "type": "string", "enum": ["active", "disabled", "revoked"] },
+          "credential_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "AccountList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accounts"],
+        "properties": {
+          "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountView" } }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -284,7 +314,7 @@
         "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
         "properties": {
           "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-          "kind": { "type": "string", "enum": ["upload_complete"] },
+          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation"] },
           "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
           "target": {
             "type": "object",
@@ -322,6 +352,40 @@
         "required": ["operations"],
         "properties": {
           "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/Operation" } }
+        }
+      },
+      "InstallationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "properties": {
+          "release": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_digest"],
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "package_id": { "description": "Refused (unsupported_feature): registration is not served" },
+              "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
+            }
+          },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "expected_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "desired_state": { "type": "string" },
+          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "resources": { "description": "Refused (unsupported_feature)" }
+        }
+      },
+      "InstallationAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "required": ["installation_id", "operation", "warnings"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },
       "KeyView": {
@@ -878,6 +942,52 @@
           "verification": { "$ref": "#/components/schemas/VerificationResult" },
           "failure": { "$ref": "#/components/schemas/UploadFailure" },
           "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}" }
+        }
+      },
+      "TelemetrySinksDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+              "properties": {
+                "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$", "description": "Unique in the document" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "endpoint": { "type": "string", "maxLength": 2048, "pattern": "^https://[^/?#@]+(/[^?#]*)?$", "description": "Class S3: never echoed. Lowercase https://, a host, an optional port 1-65535 and path; printable ASCII; no userinfo, query or fragment" },
+                "planes": { "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_ack": { "type": "string", "enum": ["durable", "none"], "description": "durable only for nvstx_cluster, worm_s3 and siem" }
+              }
+            }
+          }
+        }
+      },
+      "TelemetrySinksValidation": {
+        "type": "object",
+        "description": "A valid nv-stx.telemetry-sinks.v1 document as this node read it (nv-stx-mgmt-api observability::SinksValidationView): each sink's name, kind and planes in document order, never its endpoint. audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7, ruling S8), and null for any other",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "planes", "audit_copy"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
         }
       },
       "UpgradePlanRequest": {
