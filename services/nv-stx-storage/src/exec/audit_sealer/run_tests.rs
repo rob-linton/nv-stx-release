@@ -460,6 +460,7 @@ impl GuardedTxn for MemTxn<'_> {
                 policy_generation: ev.policy_generation,
                 trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
                 data: ev.data,
+                bytes_through: None,
             };
             if let Err(e) = self.put(&key, &event) {
                 failed = Some(e);
@@ -731,11 +732,8 @@ impl GuardedTxn for MemTxn<'_> {
                     None => {
                         // the retention trim deletes 0x70 rows, which this double keeps in its typed outbox
                         if let Ok(ok) = OutboxEventKey::decode_under(&self.scope, &k) {
-                            self.mem
-                                .outbox
-                                .lock()
-                                .unwrap()
-                                .remove(&(ok.partition, ok.commit_order));
+                            // through the guard this commit already holds (a second lock() would self-deadlock)
+                            outbox.remove(&(ok.partition, ok.commit_order));
                         }
                         rows.remove(&k);
                     }
