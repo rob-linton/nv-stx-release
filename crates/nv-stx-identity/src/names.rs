@@ -243,6 +243,52 @@ pub fn admission_uri_of(leaf_der: &[u8]) -> Result<AdmissionId, IdCode> {
     found.ok_or(IdCode::CertChainInvalid)
 }
 
+/// The admission lineages a leaf names (every SAN URI 2, §3.12 L1065), as 16-byte `AdmissionId`s; empty when it names
+/// none or does not parse. For the §3.13.1 and §3.19.1 revocation step, which checks the lineage without decision
+/// bytes; call it only on a leaf [`VerifiedLeaf::verify`] accepted (which already refused an `adm-uri` of another
+/// domain or cluster).
+pub(crate) fn lineage_of(leaf_der: &[u8]) -> Vec<[u8; 16]> {
+    let der = CertificateDer::from(leaf_der);
+    let Ok(cert) = webpki::EndEntityCert::try_from(&der) else {
+        return Vec::new();
+    };
+    cert.valid_uri_names()
+        .filter(|u| has_nvstx_scheme(u))
+        .filter_map(|u| parse_adm(u).map(|(_, _, id)| *id.as_bytes()))
+        .collect()
+}
+
+/// The validity window `(notBefore, notAfter)` of any certificate, a CA included, in Unix seconds, as webpki reads it.
+/// webpki checks a certificate's own validity before anything else (signature, basic constraints, issuer), so a
+/// verification at time 0 and at the end of time reports exactly those two bounds; this is how a trust anchor's
+/// validity, which webpki otherwise never checks, is read. `None` for DER webpki does not parse, an inverted window or
+/// one that starts at the epoch. It reads times only and verifies nothing.
+pub(crate) fn validity_window_s(der: &[u8]) -> Option<(u64, u64)> {
+    let der = CertificateDer::from(der);
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    let at = |secs: u64| {
+        cert.verify_for_usage(
+            SVC_META_SIG_ALGS,
+            &[],
+            &[],
+            UnixTime::since_unix_epoch(core::time::Duration::from_secs(secs)),
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+    };
+    let not_before = match at(0) {
+        Err(webpki::Error::CertNotValidYet { not_before, .. }) => not_before.as_secs(),
+        _ => return None,
+    };
+    let not_after = match at(u64::MAX) {
+        Err(webpki::Error::CertExpired { not_after, .. }) => not_after.as_secs(),
+        _ => return None,
+    };
+    (not_before <= not_after).then_some((not_before, not_after))
+}
+
 /// Whether a SAN URI uses the `nvstx` scheme, compared case-insensitively (RFC 3986 §3.1), so that an `NVSTX://` URI
 /// cannot pass unread beside the real identity URI.
 fn has_nvstx_scheme(uri: &str) -> bool {

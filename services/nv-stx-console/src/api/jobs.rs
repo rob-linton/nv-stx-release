@@ -43,6 +43,9 @@
 //!
 //! The executor re-runs both before its first call to the card (revalidation, INV-CON-24). The console's precheck is
 //! never authority: the card runs its own full verification (INV-CON-20).
+//!
+//! A recorded job (`created` or `failed`) writes its C1 `con.job.created` record (SEAM-17 audit code 61, nv-stx3's
+//! ruling of 9 November 2026) in the batch with the job and its rollout, so an unknown outcome reconciles by request ID.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -53,6 +56,9 @@ use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_errors::{ErrorCode, auz, con, dep, err, mgt};
 use nv_stx_mgmt_api::installation::{CreateRefusal, InstallationCreate};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_telemetry::audit::kinds::CON_JOB_CREATED;
+use nv_stx_telemetry::audit::proto::ConJobCreated;
+use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_types::id::{DeploymentJobId, InstallationId, NodeId, PrincipalId};
 use serde::{Deserialize, Serialize};
 
@@ -60,11 +66,15 @@ use super::channel::{REMOVED, REVOKED};
 use super::enroll::{json, now_ms, parse, store_answer};
 use super::rollout::install::{DESIRED_STATES, INSTALL, SET_STATE, UPDATE};
 use super::rollout::{RolloutState, code_name, group_of, hex};
-use super::{Answer, Console, actions, entropy};
+use super::{Answer, Console, actions, audit, entropy};
 use crate::store::{CacheEntry, DeploymentJob, DeviceRollout, Enrollment, ROLE_PDK, Rec};
 
 /// The deployment jobs (SEAM-23 §3.22).
 pub(crate) const DEPLOYMENT_JOBS_PATH: &str = "/v1/system/deployment-jobs";
+/// `con.job.created`'s job kind for the `stage` action (the registry row's code 1).
+const JOB_KIND_STAGE: u32 = 1;
+/// `con.job.created`'s job kind for the `core_upgrade` action (code 2): the record names the operation the job runs.
+const JOB_KIND_CORE_UPGRADE: u32 = 2;
 /// Jobs the console keeps (no retention policy yet): more is `ERR_LIMIT_EXCEEDED`.
 const MAX_JOBS: usize = 1024;
 /// The precheck steps that must have passed (SEAM-19 §3.15 steps the console evaluates whatever its trust policy).
@@ -520,21 +530,29 @@ fn answer_job(status: u16, c: &Console, dj: &str) -> Answer {
         .unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
 }
 
-/// `POST S/deployment-jobs` (module doc) by `principal` under `key`.
+/// `POST S/deployment-jobs` (module doc) by `principal` in its console session `session` under `key`.
 pub(super) async fn create(
     c: &Arc<Console>,
     principal: String,
+    session: Option<[u8; 16]>,
     key: String,
     body: Vec<u8>,
 ) -> Answer {
     let c = Arc::clone(c);
-    super::audit::blocking(move || create_blocking(&c, &principal, &key, &body))
+    super::audit::blocking(move || create_blocking(&c, &principal, session, &key, &body))
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
+/// The create's body; `session` is the administrator's console session, the `con.job.created` actor's `session_id`.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u8]) -> Answer {
+pub(crate) fn create_blocking(
+    c: &Console,
+    principal: &str,
+    session: Option<[u8; 16]>,
+    key: &str,
+    body: &[u8],
+) -> Answer {
     let Some(req) = parse::<CreateBody>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
@@ -647,10 +665,13 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
     } else {
         artifact_refusal(c, &req.artifact).map(|_| ())
     };
-    let Ok(dj) = DeploymentJobId::generate(&mut entropy()) else {
+    let Ok(dj_id) = DeploymentJobId::generate(&mut entropy()) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
-    let dj = dj.to_text();
+    let Ok(actor) = PrincipalId::parse_text(principal) else {
+        return Answer::Problem(auz::AUZ_DENIED, None);
+    };
+    let dj = dj_id.to_text();
     let now = now_ms();
     let (job_state, rollout_state, code) = match &verdict {
         Ok(_) => ("created", RolloutState::Desired, None),
@@ -713,8 +734,36 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
         if e.jobs.len() >= MAX_JOBS {
             return Err(err::ERR_LIMIT_EXCEEDED);
         }
+        // con.job.created (audit code 61), recorded `created` or `failed` (then denied with the artifact's code); target
+        // the console, details the job, its kind (1 stage) and its card count
+        let record = audit::record(
+            e,
+            c.store.console_id_bytes(),
+            now,
+            &audit::Draft {
+                kind: CON_JOB_CREATED,
+                action: audit::ACTION_DEPLOYMENT_JOBS_CREATE,
+                who: audit::Who::Admin {
+                    principal: *actor.as_bytes(),
+                    session,
+                },
+                what: audit::What::Console,
+                refused: verdict.as_ref().err().copied(),
+                details: Some(Details::ConJobCreated(ConJobCreated {
+                    job_id: dj_id.as_bytes().to_vec(),
+                    // SEAM-18 INV-TEL-43: the record names the operation the job runs
+                    job_kind: if job.action == CORE_UPGRADE {
+                        JOB_KIND_CORE_UPGRADE
+                    } else {
+                        JOB_KIND_STAGE
+                    },
+                    device_count: u32::try_from(job.targets.len())
+                        .map_err(|_| err::ERR_INTERNAL)?,
+                })),
+            },
+        )?;
         Ok((
-            vec![Rec::Job(job.clone()), Rec::Rollout(rollout.clone())],
+            vec![Rec::Job(job.clone()), Rec::Rollout(rollout.clone()), record],
             dj.clone(),
         ))
     });

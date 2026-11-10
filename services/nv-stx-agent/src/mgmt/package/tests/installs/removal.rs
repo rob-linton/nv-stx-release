@@ -884,6 +884,149 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     );
 }
 
+/// A second, active `cp-023` installation at generation 2 (ID `0x6b…`), replacing the first: appended as the
+/// activation would record it.
+fn replaced_by_generation_2(h: &Arc<ClaimHost>) -> String {
+    let second = InstallationRecord {
+        installation_id: InstallationId::from_bytes([0x6b; 16]).unwrap(),
+        generation: 2,
+        state: InstallationState::Active,
+        desired: DesiredState::Enabled,
+        dep_code: None,
+        floor: None,
+        removal: None,
+        ..installs(h).last().cloned().unwrap()
+    };
+    append_record(h, &second);
+    second.installation_id.to_text()
+}
+
+/// Two installations on one instance (pilot review HIGH 1): the start set follows the instance's current
+/// installation. ALLOW: removing a failed update, then removing the replaced, disabled installation, each leaves the
+/// instance in the start set while its current installation stands. DENY: removing the current one leaves it out.
+#[test]
+fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
+    let d = tmp("install-remove-two-installs");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let hosted = |i: &str| i == CP023.instance;
+    let helper = FakeHelper::start(&d.0, executes);
+    let (first, _) = installed_with_op(&h, &admin);
+    drop(helper);
+    // a failed update at generation 2, removed: the first installation still holds cp-023
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let v = json(&r);
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    drop(helper);
+    let failed = v["installation_id"].as_str().unwrap().to_owned();
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &failed);
+    assert_eq!(s, 200, "{r}");
+    assert!(!p.instance_removed(CP023.instance));
+    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    // replaced at generation 2; the first, disabled and removed, leaves the second running
+    let second = replaced_by_generation_2(&h);
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_01"),
+        &first,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0002"), &first);
+    assert_eq!(s, 200, "{r}");
+    assert!(!p.instance_removed(CP023.instance));
+    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    // DENY: the current installation removed
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_02"),
+        &second,
+        Some("\"r1\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0003"), &second);
+    assert_eq!(s, 200, "{r}");
+    assert!(p.instance_removed(CP023.instance));
+    assert!(!start_set(hosted, |i| p.instance_removed(i))(
+        CP023.instance
+    ));
+}
+
+/// Two installations on one instance (pilot review HIGH 2): a desired-state change of a replaced installation never
+/// moves the instance's generation back, nor makes the replaced one current again. DENY: after the first installation
+/// is disabled, a create naming its generation 1 is `DEP_GENERATION_CONFLICT` and its re-enable is
+/// `ERR_FAILED_PREREQUISITE`, each journalling nothing. ALLOW: the disable itself, and a create naming generation 2.
+#[test]
+fn a_replaced_installations_desired_state_never_moves_the_instance_generation() {
+    let d = tmp("install-replaced-generation");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (first, _) = installed_with_op(&h, &admin);
+    replaced_by_generation_2(&h);
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_01"),
+        &first,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let journalled = journal_frames(&h).len();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "1"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "DEP_GENERATION_CONFLICT".to_owned()),
+        "{r}"
+    );
+    let (_, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_enable_01"),
+        &first,
+        Some("\"r3\""),
+        &desired("enabled"),
+    );
+    assert_eq!(detail(&r), "ERR_FAILED_PREREQUISITE", "{r}");
+    assert_eq!(journal_frames(&h).len(), journalled);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0003",
+        &body(&provider(), "cp-023", "2"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.generation),
+        (InstallationState::Active, 3)
+    );
+    drop(helper);
+}
+
 /// S2.2 task 5c fix 2 (nv-stx6's 5c-1, "mapped"). DENY: once the installation is removed (its record no longer pins
 /// the digest), a provider session still up from the release makes the staged removal 409 `EXT_PACKAGE_REFERENCED`,
 /// with nothing journalled and the tree kept. ALLOW: with no provider running from it (a restart), it is the 204.

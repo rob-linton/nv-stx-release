@@ -2077,3 +2077,112 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
     drop(pf);
     assert_eq!(*log2.lock().unwrap(), Some(None));
 }
+
+/// `m`, with namespace A's record of [`bucket`] at `versioning`.
+fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolicyStore {
+    use nv_stx_metadata::records::policy_state::BucketState;
+    use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+    use nv_stx_types::id::{BucketEncryptionProfileId, SecurityDomainId};
+    use nv_stx_types::profile::Selection;
+    use nv_stx_types::{BucketContext, BucketEncryptionSummary, Cbe as _, EncryptionSummary};
+    let context = BucketContext {
+        bucket: bucket(),
+        bucket_generation: BucketGeneration::new(5).unwrap(),
+        pipeline_generation: PipelineGeneration::new(2).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes([0x0E; 16]).unwrap(),
+            mode: EncryptionSummary::None,
+            security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+        },
+    };
+    let key = BucketRecordKey { bucket: bucket() };
+    put(
+        &mut m,
+        &a(),
+        key.encode_in(&a()).unwrap(),
+        &BucketRecord {
+            bucket_id: bucket().as_bytes().to_vec(),
+            name: b"bed-goal1".to_vec(),
+            owner_principal: vec![0x0F; 16],
+            created_at_ns: 1,
+            versioning: versioning as i32,
+            encryption_profile: vec![0x0E; 16],
+            pipeline_generation: 2,
+            bucket_policy_generation: 9,
+            state: BucketState::Active as i32,
+            context: context.to_cbe_vec(),
+        },
+    );
+    m
+}
+
+/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026): `versionId=null` is the `Null` selector.
+/// ALLOW: on a never-versioned bucket it resolves the current version, with the same plan `Current` gets.
+/// DENY: on an Enabled or Suspended bucket it is `ERR_FEATURE_DISABLED` (the lb's 501) whether or not the key exists,
+/// so the answer never says whether a null version exists; an `Id` selector stays refused. PRESERVE: `Current` on a
+/// versioned bucket is unchanged, and an absent key on a never-versioned bucket is the concealed miss.
+#[test]
+fn a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket() {
+    let fx = fixture();
+    let mut null = object(a());
+    null.public_kind = PublicVersionKind::Null;
+    let null_req = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+        KEY,
+        PublicVersionSelector::Null,
+    );
+    let store = |objs: &[Obj], v| with_bucket_record(store_with(objs), v);
+    let obj = core::slice::from_ref(&null);
+    let disabled = Err(err::ERR_FEATURE_DISABLED);
+    let concealed = Err(err::ERR_CONCEALED_NOT_FOUND);
+
+    // ALLOW
+    let ad = adapter(&fx, store(obj, Versioning::Unversioned));
+    let by_null = ask(&ad, &lb(), &null_req).unwrap();
+    let by_current = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(by_null.generation, gen_(0x77));
+    assert_eq!(by_null.generation, by_current.generation);
+    assert_eq!(by_null.etag, by_current.etag);
+    assert_eq!(by_null.public_version, None, "no version header");
+
+    // DENY: a versioned or suspended bucket, with or without the key
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ad = adapter(&fx, store(obj, v));
+        assert_eq!(ask(&ad, &lb(), &null_req), disabled, "{v:?}");
+        // PRESERVE: the current version of the same bucket still resolves
+        let current = ask(&ad, &lb(), &req()).unwrap();
+        assert_eq!(current.generation, gen_(0x77), "{v:?}");
+        let ad = adapter(&fx, store(&[], v));
+        assert_eq!(
+            ask(&ad, &lb(), &null_req),
+            Err(err::ERR_FEATURE_DISABLED),
+            "{v:?}: an absent key answers as a present one"
+        );
+    }
+    // DENY: an Id selector is refused before any read, as before
+    let id_req = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+        KEY,
+        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+    );
+    let ad = adapter(&fx, store(obj, Versioning::Unversioned));
+    assert_eq!(ask(&ad, &lb(), &id_req), disabled);
+    // PRESERVE: an absent key on a never-versioned bucket is the concealed miss; so is a bucket with no record
+    let ad = adapter(&fx, store(&[], Versioning::Unversioned));
+    assert_eq!(ask(&ad, &lb(), &null_req), concealed);
+    let ad = adapter(&fx, store_with(obj));
+    assert_eq!(ask(&ad, &lb(), &null_req), concealed);
+    // DENY unchanged: a moved guard is refused before the bucket record decides anything
+    let moved = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 5)]),
+        KEY,
+        PublicVersionSelector::Null,
+    );
+    let ad = adapter(&fx, store(obj, Versioning::Enabled));
+    assert_eq!(
+        ask(&ad, &lb(), &moved),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED)
+    );
+}

@@ -125,6 +125,15 @@ impl Packages {
         for e in fs::read_dir(&uploads)? {
             fs::remove_file(e?.path())?;
         }
+        // a store refused by its poison marker replayed no cache entries: keep every cached file
+        if store.refused() {
+            return Ok(Self {
+                uploads,
+                cache,
+                inner: Mutex::new(Inner::default()),
+                cache_lock: Mutex::new(()),
+            });
+        }
         let keep: HashSet<String> = store
             .read(|e: &Enrollment| {
                 e.cache

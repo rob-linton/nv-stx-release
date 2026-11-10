@@ -10,7 +10,7 @@
 //!   1. a key this principal already used on this route replays its first answer when the body names the same
 //!      instance, artifact and generation, and is `ERR_IDEMPOTENCY_KEY_REUSED` otherwise. The key, the operation and
 //!      the `0x8032` record are journalled, so a replay after a restart still returns the stored ID and mints nothing;
-//!   2. no installation may be in flight on the node (an instance whose latest `0x8032` record is `activating`):
+//!   2. no installation may be in flight on the node (an installation whose latest `0x8032` record is `activating`):
 //!      `ERR_FAILED_PREREQUISITE`. The helper drains one request at a time;
 //!      then (nv-stx6's SEAM-16 ruling on 5d-a) a release any `0x8032` record revoked, a `revoked` record or the
 //!      version-3 removal of one, is `DEP_ARTIFACT_REVOKED` (403), with nothing journalled, on every instance, matched
@@ -444,7 +444,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     // 2. one installation at a time on the node
     let mut latest: Vec<&InstallationRecord> = Vec::new();
     for r in &records {
-        latest.retain(|l| l.instance != r.instance);
+        latest.retain(|l| l.installation_id != r.installation_id);
         latest.push(r);
     }
     if latest
@@ -467,12 +467,10 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         );
         return Err(dep::DEP_ARTIFACT_REVOKED);
     }
-    // 3. SEAM-19 §3.17: the caller's n is the instance's current generation
-    let current = records
-        .iter()
-        .rev()
-        .find(|r| r.instance == a.instance && r.state == InstallationState::Active)
-        .map_or(0, |r| r.generation);
+    // 3. SEAM-19 §3.17: the caller's n is the instance's current generation (its current installation's, never a
+    // desired-state record's copy of a replaced one's)
+    let current =
+        current_installation(&records, a.instance.as_str()).map_or(0, |(_, generation)| generation);
     if a.expected != current {
         return Err(dep::DEP_GENERATION_CONFLICT);
     }
@@ -814,6 +812,26 @@ pub(crate) fn indexed_records(
         .collect()
 }
 
+/// The installation that holds `instance` now, with its generation: the one with the instance's highest-generation
+/// `active` record (the later one on a tie). Only an activation moves it. A desired-state record copies an older
+/// installation's generation and a removal record is `removed`, so neither is ever read as the instance's newest
+/// state. `None` when no installation of the instance was ever active.
+pub(crate) fn current_installation<'r>(
+    records: impl IntoIterator<Item = &'r InstallationRecord>,
+    instance: &str,
+) -> Option<(InstallationId, u64)> {
+    let mut current: Option<(InstallationId, u64)> = None;
+    for r in records {
+        if r.instance.as_str() == instance
+            && r.state == InstallationState::Active
+            && current.is_none_or(|(_, g)| r.generation >= g)
+        {
+            current = Some((r.installation_id, r.generation));
+        }
+    }
+    current
+}
+
 /// The revision of installation `id` over `records` before frame `end`: the number of its `0x8032` records.
 fn revision_before(
     records: &[(usize, InstallationRecord)],
@@ -931,11 +949,9 @@ fn accept_update(
             InstallationState::Removed => return Err(err::ERR_FAILED_PREREQUISITE),
             InstallationState::Activating | InstallationState::Active => {}
         }
-        let current = records
-            .iter()
-            .rev()
-            .find(|(_, r)| r.instance == latest.instance)
-            .map(|(_, r)| r.installation_id);
+        let current =
+            current_installation(records.iter().map(|(_, r)| r), latest.instance.as_str())
+                .map(|(current, _)| current);
         if current != Some(id) {
             return Err(err::ERR_FAILED_PREREQUISITE);
         }
