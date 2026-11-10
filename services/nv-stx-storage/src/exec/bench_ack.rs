@@ -525,12 +525,6 @@ impl BenchAck {
         })
     }
 
-    /// S6.20 E3b-3: whether every PUT of this process takes two-sync (S6.19: more than one storage node, or the
-    /// buckets' versioning unread), which the T1 reserve reads as Unknown.
-    pub(crate) fn two_sync_everywhere(&self) -> bool {
-        self.process_two_sync.load(Ordering::Acquire)
-    }
-
     /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_sealer(&self, sealer: Arc<super::audit_sealer::AuditSealer>) {
