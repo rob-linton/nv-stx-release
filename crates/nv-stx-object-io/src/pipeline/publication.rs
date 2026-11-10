@@ -937,7 +937,7 @@ async fn stage_chunks<Md: MetadataAuthority>(
         let marker =
             super::multipart::marker(bucket, &req.put.key, req.put.generation, c.ids.commit_id);
         let mut txn = md
-            .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+            .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let page_key = ManifestPageKey {
             bucket,
@@ -1525,7 +1525,7 @@ async fn after_last_conflict<Md: MetadataAuthority>(
     version_key: &ObjectVersionKey,
 ) -> NvStxError {
     let mut txn = match md
-        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .begin(scope, TxnOptions::publication(scope.deadline()))
         .await
     {
         Ok(t) => t,
@@ -1575,6 +1575,22 @@ pub async fn publish<Md: MetadataAuthority>(
     publish_paced(md, req, &TokioPacer).await
 }
 
+/// [`publish`] under `scope`, within `scope`'s deadline: for a publication owed after its request answered (option
+/// (A): the request's own deadline is spent), with a scope the caller derived from that request's kernel-minted context
+/// (`MetadataScope::for_maintenance`: the same namespace, principal and generations, a fresh deadline).
+///
+/// # Errors
+/// As [`publish`].
+pub async fn publish_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+) -> Result<PublishOutcome, NvStxError> {
+    publish_scoped(md, scope, req, &TokioPacer, Metering::Disabled)
+        .await
+        .map(|(outcome, _none)| outcome)
+}
+
 /// [`publish`] with the metering capture point set (SEAM-25 §3.8, §3.22.4): the outcome, and with
 /// [`Metering::Enabled`] the version's `LifecycleDelta`, captured inside the publication transaction that committed
 /// (`None` when disabled). The evidence is not yet written to the outbox.
@@ -1610,10 +1626,21 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     if req.gate.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    let bucket = precheck(req)?.bucket;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
-    let deadline = req.ctx.deadline();
+    publish_scoped(md, &scope, req, pacer, metering).await
+}
+
+/// The publication under `scope`, within `scope.deadline()` (a `from_verified` scope carries its context's).
+async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+    pacer: &P,
+    metering: Metering,
+) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
+    let bucket = precheck(req)?.bucket;
+    let deadline = scope.deadline();
     let head_key = ObjectHeadKey {
         bucket,
         key: req.put.key.clone(),
@@ -1628,11 +1655,11 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     let manifest = if req.chunks.is_empty() {
         version_body(req)?
     } else {
-        VersionBody::Staged(stage_chunks(md, &scope, req, bucket).await?)
+        VersionBody::Staged(stage_chunks(md, scope, req, bucket).await?)
     };
     let mut retries = 0u32;
     loop {
-        let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        let mut txn = md.begin(scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit)) => {
                 // D37 K1: the publication's marker is grouped under its object
@@ -1669,7 +1696,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         // SEAM-05 INV-IO-52: a conflict on any guard key is retried with every guard re-evaluated, then refused
         // as IO_PUBLISH_CONFLICT, never as a precondition failure
         if retries >= PUBLISH_CONFLICT_RETRIES {
-            let e = after_last_conflict(md, &scope, req, &version_key).await;
+            let e = after_last_conflict(md, scope, req, &version_key).await;
             // one line per exhausted PUT: the client's 503 SlowDown is otherwise in no storage log
             tracing::warn!(
                 request_id = %req.ctx.request_id(),

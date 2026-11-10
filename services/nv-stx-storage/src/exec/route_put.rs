@@ -196,8 +196,13 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a IndexFeed>,
 );
 
-impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
-    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
+    /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
+    async fn publish_within(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: Option<nv_stx_errors::Deadline>,
+    ) -> Result<PublishOutcome, NvStxError> {
         let fp = self.2.and_then(|f| f.at(&req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
@@ -224,7 +229,14 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             None => req,
         };
         let t = super::spans::Timer::start();
-        let out = publication::publish(self.0, req).await;
+        let out = match deadline {
+            None => publication::publish(self.0, req).await,
+            // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed (option (A): it has answered)
+            Some(d) => {
+                let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(req.ctx, d);
+                publication::publish_in(self.0, &scope, req).await
+            }
+        };
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -256,6 +268,12 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             reclaimer.note(req.ctx, cap);
         }
         Ok(out)
+    }
+}
+
+impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, None).await
     }
 
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
@@ -323,6 +341,31 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         };
         reconcile::marker_state(self.0, ctx, commit_id, &target).await
     }
+    #[cfg(feature = "bed-config-source")]
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.publish_within(req, Some(deadline)).await
+    }
+    #[cfg(feature = "bed-config-source")]
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed
+        let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(ctx, deadline);
+        reconcile::marker_state_in(self.0, &scope, commit_id, &target).await
+    }
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
@@ -376,6 +419,24 @@ impl Publish for MdBackground {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         self.port().marker(ctx, put, commit_id).await
+    }
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish_until(req, deadline).await
+    }
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        self.port()
+            .marker_until(ctx, put, commit_id, deadline)
+            .await
     }
 }
 

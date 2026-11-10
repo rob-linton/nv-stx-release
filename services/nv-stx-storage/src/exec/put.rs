@@ -109,6 +109,29 @@ pub(crate) trait Publish {
         let _ = (ctx, put, commit_id);
         Err(code(err::ERR_UNSUPPORTED))
     }
+    /// Option (A): [`Publish::publish`] within `deadline` instead of `req.ctx`'s (spent once the PUT has answered); the
+    /// background publication gives each attempt a fresh one. A port without it publishes within `req.ctx`'s.
+    #[cfg(feature = "bed-config-source")]
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        let _ = deadline;
+        self.publish(req).await
+    }
+    /// Option (A): [`Publish::marker`] within `deadline` (as [`Publish::publish_until`]).
+    #[cfg(feature = "bed-config-source")]
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let _ = deadline;
+        self.marker(ctx, put, commit_id).await
+    }
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
