@@ -110,6 +110,30 @@ fn a_local_unregister_removes_the_active_binding_and_a_new_register_is_accepted(
         active,
         "only key 14 changed"
     );
+    // the same record read back from the journal's files by the recovery scan, not the store's memory
+    let mut logs: Vec<PathBuf> = std::fs::read_dir(jdir(&d.0))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("log-") && n.ends_with(".nvj"))
+        })
+        .collect();
+    logs.sort();
+    let bytes: Vec<Vec<u8>> = logs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let on_disk = nv_stx_journal::recover::scan(&refs)
+        .frames
+        .iter()
+        .filter(|f| f.record_type == BINDING_RECORD_TYPE)
+        .map(|f| binding::decode_binding(&f.payload, f.payload_version).unwrap())
+        .rfind(|b| b.binding_id == active.binding_id)
+        .unwrap();
+    assert_eq!(
+        on_disk, removed,
+        "the durable record is the removed binding"
+    );
     assert_eq!(console_host(&c).floor(), 1, "g stays in the floor");
     let credential_generation = active.established.as_ref().unwrap().credential_generation;
     let ev = {
