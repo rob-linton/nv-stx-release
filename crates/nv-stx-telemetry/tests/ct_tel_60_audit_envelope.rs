@@ -513,6 +513,19 @@ impl Flat {
                         u64::from(x.audit_sink_count),
                     );
                 }
+                Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
+                    let name = if matches!(d.details, Some(Details::MgtAccountCreated(_))) {
+                        "details.mgt_account_created"
+                    } else {
+                        "details.mgt_account_disabled"
+                    };
+                    let p = f.m(name);
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.u(&format!("{p}role_set"), u64::from(x.role_set));
+                }
                 Some(Details::TelAuditRefusalCeilingReached(x)) => {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);

@@ -307,6 +307,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -378,6 +380,8 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
+        Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -786,6 +790,11 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
                 "details.policy_class",
             )
+        }
+        Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure((1..=3).contains(&m.role_set), "details.role_set")
         }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {
             common_ok(m.common.as_ref())?;

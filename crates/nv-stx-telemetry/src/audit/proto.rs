@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 786435, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -588,6 +588,12 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458765")]
+        MgtAccountCreated(super::MgtAccountChanged),
+        /// 0x0007000E `mgt.account.disabled` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458766")]
+        MgtAccountDisabled(super::MgtAccountChanged),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -719,6 +725,21 @@ pub struct MgtTrustReprovisioned {
     /// The `0x8011` records whose generation could not be read.
     #[prost(uint32, tag = "6")]
     pub unreadable_skipped: u32,
+}
+
+/// `MgtAccountChanged` (S0.7 WP-M0-07 task 7), the details of `mgt.account.created` and `mgt.account.disabled`: never
+/// the login, the password or its verifier.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtAccountChanged {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the account's `PrincipalId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
+    #[prost(uint32, tag = "3")]
+    pub role_set: u32,
 }
 
 /// `LocalOnlyTransport`.
