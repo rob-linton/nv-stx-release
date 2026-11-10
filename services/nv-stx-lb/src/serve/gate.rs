@@ -217,7 +217,7 @@ impl Gate {
     }
 
     /// The live counts: (connections, sources), for the tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn live(&self) -> (usize, usize) {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (s.total, s.sources.len())
