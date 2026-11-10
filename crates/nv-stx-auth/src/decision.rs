@@ -368,6 +368,12 @@ impl OwnerOnlyEvaluator {
         // owner grants or revokes one extension release's right to write derived output into the bucket
         "nvstx:CreateDestinationGrant",
         "nvstx:RevokeDestinationGrant",
+        // S4.6 Object Lock slice 2 step 2c (AWS: the bucket owner's): the bucket's Object Lock configuration, written
+        // and read on the bucket target; the version-lifecycle provider decides the change and storage answers 501
+        // with none installed. Moved here from `OBJECT_LOCK_ACTIONS` (judgement call: no SEAM-14 owner ruling names
+        // these two; the §3.10 rows follow in the docs PR)
+        "s3:PutBucketObjectLockConfiguration",
+        "s3:GetBucketObjectLockConfiguration",
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
@@ -401,15 +407,12 @@ impl OwnerOnlyEvaluator {
     ];
 
     /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair to
-    /// [`Self::OWNER_OBJECT_ACTIONS`]). They are on neither owner list. Object Lock is the versioning/lock provider's
-    /// (operator answer 13:3x, 3 November 2026), so with no such provider the request pipeline answers 501
-    /// `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies them if asked (§3.11.1 rule 2).
-    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[
-        "s3:PutBucketObjectLockConfiguration",
-        "s3:GetBucketObjectLockConfiguration",
-        "s3:PutObjectRetention",
-        "s3:GetObjectRetention",
-    ];
+    /// [`Self::OWNER_OBJECT_ACTIONS`], slice 2 the bucket configuration pair to [`Self::OWNER_BUCKET_ACTIONS`]). They
+    /// are on neither owner list. Object Lock is the versioning/lock provider's (operator answer 13:3x, 3 November
+    /// 2026), so with no such provider the request pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before
+    /// authorization, and this evaluator denies them if asked (§3.11.1 rule 2).
+    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] =
+        &["s3:PutObjectRetention", "s3:GetObjectRetention"];
 
     /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):
     /// - the namespace policy stripe the snapshot holds;

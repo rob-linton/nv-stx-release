@@ -507,6 +507,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketDone", "bucket", 1),
     ("exec", "BucketDone", "commit_id", 2),
     ("exec", "BucketDone", "grant_id", 3),
+    // S4.6 Object Lock slice 2: GetObjectLockConfiguration's answer
+    ("exec", "BucketDone", "object_lock", 4),
     ("exec", "Outcome", "principal", 6),
     ("exec", "PrincipalDone", "principal_id", 1),
     ("exec", "PrincipalDone", "access_key_id", 2),

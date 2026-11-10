@@ -91,19 +91,51 @@ fn create_bucket_head_preserve_and_deny() {
         (b"x-amz-object-ownership", b"BucketOwnerEnforced"),
         (b"content-type", b"application/xml"),
     ] {
-        assert!(create(Framing::None, vec![h]).is_ok(), "{h:?}");
+        let args = create(Framing::None, vec![h]).expect("plain");
+        // a plain create, never a lock-enabled one
+        assert!(!args.object_lock, "{h:?}");
     }
-    // DENY: a lock-enabled bucket is 501 not installed, before authorization; never created unlocked
-    assert_eq!(
-        code(create(
+    assert!(!create(Framing::None, vec![]).expect("plain").object_lock);
+    // ALLOW (S4.6 Object Lock slice 2): the lock flag `true`, in any ASCII case, asks for a lock-enabled bucket;
+    // repeated alike it is still one request
+    for v in [&b"true"[..], b"TRUE", b"True"] {
+        assert!(
+            create(
+                Framing::None,
+                vec![(b"x-amz-bucket-object-lock-enabled", v)]
+            )
+            .expect("lock-enabled")
+            .object_lock
+        );
+    }
+    assert!(
+        create(
             Framing::None,
-            vec![(b"x-amz-bucket-object-lock-enabled", b"TRUE")]
-        )),
-        err::ERR_FEATURE_NOT_INSTALLED
+            vec![
+                (b"x-amz-bucket-object-lock-enabled", b"true"),
+                (b"x-amz-bucket-object-lock-enabled", b"true"),
+            ]
+        )
+        .expect("repeated alike")
+        .object_lock
     );
+    // DENY: two lock flags that disagree are refused, in either order, never resolved by order
+    for (a, b) in [(&b"true"[..], &b"false"[..]), (b"false", b"true")] {
+        assert_eq!(
+            code(create(
+                Framing::None,
+                vec![
+                    (b"x-amz-bucket-object-lock-enabled", a),
+                    (b"x-amz-bucket-object-lock-enabled", b),
+                ]
+            )),
+            codes::S3_HEADER_UNSUPPORTED
+        );
+    }
     // DENY: headers this version cannot honour
     for h in [
         (&b"x-amz-bucket-object-lock-enabled"[..], &b"maybe"[..]),
+        (b"x-amz-bucket-object-lock-enabled", b""),
         (b"x-amz-acl", b"public-read"),
         (b"x-amz-object-ownership", b"ObjectWriter"),
         (b"x-amz-grant-read", b"id=x"),
@@ -1125,4 +1157,34 @@ fn put_object_lock_configuration_args_preserve_and_deny() {
     );
     assert!(put(b"photos", Framing::Length(OBJECT_LOCK_BODY_MAX), vec![]).is_ok());
     assert_eq!(code(put(b"Bad_Name", n, vec![])), dm::DM_INVALID_NAME);
+}
+
+/// S4.6 Object Lock slice 2: PutObjectLockConfiguration renders 200 with no body; GetObjectLockConfiguration 200 with
+/// the document framed verbatim, `application/xml`.
+#[test]
+fn object_lock_configuration_outcomes_render_as_s3_answers() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let r = a.render_success(SuccessOutcome::PutObjectLockConfiguration, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+    let document = render_object_lock_configuration(&ObjectLockConfiguration {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(30),
+        }),
+    });
+    let r = a.render_success(
+        SuccessOutcome::GetObjectLockConfiguration {
+            document: document.clone(),
+        },
+        &rid(),
+    );
+    assert_eq!((r.status, &r.body), (200, &document));
+    assert!(
+        r.headers
+            .iter()
+            .any(|(n, v)| *n == "Content-Type" && v == "application/xml")
+    );
 }

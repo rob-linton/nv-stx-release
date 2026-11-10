@@ -625,6 +625,44 @@ pub const BUCKET_OPERATION_CREATE_GRANT: u16 = 56;
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of RevokeDestinationGrant: a `Bucket`
 /// Dispatch's `op` for `REVOKE_GRANT`.
 pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
+/// (S4.6 Object Lock slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectLockConfiguration: a `Bucket` Dispatch's `op`
+/// for `PUT_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_PUT_LOCK_CONFIG: u16 = 40;
+/// SEAM-07 §3.9 `S3OperationId` of GetObjectLockConfiguration: a `Bucket` Dispatch's `op` for `GET_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_GET_LOCK_CONFIG: u16 = 41;
+/// A `CREATE`'s one-byte `document` asking for an Object Lock enabled bucket (S3 `x-amz-bucket-object-lock-enabled:
+/// true`); a plain create carries no document.
+pub const CREATE_OBJECT_LOCK_ENABLED: u8 = 1;
+/// The length of a bucket Object Lock configuration on the wire (`PUT_LOCK_CONFIG`'s `document`, `GET_LOCK_CONFIG`'s
+/// `BucketDone.object_lock`): `mode` u8, `unit` u8, `amount` u32 big-endian. All three 0: no default rule; otherwise
+/// `mode` [`LOCK_MODE_GOVERNANCE`] or [`LOCK_MODE_COMPLIANCE`], `unit` [`LOCK_UNIT_DAYS`] or [`LOCK_UNIT_YEARS`] and
+/// `amount` at least 1 (the bounds are the provider's to judge).
+pub const LOCK_CONFIG_LEN: usize = 6;
+/// A configuration's `mode`: `GOVERNANCE`.
+pub const LOCK_MODE_GOVERNANCE: u8 = 1;
+/// A configuration's `mode`: `COMPLIANCE`.
+pub const LOCK_MODE_COMPLIANCE: u8 = 2;
+/// A configuration's `unit`: `Days`.
+pub const LOCK_UNIT_DAYS: u8 = 1;
+/// A configuration's `unit`: `Years`.
+pub const LOCK_UNIT_YEARS: u8 = 2;
+
+/// Whether `b` is a well-formed wire configuration ([`LOCK_CONFIG_LEN`]): no rule (all zero), or a known mode and unit
+/// with an amount of at least 1. Structural only; nothing else is read from it.
+#[must_use]
+pub fn lock_config_well_formed(b: &[u8]) -> bool {
+    match b {
+        [0, 0, 0, 0, 0, 0] => true,
+        [mode, unit, amount @ ..] => {
+            matches!(*mode, LOCK_MODE_GOVERNANCE | LOCK_MODE_COMPLIANCE)
+                && matches!(*unit, LOCK_UNIT_DAYS | LOCK_UNIT_YEARS)
+                && amount.len() == 4
+                && amount.iter().any(|x| *x != 0)
+        }
+        _ => false,
+    }
+}
+
 /// `CREATE_GRANT`'s `release_digest`: an extension release digest is 32 bytes (SEAM-19 `ArtifactDigest`).
 pub const RELEASE_DIGEST_LEN: usize = 32;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
@@ -1084,6 +1122,8 @@ pub fn validate_dispatch(
             px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
             px::BUCKET_OP_CREATE_GRANT => BUCKET_OPERATION_CREATE_GRANT,
             px::BUCKET_OP_REVOKE_GRANT => BUCKET_OPERATION_REVOKE_GRANT,
+            px::BUCKET_OP_PUT_LOCK_CONFIG => BUCKET_OPERATION_PUT_LOCK_CONFIG,
+            px::BUCKET_OP_GET_LOCK_CONFIG => BUCKET_OPERATION_GET_LOCK_CONFIG,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1412,6 +1452,30 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                             field: "target.bucket",
                         });
                     }
+                    // S4.6 Object Lock slice 2: a plain create carries no document, a lock-enabled one exactly the
+                    // one flag byte; anything else is refused, so no other request is ever read as either
+                    if !matches!(b.document.as_slice(), [] | [CREATE_OBJECT_LOCK_ENABLED]) {
+                        return Err(ExecError::Inconsistent {
+                            rule: "CREATE's document is empty or the one Object Lock flag byte",
+                        });
+                    }
+                }
+                // S4.6 Object Lock slice 2: a configuration write names its bucket and carries the 6-byte
+                // configuration; the read names its bucket only (no document: the shared rule below)
+                px::BUCKET_OP_PUT_LOCK_CONFIG | px::BUCKET_OP_GET_LOCK_CONFIG => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_PUT_LOCK_CONFIG
+                        && !lock_config_well_formed(&b.document)
+                    {
+                        return Err(ExecError::Inconsistent {
+                            rule: "PUT_LOCK_CONFIG's document is one 6-byte configuration",
+                        });
+                    }
                 }
                 px::BUCKET_OP_DELETE | px::BUCKET_OP_DELETE_POLICY => {
                     id(&b.bucket, "target.bucket")?;
@@ -1477,6 +1541,8 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             if b.op != px::BUCKET_OP_PUT_POLICY
                 && b.op != px::BUCKET_OP_PUT_VERSIONING
+                && b.op != px::BUCKET_OP_PUT_LOCK_CONFIG
+                && b.op != px::BUCKET_OP_CREATE
                 && !b.document.is_empty()
             {
                 return Err(ExecError::Unexpected {
@@ -2151,6 +2217,13 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             // knows the op it sent, requires it exactly for that op
             if !b.grant_id.is_empty() {
                 id(&b.grant_id, "grant_id")?;
+            }
+            // S4.6 Object Lock slice 2: a GetObjectLockConfiguration's answer, a well-formed configuration when present;
+            // the lb requires it exactly for that op, as for the grant
+            if !b.object_lock.is_empty() && !lock_config_well_formed(&b.object_lock) {
+                return Err(ExecError::Inconsistent {
+                    rule: "BucketDone.object_lock is one 6-byte configuration",
+                });
             }
         }
         // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)

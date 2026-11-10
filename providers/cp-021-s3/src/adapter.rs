@@ -2329,6 +2329,23 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
+            // S4.6 Object Lock slice 2 (SEAM-07 §3.8 row 7): S3 answers PutObjectLockConfiguration 200 with no body,
+            // and GetObjectLockConfiguration 200 with the document `bucket::render_object_lock_configuration` built
+            SuccessOutcome::PutObjectLockConfiguration => S3Response {
+                status: 200,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
+            SuccessOutcome::GetObjectLockConfiguration { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: document,
+                }
+            }
             SuccessOutcome::CreateMultipartUpload {
                 bucket,
                 key,

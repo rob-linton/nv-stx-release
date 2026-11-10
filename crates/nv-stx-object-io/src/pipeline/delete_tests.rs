@@ -975,6 +975,35 @@ fn a_legal_hold_is_refused_where_it_cannot_apply() {
     );
 }
 
+/// S4.6 Object Lock slice 2 step 2c, legal hold over the lock-enabled CreateBucket. ALLOW: a bucket whose record
+/// holds what a lock-enabled CreateBucket writes (versioning Enabled and `lock_enabled_at_create`'s field 64, the
+/// helper storage's create calls) admits a hold, and GetObjectLegalHold reads it ON. DENY on the same object: a plain
+/// Enabled bucket (versioning Enabled, no field 64, as PutBucketVersioning leaves a bucket created without the header)
+/// refuses it `LK_OBJECT_LOCK_NOT_ENABLED`, and the version keeps no lock state.
+#[test]
+fn a_legal_hold_needs_a_bucket_created_lock_enabled() {
+    use crate::pipeline::versioning::lock_enabled_at_create;
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    // DENY: Enabled by PutBucketVersioning alone
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, Vec::new());
+    let e = hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    assert!(
+        read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+            .unwrap()
+            .record
+            .provider_attachment
+            .is_empty()
+    );
+    // ALLOW: the record a lock-enabled CreateBucket writes
+    let field64 = lock_enabled_at_create(Some(&Locking)).unwrap();
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, field64);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
+}
+
 /// SEAM-03 R5 condition 3 on the paths that displace the null version. DENY: with the null version A held, a
 /// Suspended PUT (which would hand A off) and a Suspended key DELETE (whose `null` marker would) are refused
 /// `LK_LEGAL_HOLD_ACTIVE`, and A stays the null version. ALLOW: once A's hold is OFF, the Suspended PUT commits (clearing a hold is admitted in any bucket; placing one only in a lock-enabled one).

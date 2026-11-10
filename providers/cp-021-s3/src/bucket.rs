@@ -31,6 +31,9 @@ const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 pub struct CreateBucketArgs {
     /// The declared body length, at most [`CREATE_BUCKET_BODY_MAX`]; 0 for no body.
     pub body_len: u64,
+    /// `x-amz-bucket-object-lock-enabled: true` (S4.6 Object Lock slice 2): the bucket is created lock-enabled and
+    /// versioning Enabled, in the create's one transaction, or not at all.
+    pub object_lock: bool,
 }
 
 fn fail(code: nv_stx_errors::ErrorCode) -> S3Error {
@@ -537,27 +540,37 @@ fn create_header_unsupported(name: &[u8], value: &[u8]) -> bool {
         || (name.eq_ignore_ascii_case(b"x-amz-object-ownership") && value != b"BucketOwnerEnforced")
 }
 
-/// CreateBucket's head checks (§3.8 row 2), before any lookup: a valid bucket name; no lock-enabled bucket; no
-/// header this version cannot honour; a plain body of at most [`CREATE_BUCKET_BODY_MAX`] bytes.
+/// CreateBucket's head checks (§3.8 row 2), before any lookup: a valid bucket name; the lock flag; no header this
+/// version cannot honour; a plain body of at most [`CREATE_BUCKET_BODY_MAX`] bytes.
+///
+/// S4.6 Object Lock slice 2: `x-amz-bucket-object-lock-enabled: true` (ASCII case-insensitive, as before) asks for a
+/// lock-enabled bucket ([`CreateBucketArgs::object_lock`]); storage creates it lock-enabled and versioning Enabled in
+/// the create's transaction, or refuses (no provider 501, unavailable 503), never a plain bucket in its place.
 ///
 /// # Errors
-/// `DM_INVALID_NAME` for a bucket name outside the rules; `ERR_FEATURE_NOT_INSTALLED` (501) for
-/// `x-amz-bucket-object-lock-enabled: true`, before authorization (SEAM-14 §3.11.1 rule 2); `S3_HEADER_UNSUPPORTED`
-/// for a refused header; `S3_OPERATION_UNSUPPORTED` for a chunked or aws-chunked body; `S3_XML_MALFORMED` for a body
-/// over the bound.
+/// `DM_INVALID_NAME` for a bucket name outside the rules; `S3_HEADER_UNSUPPORTED` for a lock flag other than `true` or
+/// `false`, two lock flags that disagree, or a refused header; `S3_OPERATION_UNSUPPORTED` for a chunked or aws-chunked
+/// body; `S3_XML_MALFORMED` for a body over the bound.
 pub fn create_bucket_args(req: &ParsedRequest<'_>) -> Result<CreateBucketArgs, S3Error> {
     if !req.bucket().is_some_and(bucket_name) {
         return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME));
     }
+    let mut object_lock: Option<bool> = None;
     for &(n, v) in req.headers() {
         if n.eq_ignore_ascii_case(b"x-amz-bucket-object-lock-enabled") {
-            if v.eq_ignore_ascii_case(b"true") {
-                // SEAM-07 INV-S3-22: Object Lock is not installed; a lock-enabled bucket is never created unlocked
-                return Err(fail(err::ERR_FEATURE_NOT_INSTALLED));
-            }
-            if !v.eq_ignore_ascii_case(b"false") {
+            let this = if v.eq_ignore_ascii_case(b"true") {
+                true
+            } else if v.eq_ignore_ascii_case(b"false") {
+                false
+            } else {
+                // SEAM-07 INV-S3-22: a value this version cannot read is refused, never taken as either
+                return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+            };
+            // S4.6 Object Lock slice 2 (judgement call): two flags that disagree are refused, never resolved by order
+            if object_lock.is_some_and(|prev| prev != this) {
                 return Err(fail(codes::S3_HEADER_UNSUPPORTED));
             }
+            object_lock = Some(this);
         } else if create_header_unsupported(n, v) {
             return Err(fail(codes::S3_HEADER_UNSUPPORTED));
         }
@@ -571,7 +584,10 @@ pub fn create_bucket_args(req: &ParsedRequest<'_>) -> Result<CreateBucketArgs, S
     if body_len > CREATE_BUCKET_BODY_MAX {
         return Err(fail(codes::S3_XML_MALFORMED));
     }
-    Ok(CreateBucketArgs { body_len })
+    Ok(CreateBucketArgs {
+        body_len,
+        object_lock: object_lock.unwrap_or(false),
+    })
 }
 
 fn is_ws(c: char) -> bool {

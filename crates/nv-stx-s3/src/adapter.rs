@@ -429,6 +429,16 @@ pub enum SuccessOutcome<'a> {
         /// The hold is `ON`.
         on: bool,
     },
+    /// `PutObjectLockConfiguration` (§3.8 row 7, S4.6 Object Lock slice 2): `200` with no body, as S3 answers, once
+    /// the version-lifecycle provider admitted the configuration and storage committed it.
+    PutObjectLockConfiguration,
+    /// `GetObjectLockConfiguration` (§3.8 row 7, S4.6 Object Lock slice 2): `200` with the `ObjectLockConfiguration`
+    /// document CP-021 built from the stored configuration (`bucket::render_object_lock_configuration`), so this arm
+    /// only frames it, `application/xml`.
+    GetObjectLockConfiguration {
+        /// The XML document.
+        document: Vec<u8>,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.
