@@ -4236,6 +4236,7 @@ mod put_admit_gate {
             exe: exe.clone(),
             scratch: scratch.clone(),
             release_digest,
+            slot: None,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
