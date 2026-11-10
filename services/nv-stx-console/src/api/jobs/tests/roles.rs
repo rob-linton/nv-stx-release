@@ -109,7 +109,7 @@ fn roles_for_classifies_every_artifact_kind_as_ruled() {
         ("profile", None),
         ("data-service", Some(&["ingress", "storage"])),
         ("kms-service", Some(&["kms"])),
-        ("management-service", Some(&[])),
+        ("management-service", Some(&["verifier"])),
         ("provider", Some(&["ingress", "storage"])),
         ("plugin", Some(&["ingress", "storage"])),
         ("native-dependency", Some(&["ingress", "storage"])),
@@ -212,7 +212,7 @@ fn a_card_with_a_source_and_no_matching_role_is_excluded_or_refused() {
         listed(&x, "excluded"),
         vec![pair(&storage, "role_ineligible")]
     );
-    // a management-service artifact: no role may execute it yet, so both cards with a source are excluded
+    // a management-service artifact runs only where the verifier is: neither card reports `verifier`, so both are excluded
     let m = entry(&c, 23, "management-service");
     let code = refused(create(
         &c,

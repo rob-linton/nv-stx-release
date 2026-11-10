@@ -215,16 +215,15 @@ pub(crate) fn resolve(
 }
 
 /// The SEAM-11 `DeploymentRole`s that may execute an artifact of `kind` (SEAM-23 owner ruling RE-2, 10 November
-/// 2026), or `None` when any card may take it (no role needed). `management-service` is role-bound with an empty set:
-/// no `DeploymentRole` names the verifier's host yet, so a card that reports a role-assignment source is never
-/// eligible for it and one without a source gets the `roles_unreported` warning. The match is exhaustive, so a new
-/// `ArtifactKind` must be classified here before this crate builds.
+/// 2026), or `None` when any card may take it (no role needed). `management-service` runs on the card hosting the
+/// verifier (SEAM-11 `verifier`, code 9; RE-2 as amended by the owner, 10 November 2026). The match is exhaustive, so a
+/// new `ArtifactKind` must be classified here before this crate builds.
 pub(crate) const fn roles_for(kind: ArtifactKind) -> Option<&'static [DeploymentRole]> {
     match kind {
         ArtifactKind::Core | ArtifactKind::Profile => None,
         ArtifactKind::DataService => Some(&[DeploymentRole::Ingress, DeploymentRole::Storage]),
         ArtifactKind::KmsService => Some(&[DeploymentRole::Kms]),
-        ArtifactKind::ManagementService => Some(&[]),
+        ArtifactKind::ManagementService => Some(&[DeploymentRole::Verifier]),
         ArtifactKind::Provider
         | ArtifactKind::Plugin
         | ArtifactKind::NativeDependency
