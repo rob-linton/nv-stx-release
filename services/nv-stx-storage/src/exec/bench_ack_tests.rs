@@ -11,7 +11,8 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
-    read_barrier, versioned_buckets, writer_lock_multi_node_fallback,
+    policy_drain, read_barrier, reader_only, starts_window, versioned_buckets,
+    writer_lock_multi_node_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -83,6 +84,34 @@ fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     assert!(ack.admit(bucket(1), b"k").is_some());
     ack.two_sync_process("test: another reason");
     assert!(ack.admit(bucket(2), b"other").is_none());
+}
+
+/// q90 (nv-stx8's finding, 10 November 2026). DENY: a node whose own PUTs all take two-sync still starts its window on
+/// a multi-node bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass
+/// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
+/// and one-sync off (a reader-only BenchAck). ALLOW: one storage node needs no window. Red with the old start
+/// condition (`object_meta() && !two_sync_everywhere()`), and red without `reader_only` (no BenchAck, no barrier).
+#[test]
+fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
+    let fallback = object_meta_gate(None, true).expect("on");
+    fallback.two_sync_process("test: versioning unread within the PD timeout");
+    // one-sync off: the start's gate gives no BenchAck; a multi-node bed gets a reader-only one (review HIGH)
+    assert!(object_meta_gate(None, false).is_none());
+    let off = reader_only(None, 2).expect("a reader-only BenchAck on a multi-node bed");
+    assert!(reader_only(None, 1).is_none());
+    assert!(Arc::ptr_eq(
+        &reader_only(Some(Arc::clone(&fallback)), 2).unwrap(),
+        &fallback
+    ));
+    for ack in [&*fallback, &*off] {
+        for holders in [2, 3, 16] {
+            assert!(starts_window(ack, holders));
+        }
+        assert!(!starts_window(ack, 1));
+    }
+    // its own row never lists a bucket and nothing is answered early: neither node takes a place
+    assert!(fallback.admit(bucket(1), b"k").is_none());
+    assert!(off.admit(bucket(1), b"k").is_none());
 }
 
 /// A writer-lock transaction's deadline `secs` from now.
@@ -345,6 +374,47 @@ fn the_async_barrier_waits_on_the_runtime() {
     assert!(rt.block_on(waiter).unwrap());
     // PRESERVE: another bucket never waits
     assert!(rt.block_on(ack.wait_bucket_async(bucket(2), Duration::ZERO)));
+}
+
+/// G2 (XO, 9 November 2026): a one-sync PUT answered before a policy revoke, whose publication is still held, keeps
+/// the revoke from reporting a complete drain until the publication lands. DENY: its deadline running out answers
+/// `MD_DEADLINE` with effect `committed`, never "drained". PRESERVE: another bucket's publication, and no background
+/// publications at all, do not hold it.
+#[test]
+fn a_policy_revoke_waits_for_puts_answered_under_the_old_policy() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(20));
+    let later = || nv_stx_errors::Deadline::after(Instant::now(), READ_BARRIER);
+    let ack = Arc::new(BenchAck::default());
+    // the PUT was answered (its ticket admitted); its background publication has not landed
+    let t = ack.admit(bucket(3), b"k").unwrap();
+    // DENY: the revoke's deadline runs out first: committed, not drained
+    let e = rt
+        .block_on(policy_drain(Some(&ack), bucket(3), soon()))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_DEADLINE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::Committed);
+    // the revoke waits while the publication is held, and completes once it lands
+    let a2 = Arc::clone(&ack);
+    let revoke = rt.spawn(async move { policy_drain(Some(&a2), bucket(3), later()).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !revoke.is_finished(),
+        "the revoke reported a complete drain while a PUT answered under the old policy was unpublished"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(revoke).unwrap().is_ok());
+    // PRESERVE: another bucket's pending publication does not hold it, nor does a build with no background publication
+    let _other = ack.admit(bucket(4), b"k").unwrap();
+    assert!(
+        rt.block_on(policy_drain(Some(&ack), bucket(3), soon()))
+            .is_ok()
+    );
+    assert!(rt.block_on(policy_drain(None, bucket(3), soon())).is_ok());
 }
 
 /// Whether `read_barrier` held a Dispatch of kind `k` back while its bucket had a pending publication (it is released

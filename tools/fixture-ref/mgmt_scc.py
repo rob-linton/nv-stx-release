@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Independent reference for the SEAM-17 §3.21.1 supervisor-channel (SCC) messages: `schemas/rpc/mgmt/v1/service-control.proto`.
+
+Lays the protobuf wire bytes by hand (varints, length-delimited fields, proto3 defaults omitted, message fields written
+when present, fields in tag order). It uses no protobuf library and shares no code with nv-stx-mgmt-api, so a defect on
+either side shows up as a golden mismatch. All cases go in one file, `schemas/rpc/fixtures/mgmt-scc/v1/cases.hex`, as
+blocks separated by a blank line.
+
+    python3 -I tools/fixture-ref/mgmt_scc.py --print   print the fixture file to stdout
+    python3 -I tools/fixture-ref/mgmt_scc.py --write   regenerate the fixture file
+    python3 -I tools/fixture-ref/mgmt_scc.py --check   fail if the committed file differs
+
+Each block names its check (`op`):
+- `packet`: `nv_stx_mgmt_api::scc::decode_packet`. `ok` cases must decode to the value the Rust test builds and
+  re-encode byte for byte; `reject` cases must be refused by the decoder.
+- `hello_ack`: a packet that decodes to a `HelloAck`, then `check_hello_ack` with the expected token TOKEN below and
+  the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
+
+The 64 KiB per-packet bound is exercised in the Rust tests (an oversize case would make this file 64 KiB larger).
+All token and digest bytes are obviously fake fixed patterns, never secrets.
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+OUT = os.path.join(ROOT, "schemas/rpc/fixtures/mgmt-scc/v1/cases.hex")
+
+TOKEN = bytes(range(1, 33))            # 0x01..0x20: the expected per-launch token of the hello_ack cases
+OTHER_TOKEN = bytes(range(2, 34))      # a different launch's token
+DIGEST = bytes([0xD1] * 32)            # loaded_artifact_digest
+ROLE_UNSPECIFIED, ROLE_LB, ROLE_STORAGE, ROLE_KMS = 0, 1, 2, 3
+
+
+def varint(v):
+    v &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def key(field, wire):
+    return varint((field << 3) | wire)
+
+
+def f_varint(field, v):
+    """A proto3 scalar: omitted when it is the default 0."""
+    return b"" if v == 0 else key(field, 0) + varint(v)
+
+
+def f_bytes(field, b):
+    """A proto3 `bytes`/`string`: omitted when empty."""
+    return b"" if len(b) == 0 else key(field, 2) + varint(len(b)) + b
+
+
+def f_rep_str(field, items):
+    """A repeated string: one length-delimited field per entry, written even when the entry is empty."""
+    return b"".join(key(field, 2) + varint(len(s)) + s for s in items)
+
+
+def f_msg(field, b):
+    """A message field (a oneof member): written whenever present, even when empty."""
+    return key(field, 2) + varint(len(b)) + b
+
+
+def hello(major=1, minor=0):
+    return f_msg(1, f_varint(1, major) + f_varint(2, minor))
+
+
+def hello_ack(major=1, minor=0, role=ROLE_KMS, pid=4242, token=TOKEN, digest=DIGEST, release=b"0.1.0",
+              caps=(b"kms-admin.v1",)):
+    body = (f_varint(1, major) + f_varint(2, minor) + f_varint(3, role) + f_varint(4, pid) + f_bytes(5, token)
+            + f_bytes(6, digest) + f_bytes(7, release) + f_rep_str(8, list(caps)))
+    return f_msg(2, body)
+
+
+def kms_admin(request):
+    return f_msg(3, f_bytes(1, request))
+
+
+def kms_admin_result(result):
+    return f_msg(4, f_bytes(1, result))
+
+
+CASES = [
+    # name, op, expect, why, bytes
+    ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
+    ("hello-v1-3", "packet", "ok", "Hello protocol 1.3", hello(minor=3)),
+    ("hello-ack-kms", "packet", "ok", "HelloAck kms, pid 4242, kms-admin.v1", hello_ack()),
+    ("hello-ack-lb", "packet", "ok", "HelloAck lb with two capabilities, minor 2",
+     hello_ack(minor=2, role=ROLE_LB, pid=7, release=b"1.2.3-dev", caps=(b"mgmt-handler.v1:s3_adapter", b"x.v9"))),
+    ("kms-admin", "packet", "ok", "KmsAdmin carrying 5 opaque bytes", kms_admin(b"\x0a\x03abc")),
+    ("kms-admin-empty", "packet", "ok", "KmsAdmin with an empty request (opaque; the KMS decides)", kms_admin(b"")),
+    ("kms-admin-result", "packet", "ok", "KmsAdminResult carrying 4 opaque bytes", kms_admin_result(b"\x10\x01\x18\x02")),
+    ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
+    ("packet-unknown-tag", "packet", "reject", "only tag 5, unknown to v1: no body", f_msg(5, b"\x08\x01")),
+    ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
+     key(1, 2) + varint(5) + b"\x08\x01"),
+    ("packet-wrong-wire-type", "packet", "reject", "tag 1 with the varint wire type", key(1, 0) + varint(1)),
+    ("ack-ok", "hello_ack", "ok", "the expected token, role kms, major 1", hello_ack()),
+    ("ack-ok-minor-9", "hello_ack", "ok", "another minor is accepted", hello_ack(minor=9)),
+    ("ack-ok-no-caps", "hello_ack", "ok", "no capabilities (no KmsAdmin relay)", hello_ack(caps=())),
+    ("ack-wrong-token", "hello_ack", "reject", "another launch's token", hello_ack(token=OTHER_TOKEN)),
+    ("ack-zero-token", "hello_ack", "reject", "an all-zero token", hello_ack(token=bytes(32))),
+    ("ack-no-token", "hello_ack", "reject", "token absent", hello_ack(token=b"")),
+    ("ack-short-token", "hello_ack", "reject", "token 31 bytes", hello_ack(token=TOKEN[:31])),
+    ("ack-long-token", "hello_ack", "reject", "token 33 bytes", hello_ack(token=TOKEN + b"\x21")),
+    ("ack-wrong-role", "hello_ack", "reject", "role storage, kms expected", hello_ack(role=ROLE_STORAGE)),
+    ("ack-role-unspecified", "hello_ack", "reject", "role 0", hello_ack(role=ROLE_UNSPECIFIED)),
+    ("ack-role-unknown", "hello_ack", "reject", "role 9", hello_ack(role=9)),
+    ("ack-major-2", "hello_ack", "reject", "protocol major 2", hello_ack(major=2)),
+    ("ack-major-0", "hello_ack", "reject", "protocol major 0", hello_ack(major=0)),
+    ("ack-pid-zero", "hello_ack", "reject", "pid 0", hello_ack(pid=0)),
+    ("ack-short-digest", "hello_ack", "reject", "loaded_artifact_digest 31 bytes", hello_ack(digest=DIGEST[:31])),
+    ("ack-zero-digest", "hello_ack", "reject", "loaded_artifact_digest all zero", hello_ack(digest=bytes(32))),
+    ("ack-no-release", "hello_ack", "reject", "release_version empty", hello_ack(release=b"")),
+    ("ack-long-release", "hello_ack", "reject", "release_version 65 bytes", hello_ack(release=b"1" * 65)),
+    ("ack-release-control", "hello_ack", "reject", "release_version holds a newline", hello_ack(release=b"0.1\n")),
+    ("ack-empty-cap", "hello_ack", "reject", "an empty capability", hello_ack(caps=(b"kms-admin.v1", b""))),
+    ("ack-long-cap", "hello_ack", "reject", "a capability of 65 bytes", hello_ack(caps=(b"c" * 65,))),
+    ("ack-cap-space", "hello_ack", "reject", "a capability with a space", hello_ack(caps=(b"kms admin",))),
+    ("ack-33-caps", "hello_ack", "reject", "33 capabilities", hello_ack(caps=tuple(b"c%d" % i for i in range(33)))),
+    ("ack-not-utf8-release", "hello_ack", "reject", "release_version not UTF-8 (string field)",
+     hello_ack(release=b"\xff\xfe")),
+]
+
+
+def render():
+    out = [
+        "# SEAM-17 §3.21.1 SCC messages, service-control.proto (nvstx.mgmt.scc.v1). Laid by",
+        "# tools/fixture-ref/mgmt_scc.py; do not edit by hand.",
+    ]
+    for name, op, expect, why, b in CASES:
+        out.append("")
+        out += [f"# name: {name}", f"# op: {op}", f"# expect: {expect}", f"# why: {why}"]
+        h = b.hex()
+        out += [h[i:i + 96] for i in range(0, len(h), 96)] if h else ["-"]
+    return "\n".join(out) + "\n"
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("--print", "--write", "--check"):
+        print(__doc__)
+        return 2
+    text = render()
+    if sys.argv[1] == "--print":
+        sys.stdout.write(text)
+        return 0
+    if sys.argv[1] == "--write":
+        os.makedirs(os.path.dirname(OUT), exist_ok=True)
+        with open(OUT, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"wrote {OUT} ({len(CASES)} cases)")
+        return 0
+    with open(OUT, encoding="utf-8") as f:
+        if f.read() != text:
+            print(f"FAIL {OUT} differs from the reference; rerun with --write and review the diff")
+            return 1
+    print(f"OK {OUT} ({len(CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].kind","basis":"S4: the v1 kinds are closed (otlp, vendor_export, nvstx_cluster, worm_s3, siem); Prometheus is a scrape endpoint (WP-D3-22 task 2), not a sink kind"}
