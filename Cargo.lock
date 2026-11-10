@@ -2968,6 +2968,7 @@ dependencies = [
  "aws-lc-rs",
  "prost 0.14.4",
  "serde_json",
+ "toml",
  "tracing",
 ]
 

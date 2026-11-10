@@ -585,6 +585,13 @@ def validate_member(name, m):
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "con_admin_role_changed":
+        need(id16(m.get("actor", b"")), "details.actor")
+        need(id16(m.get("target", b"")), "details.target")
+        f, t = m.get("from_role"), m.get("to_role")
+        need(f is None or 1 <= f <= 255, "details.from_role")
+        need((t is None or t in (1, 2)) and (f is not None or t is not None) and (t is None or t != f),
+             "details.to_role")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -754,6 +761,10 @@ DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 # or the credential reference
 K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0013, 34
 PACKAGE_SOURCE = bytes.fromhex("706f0000000000000000000000000016")
+# WP-D1-01 T3 (the code nv-stx3's SEAM-23 ruling named): con.admin.role_changed, SEAM-17 audit code 25, the
+# administrator as the target and the role codes before (0 on a create) and after
+K_ADMIN_ROLE_CHANGED, ADMINISTRATORS_ROLE_CHANGE = 0x000B000E, 25
+ROLE_TARGET = bytes.fromhex("70720000000000000000000000000016")
 SYSTEM_SCOPE = {"kind": 1}
 CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
@@ -1168,6 +1179,18 @@ def goldens():
               target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "package_source", "resource_id": PACKAGE_SOURCE},
               details={"con_source_changed": {"source_id": PACKAGE_SOURCE, "change": 2}})
     g["kind-con-source-changed"] = ev
+    # ... and on its administrators (action 25): a demotion and a create (no from_role), the administrator as the
+    # target, never its login; the actor carries no session (nv-stx3's shape: no session or credential bytes)
+    for n, name, roles in ((61, "kind-con-admin-role-changed", {"from_role": 1, "to_role": 2}),
+                           (62, "kind-con-admin-role-changed-create", {"to_role": 2})):
+        ev = base(n, K_ADMIN_ROLE_CHANGED)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE),
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "console"}},
+                  action=ADMINISTRATORS_ROLE_CHANGE, request_id=REQ, claim_class=3,
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_administrator",
+                          "resource_id": ROLE_TARGET},
+                  details={"con_admin_role_changed": {"actor": PRINCIPAL, "target": ROLE_TARGET, **roles}})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1328,6 +1351,17 @@ def refusals(g):
     for n, sid in (("absent", b""), ("zero", bytes(16)), ("short", PACKAGE_SOURCE[:15])):
         mutate(f"refuse-source-id-{n}", "kind-con-source-changed", "Invalid(details.source_id)",
                lambda e, sid=sid: e["details"]["con_source_changed"].update(source_id=sid))
+    for n, roles in (("to-zero", {"to_role": 0}), ("to-three", {"to_role": 3}), ("unchanged", {"to_role": 1})):
+        mutate(f"refuse-admin-role-{n}", "kind-con-admin-role-changed", "Invalid(details.to_role)",
+               lambda e, roles=roles: e["details"]["con_admin_role_changed"].update(**roles))
+    mutate("refuse-admin-role-none", "kind-con-admin-role-changed-create", "Invalid(details.to_role)",
+           lambda e: e["details"]["con_admin_role_changed"].pop("to_role"))
+    for n, roles in (("zero", 0), ("256", 256)):
+        mutate(f"refuse-admin-role-from-{n}", "kind-con-admin-role-changed", "Invalid(details.from_role)",
+               lambda e, r=roles: e["details"]["con_admin_role_changed"].update(from_role=r))
+    for f in ("actor", "target"):
+        mutate(f"refuse-admin-role-{f}-short", "kind-con-admin-role-changed", f"Invalid(details.{f})",
+               lambda e, f=f: e["details"]["con_admin_role_changed"].update({f: b"\x01" * 15}))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
