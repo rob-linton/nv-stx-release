@@ -1699,3 +1699,19 @@ key = "metric"
 domain = "interned:registered_metric_name"
 bound = 256
 justify = "one value per registered metric name; the registry is closed and generated"
+
+# SEAM-23 rows (nv-stx3 ruling K1, 10 November 2026)
+
+[[metric]]
+name = "nvstx_console_enrollment_polls_total"
+type = "counter"
+unit = "count"
+labels = ["answer"]
+scope = "sys"
+owner_seam = "SEAM-23"
+source_service = "console"
+basis = "Device-authorization redeem polls answered pending or slow_down (SEAM-23 §3.4.6)"
+[[metric.key]]
+key = "answer"
+domain = "enum"
+values = ["pending", "slow_down"]

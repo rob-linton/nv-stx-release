@@ -74,6 +74,7 @@ use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels, Settled};
 use super::{Answer, Console, channel, entropy, grants};
+use crate::metrics::PollAnswer;
 use crate::store::{
     AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, PendingDelegation,
     ROLE_PDK, Rec, RegisteredDevice, TxnError, role_name,
@@ -1538,7 +1539,17 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                 |b| json(200, &b),
             )
         }
-        Ok(Ok(Err(code))) => Answer::Problem(code, None),
+        Ok(Ok(Err(code))) => {
+            // nvstx_console_enrollment_polls_total{answer} (nv-stx3 ruling K1): only the pending arm answers
+            // CON_AUTHORIZATION_PENDING and only the slow_down arm's non-expiring branch CON_AUTHORIZATION_SLOW_DOWN.
+            // Counted here, once the poll's record is durable, so a failed store write counts no answer it never sent
+            if code == con::CON_AUTHORIZATION_PENDING {
+                console.enrollment_polls.count(PollAnswer::Pending);
+            } else if code == con::CON_AUTHORIZATION_SLOW_DOWN {
+                console.enrollment_polls.count(PollAnswer::SlowDown);
+            }
+            Answer::Problem(code, None)
+        }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }

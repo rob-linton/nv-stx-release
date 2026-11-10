@@ -143,6 +143,8 @@ pub(crate) struct Console {
     /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
     change_failed: std::sync::Mutex<audit::RefusalFold>,
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
+    pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -238,6 +240,7 @@ impl Console {
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
+            enrollment_polls: crate::metrics::EnrollmentPolls::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
