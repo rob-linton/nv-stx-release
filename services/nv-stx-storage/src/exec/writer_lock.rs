@@ -533,8 +533,9 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
 ) -> Result<LockOutcome, NvStxError> {
     let cross = match op {
         LockOp::Heartbeat { .. } => None,
-        // every state change drains, slice 3's reconcile and break included: a break frees the lock, and a holder's
-        // answered, unpublished one-sync PUT behind it would meet its WriterLockHeld guard refused after its answer
+        // every state change drains, slice 3's reconcile and break included. For those two it is redundant today (both
+        // start from an active or orphaned lock, whose permit view refuses every one-sync PUT of the key, and a
+        // holder's PUT is never one-sync), so it only keeps the rule uniform: fail-safe, at the cost of latency
         LockOp::Acquire { .. }
         | LockOp::Release { .. }
         | LockOp::Reconcile { .. }
