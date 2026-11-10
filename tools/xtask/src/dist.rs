@@ -1396,6 +1396,13 @@ mod tests {
             assert!(g.iter().any(|x| x.name == VERIFIER), "harness: empty graph");
             assert!(g.iter().any(|x| x.name == own), "{own} missing: {g:?}");
             assert!(!g.iter().any(|x| x.name == other), "{other} present");
+            // operator ruling q74 (c): neither profile resolves the host development verifier
+            assert!(
+                !g.iter()
+                    .any(|x| x.name == VERIFIER
+                        && x.features.iter().any(|f| f == "dev-host-verifier")),
+                "generic={generic}: dev-host-verifier resolved: {g:?}"
+            );
             let mut f = Findings::default();
             audit_attestation_profile(VERIFIER, generic, &declares, &g, &mut f);
             assert!(f.ok(), "generic={generic}: {f:?}");
@@ -1639,6 +1646,23 @@ mod tests {
         // since SEAM-01 0.49: the bed's scratch CA is test tooling (refused); the bed build's product features are not
         assert!(forbidden_feature("bed-test-pki"));
         assert!(!forbidden_feature("bed-files") && !forbidden_feature("bed-file-identity"));
+        // operator ruling q74 (c): the verifier's host development verifier never enters an artifact. PRESERVE: the
+        // verifier's profile features
+        let verifier = |feats: &[&str]| {
+            let mut f = Findings::default();
+            audit_graph(
+                "nv-stx-verifier",
+                "card",
+                &[n("nv-stx-verifier", feats)],
+                &layers(),
+                &mut f,
+            );
+            f
+        };
+        let f = verifier(&["default", "provider-attest-bf3", "dev-host-verifier"]);
+        assert!(f.has("nv-stx-verifier/dev-host-verifier"), "{f:?}");
+        assert!(verifier(&["default", "provider-attest-bf3"]).ok());
+        assert!(verifier(&["generic", "provider-attest-tpm"]).ok());
     }
 
     /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an
@@ -1763,28 +1787,47 @@ mod tests {
             }
         }
         let pkg = ws.pkgs.get("nv-stx-storage").expect("storage");
-        let c = crate::layers::feature_closure(pkg, "bed-config-source");
-        for need in [
-            "nv-stx-kernel/recovery-mint",
-            "nv-stx-object-io/object-meta",
-            "nv-stx-format/object-meta",
-            "nv-stx-cp-014-xfs-store?/object-meta",
-        ] {
-            assert!(
-                c.contains(need),
-                "bed-config-source does not reach {need}: {c:?}"
-            );
+        // P1 of the product data path (XO GO, 10 November 2026): the release sets carry the same record format as the
+        // bed, so a product storage and the bed read and write the same records
+        for set in ["bed-config-source", "default", "generic"] {
+            let c = crate::layers::feature_closure(pkg, set);
+            for need in [
+                "nv-stx-kernel/recovery-mint",
+                "nv-stx-object-io/object-meta",
+                "nv-stx-format/object-meta",
+                "nv-stx-cp-014-xfs-store?/object-meta",
+            ] {
+                assert!(c.contains(need), "{set} does not reach {need}: {c:?}");
+            }
+            assert!(!c.contains("bench-ack-before-publish"), "{set}: {c:?}");
         }
-        assert!(!c.contains("bench-ack-before-publish"), "{c:?}");
-        let mut f = Findings::default();
-        audit_graph(
-            "nv-stx-storage",
-            "card",
-            &[n("nv-stx-storage", &["generic", "bed-config-source"])],
-            &layers(),
-            &mut f,
-        );
-        assert!(f.ok(), "{f:?}");
+        // DENY: the release sets reach none of the bed sources (identity files, the bed metadata source, plain dirs)
+        for set in ["default", "generic"] {
+            let c = crate::layers::feature_closure(pkg, set);
+            for bed in [
+                "bed-config-source",
+                "bed-file-identity",
+                "nv-stx-cp-014-xfs-store?/bed-plain-dir",
+            ] {
+                assert!(!c.contains(bed), "{set} reaches {bed}: {c:?}");
+            }
+        }
+        // PRESERVE: both the release build and the bed build pass the artifact audit
+        for feats in [
+            &["generic"][..],
+            &["default"][..],
+            &["generic", "bed-config-source"][..],
+        ] {
+            let mut f = Findings::default();
+            audit_graph(
+                "nv-stx-storage",
+                "card",
+                &[n("nv-stx-storage", feats)],
+                &layers(),
+                &mut f,
+            );
+            assert!(f.ok(), "{feats:?}: {f:?}");
+        }
     }
 
     #[test]

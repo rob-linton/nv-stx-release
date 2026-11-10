@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"TEL_AUDIT_SINK_UNQUALIFIED","path":"sinks[0]","basis":"CT-TEL-11: an OTLP metrics sink configured for audit is rejected; S2 (i) OTLP is no R2 kind (SEAM-18 §3.8, INV-TEL-06), (iii) audit shares a sink with metrics"}

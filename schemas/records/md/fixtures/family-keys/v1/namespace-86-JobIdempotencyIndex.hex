@@ -1,0 +1,7 @@
+# JobIdempotencyIndex (namespace 0x86), tuple idem_key:digest
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 86 01 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1

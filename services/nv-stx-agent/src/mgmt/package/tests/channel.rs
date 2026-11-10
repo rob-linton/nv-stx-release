@@ -405,6 +405,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         console_role: ConsoleRole::Production,
         mode: ModeCode::Production,
         development_epoch: NonZeroU64::MIN,
+        loaded_core: [0; 32],
+        core_generation: 0,
     };
     let keys = mk_store(&d.0.join("mk"));
     let renew_journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(

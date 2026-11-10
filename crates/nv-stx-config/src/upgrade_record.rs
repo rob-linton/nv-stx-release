@@ -10,7 +10,7 @@
 //! | 2 | `to_digest` | bstr, 32 bytes |
 //! | 3 | `from_digest` | bstr, 32 bytes |
 //! | 4 | `expected_core_generation` | uint |
-//! | 5 | `expected_config_generation` | uint ≥ 1 |
+//! | 5 | `expected_config_generation` | uint; 0 = no config applied yet (XO ruling on SEAM-17, 9 November 2026) |
 //! | 6 | `expected_development_epoch` | uint ≥ 1 |
 //! | 7 | `state` | uint, a [`StateCode`] |
 //! | 8 | `dep_code` | tstr `DEP_[A-Z0-9_]+`, present if and only if the state is a failed one |
@@ -220,8 +220,9 @@ pub struct CoreUpgradeRecord {
     pub from_digest: [u8; 32],
     /// Key 4: the journal `core_generation`; 0 is allowed.
     pub expected_core_generation: u64,
-    /// Key 5: SEAM-02 `ConfigGeneration`.
-    pub expected_config_generation: NonZeroU64,
+    /// Key 5: the node's desired-config generation the plan expects; 0 is "no config applied yet" (XO ruling on
+    /// SEAM-17, 9 November 2026), every other value a SEAM-02 `ConfigGeneration`.
+    pub expected_config_generation: u64,
     /// Key 6: `DevelopmentEpoch`.
     pub expected_development_epoch: NonZeroU64,
     /// Key 7.
@@ -347,9 +348,9 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<CoreUpgradeRecord, R
             need(K_CORE_GEN, "expected_core_generation is missing")?,
             "expected_core_generation is not a uint",
         )?,
-        expected_config_generation: nonzero(
+        expected_config_generation: uint(
             need(K_CONFIG_GEN, "expected_config_generation is missing")?,
-            "expected_config_generation is not a uint >= 1",
+            "expected_config_generation is not a uint",
         )?,
         expected_development_epoch: nonzero(
             need(K_EPOCH, "expected_development_epoch is missing")?,
@@ -403,7 +404,7 @@ pub fn encode(record: &CoreUpgradeRecord) -> Result<Vec<u8>, RecordError> {
         ),
         (
             DValue::Uint(K_CONFIG_GEN),
-            DValue::Uint(record.expected_config_generation.get()),
+            DValue::Uint(record.expected_config_generation),
         ),
         (
             DValue::Uint(K_EPOCH),

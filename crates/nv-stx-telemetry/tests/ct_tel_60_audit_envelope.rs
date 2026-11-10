@@ -209,6 +209,10 @@ impl Flat {
                 f.e(&format!("{p}store"), e.store);
                 f.u(&format!("{p}index"), e.index);
             }
+            Some(Position::Carried(c)) => {
+                let p = f.m("carried");
+                f.b(&format!("{p}commit_id"), &c.commit_id);
+            }
             None => {}
         }
         f.0
@@ -457,6 +461,22 @@ impl Flat {
                     let p = f.m("details.con_device_group_changed");
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::ConSourceChanged(x)) => {
+                    let p = f.m("details.con_source_changed");
+                    f.b(&format!("{p}source_id"), &x.source_id);
+                    f.u(&format!("{p}change"), u64::from(x.change));
+                }
+                Some(Details::ConAdminRoleChanged(x)) => {
+                    let p = f.m("details.con_admin_role_changed");
+                    f.b(&format!("{p}actor"), &x.actor);
+                    f.b(&format!("{p}target"), &x.target);
+                    if let Some(r) = x.from_role {
+                        f.u(&format!("{p}from_role"), u64::from(r));
+                    }
+                    if let Some(r) = x.to_role {
+                        f.u(&format!("{p}to_role"), u64::from(r));
+                    }
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -490,6 +510,19 @@ impl Flat {
                         u64::from(x.unreadable_skipped),
                     );
                 }
+                Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
+                    let name = if matches!(d.details, Some(Details::MgtAccountCreated(_))) {
+                        "details.mgt_account_created"
+                    } else {
+                        "details.mgt_account_disabled"
+                    };
+                    let p = f.m(name);
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.u(&format!("{p}role_set"), u64::from(x.role_set));
+                }
                 Some(Details::TelAuditRefusalCeilingReached(x)) => {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);
@@ -506,6 +539,27 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::ExtInstallationActivating(x)) => {
+                    let p = f.m("details.ext_installation_activating");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationActivated(x)) => {
+                    let p = f.m("details.ext_installation_activated");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationFailed(x)) => {
+                    let p = f.m("details.ext_installation_failed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
                 }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");
@@ -606,6 +660,7 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
 fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
     let mut n = 0;
     let mut kinds = std::collections::BTreeSet::new();
+    let mut carried = 0;
     for (name, c) in ref_vectors().iter().filter(|(_, c)| !is_refusal(c)) {
         let r = decode_audit_ref(&c.bytes)
             .unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
@@ -614,9 +669,14 @@ fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
         let again = encode_audit_ref(&r);
         assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}");
         kinds.insert(r.stream.as_ref().map(|s| s.stream_kind));
+        if matches!(r.position, Some(proto::audit_ref::Position::Carried(_))) {
+            carried += 1;
+        }
         n += 1;
     }
-    assert!(n >= 8, "{n} AuditRef goldens");
+    assert!(n >= 9, "{n} AuditRef goldens");
+    // S6.20 E3b-1: the T1 carried form (`ref-carried`) decodes as a carried position
+    assert_eq!(carried, 1, "carried AuditRef goldens");
     // T1, T2, S1, J1, K1, V1 and C1 (proto codes 1-7), each with its own partition and position (§3.5)
     assert_eq!(
         kinds,
@@ -636,6 +696,23 @@ fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
         "refuse-ref-t2-external-position",
         "refuse-ref-s1-external-position",
         "refuse-ref-j1-external-position",
+    ];
+    // S6.20 E3b-1: the carried refusals, each paired with `ref-carried`; `refuse-ref-unknown-field` (field 8 as a
+    // varint) is kept byte for byte and `refuse-ref-unknown-field-9` is the true unknown field
+    const CARRIED: [&str; 13] = [
+        "refuse-ref-carried-repeated-commit-id",
+        "refuse-ref-carried-out-of-order",
+        "refuse-ref-carried-commit-id-zero",
+        "refuse-ref-carried-commit-id-15",
+        "refuse-ref-t2-carried-position",
+        "refuse-ref-s1-carried-position",
+        "refuse-ref-j1-carried-position",
+        "refuse-ref-k1-carried-position",
+        "refuse-ref-carried-and-outbox",
+        "refuse-ref-t1-carried-partition-empty",
+        "refuse-ref-t1-carried-partition-3-bytes",
+        "refuse-ref-unknown-field-9",
+        "refuse-ref-unknown-field",
     ];
     let v = ref_vectors();
     let mut n = 0;
@@ -663,13 +740,13 @@ fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
         accepted.is_empty() && wrong_reason.is_empty(),
         "accepted: {accepted:?}; wrong reason: {wrong_reason:?}"
     );
-    for name in EXTERNAL_UNDER_INTERNAL_KINDS {
+    for name in EXTERNAL_UNDER_INTERNAL_KINDS.iter().chain(&CARRIED) {
         assert!(
-            v.get(name).is_some_and(is_refusal),
+            v.get(*name).is_some_and(is_refusal),
             "{name}: missing from the vectors"
         );
     }
-    assert!(n >= 52, "{n} AuditRef refusals");
+    assert!(n >= 64, "{n} AuditRef refusals");
 }
 
 /// The bound both ways, from the contract's numbers (SEAM-18 §3.5; SEAM-08 §3.28 `AuditEvidence.persisted`): the

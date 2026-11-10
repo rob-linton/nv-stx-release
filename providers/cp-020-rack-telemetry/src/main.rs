@@ -1,29 +1,37 @@
 //! `nv-stx-cp-020-rack-telemetry` provider process entry point (link-mode "process"; SEAM-16 §3.19.5, OD-EXT-36 (a)).
 //!
 //! The order is fixed, as in CP-023:
-//! 1. adopt the socket unit's `nvpv` listener, first, while this is the only thread (`listenfd` removes `LISTEN_PID`
-//!    and `LISTEN_FDS` from the environment); a refusal is exit 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr;
-//! 2. read the environment the agent writes through the unit; a refusal is exit 78 naming the variable, never the
-//!    value;
+//! 1. adopt the socket units' two listeners, `nvpv` and `mgmt`, first, while this is the only thread (`listenfd`
+//!    removes `LISTEN_PID` and `LISTEN_FDS` from the environment); a refusal, including a missing `mgmt` listener, is
+//!    exit 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr (CP-020 declares `nv-stx.mgmt-handler.v1`, so its
+//!    `nv-stx-provider-mgmt@cp-020.socket` is required; SEAM-16 §3.19.5, SEAM-19 §3.5);
+//! 2. read the environment the unit writes; a refusal is exit 78 naming the variable, never the value;
 //! 3. draw the baseline's key and epoch (kept only in memory); a CSPRNG failure is exit 70;
-//! 4. serve `nvpv/1` sessions on the listener until the unit stops the process.
+//! 4. serve management sessions on `mgmt` (nv-stx-agent only, `nv-stx.mgmt-handler.v1` only) and `nvpv/1` sessions
+//!    on `nvpv` (the hosting service only), each on its own thread, until the unit stops the process. A thread that
+//!    cannot start, either loop panicking, or the management loop ending is exit 70 (`EX_SOFTWARE`, restarted by
+//!    systemd): the provider never serves `nvpv` without its management socket.
 //!
-//! No tracing subscriber is installed: no provider main in this workspace installs one yet, so the accept loop's
+//! No tracing subscriber is installed: no provider main in this workspace installs one yet, so the accept loops'
 //! `tracing` events go nowhere until one is added.
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
+use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nv_stx_cp_020_rack_telemetry::baseline::BaselineConfig;
-use nv_stx_cp_020_rack_telemetry::provider::{self, ProviderConfig, ProviderState};
+use nv_stx_cp_020_rack_telemetry::provider::{self, LoopsEnded, ProviderConfig, ProviderState};
+use nv_stx_provider_sdk::activation::ActivationError;
 
-/// sysexits(3) `EX_UNAVAILABLE` (SEAM-19 §3.5, never restarted): the socket unit's listener was not adopted. Every
+/// sysexits(3) `EX_UNAVAILABLE` (SEAM-19 §3.5, never restarted): the socket units' listeners were not adopted. Every
 /// activation refusal is `EXT_PROVIDER_UNAVAILABLE` for the host.
 const EX_UNAVAILABLE: u8 = nv_stx_runtime::exit::UNAVAILABLE;
 
-/// sysexits(3) `EX_SOFTWARE`: the baseline key could not be drawn.
+/// sysexits(3) `EX_SOFTWARE`: the baseline key could not be drawn, or an accept loop did not start, panicked, or (the
+/// management loop) ended.
 const EX_INTERNAL: u8 = nv_stx_runtime::exit::INTERNAL;
 
 /// One line on stderr, for the unit's journal. A failed write changes nothing: the exit status still says why.
@@ -32,9 +40,17 @@ fn report(line: std::fmt::Arguments<'_>) {
 }
 
 fn main() -> ExitCode {
-    // SEAM-16 INV-EXT-39: a listener that is not adopted serves nothing; the host sees EXT_PROVIDER_UNAVAILABLE
-    let listener = match nv_stx_provider_sdk::activation::listener(provider::FD_NAME) {
-        Ok(l) => l,
+    // SEAM-16 INV-EXT-39: listeners that are not adopted serve nothing; the host sees EXT_PROVIDER_UNAVAILABLE
+    let adopted =
+        nv_stx_provider_sdk::activation::listeners(&[provider::FD_NAME, provider::MGMT_FD_NAME]);
+    let [listener, mgmt_listener] = match adopted.map(<[UnixListener; 2]>::try_from) {
+        Ok(Ok(pair)) => pair,
+        // listeners() returns one listener per requested name or an error; anything else adopts nothing
+        Ok(Err(_)) => {
+            let e = ActivationError::FdCount;
+            report(format_args!("{}: {e}", e.code_name()));
+            return ExitCode::from(EX_UNAVAILABLE);
+        }
         Err(e) => {
             report(format_args!("{}: {e}", e.code_name()));
             return ExitCode::from(EX_UNAVAILABLE);
@@ -56,7 +72,22 @@ fn main() -> ExitCode {
         }
     };
     // nothing sets the flag: the unit stops the process with a signal
-    let stop = AtomicBool::new(false);
-    provider::serve_listener(&listener, &cfg, &mut state, &stop);
-    ExitCode::SUCCESS
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mgmt_cfg, mgmt_stop) = (cfg.clone(), Arc::clone(&stop));
+    let ended = provider::supervise_loops(
+        move || {
+            provider::serve_listener(&listener, &cfg, &mut state, &stop);
+        },
+        move || {
+            provider::serve_mgmt_listener(&mgmt_listener, &mgmt_cfg, &mgmt_stop);
+        },
+    );
+    match ended {
+        LoopsEnded::NvpvStopped => ExitCode::SUCCESS,
+        // a management loop that ends or panics takes the process down, so systemd restarts it with both listeners
+        LoopsEnded::Failed(why) => {
+            report(format_args!("ERR_INTERNAL: {why}"));
+            ExitCode::from(EX_INTERNAL)
+        }
+    }
 }

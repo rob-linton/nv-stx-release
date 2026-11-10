@@ -120,6 +120,75 @@ pub enum DenyReason {
     GuardMissing,
 }
 
+/// A policy snapshot bound to the request it was read for: the scope type of CT-AUZ-18 (SEAM-14 INV-AUZ-20).
+///
+/// Its fields are private, so the only way to hold one is [`ScopedSnapshot::bind`], which refuses a snapshot read in
+/// another namespace (another namespace of the tenant, or the same namespace ID under another tenant) or for another
+/// bucket. An evaluator that decides through it therefore cannot read another namespace's policy: the pairing is
+/// checked once, at the only constructor, and the borrow ties the view to that request and that snapshot.
+///
+/// ```
+/// use nv_stx_auth::decision::{AuthzRequest, PolicySnapshot, ScopedSnapshot};
+/// fn view<'a>(req: &'a AuthzRequest, snap: &'a PolicySnapshot) -> Option<ScopedSnapshot<'a>> {
+///     ScopedSnapshot::bind(req, snap).ok()
+/// }
+/// ```
+///
+/// A view cannot be assembled around the check:
+///
+/// ```compile_fail,E0451
+/// use nv_stx_auth::decision::{AuthzRequest, PolicySnapshot, ScopedSnapshot};
+/// fn forge<'a>(req: &'a AuthzRequest, snap: &'a PolicySnapshot) -> ScopedSnapshot<'a> {
+///     ScopedSnapshot { req, snap }
+/// }
+/// ```
+///
+/// nor outlive the snapshot it was bound to:
+///
+/// ```compile_fail,E0515
+/// use nv_stx_auth::decision::{AuthzRequest, PolicySnapshot, ScopedSnapshot};
+/// fn escape<'a>(req: &'a AuthzRequest, snap: PolicySnapshot) -> ScopedSnapshot<'a> {
+///     ScopedSnapshot::bind(req, &snap).unwrap()
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedSnapshot<'a> {
+    req: &'a AuthzRequest,
+    snap: &'a PolicySnapshot,
+}
+
+impl<'a> ScopedSnapshot<'a> {
+    /// Binds `snap` to `req`.
+    ///
+    /// # Errors
+    /// [`DenyReason::SnapshotMismatch`] when the snapshot was read in another namespace scope, or (for a bucket or
+    /// object target) for another bucket.
+    pub fn bind(req: &'a AuthzRequest, snap: &'a PolicySnapshot) -> Result<Self, DenyReason> {
+        // SEAM-14 INV-AUZ-20: policy is read only through the snapshot scoped to this request
+        if snap.scope != req.scope {
+            return Err(DenyReason::SnapshotMismatch);
+        }
+        if let AuthzTarget::Bucket(b) | AuthzTarget::Object(b, _) = &req.target
+            && snap.bucket.as_ref() != Some(b)
+        {
+            return Err(DenyReason::SnapshotMismatch);
+        }
+        Ok(Self { req, snap })
+    }
+
+    /// The request.
+    #[must_use]
+    pub const fn request(&self) -> &'a AuthzRequest {
+        self.req
+    }
+
+    /// The snapshot, read in the request's scope.
+    #[must_use]
+    pub const fn snapshot(&self) -> &'a PolicySnapshot {
+        self.snap
+    }
+}
+
 /// The outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -295,12 +364,19 @@ impl OwnerOnlyEvaluator {
         "s3:GetLifecycleConfiguration",
         "s3:PutBucketNotification",
         "s3:GetBucketNotification",
+        // (WP-D2-05 task 2 PR-2, pilot actions; SEAM-14 §3.10/§3.16 rows owed in lane nv-stx's docs PR) the bucket
+        // owner grants or revokes one extension release's right to write derived output into the bucket
+        "nvstx:CreateDestinationGrant",
+        "nvstx:RevokeDestinationGrant",
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
-    /// `Object`): the object rows of the §3.10 S3 action map. Not here, so only a provider can grant them:
-    /// `s3:BypassGovernanceRetention`, the writer-lock actions and the security-descriptor actions. The Object Lock
-    /// actions are not here either: see [`Self::OBJECT_LOCK_ACTIONS`].
+    /// `Object`): the object rows of the §3.10 S3 action map, and (S4.6 writer locks, SEAM-14 owner's OK of 9 November
+    /// 2026, `s46-locks-nvstx7-ok`; the §3.13 row's Heartbeat is owed in the docs PR) the writer-lock acquire,
+    /// heartbeat and release, which the bucket owner takes as it takes `s3:PutObject`. Not here, so only a provider can
+    /// grant them: `s3:BypassGovernanceRetention`, `nvstx:WriterLockBreak` (denied even for the owner, CT-AUZ-64) and
+    /// the security-descriptor actions. The Object Lock actions are not here either: see
+    /// [`Self::OBJECT_LOCK_ACTIONS`].
     pub const OWNER_OBJECT_ACTIONS: &'static [&'static str] = &[
         "s3:PutObject",
         "s3:GetObject",
@@ -312,6 +388,9 @@ impl OwnerOnlyEvaluator {
         "s3:DeleteObjectTagging",
         "s3:AbortMultipartUpload",
         "s3:ListMultipartUploadParts",
+        "nvstx:WriterLockAcquire",
+        "nvstx:WriterLockHeartbeat",
+        "nvstx:WriterLockRelease",
     ];
 
     /// The Object Lock actions. They are on neither owner list. Object Lock is the versioning/lock provider's
@@ -372,10 +451,13 @@ impl OwnerOnlyEvaluator {
 
     fn decide(req: &AuthzRequest, snap: &PolicySnapshot) -> DecisionEffect {
         use DecisionEffect::{Allow, Deny};
-        // SEAM-14 INV-AUZ-62: the snapshot must be the one read for this request (rule 1).
-        if snap.scope != req.scope {
-            return Deny(DenyReason::SnapshotMismatch);
-        }
+        // SEAM-14 INV-AUZ-62: the snapshot must be the one read for this request (rule 1); the decision reads only
+        // through the bound view (INV-AUZ-20, CT-AUZ-18)
+        let bound = match ScopedSnapshot::bind(req, snap) {
+            Ok(b) => b,
+            Err(r) => return Deny(r),
+        };
+        let (req, snap) = (bound.request(), bound.snapshot());
         // SEAM-14 INV-AUZ-62: membership is a per-principal fact; it counts only for the principal it was read for.
         if snap.namespace_member.as_ref() != Some(&req.principal) {
             return Deny(DenyReason::NotMember);
@@ -645,6 +727,52 @@ mod ct_auz_64 {
         assert_eq!(effect(&r, &s), DecisionEffect::Allow);
     }
 
+    /// WP-D2-05 task 2 PR-2 (SEAM-14 §3.16, pilot actions): a destination grant is the bucket owner's to create or
+    /// revoke. DENY: a member who does not own the bucket (`NotOwner`), the namespace owner who does not own it, an unread
+    /// owner (`OwnerUnknown`), and either action on the namespace or an object target (`ActionNotPermitted`). ALLOW, on
+    /// the same fixture: the bucket's owner, for both.
+    #[test]
+    fn destination_grant_writes_are_the_bucket_owners_only() {
+        let bkt = || AuthzTarget::Bucket(bucket(BKT));
+        for a in [
+            "nvstx:CreateDestinationGrant",
+            "nvstx:RevokeDestinationGrant",
+        ] {
+            let s = snap(Some(OWNER));
+            for who in [OTHER, NS_OWNER] {
+                assert_eq!(
+                    effect(&req(who, a, bkt()), &s),
+                    DecisionEffect::Deny(DenyReason::NotOwner),
+                    "{a} by a non-owner"
+                );
+            }
+            assert_eq!(
+                effect(&req(OWNER, a, bkt()), &snap(None)),
+                DecisionEffect::Deny(DenyReason::OwnerUnknown),
+                "{a} with no owner read"
+            );
+            // the namespace target, even for the namespace owner, with the namespace read (no bucket)
+            let mut unbucketed = snap(Some(OWNER));
+            unbucketed.bucket = None;
+            assert_eq!(
+                effect(&req(NS_OWNER, a, AuthzTarget::Namespace), &unbucketed),
+                DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+                "{a} on the namespace target"
+            );
+            assert_eq!(
+                effect(&req(OWNER, a, obj()), &s),
+                DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+                "{a} on an object target"
+            );
+            // ALLOW: the bucket's owner
+            assert_eq!(
+                effect(&req(OWNER, a, bkt()), &s),
+                DecisionEffect::Allow,
+                "{a} by the owner"
+            );
+        }
+    }
+
     #[test]
     fn preserve_binding_matches_the_request() {
         let r = req(OWNER, "s3:GetObject", obj());
@@ -732,6 +860,66 @@ mod ct_auz_64 {
             effect(&req(OWNER, "s3:GetObject", obj()), &s),
             DecisionEffect::Deny(DenyReason::SnapshotMismatch)
         );
+    }
+
+    /// CT-AUZ-18 (SEAM-14 §10, runtime ownership half): the evaluator never decides on a snapshot read for another
+    /// namespace: not another namespace of the same tenant, and not the same namespace ID under another tenant. The
+    /// snapshot read for the request's own scope still allows the owner. The compile-time scope-type half has no
+    /// code on main yet (WP-M0-07 open item).
+    #[test]
+    fn ct_auz_18_a_snapshot_read_for_another_namespace_is_refused() {
+        let own = || req(OWNER, "s3:GetObject", obj());
+        // DENY: another namespace of the same tenant.
+        let mut s = snap(Some(OWNER));
+        s.scope = scope(NS + 1);
+        assert_eq!(
+            effect(&own(), &s),
+            DecisionEffect::Deny(DenyReason::SnapshotMismatch)
+        );
+        // DENY: the same namespace ID under another tenant.
+        let mut s = snap(Some(OWNER));
+        s.scope = NamespaceScope {
+            tenant: TenantId::from_bytes(id16(2)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(NS)).unwrap(),
+        };
+        assert_eq!(
+            effect(&own(), &s),
+            DecisionEffect::Deny(DenyReason::SnapshotMismatch)
+        );
+        // ALLOW: the snapshot read for the request's own scope.
+        assert_eq!(effect(&own(), &snap(Some(OWNER))), DecisionEffect::Allow);
+    }
+
+    /// CT-AUZ-18 (scope-type half): `ScopedSnapshot::bind` is the only way to the typed view (the compile_fail
+    /// doctests on `ScopedSnapshot` show it cannot be assembled or outlive its snapshot). DENY: a snapshot of another
+    /// namespace of the tenant, of the same namespace ID under another tenant, or of another bucket is never bound;
+    /// ALLOW: the request's own snapshot binds, and the view hands back exactly that request and snapshot.
+    #[test]
+    fn ct_auz_18_the_scoped_view_binds_only_the_requests_own_snapshot() {
+        let r = req(OWNER, "s3:GetObject", obj());
+        let mut other_ns = snap(Some(OWNER));
+        other_ns.scope = scope(NS + 1);
+        let mut other_tenant = snap(Some(OWNER));
+        other_tenant.scope = NamespaceScope {
+            tenant: TenantId::from_bytes(id16(2)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(NS)).unwrap(),
+        };
+        let mut other_bucket = snap(Some(OWNER));
+        other_bucket.bucket = Some(bucket(BKT + 1));
+        for s in [&other_ns, &other_tenant, &other_bucket] {
+            assert_eq!(
+                ScopedSnapshot::bind(&r, s).err(),
+                Some(DenyReason::SnapshotMismatch)
+            );
+        }
+        let own = snap(Some(OWNER));
+        let view = ScopedSnapshot::bind(&r, &own).unwrap();
+        assert!(core::ptr::eq(view.request(), &r));
+        assert!(core::ptr::eq(view.snapshot(), &own));
+        // a namespace-scoped request binds a namespace snapshot whatever bucket it was read for
+        let ns_req = req(NS_OWNER, "s3:CreateBucket", AuthzTarget::Namespace);
+        assert!(ScopedSnapshot::bind(&ns_req, &own).is_ok());
+        assert!(ScopedSnapshot::bind(&ns_req, &other_ns).is_err());
     }
 
     #[test]

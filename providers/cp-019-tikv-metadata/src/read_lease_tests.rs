@@ -110,7 +110,6 @@ fn b1c_a_cold_batch_splits_under_the_transaction_mutation_bound() {
             Pending {
                 entry: vec![i],
                 reads,
-                epoch: 0,
                 served: served(),
                 at: Instant::now(),
             }
@@ -140,7 +139,6 @@ fn b1c_a_cold_batch_splits_under_the_transaction_mutation_bound() {
             (head(), Some(b"head-v1".to_vec())),
             (stripe0(), Some(b"gen-7".to_vec())),
         ],
-        epoch: 0,
         served: served(),
         at: Instant::now(),
     };
@@ -187,6 +185,33 @@ fn b1_lease_keys_cover_only_leased_namespace_families() {
     let mut admin = head();
     admin[1] = DomainClass::Administrative.byte();
     assert!(lease_key(&admin).is_none());
+}
+
+/// The lease rows CP-019 writes are keys SEAM-03's registry accepts: every family it leases is one the ReadLease
+/// `0x1A` shape takes (`families::READ_LEASED`, the registry's independent copy), and the lease row of a real
+/// ObjectTags `0x15` key (leased since #1662) passes `validate_key` as a ReadLease row. DENY: an unleased family's key
+/// has no lease row.
+#[test]
+fn b1_every_leased_family_is_a_registry_read_leased_family() {
+    use nv_stx_metadata::families::{READ_LEASED, validate_key};
+    for f in LEASED {
+        assert!(
+            READ_LEASED.contains(&f),
+            "CP-019 leases {f:#04x}, which the registry refuses"
+        );
+    }
+    let mut tags = nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x15).unwrap();
+    tags.id(&[0x5A; 16])
+        .unwrap()
+        .esc(b"a\x00/b")
+        .id(&[0x6B; 16])
+        .unwrap();
+    let row = lease_key(&tags.finish().unwrap()).expect("ObjectTags is leased");
+    assert_eq!(validate_key(&row).unwrap().1.name, "ReadLease");
+    let mut order =
+        nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x19).unwrap();
+    order.id(&[0x5A; 16]).unwrap().esc(b"k").inv_u64(5);
+    assert!(lease_key(&order.finish().unwrap()).is_none());
 }
 
 /// A grouped key (D37 K1, ObjectGroup `0xE7`) of `family` for object `b"a\x00/b"` (an escaped byte inside), with
@@ -555,7 +580,7 @@ fn b1_populates_past_the_tick_budget_wait_confirmed_at_the_front() {
 #[test]
 fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
     let a = ReadLeases::with_node(A, TTL);
-    let epoch = a.cache.lock().expect("lock").epoch;
+    let started = a.populate_start();
     a.evict_written(&[head()]);
     let map = [(head(), Some(b"old".to_vec()))].into_iter().collect();
     let fresh = vec![(lrow(), 4)];
@@ -565,10 +590,160 @@ fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
         fresh.clone(),
         &fresh,
         Instant::now(),
-        epoch
+        started.start
     ));
     assert_eq!(a.len(), 0);
     assert_eq!(a.take_dead().len(), 1, "its fresh holder is released");
+}
+
+/// A populate of an entry over the head, NsPolicy stripe 0 and the bucket record, begun at `started`, inserted with
+/// one fresh token per row: whether `insert` cached it.
+fn insert_over_head_stripe_bucket(
+    a: &ReadLeases,
+    started: &PopulateStart<'_>,
+    shape: &[u8],
+) -> bool {
+    let map = [
+        (head(), Some(b"head-v1".to_vec())),
+        (stripe0(), Some(b"gen-7".to_vec())),
+        (bucket_record(), Some(b"bucket-v1".to_vec())),
+    ]
+    .into_iter()
+    .collect();
+    let rows: Vec<(Vec<u8>, u64)> = [head(), stripe0(), bucket_record()]
+        .iter()
+        .map(|k| (lease_key(k).expect("leased"), 11))
+        .collect();
+    a.insert(
+        entry_key(&head(), shape),
+        LeasedValues::new(1, map),
+        rows.clone(),
+        &rows,
+        Instant::now(),
+        started.start,
+    )
+}
+
+fn bucket_record() -> Vec<u8> {
+    key(0x03, b"bucket")
+}
+
+#[test]
+fn pg_deny_a_local_write_to_any_key_of_the_entry_after_its_start_refuses_it() {
+    // DENY (D36 pg, nv-stx5's review): a write of this process between a populate's start and its insert, to the object
+    // head, a policy stripe or the bucket record the entry depends on, refuses the entry
+    for written in [head(), stripe0(), bucket_record()] {
+        let a = ReadLeases::with_node(A, TTL);
+        let started = a.populate_start();
+        a.evict_written(std::slice::from_ref(&written));
+        assert!(!insert_over_head_stripe_bucket(&a, &started, b"s"));
+        assert_eq!(a.len(), 0);
+        let n = a.stats.n[Stat::RefusedWritten as usize].load(Ordering::Relaxed);
+        assert_eq!(n, 1, "refused for the write, never for another reason");
+    }
+}
+
+#[test]
+fn pg_allow_a_local_write_to_another_key_leaves_the_populate_cached() {
+    // PRESERVE (the pg fix): a write of this process to another object's keys while a populate is in flight no longer
+    // refuses it (it did under the process-wide epoch: no GET entry was cached under PUT load, pp45)
+    let a = ReadLeases::with_node(A, TTL);
+    let started = a.populate_start();
+    a.evict_written(&[
+        key(0x10, b"bucket/other-object"),
+        key(0x11, b"other-version"),
+    ]);
+    assert!(insert_over_head_stripe_bucket(&a, &started, b"s"));
+    assert_eq!(a.len(), 1);
+    // a write before the populate began needs no mark: the populate's own read sees it (RefusedValues)
+    drop(started);
+    a.evict_written(&[head()]);
+    let later = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &later, b"t"));
+}
+
+#[test]
+fn pg_deny_marks_past_the_bound_raise_a_floor_that_refuses_every_earlier_populate() {
+    // DENY (XO condition 1): past MARKS_MAX the marks are never dropped silently; a floor refuses every populate begun
+    // before it, the entry whose key was marked and an entry over untouched keys alike
+    let a = ReadLeases::with_node(A, TTL);
+    let started = a.populate_start();
+    a.evict_written(&[head()]);
+    let filler: Vec<Vec<u8>> = (0..=u32::try_from(MARKS_MAX).expect("fits"))
+        .map(|i| key(0x10, &i.to_be_bytes()))
+        .collect();
+    a.evict_written(&filler);
+    assert!(a.cache.lock().expect("lock").marks.len() <= MARKS_MAX);
+    assert!(!insert_over_head_stripe_bucket(&a, &started, b"s"));
+    let other = entry_key(&key(0x10, b"untouched"), b"s");
+    let map = [(key(0x10, b"untouched"), Some(b"v".to_vec()))]
+        .into_iter()
+        .collect();
+    let rows = vec![(lease_key(&key(0x10, b"untouched")).expect("leased"), 12)];
+    assert!(!a.insert(
+        other,
+        LeasedValues::new(1, map),
+        rows.clone(),
+        &rows,
+        Instant::now(),
+        started.start
+    ));
+    assert_eq!(
+        a.stats.n[Stat::RefusedFloor as usize].load(Ordering::Relaxed),
+        2
+    );
+    // ALLOW: a populate begun after the floor caches
+    drop(started);
+    let later = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &later, b"t"));
+}
+
+#[test]
+fn pg_deny_a_commit_dropped_before_it_settled_still_marks_its_keys() {
+    // DENY (XO condition 3): a commit whose outcome this process never learns (its future dropped mid-commit, TiKV may
+    // still commit it) marks and evicts every key it attempted, so a populate in flight over one is refused and an entry
+    // over one is gone
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached(&a, b"held", 9, Instant::now());
+    let started = a.populate_start();
+    let pending = PendingRevoke::new(
+        Some(&a),
+        Some(Revoke {
+            written: vec![bucket_record(), head()],
+            wait: false,
+            waited: Vec::new(),
+        }),
+    );
+    drop(pending);
+    assert!(
+        a.lookup(&e).is_none(),
+        "the held entry over the head is evicted"
+    );
+    assert!(!insert_over_head_stripe_bucket(&a, &started, b"s"));
+    // and a settled revoke owes nothing more on drop
+    let mut settled = PendingRevoke::new(Some(&a), Some(Revoke::default()));
+    assert!(settled.take().is_some());
+    drop(settled);
+}
+
+#[test]
+fn pg_allow_marks_are_kept_only_while_a_populate_is_in_flight() {
+    // PRESERVE (bounded memory): with no populate in flight a write leaves no mark, and the last populate to finish
+    // drops every mark
+    let a = ReadLeases::with_node(A, TTL);
+    a.evict_written(&[head()]);
+    assert!(a.cache.lock().expect("lock").marks.is_empty());
+    let one = a.populate_start();
+    let two = a.populate_start();
+    a.evict_written(&[head()]);
+    drop(one);
+    assert_eq!(
+        a.cache.lock().expect("lock").marks.len(),
+        1,
+        "still needed by the other populate"
+    );
+    drop(two);
+    assert!(a.cache.lock().expect("lock").marks.is_empty());
 }
 
 #[test]

@@ -15,4 +15,6 @@ pub mod providers;
 pub mod resolver;
 pub mod rpc;
 pub mod sandbox;
+// WP-D1-07 task 2: the host's worker supervisor (SEAM-16 §3.21)
+pub mod supervisor;
 pub mod zero_plugin;

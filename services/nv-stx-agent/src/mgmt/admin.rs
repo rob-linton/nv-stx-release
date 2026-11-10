@@ -568,12 +568,12 @@ fn core_update(
         return Err(Answer::Problem(err::ERR_DEPENDENCY_UNAVAILABLE, None));
     };
     let queue = Path::new(nv_stx_config::core_update::UPDATER_QUEUE_DIR);
-    match packages.start_core_update(&digest, queue, &crate::upgrade::start::NoSources) {
+    match packages.start_core_update(&digest, queue, packages.upgrade_sources()) {
         Ok(s) => serde_json::to_vec(&serde_json::json!({
             "upgrade_id": s.upgrade_id.to_text(),
             "journal_seq": s.journal_seq,
             "state": "started",
-            "request": s.request.file_name().and_then(|n| n.to_str()),
+            "request": s.request.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()),
         }))
         .map(Reply::Accepted)
         .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
