@@ -363,13 +363,19 @@ enum CoreAsk<'a> {
         digest: &'a ArtifactDigest,
         queue: &'a Path,
     },
-    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned`, nothing queued.
+    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned` with `by`'s
+    /// `dep.upgrade.planned` record, nothing queued.
     Plan {
         digest: &'a ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &'a super::upgrade_audit::UpgradeActor,
     },
-    /// `POST /v1/system/upgrades/{id}/start`.
-    Start { id: OperationId, queue: &'a Path },
+    /// `POST /v1/system/upgrades/{id}/start`: journalled `started` with `by`'s `dep.upgrade.started` record.
+    Start {
+        id: OperationId,
+        queue: &'a Path,
+        by: &'a super::upgrade_audit::UpgradeActor,
+    },
 }
 
 /// Why no core update was queued.
@@ -382,6 +388,21 @@ pub(crate) enum CoreUpdateRefusal {
         code: ErrorCode,
         upgrade_id: OperationId,
     },
+}
+
+/// The refusal of a `0x8041` batch the journal did not take. An audited batch (a route's plan or start) refused at the
+/// audit share's floor is `TEL_AUDIT_RESERVE_FULL`, as every audited mutation's; anything else stays
+/// `ERR_PERSISTENCE_FAILED`, #1473's answer.
+fn upgrade_persist_refusal(
+    e: &crate::journal::store::PersistError,
+    audited: bool,
+) -> CoreUpdateRefusal {
+    use crate::journal::store::PersistError;
+    // SEAM-18 INV-TEL-02: the tier is checked before any side effect; the mutation is refused, never done unaudited
+    if audited && matches!(e, PersistError::AuditReserveFull) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
+    CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED)
 }
 
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
@@ -1377,9 +1398,10 @@ impl PackageHost {
         &self,
         digest: &ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Plan { digest, expect }, sources)
+        self.core_upgrade(CoreAsk::Plan { digest, expect, by }, sources)
     }
 
     /// `POST /v1/system/upgrades/{id}/start` (WP-D1-03 T6a): the planned upgrade `id` through #1473's start path, for
@@ -1390,9 +1412,10 @@ impl PackageHost {
         &self,
         id: OperationId,
         queue: &Path,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Start { id, queue }, sources)
+        self.core_upgrade(CoreAsk::Start { id, queue, by }, sources)
     }
 
     /// The one plan-and-start path behind [`Self::start_core_update`], [`Self::plan_core_upgrade`] and
@@ -1410,10 +1433,15 @@ impl PackageHost {
         use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
         // a start reads its plan first (the journal alone, released before the staged record's lock)
+        // the route's actor, whose audit record joins the 0x8041 record's batch (the local verb has none yet)
+        let by = match &ask {
+            CoreAsk::Local { .. } => None,
+            CoreAsk::Plan { by, .. } | CoreAsk::Start { by, .. } => Some(*by),
+        };
         let (digest, planned, queue, starting) = match ask {
             CoreAsk::Local { digest, queue } => (*digest, None, Some(queue), false),
-            CoreAsk::Plan { digest, expect } => (*digest, Some(expect), None, false),
-            CoreAsk::Start { id, queue } => {
+            CoreAsk::Plan { digest, expect, .. } => (*digest, Some(expect), None, false),
+            CoreAsk::Start { id, queue, .. } => {
                 let found = {
                     let j = self
                         .journal
@@ -1549,9 +1577,10 @@ impl PackageHost {
             }
             let payload =
                 urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+            let batch = self.upgrade_batch(payload, by, node, &record, mode)?;
             let seq = j
-                .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+                .append_batch(&batch)
+                .map_err(|e| upgrade_persist_refusal(&e, by.is_some()))?;
             self.upgrade_touched(&upgrade_id, true);
             tracing::info!(
                 f.upgrade_id = %upgrade_id.to_text(),
@@ -1567,9 +1596,12 @@ impl PackageHost {
         };
         let payload =
             urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        // a failing check journals `failed_before_boundary` and is a refusal: no audit record (the trust pattern)
+        let audited = by.filter(|_| failure.is_none());
+        let batch = self.upgrade_batch(payload, audited, node, &record, mode)?;
         let seq = j
-            .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+            .append_batch(&batch)
+            .map_err(|e| upgrade_persist_refusal(&e, audited.is_some()))?;
         self.upgrade_touched(&upgrade_id, !starting);
         if let Some(code) = failure {
             tracing::warn!(
@@ -1612,6 +1644,33 @@ impl PackageHost {
                 Err(CoreUpdateRefusal::Code(err::ERR_INTERNAL))
             }
         }
+    }
+
+    /// The batch of a `0x8041` record `payload`: the record, then, when `by` asked for it through a route, its
+    /// `dep.upgrade.*` audit record (WP-D0-10 task 2), so both are durable by one `fdatasync` or neither is.
+    fn upgrade_batch(
+        &self,
+        payload: Vec<u8>,
+        by: Option<&super::upgrade_audit::UpgradeActor>,
+        node: [u8; 16],
+        record: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        mode: ModeState,
+    ) -> Result<Vec<(u16, u16, Vec<u8>)>, CoreUpdateRefusal> {
+        use nv_stx_config::upgrade_record as urec;
+        let mut batch = vec![(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)];
+        if let Some(by) = by {
+            let at = super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+                .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+            // SEAM-17 INV-MGT-07: the audit record is in the record's own batch, before the 2xx
+            // SEAM-18 INV-TEL-02: no 2xx unless the record's A1 audit event is durable with it
+            let audit =
+                super::upgrade_audit::audit_record(node, at, by, record, mode).map_err(|e| {
+                    tracing::warn!(error = %e, "core upgrade: no audit record; nothing journalled");
+                    CoreUpdateRefusal::Code(err::ERR_INTERNAL)
+                })?;
+            batch.push(audit);
+        }
+        Ok(batch)
     }
 
     /// The dependency digests `owner`'s own upload sessions supply to a staging verification, the "or supplied" of

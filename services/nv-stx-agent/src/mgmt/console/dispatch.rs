@@ -99,7 +99,16 @@ pub(crate) async fn http(
         }
         let (head, body) = channel_head(call);
         let mut reader: &[u8] = &body;
-        let answer = crate::mgmt::upgrades::serve(&mut reader, head, owner, p, &request_id).await;
+        // WP-D0-10 task 2: audited as the binding's console delegate, origin console_channel
+        let answer = crate::mgmt::upgrades::serve(
+            &mut reader,
+            head,
+            owner,
+            crate::mgmt::upgrades::Origin::Channel,
+            p,
+            &request_id,
+        )
+        .await;
         return response(request_id, answer);
     }
     // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,

@@ -305,6 +305,8 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
+        (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
+        (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -383,6 +385,8 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
+        Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
+        Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -760,8 +764,34 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
+/// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
+fn upgrade_ok(
+    common: Option<&proto::MgtCommon>,
+    upgrade_id: &[u8],
+    from: &[u8],
+    to: &[u8],
+) -> Result<(), AuditCodecError> {
+    common_ok(common)?;
+    ensure(id16(upgrade_id), "details.upgrade_id")?;
+    ensure(from.len() == 32, "details.from_digest")?;
+    ensure(to.len() == 32, "details.to_digest")
+}
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
+        Details::DepUpgradePlanned(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
+        Details::DepUpgradeStarted(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
