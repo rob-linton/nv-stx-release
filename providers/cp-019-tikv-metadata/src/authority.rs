@@ -3323,14 +3323,14 @@ impl GuardedTxn for TikvTxn<'_> {
             }
             return Err(conflict());
         }
-        let out = match r {
+        let out = match &r {
             Ok(ts) => Ok(CommitOutcome::Committed {
-                commit_ts: ts.map_or(0, |t| t.version()),
+                commit_ts: ts.as_ref().map_or(0, |t| t.version()),
             }),
             Err(e) => {
-                let mapped = map_client_error(&e, commit_id.as_ref());
+                let mapped = map_client_error(e, commit_id.as_ref());
                 if let (tikv_client::Error::UndeterminedError(_), Some(a), Some(id)) =
-                    (&e, &self._active, commit_id.as_ref())
+                    (e, &self._active, commit_id.as_ref())
                 {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
                     // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
@@ -3348,10 +3348,15 @@ impl GuardedTxn for TikvTxn<'_> {
         };
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
-        // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
-        if let Some(r) = pending.take() {
-            crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
+        // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock.
+        // MED-1 of #1716: an undetermined commit may still land, so its keys take the sticky mark; its transaction is
+        // dropped first (status Dropped), so no heartbeat extends its locks past the hold while the settle waits
+        if crate::read_lease::outcome_unknown(&r) {
+            drop(self.txn);
         }
+        pending
+            .settle_after(&r, Some(owner), owner.lease_wait)
+            .await;
         out
     }
 
