@@ -98,6 +98,9 @@ pub struct SpawnPlan {
     pub(crate) argv: Vec<CString>,
     /// How long `spawn` waits for exec before killing the child (`spawn::EXEC_DEADLINE` by default).
     pub(crate) exec_deadline: std::time::Duration,
+    /// The trusted launcher's in-unit plan ([`SpawnPlan::in_unit`]): only `spawn::exec_in_place` runs it, because its
+    /// namespaces, mounts, uid and cgroup come from the systemd unit; `spawn` refuses it.
+    pub(crate) in_unit: bool,
     #[cfg(test)]
     pub(crate) probe: Option<fn() -> i32>,
     #[cfg(test)]
@@ -174,6 +177,7 @@ impl SpawnPlan {
             },
             argv: vec![CString::new(entry).map_err(|_| PlanError::Argument)?],
             exec_deadline: super::spawn::EXEC_DEADLINE,
+            in_unit: false,
             #[cfg(test)]
             probe: None,
             #[cfg(test)]
@@ -242,6 +246,7 @@ impl SpawnPlan {
         plan.landlock.retain(|r| !r.path.as_os_str().is_empty());
         plan.controls = IMPLEMENTED.into_iter().collect();
         plan.clone_flags = libc::CLONE_PIDFD as u64;
+        plan.in_unit = true;
         Ok(plan)
     }
 }

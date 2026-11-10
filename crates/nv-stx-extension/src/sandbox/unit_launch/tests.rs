@@ -1,19 +1,13 @@
 //! Tests of the trusted launcher's channel and in-unit launch (SEAM-16 §12.2 R-20 to R-22).
 
-use std::os::unix::net::UnixDatagram;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use rustix::net::socketpair;
 
 use super::*;
-use crate::rpc::hello::BrokerOffer;
 use crate::rpc::proto as bp;
-use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 use crate::sandbox::local_dev::host_library_dirs;
-use crate::sandbox::peer::ExpectedPeer;
 
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../tests/support/dep_info.rs"]
@@ -260,4 +254,341 @@ fn deny_a_syscall_outside_the_allowlist_kills_the_worker() {
     assert!(out.is_err(), "{out:?}");
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.signal(), Some(libc::SIGSYS), "{status:?}");
+}
+
+// ---- The broker side ----
+
+/// R-23 DENY: v1 or hybrid text, another unit, the unit's name inside another unit's delegated tree, the root, a
+/// missing prefix; ALLOW: the unit under its slices, and a delegated sub-cgroup of it.
+#[test]
+fn cgroup_in_unit_accepts_only_the_unit_under_slices() {
+    let unit = "nvstx-worker@1000042.service";
+    let ok =
+        "0::/nvstx.slice/nvstx-data.slice/nvstx-data-workers.slice/nvstx-worker@1000042.service\n";
+    assert!(cgroup_in_unit(ok, unit));
+    assert!(cgroup_in_unit(
+        "0::/nvstx-data-workers.slice/nvstx-worker@1000042.service/worker\n",
+        unit
+    ));
+    for bad in [
+        "",
+        "0::/",
+        "/nvstx-data-workers.slice/nvstx-worker@1000042.service",
+        "0::/nvstx-data-workers.slice/nvstx-worker@1000043.service",
+        "0::/user.slice/user-1000.slice/user@1000.service/nvstx-worker@1000042.service",
+        "0::/system.slice/nv-stx-storage.service/nvstx-worker@1000042.service",
+        "1:name=systemd:/nvstx-data-workers.slice/nvstx-worker@1000042.service\n0::/nvstx-data-workers.slice/nvstx-worker@1000042.service",
+        "0::/nvstx-data-workers.slice/nvstx-worker@1000042.service\n0::/x.slice",
+    ] {
+        assert!(!cgroup_in_unit(bad, unit), "{bad:?}");
+    }
+}
+
+/// DENY (the review's M1): `spawn` refuses the in-unit plan, which leaves namespaces, mounts, the uid and the cgroup
+/// to a systemd unit; it never runs from a service.
+#[test]
+fn deny_spawn_refuses_the_in_unit_plan() {
+    let plan = SpawnPlan::in_unit(
+        &SandboxPolicy::for_worker(DEFAULT_LIMITS),
+        &["/usr/lib".into()],
+        "worker",
+    )
+    .unwrap();
+    let exe = OwnedFd::from(File::open(std::env::current_exe().unwrap()).unwrap());
+    let (_b, w) = pair();
+    match crate::sandbox::spawn::spawn(&plan, &exe, w) {
+        Err(SpawnError::NotImplemented(c)) => {
+            assert!(c.contains(&crate::sandbox::plan::Control::Cgroup), "{c:?}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A stand-in for systemd: `start` runs this test binary as the launcher (connecting to the target's socket), as
+/// this test's uid in this test's cgroup; `end` kills and reaps it.
+struct FakeUnits {
+    socket: PathBuf,
+    /// Connect an impostor to the socket before the launcher starts (it is accepted first).
+    impostor_first: bool,
+    impostor: std::sync::Mutex<Option<OwnedFd>>,
+    child: std::sync::Mutex<Option<std::process::Child>>,
+    starts: std::sync::atomic::AtomicU32,
+    ends: std::sync::atomic::AtomicU32,
+}
+
+impl FakeUnits {
+    /// The launcher's pid, once started.
+    fn launcher_pid(&self) -> Option<i32> {
+        self.child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| i32::try_from(c.id()).unwrap())
+    }
+
+    fn new(socket: &Path) -> Arc<FakeUnits> {
+        Arc::new(FakeUnits {
+            socket: socket.to_path_buf(),
+            impostor_first: false,
+            impostor: std::sync::Mutex::new(None),
+            child: std::sync::Mutex::new(None),
+            starts: Default::default(),
+            ends: Default::default(),
+        })
+    }
+
+    /// Waits (bounded) for the launcher process to end and returns its status.
+    fn wait(&self) -> Option<std::process::ExitStatus> {
+        let mut g = self.child.lock().unwrap();
+        let c = g.as_mut()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(st) = c.try_wait().unwrap() {
+                return Some(st);
+            }
+            if Instant::now() > deadline {
+                let _ = c.kill();
+                return c.wait().ok();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl UnitControl for FakeUnits {
+    fn start(&self, _uid: u32) -> io::Result<()> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.impostor_first {
+            *self.impostor.lock().unwrap() = Some(connect(&self.socket)?);
+        }
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "sandbox::unit_launch::tests::launcher_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_SOCKET, &self.socket)
+            .env(CHILD_ENTRY, "worker")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        *self.child.lock().unwrap() = Some(child);
+        Ok(())
+    }
+
+    fn end(&self, _uid: u32) {
+        self.ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// This test process's own cgroup leaf: the stand-in for `nvstx-worker@<uid>.service`.
+fn own_unit() -> String {
+    let t = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let leaf = t.trim_end().rsplit('/').next().unwrap().to_owned();
+    assert!(
+        cgroup_in_unit(&t, &leaf),
+        "this test needs a cgroup v2 leaf under slices: {t:?}"
+    );
+    leaf
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nvstx-unit-broker-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn worker_exe() -> (PathBuf, [u8; 32]) {
+    let p = dep_info::example("seccomp_worker");
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &std::fs::read(&p).unwrap());
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(d.as_ref());
+    (p, digest)
+}
+
+fn me() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// ALLOW (R-21 to R-23, T-03's off-card half): the unit is started, its launcher connects as the expected uid from
+/// the expected cgroup, gets the executable, becomes the worker in place and answers `put.admit` both ways; the
+/// socket is gone once accepted; `end` ends the unit once, and the process with it.
+#[test]
+fn allow_start_in_unit_serves_and_end_ends_the_unit() {
+    let dir = scratch("allow");
+    let socket = dir.join("w.sock");
+    let units = FakeUnits::new(&socket);
+    let (exe, digest) = worker_exe();
+    let target = UnitTarget {
+        uid: me(),
+        unit: own_unit(),
+        socket: socket.clone(),
+    };
+    let mut w = start_in_unit(
+        units.clone(),
+        &target,
+        &exe,
+        digest,
+        Duration::from_secs(15),
+    )
+    .expect("the unit's worker starts");
+    assert!(!socket.exists(), "the socket is removed once accepted");
+    assert_eq!(w.digest(), digest);
+    let put = |w: &mut UnitWorker, md: &[(&str, &str)]| {
+        w.invoke(
+            HookId::from_name("put.admit").unwrap(),
+            md.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            "text/csv",
+            Duration::from_secs(2),
+        )
+    };
+    assert_eq!(
+        put(&mut w, &[("dataset-id", "ds-1")]),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(matches!(put(&mut w, &[]), Ok(GateOutcome::Deny { .. })));
+    w.end();
+    w.end();
+    drop(w);
+    assert_eq!(units.ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        units.wait().is_some_and(|s| !s.success()),
+        "the worker was killed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DENY (R-23): a peer outside the unit's cgroup, or with another uid, gets nothing (EOF; it never execs) and the unit
+/// is ended; nothing is left at the socket path.
+#[test]
+fn deny_a_peer_outside_the_unit_or_slot_gets_no_executable() {
+    let (exe, digest) = worker_exe();
+    for (tag, uid, unit, want) in [
+        (
+            "cgroup",
+            me(),
+            "nvstx-worker@1000042.service".to_owned(),
+            PeerRefusal::Cgroup,
+        ),
+        (
+            "uid",
+            me().wrapping_add(1),
+            own_unit(),
+            PeerRefusal::Uid(me()),
+        ),
+    ] {
+        let dir = scratch(tag);
+        let socket = dir.join("w.sock");
+        let units = FakeUnits::new(&socket);
+        let target = UnitTarget {
+            uid,
+            unit,
+            socket: socket.clone(),
+        };
+        // a refused peer is dropped and accept goes on, so the start ends only at the deadline
+        match start_in_unit(units.clone(), &target, &exe, digest, Duration::from_secs(3)) {
+            Err(UnitStartError::Peer(p)) => assert_eq!(p, want, "{tag}"),
+            Err(e) => panic!("{tag}: expected a peer refusal, got {e:?}"),
+            Ok(_) => panic!("{tag}: expected a peer refusal, got a worker"),
+        }
+        assert_eq!(
+            units.ends.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{tag}"
+        );
+        assert!(!socket.exists(), "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// DENY (INV-EXT-29): an executable whose bytes are not the pinned release starts no unit at all.
+#[test]
+fn deny_a_digest_mismatch_starts_no_unit() {
+    let dir = scratch("digest");
+    let socket = dir.join("w.sock");
+    let units = FakeUnits::new(&socket);
+    let (exe, _) = worker_exe();
+    let target = UnitTarget {
+        uid: me(),
+        unit: own_unit(),
+        socket: socket.clone(),
+    };
+    assert!(matches!(
+        start_in_unit(
+            units.clone(),
+            &target,
+            &exe,
+            [0x5a; 32],
+            Duration::from_secs(5)
+        ),
+        Err(UnitStartError::DigestMismatch)
+    ));
+    assert_eq!(units.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!socket.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MED-2 of the review, SEAM-19 §3.4: a peer with another uid that connects first is refused and closed, accept goes
+/// on, and the real launcher that connects next is served. The impostor is this test process itself, presented to the
+/// real check under another uid (a test cannot connect as another uid); the launcher's own connection is checked
+/// as it is.
+#[test]
+fn allow_a_wrong_uid_peer_first_does_not_block_the_launcher() {
+    let dir = scratch("impostor");
+    let socket = dir.join("w.sock");
+    let mut fake = FakeUnits::new(&socket);
+    Arc::get_mut(&mut fake).unwrap().impostor_first = true;
+    let units = fake;
+    let (exe, digest) = worker_exe();
+    let target = UnitTarget {
+        uid: me(),
+        unit: own_unit(),
+        socket: socket.clone(),
+    };
+    let seen = {
+        let units = units.clone();
+        move |pid: i32, uid: u32| {
+            if units.launcher_pid() == Some(pid) {
+                uid
+            } else {
+                uid.wrapping_add(1)
+            }
+        }
+    };
+    let control: Arc<dyn UnitControl> = units.clone();
+    let mut w = start_checked(
+        control,
+        &target,
+        &exe,
+        digest,
+        Duration::from_secs(15),
+        &seen,
+    )
+    .expect("the launcher is served after the impostor");
+    assert_eq!(w.refused_peers(), 1, "the impostor was refused and dropped");
+    assert_eq!(
+        w.invoke(
+            HookId::from_name("put.admit").unwrap(),
+            [("dataset-id".to_owned(), "ds-1".to_owned())].into(),
+            "text/csv",
+            Duration::from_secs(2),
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    // the impostor got nothing: its connection was closed with no message
+    let imp = units.impostor.lock().unwrap().take().unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(rustix::io::read(&imp, &mut buf).unwrap(), 0);
+    w.end();
+    let _ = std::fs::remove_dir_all(&dir);
 }

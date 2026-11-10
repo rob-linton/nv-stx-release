@@ -190,6 +190,11 @@ struct DevWorkerValues {
     scratch: String,
     /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
     release_digest: String,
+    /// WP-D1-07 t2b-2: a worker slot uid. Present: the worker runs as `nvstx-worker@<slot_uid>.service`, started
+    /// through systemd (SEAM-16 §12.2, SEAM-19 §3.5), not under the local-development launch, and `scratch` is not
+    /// used. Absent: the local-development launch.
+    #[serde(default)]
+    slot_uid: Option<u32>,
 }
 
 /// The key path of the supervised worker's table.
@@ -206,6 +211,8 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) scratch: PathBuf,
     /// The digest the executed bytes must have.
     pub(crate) release_digest: [u8; 32],
+    /// The worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -229,10 +236,22 @@ fn dev_worker(
             "exe and scratch must be absolute paths",
         ));
     }
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::SlotUid::new(uid).ok_or_else(|| {
+                field(
+                    DEV_WORKER_KEY,
+                    "slot_uid must be a worker slot uid (SEAM-19 §3.4 slot map)",
+                )
+            })?,
+        ),
+    };
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
+        slot,
     }))
 }
 

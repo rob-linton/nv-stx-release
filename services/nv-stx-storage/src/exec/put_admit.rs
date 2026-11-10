@@ -77,15 +77,22 @@ pub(crate) fn supervised_gate(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Arc<dyn HookDispatcher>> {
     use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
+    let key = WorkerKey {
+        binding: DEV_WORKER_BINDING,
+        generation: 1,
+        digest: w.release_digest,
+    };
+    // WP-D1-07 t2b-2: with a slot, the worker is a systemd unit (SEAM-16 §12.2), otherwise the local-development launch
+    if let Some(slot) = w.slot {
+        let launcher = crate::workers::SystemdLauncher::new(
+            crate::workers::WorkerUnits::system(),
+            slot,
+            w.exe.clone(),
+        );
+        return Ok(Arc::new(SupervisedGate::new(launcher, key)));
+    }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
-    Ok(Arc::new(SupervisedGate::new(
-        launcher,
-        WorkerKey {
-            binding: DEV_WORKER_BINDING,
-            generation: 1,
-            digest: w.release_digest,
-        },
-    )))
+    Ok(Arc::new(SupervisedGate::new(launcher, key)))
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With
