@@ -102,6 +102,26 @@ fn read_request(s: &mut impl Read) -> Option<Received> {
     Some(Received { head, body })
 }
 
+/// How long a collector waits for each scripted connection.
+const ACCEPT_WAIT: Duration = Duration::from_secs(10);
+
+/// The next connection on the non-blocking `l`, or `None` when none arrives within `wait`.
+fn accept_within(l: &TcpListener, wait: Duration) -> Option<std::net::TcpStream> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match l.accept() {
+            Ok((tcp, _)) => return Some(tcp),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn collector(pki: &Pki, script: Vec<Vec<u8>>) -> Collector {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -119,9 +139,15 @@ fn collector(pki: &Pki, script: Vec<Vec<u8>>) -> Collector {
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s2 = Arc::clone(&seen);
+    // a scripted connection that never comes ends the collector within ACCEPT_WAIT, so the test's assertions on what it
+    // saw fail instead of the join hanging
+    l.set_nonblocking(true).unwrap();
     let thread = std::thread::spawn(move || {
         for answer in script {
-            let Ok((tcp, _)) = l.accept() else { return };
+            let Some(tcp) = accept_within(&l, ACCEPT_WAIT) else {
+                return;
+            };
+            tcp.set_nonblocking(false).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap();
             let mut tls = rustls::StreamOwned::new(conn, tcp);
