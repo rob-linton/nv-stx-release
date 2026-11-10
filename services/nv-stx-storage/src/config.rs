@@ -616,7 +616,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
+    for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
         *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
