@@ -5,7 +5,7 @@
   "info": {
     "title": "nv-stx development API (/dev/v1, PDK console)",
     "version": "1.0.0-m0",
-    "description": "The /dev/v1 extension schemas (SEAM-17 §3.18.5, §3.26; OD-MGT-16 closed (a)): served by nv-stx-console in its pdk role only; any other role answers every /dev/v1 path with the concealed 404 (SEAM-23 OD-CON-25). D abbreviates /dev/v1/sessions/{session_id}; every D/ route answers only the session's creator, and another principal's, a missing or (for writes) a dead session is the concealed 404 before any handler runs. Every operation is console authority on console.api and development-only. Written by hand, not generated. Served operations carry the request and response bodies the console builds and parses on main (services/nv-stx-console/src/api/dev.rs); an operation marked with x-nv-stx-stage is planned for DEV-1 (SEAM-17 §9): not served, the console answers it as an unknown path (the concealed 404), and it has no frozen body. Its method and verb paths follow the served D/builds forms (create = POST collection, list = GET collection, detail = GET item, other verbs = POST item/<verb>, remove = DELETE item) and are frozen with the slice that serves them. x-nv-stx-action is the console action gate's row (SEAM-23 §11, services/nv-stx-console/src/api/actions.rs); a served operation without one is unlisted there and needs console.admin. Problem statuses come from the code's SEAM-20 kind (a card refusal passes through with the card's code)."
+    "description": "The /dev/v1 extension schemas (SEAM-17 §3.18.5, §3.26; OD-MGT-16 closed (a)): served by nv-stx-console in its pdk role only; any other role answers every /dev/v1 path with the concealed 404 (SEAM-23 OD-CON-25). D abbreviates /dev/v1/sessions/{session_id}; every D/ route answers only the session's creator, and another principal's, a missing or (for writes) a dead session is the concealed 404 before any handler runs. Every operation is console authority on console.api and development-only. Written by hand, not generated. Served operations carry the request and response bodies the console builds and parses on main (services/nv-stx-console/src/api/dev.rs); an operation marked with x-nv-stx-stage is planned for DEV-1 (SEAM-17 §9): not served and with no frozen body; after the session (401), the action gate (403; a planned operation has no gate row, so it needs console.admin) and the D/ owner check (the concealed 404), the console answers it 501 unsupported_feature with detail_code ERR_FEATURE_PLANNED (SEAM-17 INV-MGT-34), its list read from these markers. Its method and verb paths follow the served D/builds forms (create = POST collection, list = GET collection, detail = GET item, other verbs = POST item/<verb>, remove = DELETE item) and are frozen with the slice that serves them. x-nv-stx-action is the console action gate's row (SEAM-23 §11, services/nv-stx-console/src/api/actions.rs); a served operation without one is unlisted there and needs console.admin. Problem statuses come from the code's SEAM-20 kind (a card refusal passes through with the card's code)."
   },
   "servers": [
     {
@@ -499,6 +499,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -516,6 +517,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -774,6 +776,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -788,6 +791,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -805,6 +809,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -822,6 +827,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -836,6 +842,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -853,6 +860,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -870,6 +878,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -887,6 +896,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -904,6 +914,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -921,6 +932,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -938,6 +950,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -955,6 +968,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -972,6 +986,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -986,6 +1001,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1003,6 +1019,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1017,6 +1034,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1034,6 +1052,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1048,6 +1067,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1065,6 +1085,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1082,6 +1103,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1099,6 +1121,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1179,6 +1202,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
@@ -1196,6 +1220,7 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],

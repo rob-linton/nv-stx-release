@@ -35,6 +35,7 @@ use std::net::SocketAddr;
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_types::id::NodeId;
 
+use super::dev_openapi;
 use super::{PASSWORD, ask, client, code, login, node_token};
 use crate::store::tests::scratch;
 use crate::store::{
@@ -1115,10 +1116,13 @@ fn the_session_view_renders_each_pinned_development_epoch_as_a_decimal_string() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// nv-stx3's ruling (2), 10 November 2026 (INV-MGT-34), through the real route.
+/// nv-stx3's ruling (2), 10 November 2026 (INV-MGT-34), and ruling (a) on #1798, through the real route. The planned
+/// rows are every operation `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage`, read from the
+/// document here as in the code, never a hand list. The refusal order is 401, 403, the concealed 404, then 501.
 ///
 /// - ALLOW: the session's creator, a console administrator, gets 501 `unsupported_feature` / `ERR_FEATURE_PLANNED` on
-///   every planned `D/…` row, and nothing is written.
+///   every planned `D/…` row, and nothing is written; a served operation (`GET D/builds`) still answers its 200, to a
+///   console.read-only administrator too.
 /// - DENY: an unknown `/dev/v1` path, or a planned path under a method it does not list, is the concealed 404; no
 ///   session is the 401 (authentication before the planned answer); console.read-only holds no planned row (403
 ///   `AUZ_DENIED`); another creator's session and an unknown session are the concealed 404; none writes anything.
@@ -1178,25 +1182,26 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
         assert_eq!(st, 201, "{body}");
         let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
         let base = format!("/dev/v1/sessions/{ds}");
-        let planned = |base: &str| {
-            [
-                ("POST", format!("{base}/reset")),
-                ("POST", format!("{base}/reseed")),
-                ("POST", format!("{base}/deployments")),
-                ("GET", format!("{base}/deployments/1")),
-                ("POST", format!("{base}/runs")),
-                ("GET", format!("{base}/runs")),
-                ("GET", format!("{base}/runs/1")),
-                ("POST", format!("{base}/runs/1/cancel")),
-                ("GET", format!("{base}/requests/rq_x/explanation")),
-                ("GET", format!("{base}/jobs/dj_x/explanation")),
-                ("POST", format!("{base}/faults")),
-                ("DELETE", format!("{base}/faults/1")),
-                ("GET", format!("{base}/checkpoints")),
-                ("POST", format!("{base}/bundles/1/restore")),
-                ("POST", format!("{base}/bundles/1/export")),
-            ]
+        // every operation the document marks planned (`x-nv-stx-stage`), read from the document itself, never a hand
+        // list (nv-stx3's ruling (a) on #1798), under the session `s`
+        let doc: serde_json::Value = serde_json::from_str(dev_openapi::DOC).unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let planned = |s: &str| -> Vec<(String, String)> {
+            dev_openapi::operations(&doc)
+                .into_iter()
+                .filter(|(_, _, op)| dev_openapi::planned(op))
+                .map(|(m, t, _)| {
+                    let path = dev_openapi::concrete(&t, s, &card, &digest);
+                    (m, path)
+                })
+                .collect()
         };
+        assert!(
+            !planned(&ds).is_empty(),
+            "the document marks no planned operation"
+        );
+        // a served operation, unaffected by the planned answer: the session's builds (a console.read-only row)
+        let served = format!("{base}/builds");
         let concealed = |st: u16, out: &str, what: &str| {
             assert_eq!(
                 (st, val(out)["code"].clone(), code(out)),
@@ -1207,8 +1212,8 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
         let before = journal();
 
         // ALLOW: the creator, a console administrator: 501 unsupported_feature on every planned row
-        for (method, path) in planned(&base) {
-            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
             assert_eq!(
                 (st, val(&out)["code"].clone(), code(&out)),
                 (
@@ -1219,6 +1224,9 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
                 "{method} {path}: {out}"
             );
         }
+        // ALLOW (PRESERVE): a served operation is unaffected, its own 200 for the creator
+        let (st, out) = ask(call("GET", &served, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "GET {served}: {out}");
 
         // DENY: an unknown path, and a planned path under a method it does not list, stay the concealed 404; the whole
         // debug-sessions family is retired (q78, docs PR #1637), so every path of it is unknown, never planned
@@ -1243,9 +1251,12 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
             "a planned or unknown D/ request writes nothing"
         );
 
-        // DENY: no session is the 401, before the planned answer
-        for (method, path) in planned(&base) {
-            let (st, out) = ask(call(method, &path, None)).await.unwrap();
+        // DENY: no session is the 401, before the planned answer (the served operation too)
+        for (method, path) in planned(&ds)
+            .into_iter()
+            .chain([("GET".to_owned(), served.clone())])
+        {
+            let (st, out) = ask(call(&method, &path, None)).await.unwrap();
             assert_eq!(
                 (st, code(&out).as_str()),
                 (401, "AUZ_TOKEN_INVALID"),
@@ -1253,25 +1264,28 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
             );
         }
 
-        // DENY: console.read-only holds no planned row (no ROUTE_ACTIONS row: console.admin only)
+        // DENY: console.read-only holds no planned row (no ROUTE_ACTIONS row: console.admin only), the 403 before the
+        // planned answer; PRESERVE: it still reads the served D/builds (a read row)
         held.store()
             .set_role(principal, ConsoleRole::ReadOnly)
             .unwrap();
-        for (method, path) in planned(&base) {
-            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
             assert_eq!(
                 (st, code(&out).as_str()),
                 (403, "AUZ_DENIED"),
                 "{method} {path}: {out}"
             );
         }
+        let (st, out) = ask(call("GET", &served, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "read-only GET {served}: {out}");
         held.store()
             .set_role(principal, ConsoleRole::Admin)
             .unwrap();
 
         // DENY: an unknown session and another creator's session are the concealed 404
-        for (method, path) in planned("/dev/v1/sessions/ds_unknown") {
-            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+        for (method, path) in planned("ds_unknown") {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
             concealed(st, &out, &format!("{method} {path}"));
         }
         let other = "pr_".to_owned() + &"c".repeat(26);
@@ -1287,8 +1301,8 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
         });
         assert!(moved.is_ok());
         let after_move = journal();
-        for (method, path) in planned(&base) {
-            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+        for (method, path) in planned(&ds) {
+            let (st, out) = ask(call(&method, &path, Some(&admin))).await.unwrap();
             concealed(st, &out, &format!("{method} {path}"));
         }
         assert_eq!(

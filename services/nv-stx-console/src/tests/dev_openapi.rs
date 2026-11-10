@@ -6,8 +6,9 @@
 //!   the concealed 404 an unrouted path gets, and a JSON success carries exactly the members its documented schema
 //!   lists. The two card reads need an active session with a live channel, so they are checked against the router's
 //!   own parser ([`card_read_path`]) instead.
-//! - Every planned operation (`x-nv-stx-stage`) answers the concealed 404, the same as an undocumented path
-//!   (PRESERVE: the unknown path below).
+//! - Every planned operation (`x-nv-stx-stage`) answers 501 `unsupported_feature` with `ERR_FEATURE_PLANNED` to the
+//!   session's creator (SEAM-17 INV-MGT-34; nv-stx3's ruling (a) on #1798, 10 November 2026), while an undocumented
+//!   path stays the concealed 404 (PRESERVE: the unknown path below).
 //! - Every `/dev/v1` row of the action gate is a served operation of the document, and every served operation's
 //!   `x-nv-stx-action` is what the gate requires for it (none: the gate does not list it).
 
@@ -26,10 +27,10 @@ use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
 use crate::{TLS_CERT_FILE, init, prepare};
 
-const DOC: &str = include_str!("../../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
+pub(super) const DOC: &str = include_str!("../../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
 
 /// `(METHOD, path template, operation)`, by path (serde_json's map order).
-fn operations(doc: &Value) -> Vec<(String, String, Value)> {
+pub(super) fn operations(doc: &Value) -> Vec<(String, String, Value)> {
     let mut out = Vec::new();
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (m, op) in item.as_object().unwrap() {
@@ -41,12 +42,12 @@ fn operations(doc: &Value) -> Vec<(String, String, Value)> {
     out
 }
 
-fn planned(op: &Value) -> bool {
+pub(super) fn planned(op: &Value) -> bool {
     op.get("x-nv-stx-stage").is_some()
 }
 
 /// The template with each `{name}` replaced: the session, the card, record 1, the artifact, or a placeholder.
-fn concrete(template: &str, ds: &str, card: &str, digest: &str) -> String {
+pub(super) fn concrete(template: &str, ds: &str, card: &str, digest: &str) -> String {
     template
         .split('/')
         .map(|s| match s {
@@ -212,11 +213,13 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
             let (st, out) = ask(request(m, &path, &admin, body.as_ref())).await.unwrap();
             if planned(op) {
                 held += 1;
+                let got: Value = serde_json::from_str(&out).unwrap();
                 assert_eq!(
-                    (st, serde_json::from_str::<Value>(&out).unwrap()["code"].clone()),
-                    (404, "not_found".into()),
-                    "{what}: a planned operation is not routed"
+                    (st, got["code"].clone(), got["detail_code"].clone()),
+                    (501, "unsupported_feature".into(), "ERR_FEATURE_PLANNED".into()),
+                    "{what}: a planned operation is unsupported_feature (INV-MGT-34), not served"
                 );
+                assert!(op["responses"]["501"].is_object(), "{what}: 501 undocumented");
                 continue;
             }
             served += 1;
