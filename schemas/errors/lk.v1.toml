@@ -159,3 +159,22 @@ message        = "This bucket does not accept Object Lock settings; nothing was 
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-06 §6.2 row 15 (lock settings on a bucket without Object Lock); SEAM-20 §3.6 LK row (state_conflict, no). Interim (S4.6 Object Lock slice 1): the version-lifecycle provider admits a legal hold only in a versioning-Enabled bucket until slice 2's bucket Object Lock configuration"
+
+# S4.6 Object Lock slice 2 step 2d: at its §6.2 table position (row 17, held until now; the held rule above, never the
+# next free ordinal), with SEAM-20 §3.6's LK kind and retry (freshness_unavailable, backoff with a long hint); no
+# per-code `s3` override: the kind default renders, 503 ServiceUnavailable, as §6.2 gives. Raised when a PUT or a
+# CompleteMultipartUpload would publish into a bucket whose default retention rule needs a qualified "now" that no
+# build has today (owner ruling nv-stx-8c condition 7, 10 November 2026; OD-LK-07 interim); never published unprotected.
+
+[[code]]
+name           = "LK_TIME_UNQUALIFIED"
+ordinal        = 17
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "lk.time_unqualified"
+message        = "Trusted time is not qualified, so this bucket's default retention cannot be applied; nothing was written. Try again later."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 17, §3.14.2 (a default retention is qualified.upper + period) and OD-LK-07 (interim: reject while time is unqualified); SEAM-20 §3.6 LK row (freshness_unavailable, backoff); MVP §7 L552"

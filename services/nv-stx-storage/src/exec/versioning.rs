@@ -18,7 +18,8 @@ use nv_stx_extension_api::version_lifecycle::{
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_object_io::pipeline::versioning::{
     DefaultRetention, DeleteDisposition, LegalHold, LockConfig, LockOwner, PublicVersion,
-    PublishDisposition, RetentionMode, RetentionPeriod, Supersede, VersionPolicy,
+    PublishDisposition, QualifiedTime, Retention, RetentionMode, RetentionPeriod, Supersede,
+    VersionPolicy,
 };
 
 /// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
@@ -112,6 +113,46 @@ impl VersionPolicy for Adapter {
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         self.0.admit_removal(lock)
     }
+    // S4.6 Object Lock slice 2 step 2d: the default rule at publication, passed through (pure, 7(iii))
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<Retention>, NvStxError> {
+        let now = now.map(|t| ext::QualifiedTime {
+            lower_ms: t.lower_ms,
+            upper_ms: t.upper_ms,
+        });
+        self.0.effective_retention(bucket_lock, now).map(|r| {
+            r.map(|r| Retention {
+                mode: match r.mode {
+                    ext::RetentionMode::Governance => RetentionMode::Governance,
+                    ext::RetentionMode::Compliance => RetentionMode::Compliance,
+                },
+                retain_until_ms: r.retain_until_ms,
+            })
+        })
+    }
+}
+
+/// SEAM-05 W1 for a PutObject (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(i)): the bucket's default
+/// retention rule judged on field 64 as the `Dispatch`'s view read it from 0x03 (storage's own read; the lb never sees
+/// it), with this publication's time sample, before `Accepted`, so a refused PUT stages nothing. A request with no view
+/// or no bucket judges no field 64 (its admission is refused elsewhere). G11 at publication stays authoritative.
+///
+/// # Errors
+/// As object-io's `default_retention_gate`: `LK_TIME_UNQUALIFIED` for a rule (no build has qualified time), and the
+/// fail-closed refusals of a lock-enabled bucket with no, an unavailable or another provider.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn admit_put_retention(
+    policy: Option<&dyn VersionPolicy>,
+    view: Option<&super::bed_authority::ExecView>,
+) -> Result<(), NvStxError> {
+    nv_stx_object_io::pipeline::versioning::default_retention_gate(
+        policy,
+        view.map_or(&[][..], super::bed_authority::ExecView::bucket_lock),
+        super::put::retention_time_sample(),
+    )
 }
 
 fn hold_of(h: ext::LegalHold) -> LegalHold {

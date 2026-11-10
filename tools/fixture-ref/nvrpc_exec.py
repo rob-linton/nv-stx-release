@@ -366,6 +366,14 @@ def principal_target(op=1):
     return target(10, u(1, op))                                  # PrincipalTarget { op }; 1 CREATE
 
 
+BUCKET_OP_CREATE, BUCKET_OP_DELETE = struct.pack(">H", 2), struct.pack(">H", 3)  # CreateBucket / DeleteBucket
+
+
+def bucket_target(op, name=b"", bucket=b"", document=b"", lock=False):
+    # BucketTarget: op 1 (1 CREATE, 2 DELETE, 9 GET_LOCK_CONFIG), name 2, bucket 3, document 4, object_lock_enabled 7
+    return target(9, u(1, op) + b(2, name) + b(3, bucket) + b(4, document) + u(7, lock))
+
+
 def principal_done(principal=bytes([0x61] * 16), akid=AKID, secret=bytes([0x5E] * 30), commit=bytes([0x7C] * 16)):
     # PrincipalDone: principal_id 1, access_key_id 2, secret 3 (synthetic bytes, never a real secret), commit_id 4
     return b(1, principal) + b(2, akid) + b(3, secret) + b(4, commit)
@@ -530,6 +538,21 @@ def cases():
         ("completed-principal-zero-principal", "completed-principal",
          completed(6, principal_done(principal=bytes(16))), "BadId"),
         ("completed-principal-as-put", "completed-put", completed(6, principal_done()), "BodyMismatch"),
+        # S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): BucketTarget
+        # (TargetIdentity field 9) field 7 `object_lock_enabled`, a CREATE-only flag (feature bit 23); `document` on a
+        # CREATE stays refused (the withdrawn [1] overload); the Dispatch's op is the 2-byte S3OperationId
+        ("dispatch-bucket-create", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(1, name=b"photos"), op=BUCKET_OP_CREATE)), "ok"),
+        ("dispatch-bucket-create-lock-enabled", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(1, name=b"photos", lock=True), op=BUCKET_OP_CREATE)), "ok"),
+        ("dispatch-bucket-create-document-1", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(1, name=b"photos", document=b"\x01"), op=BUCKET_OP_CREATE)),
+         "Unexpected"),
+        ("dispatch-bucket-delete-lock-enabled", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(2, bucket=BUCKET, lock=True), op=BUCKET_OP_DELETE)), "Unexpected"),
+        ("dispatch-bucket-get-lock-config-lock-enabled", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(9, bucket=BUCKET, lock=True), op=struct.pack(">H", 41))),
+         "Unexpected"),
     ]
     c += meta_cases()
     return c

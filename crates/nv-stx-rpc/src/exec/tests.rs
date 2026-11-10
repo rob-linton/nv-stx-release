@@ -1708,6 +1708,7 @@ fn bucket_policy_targets_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1777,6 +1778,7 @@ fn bucket_versioning_target_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1814,12 +1816,72 @@ fn bucket_versioning_target_both_halves() {
     );
 }
 
+/// S4.6 Object Lock slice 2, `BucketTarget.object_lock_enabled` (tag 7; SEAM-08 co-owner ruling, lane nv-stx-8c, 10
+/// November 2026). ALLOW: a CREATE with the flag set, and without it. DENY: the flag set on every other bucket op is
+/// refused `Unexpected` as PROTOCOL_VIOLATION (the receiver's own rule: storage honours it only on CREATE), each with a
+/// target otherwise valid for its op.
+#[test]
+fn object_lock_enabled_is_a_create_flag_only() {
+    let target = |op: u32, code: u16, flag: bool| {
+        let (name, bucket, document, release_digest, grant_id) = match op {
+            BUCKET_OP_CREATE => (b"new-bucket".to_vec(), vec![], vec![], vec![], vec![]),
+            BUCKET_OP_PUT_POLICY => (vec![], vec![0x66; 16], b"{}".to_vec(), vec![], vec![]),
+            BUCKET_OP_PUT_VERSIONING => (vec![], vec![0x66; 16], vec![2], vec![], vec![]),
+            BUCKET_OP_PUT_LOCK_CONFIG => (vec![], vec![0x66; 16], vec![0; 6], vec![], vec![]),
+            BUCKET_OP_CREATE_GRANT => (vec![], vec![0x66; 16], vec![], vec![0xD1; 32], vec![]),
+            BUCKET_OP_REVOKE_GRANT => (vec![], vec![0x66; 16], vec![], vec![], vec![0xD2; 16]),
+            _ => (vec![], vec![0x66; 16], vec![], vec![], vec![]),
+        };
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name,
+            bucket,
+            document,
+            release_digest,
+            grant_id,
+            object_lock_enabled: flag,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    // the contract's literal, never the constant under test: CreateBucket's S3OperationId
+    let create = target(BUCKET_OP_CREATE, 2, true);
+    assert_eq!(dispatched(&create), Ok(TargetKind::Bucket));
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE, 2, false)),
+        Ok(TargetKind::Bucket)
+    );
+    for (op, code) in [
+        (BUCKET_OP_DELETE, 3u16),
+        (BUCKET_OP_PUT_POLICY, 8),
+        (BUCKET_OP_DELETE_POLICY, 13),
+        (BUCKET_OP_PUT_VERSIONING, 7),
+        (BUCKET_OP_CREATE_GRANT, 56),
+        (BUCKET_OP_REVOKE_GRANT, 57),
+        (BUCKET_OP_PUT_LOCK_CONFIG, 40),
+        (BUCKET_OP_GET_LOCK_CONFIG, 41),
+    ] {
+        // PRESERVE: the same target without the flag is admitted
+        assert_eq!(
+            dispatched(&target(op, code, false)),
+            Ok(TargetKind::Bucket),
+            "op {op}"
+        );
+        let r = validate_envelope(&target(op, code, true), negotiated()).expect_err("refused");
+        assert_eq!(
+            (r.name(), r.status()),
+            ("Unexpected", RpcStatus::ProtocolViolation),
+            "op {op}"
+        );
+    }
+}
+
 /// S4.6 Object Lock slice 2: a PUT_LOCK_CONFIG names its bucket and carries one 6-byte configuration, a GET_LOCK_CONFIG
-/// its bucket only; their Dispatch's `op` is S3OperationId 40 or 41; a CREATE carries no document or the one flag byte;
-/// the answer's `object_lock` is a configuration when present. PRESERVE: no rule, each mode and unit, the read, both
-/// creates, an answer with and without a configuration. DENY: an empty, 5- or 7-byte document, an unknown mode or unit, a
-/// rule of amount 0, a half rule, a GET with a document, a name, a zero bucket, the other op's code, a CREATE with any
-/// other document, and a malformed answer.
+/// its bucket only; their Dispatch's `op` is S3OperationId 40 or 41; a CREATE carries no document (its Object Lock flag
+/// is `object_lock_enabled`, [`object_lock_enabled_is_a_create_flag_only`]); the answer's `object_lock` is a
+/// configuration when present. PRESERVE: no rule, each mode and unit, the read, a create, an answer with and without a
+/// configuration. DENY: an empty, 5- or 7-byte document, an unknown mode or unit, a rule of amount 0, a half rule, a GET
+/// with a document, a name, a zero bucket, the other op's code, a CREATE with any document, and a malformed answer.
 #[test]
 fn bucket_lock_config_targets_both_halves() {
     // the contract's literals, never the constants under test
@@ -1841,6 +1903,7 @@ fn bucket_lock_config_targets_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1908,19 +1971,14 @@ fn bucket_lock_config_targets_both_halves() {
             );
         }
     }
-    // CREATE: no document, or exactly the flag byte
+    // CREATE carries no document at all, as on main (the SEAM-08 co-owner ruling of 10 November 2026 moved the Object
+    // Lock flag to `object_lock_enabled`, tag 7)
     let create = |doc: Vec<u8>| target(BUCKET_OP_CREATE, 2, b"new-bucket", Vec::new(), doc);
-    for doc in [vec![], vec![CREATE_OBJECT_LOCK_ENABLED]] {
+    assert_eq!(dispatched(&create(vec![])), Ok(TargetKind::Bucket));
+    for doc in [vec![0], vec![1], vec![2], vec![1, 1], vec![0; 6]] {
         assert_eq!(
             dispatched(&create(doc.clone())),
-            Ok(TargetKind::Bucket),
-            "{doc:?}"
-        );
-    }
-    for doc in [vec![0], vec![2], vec![1, 1], vec![0; 6]] {
-        assert_eq!(
-            dispatched(&create(doc.clone())),
-            Err("Inconsistent"),
+            Err("Unexpected"),
             "{doc:?}"
         );
     }
@@ -1967,6 +2025,7 @@ fn bucket_grant_targets_both_halves() {
             document: Vec::new(),
             release_digest: digest,
             grant_id: grant,
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2096,6 +2155,7 @@ fn bucket_target_both_halves() {
             document: Vec::new(),
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled: false,
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {

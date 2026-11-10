@@ -55,6 +55,17 @@ pub(crate) fn seed_bucket_in(
     versioning: Versioning,
     state: BucketState,
 ) {
+    seed_bucket_lock(md, ctx, versioning, state, Vec::new());
+}
+
+/// [`seed_bucket_in`] with field 64 `field64` (S4.6 Object Lock slice 2: present = lock-enabled).
+fn seed_bucket_lock(
+    md: &Mem,
+    ctx: &RequestContext,
+    versioning: Versioning,
+    state: BucketState,
+    field64: Vec<u8>,
+) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -67,7 +78,7 @@ pub(crate) fn seed_bucket_in(
         bucket_policy_generation: 1,
         state: state as i32,
         context: b.to_cbe_vec(),
-        provider_attachment: Vec::new(),
+        provider_attachment: field64,
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -90,6 +101,7 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         checksum_alg: 0,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
         versioning: None,
+        retention_time: None,
     }
 }
 
@@ -644,6 +656,7 @@ fn complete_event(
             gated: None,
             gate: None,
             versioning: None,
+            retention_time: None,
         },
     ))
 }
@@ -1016,8 +1029,69 @@ fn complete_bound(
             gated: None,
             gate: None,
             versioning: p,
+            retention_time: None,
         },
     ))
+}
+
+/// S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): CompleteMultipartUpload publishes through its own
+/// transaction, so G11 runs there too. RACE/DENY: an upload begun in a lock-enabled bucket with no rule, whose bucket
+/// then gets a default rule, is refused `LK_TIME_UNQUALIFIED` at Complete: nothing is written and the upload stays
+/// `Initiated` (never published unprotected). Create judges the rule too (advisory): with the rule present a Create is
+/// refused the same way and writes nothing. ALLOW: with no rule the same upload completes as an Enabled bucket's
+/// version.
+#[test]
+fn complete_and_create_refuse_a_default_rule_without_qualified_time() {
+    use crate::pipeline::versioning::tests::{Locking, lock_enabled_field64, rule_field64};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
+    let before = rows(&md);
+    assert_eq!(
+        complete_bound(&md, &ctx, Some(&Locking))
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(rows(&md), before, "Complete published nothing");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // Create, advisory: refused before it writes an upload
+    let md2 = Mem::default();
+    seed_bucket_lock(
+        &md2,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
+    let k = key(KEY);
+    let req = UploadRequest {
+        versioning: Some(&Locking),
+        ..upload_req(&ctx, &k, 0xC1)
+    };
+    let before = rows(&md2);
+    assert_eq!(
+        block_on(create_upload(&md2, &req)).unwrap_err().code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(rows(&md2), before, "Create wrote nothing");
+    // ALLOW: the rule gone (a lock-enabled bucket with none), the same upload completes
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        lock_enabled_field64(),
+    );
+    complete_bound(&md, &ctx, Some(&Locking)).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
 }
 
 /// The generations of the PUTs the versioned Complete tests publish before it. `Case` numbers its records from the
@@ -2115,6 +2189,8 @@ fn complete_req<'a>(
         metadata: None,
         gated: None,
         gate: None,
+        versioning: None,
+        retention_time: None,
     }
 }
 

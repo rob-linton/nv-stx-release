@@ -27,7 +27,7 @@ use nv_stx_rpc::exec::{
     BUCKET_OPERATION_CREATE, BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_DELETE,
     BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_GET_LOCK_CONFIG,
     BUCKET_OPERATION_PUT_LOCK_CONFIG, BUCKET_OPERATION_PUT_POLICY, BUCKET_OPERATION_PUT_VERSIONING,
-    BUCKET_OPERATION_REVOKE_GRANT, CREATE_OBJECT_LOCK_ENABLED,
+    BUCKET_OPERATION_REVOKE_GRANT,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -68,6 +68,20 @@ pub(super) struct Create<'r, 'p> {
 fn internal(what: &str) -> S3Error {
     tracing::error!(what, "a CreateBucket cannot be formed");
     S3Error::code(err::ERR_INTERNAL)
+}
+
+/// S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): an Object Lock request
+/// (`needed`: a lock-enabled CreateBucket, or bucket op 8/9) goes only on a session whose storage negotiated feature
+/// bit 23 `exec.object-lock-config`; on any other the lb answers 501 NotImplemented itself and dispatches nothing.
+fn object_lock_negotiated(exec: &ExecClient, needed: bool) -> Result<(), S3Error> {
+    // SEAM-08 INV-RPC-05: never sent to a storage that did not offer the bit
+    if needed && !exec.negotiated(nv_stx_rpc::features::Feature::EXEC_OBJECT_LOCK_CONFIG) {
+        tracing::debug!(
+            "exec: an Object Lock request on a session without bit 23; 501, nothing dispatched"
+        );
+        return Err(S3Error::code(err::ERR_FEATURE_NOT_INSTALLED));
+    }
+    Ok(())
 }
 
 /// The generations a create pins (SEAM-08 §3.8): the decision's view, and generation 1 for the bucket pipeline the
@@ -195,13 +209,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         )
         .map_err(domain)?;
         // S4.6 Object Lock slice 2: `x-amz-bucket-object-lock-enabled: true` (CP-021's head check, already passed, read
-        // again here: it is pure) is the one flag byte; storage creates the bucket lock-enabled and versioning Enabled
-        // in the create's transaction, or refuses it (no provider 501, unavailable 503), never a plain bucket
-        let document = if nv_stx_cp_021_s3::bucket::create_bucket_args(c.p)?.object_lock {
-            vec![CREATE_OBJECT_LOCK_ENABLED]
-        } else {
-            Vec::new()
-        };
+        // again here: it is pure) is BucketTarget.object_lock_enabled (tag 7; SEAM-08 co-owner ruling, lane nv-stx-8c,
+        // 10 November 2026); storage creates the bucket lock-enabled and versioning Enabled in the create's transaction,
+        // or refuses it (no provider 501, unavailable 503), never a plain bucket
+        let object_lock_enabled = nv_stx_cp_021_s3::bucket::create_bucket_args(c.p)?.object_lock;
+        // SEAM-08 INV-RPC-05: only a storage that negotiated bit 23 reads the flag (an older one would create a plain
+        // bucket), so without it the lb answers 501 itself and dispatches nothing
+        object_lock_negotiated(exec, object_lock_enabled)?;
         let (capability_id, token) = issue_bucket(&ctx, accepted, &authority, name, peer)?;
         let parts = DispatchParts {
             // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
@@ -219,9 +233,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             op: px::BUCKET_OP_CREATE,
             name: name.to_vec(),
             bucket: Vec::new(),
-            document,
+            document: Vec::new(),
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled,
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -328,6 +343,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 )
             }
         };
+        // S4.6 Object Lock slice 2, SEAM-08 INV-RPC-05: ops 8/9 go only to a storage that negotiated bit 23; on any
+        // other session the lb answers 501 itself, before a context or a token exists, and dispatches nothing
+        object_lock_negotiated(
+            exec,
+            matches!(
+                target_op,
+                px::BUCKET_OP_PUT_LOCK_CONFIG | px::BUCKET_OP_GET_LOCK_CONFIG
+            ),
+        )?;
         let peer = exec.peer();
         let scope = *d.authority.scope();
         let bucket = d.decided.bucket.clone();
@@ -384,6 +408,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             document,
             release_digest,
             grant_id,
+            object_lock_enabled: false,
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);

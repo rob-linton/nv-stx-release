@@ -57,6 +57,12 @@ pub struct ExecFacts {
     pub namespace: Option<NamespaceAuthorityView>,
     /// The asked bucket's context, or `None` when it is absent, not this namespace's or not `Active`.
     pub bucket: Option<BucketContext>,
+    /// S4.6 Object Lock slice 2 step 2d: that bucket's BucketRecord field 64 (its Object Lock attachment, the
+    /// provider's bytes in their SEAM-02 header) from the same snapshot, unread; empty when absent (not lock-enabled)
+    /// or when [`ExecFacts::bucket`] is `None`. Storage's own read (owner ruling nv-stx-8c condition 3: the lb never
+    /// sees field 64, and `ReadPolicyState` is not widened): its PUT admission judges the default rule on it, and a
+    /// one-sync PUT's view refuses one-sync for a lock-enabled bucket.
+    pub bucket_lock: Vec<u8>,
     /// The scope's endpoints at their current generation.
     pub endpoints: Vec<(EndpointId, EndpointGeneration)>,
 }
@@ -629,13 +635,14 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
             Some(namespace_view(&s, stripe0)?)
         }
     };
-    let bucket = match bucket {
-        None => None,
+    let (bucket, bucket_lock) = match bucket {
+        None => (None, Vec::new()),
         Some(id) => read_active_bucket(snap, scope, id).await?,
     };
     Ok(ExecFacts {
         namespace,
         bucket,
+        bucket_lock,
         endpoints: stand_ins.endpoints_of(scope),
     })
 }
@@ -674,29 +681,42 @@ pub fn exec_facts_of<G: GuardStandIns>(
             stripe0.and_then(|s| NonZeroU64::new(s.policy_generation)),
         )?),
     };
-    let bucket = match record {
-        None => None,
-        Some(r) => active_bucket(r, bucket)?,
+    let (bucket, bucket_lock) = match record {
+        None => (None, Vec::new()),
+        Some(r) => active_bucket_and_lock(r, bucket)?,
     };
     Ok(ExecFacts {
         namespace,
         bucket,
+        bucket_lock,
         endpoints: stand_ins.endpoints_of(scope),
     })
 }
 
+/// The active bucket's context and its field 64 (empty when there is no active bucket, or no field 64).
 async fn read_active_bucket<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     id: BucketId,
-) -> Result<Option<BucketContext>, MdError> {
+) -> Result<(Option<BucketContext>, Vec<u8>), MdError> {
     // SEAM-03 INV-MD-05: the key is under this scope's header, so another namespace's bucket is simply absent; a value
     // stamped with another owner is refused by the §3.5 check in read_record
     let key = BucketRecordKey { bucket: id }.encode_in(scope)?;
     let Some(record) = read_record::<BucketRecord, _>(snap, key).await? else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
-    active_bucket(&record, id)
+    active_bucket_and_lock(&record, id)
+}
+
+/// [`active_bucket`] with the record's field 64, only for an active bucket (never another state's bytes).
+fn active_bucket_and_lock(
+    record: &BucketRecord,
+    id: BucketId,
+) -> Result<(Option<BucketContext>, Vec<u8>), MdError> {
+    Ok(match active_bucket(record, id)? {
+        Some(ctx) => (Some(ctx), record.provider_attachment.clone()),
+        None => (None, Vec::new()),
+    })
 }
 
 fn active_bucket(record: &BucketRecord, id: BucketId) -> Result<Option<BucketContext>, MdError> {

@@ -104,6 +104,26 @@ pub struct LockConfig {
     pub default_retention: Option<DefaultRetention>,
 }
 
+/// A qualified time sample (object-io's mirror of the SEAM-16 type): SEAM-06 `QualifiedNow`'s interval, Unix ms. The
+/// caller takes it once per publication, before the transaction (owner ruling nv-stx-8c 7(iii)); `None` everywhere
+/// today, as no build has qualified time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedTime {
+    /// The earliest the true time can be.
+    pub lower_ms: u64,
+    /// The latest the true time can be.
+    pub upper_ms: u64,
+}
+
+/// The retention a new version would take from its bucket's default rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// The rule's mode.
+    pub mode: RetentionMode,
+    /// The instant it runs to, Unix ms.
+    pub retain_until_ms: u64,
+}
+
 /// The owner of a provider's lock state: the `ProviderAttachment` header core wraps its bytes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockOwner {
@@ -214,6 +234,22 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
     ) -> Result<Vec<u8>, NvStxError> {
         let _ = (bucket_lock, next);
         Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
+    /// The retention a version published now takes under `bucket_lock`'s default rule, judged with `now` (`None`:
+    /// unqualified): no attachment or no rule `Ok(None)`; a rule without qualified time `LK_TIME_UNQUALIFIED`.
+    ///
+    /// # Errors
+    /// The provider's refusal; `ERR_FEATURE_NOT_INSTALLED` for any attachment by default (fail closed).
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<Retention>, NvStxError> {
+        let _ = now;
+        match bucket_lock {
+            None => Ok(None),
+            Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
     }
 }
 
@@ -440,6 +476,38 @@ pub fn lock_enabled_at_create(policy: Option<&dyn VersionPolicy>) -> Result<Vec<
             default_retention: None,
         },
     )
+}
+
+/// SEAM-05 G11 for a publication into a bucket whose field 64 is `bucket_field64` (as read in the publishing
+/// transaction, or in the admitting view), judged with the time sample `now` taken once before the transaction (`None`:
+/// time is not qualified, every build today). S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7):
+///
+/// - An unlocked bucket (no field 64) passes with no provider call: unchanged (7(v)).
+/// - A lock-enabled bucket asks its owning provider, pure over (configuration, sample) (7(iii), SEAM-16 INV-EXT-17):
+///   no default rule passes; a rule with no qualified time is the provider's `LK_TIME_UNQUALIFIED`.
+/// - A provider answering a retention is refused `ERR_FEATURE_NOT_INSTALLED`: per-version retention is deferred, so
+///   core never writes retention state and never publishes the version without the retention it would take.
+///
+/// # Errors
+/// `LK_TIME_UNQUALIFIED`; `ERR_FEATURE_NOT_INSTALLED` (no provider keeping lock state, a field 64 another provider or
+/// schema owns, a provider without the method, or a retention answered); `ERR_PROVIDER_UNAVAILABLE`; `ERR_INTERNAL`
+/// for a malformed field 64; the provider's refusal of bytes it cannot read.
+pub fn default_retention_gate(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+    now: Option<QualifiedTime>,
+) -> Result<(), NvStxError> {
+    if bucket_field64.is_empty() {
+        return Ok(());
+    }
+    // fail closed (SEAM-16 nv-stx6 condition 2): a lock-enabled bucket with no, an unavailable or another provider is
+    // refused for a PUT under a possible default rule, never published as "no lock"
+    let (p, owner) = lock_keeper(policy)?;
+    match p.effective_retention(lock_bytes(&owner, bucket_field64)?.as_deref(), now)? {
+        None => Ok(()),
+        // SEAM-06 INV-LK-22: a retention that cannot be written atomically with the version refuses the version
+        Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+    }
 }
 
 /// Whether a bucket whose field 64 is present (`lock_enabled`, presence only) may have its versioning set to `to`

@@ -2172,6 +2172,19 @@ const STORED_LOCK_CONFIG: [u8; 6] = [1, 1, 0, 0, 0, 30];
 /// way storage does (`exec/serve.rs` `create_destination_grant` / `revoke_destination_grant`): `Completed` with
 /// `BucketDone` naming the target's bucket and, for a `CREATE_GRANT` only, `minted` as its grant ID.
 fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen) -> Script {
+    grant_script_with(s, d, minted, seen, None)
+}
+
+/// [`grant_script`] whose storage keeps the bucket's lock configuration in `stored` when one is given (S4.6 Object Lock
+/// slice 2): a `PUT_LOCK_CONFIG` writes its document there and a `GET_LOCK_CONFIG` answers what it holds, as storage's
+/// field 64 does; with none, the read answers [`STORED_LOCK_CONFIG`].
+fn grant_script_with(
+    s: &StorageId,
+    d: &Arc<Double>,
+    minted: [u8; 16],
+    seen: ExecSeen,
+    stored: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use prost::Message as _;
     let d = Arc::clone(d);
@@ -2193,6 +2206,12 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                 }
                 _ => None,
             };
+            // the stateful store: a configuration write lands where the next read finds it
+            if let (Some(st), Some(b)) = (&stored, &bucket_target)
+                && b.op == px::BUCKET_OP_PUT_LOCK_CONFIG
+            {
+                *st.lock().unwrap() = b.document.clone();
+            }
             let answer = match (&e.body, bucket_target) {
                 (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
                     crate::session::tests::acceptor::golden_exec("response-credit-grant")
@@ -2218,7 +2237,10 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                                 },
                                 // S4.6 Object Lock slice 2: storage's read answers the stored configuration
                                 object_lock: if b.op == px::BUCKET_OP_GET_LOCK_CONFIG {
-                                    STORED_LOCK_CONFIG.to_vec()
+                                    stored.as_ref().map_or_else(
+                                        || STORED_LOCK_CONFIG.to_vec(),
+                                        |st| st.lock().unwrap().clone(),
+                                    )
                                 } else {
                                     Vec::new()
                                 },
@@ -2435,8 +2457,8 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
 /// ALLOW: the bucket owner's PUT is 200 with no body, dispatched as a `Bucket` target op 40 whose document is the
 /// configuration's SEAM-08 wire form; its GET is 200 with the `ObjectLockConfiguration` document of the configuration
 /// storage answered, dispatched as op 41; the namespace owner's CreateBucket with `x-amz-bucket-object-lock-enabled: true`
-/// is 200, dispatched with the one Object Lock flag byte, and a plain create with none (PRESERVE). Each Dispatch passes
-/// the receiver's `validate_dispatch`.
+/// is 200, dispatched with `BucketTarget.object_lock_enabled` set and no document (the session negotiated bit 23), and a
+/// plain create with neither (PRESERVE). Each Dispatch passes the receiver's `validate_dispatch`.
 /// DENY: a member who does not own the bucket is 403 `AccessDenied` at `Stage::Authz` on both, and nothing of theirs
 /// reached storage; a malformed configuration is 400 `MalformedXML` and never dispatched.
 #[test]
@@ -2555,26 +2577,36 @@ fn object_lock_configuration_is_the_bucket_owners_and_is_relayed_to_storage() {
         nv_stx_rpc::exec::method::RESERVE_CREDITS,
         nv_stx_rpc::exec::method::DISPATCH,
     ];
-    // COMPLIANCE (2) for 7 Years (2), as the SEAM-08 wire form
-    for (rid, op, target_op, document) in [
+    // COMPLIANCE (2) for 7 Years (2), as the SEAM-08 wire form; the lock-enabled create is the CREATE-only flag
+    // `object_lock_enabled` (tag 7, bit 23) with no document, and the plain create neither
+    for (rid, op, target_op, document, lock_flag) in [
         (
             &rids[1],
             40u16,
             px::BUCKET_OP_PUT_LOCK_CONFIG,
             vec![2u8, 2, 0, 0, 0, 7],
+            false,
         ),
-        (&rids[2], 41u16, px::BUCKET_OP_GET_LOCK_CONFIG, Vec::new()),
+        (
+            &rids[2],
+            41u16,
+            px::BUCKET_OP_GET_LOCK_CONFIG,
+            Vec::new(),
+            false,
+        ),
         (
             &rids[5],
             nv_stx_rpc::exec::BUCKET_OPERATION_CREATE,
             px::BUCKET_OP_CREATE,
-            vec![nv_stx_rpc::exec::CREATE_OBJECT_LOCK_ENABLED],
+            Vec::new(),
+            true,
         ),
         (
             &rids[6],
             nv_stx_rpc::exec::BUCKET_OPERATION_CREATE,
             px::BUCKET_OP_CREATE,
             Vec::new(),
+            false,
         ),
     ] {
         let mine = of(rid);
@@ -2604,6 +2636,7 @@ fn object_lock_configuration_is_the_bucket_owners_and_is_relayed_to_storage() {
         };
         assert_eq!(b.op, target_op);
         assert_eq!(b.document, document, "op {op}: the document");
+        assert_eq!(b.object_lock_enabled, lock_flag, "op {op}: the lock flag");
         if target_op == px::BUCKET_OP_CREATE {
             assert!(b.bucket.is_empty(), "a create names no bucket");
         } else {
@@ -2611,6 +2644,271 @@ fn object_lock_configuration_is_the_bucket_owners_and_is_relayed_to_storage() {
         }
     }
     assert_eq!(seen.len(), 8, "no other EXEC request reached storage");
+}
+
+/// The answers of `reqs` (request ID, head, body) through `Pipeline::answer` on one real storage session whose acceptor
+/// runs `sc`, and whether the session stayed up.
+fn lock_answers(
+    c: &crate::session::tests::Case,
+    storage: StorageId,
+    sc: Script,
+    reqs: Vec<(RequestId, Vec<u8>, Vec<u8>)>,
+) -> Vec<Answer> {
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (rid, head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// The EXEC requests of `rid` that reached storage, by method.
+fn methods_of(seen: &ExecSeen, rid: &RequestId) -> Vec<u32> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.ids
+                .as_ref()
+                .is_some_and(|i| i.request_id == rid.as_bytes())
+        })
+        .map(|e| e.method)
+        .collect()
+}
+
+/// S4.6 Object Lock slice 2, ops 40/41 authorization (the OL2 step 2d brief, Part A), on a storage that keeps what it is
+/// given ([`grant_script_with`]: a `PUT_LOCK_CONFIG` writes the stored configuration, a `GET_LOCK_CONFIG` answers it).
+/// DENY: a member of the namespace who does not own the bucket is 403 `AccessDenied` (`AUZ_DENIED`, `Stage::Authz`) on
+/// PutObjectLockConfiguration and on GetObjectLockConfiguration; a credential of another namespace (B's key on A's
+/// endpoint) is 403 `InvalidAccessKeyId` on both (SEAM-07 INV-S3-03). None of their requests reached storage, so the
+/// denied PUTs wrote nothing (the owner's GET still reads the owner's configuration, never theirs).
+/// ALLOW: the owner's PUT (COMPLIANCE for 7 Years) is 200, and the owner's GET then answers exactly that configuration.
+#[test]
+fn object_lock_configuration_deny_non_owner_and_foreign_namespace_allow_owner_put_then_get() {
+    let mine = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+    let theirs = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+    let put = |akid: &str, secret: &str, body: &[u8]| {
+        let len = body.len().to_string();
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own",
+            "object-lock",
+            &[("content-length", len.as_str())],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let get = |akid: &str, secret: &str| {
+        signed_query_at("GET", NAME, "/own", "object-lock", &[], akid, secret, 0)
+    };
+    let d = Arc::new(world());
+    let seen: ExecSeen = Arc::default();
+    let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (c, storage) = case("p-olc-authz");
+    let sc = grant_script_with(
+        &storage,
+        &d,
+        [0xD8; 16],
+        Arc::clone(&seen),
+        Some(Arc::clone(&stored)),
+    );
+    let rids = [mint(), mint(), mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (
+            rids[0],
+            put(OTHER_KEY, OTHER_SECRET, &theirs),
+            theirs.clone(),
+        ),
+        (rids[1], put(FOREIGN_KEY, SECRET, &theirs), theirs.clone()),
+        (rids[2], put(OWNER_KEY, SECRET, &mine), mine.clone()),
+        (rids[3], get(OTHER_KEY, OTHER_SECRET), Vec::new()),
+        (rids[4], get(FOREIGN_KEY, SECRET), Vec::new()),
+        (rids[5], get(OWNER_KEY, SECRET), Vec::new()),
+    ];
+    let a = lock_answers(&c, storage, sc, reqs);
+    // DENY: a non-owner member of the namespace, at authorization, on both operations
+    for (x, what) in [(&a[0], "a non-owner's PUT"), (&a[3], "a non-owner's GET")] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // DENY: another namespace's credential is unknown on this endpoint, on both operations
+    for (x, what) in [(&a[1], "namespace B's PUT"), (&a[4], "namespace B's GET")] {
+        assert_refused(x, 403, "InvalidAccessKeyId", what);
+        assert_eq!(x.code, auz::AUZ_CREDENTIAL_UNKNOWN, "{what}");
+    }
+    for rid in [&rids[0], &rids[1], &rids[3], &rids[4]] {
+        assert!(
+            methods_of(&seen, rid).is_empty(),
+            "a denied request reached storage"
+        );
+    }
+    // ALLOW: the owner's PUT, then the owner's GET answers what was put (COMPLIANCE (2) for 7 Years (2))
+    for (x, op) in [
+        (&a[2], S3OperationId::PutObjectLockConfiguration),
+        (&a[5], S3OperationId::GetObjectLockConfiguration),
+    ] {
+        assert_eq!(
+            (x.response.status, x.stage, x.op),
+            (200, Stage::Served, Some(op)),
+            "PRESERVE {op:?}: got {:?} {}",
+            x.code.name(),
+            s3_code(x)
+        );
+    }
+    assert_eq!(*stored.lock().unwrap(), vec![2u8, 2, 0, 0, 0, 7]);
+    assert_eq!(
+        core::str::from_utf8(&a[5].response.body).unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule></ObjectLockConfiguration>"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        4,
+        "only the owner's two requests"
+    );
+}
+
+/// S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): feature bit 23
+/// `exec.object-lock-config` gates the lock-enabled CreateBucket and bucket ops 8/9 on the lb.
+/// DENY: on a session whose storage did not offer bit 23 (an older storage), the namespace owner's lock-enabled
+/// CreateBucket and the bucket owner's PutObjectLockConfiguration and GetObjectLockConfiguration are each 501
+/// `NotImplemented` (`ERR_FEATURE_NOT_INSTALLED`) answered by the lb, and nothing of theirs reached storage: no
+/// `ReserveCredits`, no `Dispatch`.
+/// PRESERVE: on the same session a plain CreateBucket is 200, dispatched with `object_lock_enabled` unset.
+/// ALLOW: on a session whose storage offered bit 23, the same lock-enabled CreateBucket is 200, dispatched as a CREATE
+/// with `object_lock_enabled` set and no document.
+#[test]
+fn without_bit_23_object_lock_requests_are_501_and_nothing_is_dispatched() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    let config = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec();
+    let len = config.len().to_string();
+    let put = signed_query_at(
+        "PUT",
+        NAME,
+        "/own",
+        "object-lock",
+        &[("content-length", len.as_str())],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let get = signed_query_at(
+        "GET",
+        NAME,
+        "/own",
+        "object-lock",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let create = |path: &str, extra: &[(&str, &str)]| {
+        let mut h = vec![("content-length", "0")];
+        h.extend_from_slice(extra);
+        signed_at("PUT", NAME, path, &h, OWNER_KEY, SECRET, 0)
+    };
+    let lock_create = create("/newb", &[("x-amz-bucket-object-lock-enabled", "true")]);
+    let mut w = world();
+    w.namespace_owner = Some(Some(OWNER));
+    let d = Arc::new(w);
+    // DENY: an older storage, without bit 23
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-olc-nobit");
+    let mut sc = grant_script(&storage, &d, [0xD8; 16], Arc::clone(&seen));
+    sc.object_lock = false;
+    let rids = [mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (rids[0], lock_create.clone(), Vec::new()),
+        (rids[1], put, config.clone()),
+        (rids[2], get, Vec::new()),
+        (rids[3], create("/newc", &[]), Vec::new()),
+    ];
+    let a = lock_answers(&c, storage, sc, reqs);
+    for (x, what) in [
+        (&a[0], "a lock-enabled create"),
+        (&a[1], "PutObjectLockConfiguration"),
+        (&a[2], "GetObjectLockConfiguration"),
+    ] {
+        assert_refused(x, 501, "NotImplemented", what);
+        assert_eq!(x.code, err::ERR_FEATURE_NOT_INSTALLED, "{what}");
+    }
+    for rid in &rids[..3] {
+        assert!(
+            methods_of(&seen, rid).is_empty(),
+            "nothing dispatched without bit 23"
+        );
+    }
+    // PRESERVE: a plain create still goes out, without the flag
+    assert_eq!(
+        (a[3].response.status, a[3].stage),
+        (200, Stage::Served),
+        "PRESERVE a plain create: got {:?} {}",
+        a[3].code.name(),
+        s3_code(&a[3])
+    );
+    let flag_of = |seen: &ExecSeen, rid: &RequestId| {
+        seen.lock().unwrap().iter().find_map(|e| {
+            let ours = e
+                .ids
+                .as_ref()
+                .is_some_and(|i| i.request_id == rid.as_bytes());
+            match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) if ours => {
+                    match x.target.as_ref().and_then(|t| t.kind.as_ref()) {
+                        Some(px::target_identity::Kind::Bucket(b)) => {
+                            Some((b.op, b.object_lock_enabled, b.document.clone()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        })
+    };
+    assert_eq!(
+        flag_of(&seen, &rids[3]),
+        Some((px::BUCKET_OP_CREATE, false, Vec::new()))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2, "only the plain create");
+    // ALLOW: a storage offering bit 23 receives the lock-enabled create with the flag
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-olc-bit");
+    let sc = grant_script(&storage, &d, [0xD8; 16], Arc::clone(&seen));
+    assert!(sc.object_lock, "harness: storage offers bit 23");
+    let rid = mint();
+    let a = lock_answers(&c, storage, sc, vec![(rid, lock_create, Vec::new())]);
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (200, Stage::Served, Some(S3OperationId::CreateBucket)),
+        "ALLOW the lock-enabled create: got {:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    assert_eq!(
+        flag_of(&seen, &rid),
+        Some((px::BUCKET_OP_CREATE, true, Vec::new()))
+    );
 }
 
 /// S4.6 Object Lock slice 2: storage's refusals render as SEAM-07 §3.23 and SEAM-20 say. A bucket without a
