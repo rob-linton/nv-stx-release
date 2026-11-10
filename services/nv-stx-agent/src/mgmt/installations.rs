@@ -1087,7 +1087,8 @@ fn removed_body(
 /// 3. nv-stx6's 5d-a-2 and SEAM-16 owner ruling: removable only when `failed`, `revoked`, or desired `disabled`
 ///    (effective `active`), with nothing pending and no provider session up from its release on its instance (a
 ///    revoked one with a live session included); else `EXT_INSTALLATION_ACTIVE`;
-/// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state) and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
+/// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
+///    equal to the audit details'; a revoked installation's key 7 floor kept) and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
 ///    after its `fdatasync`; SEAM-18 INV-TEL-02).
 fn remove(
     p: &PackageHost,
@@ -1153,10 +1154,18 @@ fn remove(
         .node_id()
         .and_then(|n| NodeId::from_bytes(n).ok())
         .ok_or(err::ERR_INTERNAL)?;
+    // the SEAM-19 owner's ruling: key 24 is the effective state read here, inside the removing transaction, and the
+    // one value both the record and the audit details' prior_state carry
+    let prior = latest.state;
     let record = InstallationRecord {
         state: InstallationState::Removed,
         dep_code: None,
-        floor: None,
+        // the SEAM-19 owner's ruling: a revoked installation's removal keeps its revocation floor (key 7), as written
+        floor: if prior == InstallationState::Revoked {
+            latest.floor
+        } else {
+            None
+        },
         // the SEAM-19 owner's ruling: version 3 carries no key 8, removed implies the desired state (the view derives
         // `desired_state: removed` from the removal), so the record keeps none
         desired: DesiredState::Enabled,
@@ -1164,6 +1173,7 @@ fn remove(
             by: a.owner,
             key: a.key.to_owned(),
             teardown: a.teardown,
+            prior,
         }),
         ..latest.clone()
     };
@@ -1187,7 +1197,7 @@ fn remove(
             &audited,
             t.now_unix_ms,
             Change::Removed {
-                prior: latest.state,
+                prior,
                 teardown: a.teardown,
             },
         )?,

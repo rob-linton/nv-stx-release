@@ -99,6 +99,22 @@ fn removed_audits(h: &Arc<ClaimHost>) -> Vec<(u32, Vec<u8>, ExtInstallationRemov
         .collect()
 }
 
+/// The SEAM-19 owner's ruling on key 24: every `0x8032` v3 record's `prior_state`, in journal order, is the code of
+/// the `ext.installation.removed` details' field 3 of the same removal (one event per record, the same order).
+fn prior_state_is_audited(h: &Arc<ClaimHost>) {
+    let priors: Vec<i32> = installs(h)
+        .iter()
+        .filter_map(|r| r.removal.as_ref())
+        .map(|m| i32::from(m.prior.code()))
+        .collect();
+    let audited: Vec<i32> = removed_audits(h).iter().map(|a| a.2.prior_state).collect();
+    assert!(!priors.is_empty());
+    assert_eq!(
+        priors, audited,
+        "key 24 against the audit details' prior_state"
+    );
+}
+
 /// Installs and settles `cp-023` from generation 0, then disables it at revision 2; returns its ID text and the
 /// create's initiator.
 fn installed_and_disabled(h: &Arc<ClaimHost>, admin: &str) -> (String, PrincipalId) {
@@ -238,9 +254,9 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
         frames[before].payload_version,
         irec::PAYLOAD_VERSION_REMOVED
     );
-    // the SEAM-19 owner's rule (a), read off the raw bytes: a CBOR map head of 9 entries (0xa9: keys 1..5 and 20..23),
+    // the SEAM-19 owner's rule (a), read off the raw bytes: a CBOR map head of 10 entries (0xaa: keys 1..5 and 20..24),
     // so the disabled installation's key 8 was not written; the view's `desired_state: removed` is derived
-    assert_eq!(frames[before].payload[0], 0xa9, "no key 8 in version 3");
+    assert_eq!(frames[before].payload[0], 0xaa, "no key 8 in version 3");
     let last = installs(&h).last().cloned().unwrap();
     let removal = last.removal.clone().unwrap();
     assert_eq!(
@@ -279,6 +295,9 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
             teardown: ExtTeardownMode::Cancel as i32,
         }
     );
+    // the SEAM-19 owner's ruling: key 24 is the audit details' prior_state (here active, desired disabled)
+    assert_eq!(removal.prior, InstallationState::Active);
+    prior_state_is_audited(&h);
     // the replay: the same body, nothing journalled
     let (s, head, again) = delete(&h, Some(&admin), Some(RM_KEY), &target);
     assert_eq!((s, again.as_str()), (200, r.as_str()));
@@ -346,7 +365,8 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
 
 /// nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling. ALLOW: a failed installation is removed (prior `failed`,
 /// teardown `drain` by default), and so is a revoked one with no provider session from its digest (200, prior and
-/// audited `revoked`). DENY, each journalling nothing: a revoked installation whose digest still has an admitted
+/// audited `revoked`; the SEAM-19 owner's ruling: its removal record keeps key 7 byte for byte, and each record's key
+/// 24 is its audit details' prior_state). DENY, each journalling nothing: a revoked installation whose digest still has an admitted
 /// provider session (the live-session check holds before revoked counts as removable), and a pending install
 /// (activating, its operation awaiting reconciliation), are `EXT_INSTALLATION_ACTIVE`.
 #[test]
@@ -403,13 +423,27 @@ fn a_failed_or_revoked_installation_is_removed_and_a_pending_or_live_one_is_not(
     assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
     drop(helper);
     let revoked_id = v["installation_id"].as_str().unwrap().to_owned();
+    // a floor whose CBOR encoding is easy to find: key 7, then uint 0x0102030405 (1b 00 00 00 01 02 03 04 05)
+    const REVOKED_FLOOR: u64 = 0x01_0203_0405;
+    const FLOOR_ENTRY: [u8; 10] = [0x07, 0x1b, 0, 0, 0, 0x01, 0x02, 0x03, 0x04, 0x05];
     let revoked = InstallationRecord {
         state: InstallationState::Revoked,
-        floor: Some(1),
+        floor: Some(REVOKED_FLOOR),
         desired: DesiredState::Disabled,
         ..installs(&h).last().cloned().unwrap()
     };
     append_record(&h, &revoked);
+    let revoked_payload = journal_frames(&h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap()
+        .payload
+        .clone();
+    assert!(
+        revoked_payload.windows(10).any(|w| w == FLOOR_ENTRY),
+        "the revoked record's key 7"
+    );
     // DENY: an admitted provider session still runs from the revoked digest: 409, nothing journalled
     h.packages.as_ref().unwrap().set_providers(vec![
         (CP023.instance, ProviderStatus::running_from(provider().0)),
@@ -459,11 +493,37 @@ fn a_failed_or_revoked_installation_is_removed_and_a_pending_or_live_one_is_not(
     assert_eq!(journal_frames(&h).len(), journalled + 2, "one batch");
     let last = installs(&h).last().cloned().unwrap();
     assert_eq!(
-        (last.state, last.floor, last.desired),
-        (InstallationState::Removed, None, DesiredState::Enabled)
+        (
+            last.state,
+            last.floor,
+            last.desired,
+            last.removal.as_ref().map(|m| m.prior)
+        ),
+        (
+            InstallationState::Removed,
+            Some(REVOKED_FLOOR),
+            DesiredState::Enabled,
+            Some(InstallationState::Revoked)
+        )
+    );
+    // (i) the SEAM-19 owner's ruling: the removal's key 7 is byte-equal to the revoked record's
+    let frames = journal_frames(&h);
+    let removal_payload = &frames
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE && f.payload_version == irec::PAYLOAD_VERSION_REMOVED
+        })
+        .unwrap()
+        .payload;
+    assert!(
+        removal_payload.windows(10).any(|w| w == FLOOR_ENTRY),
+        "the removal's key 7 is the revoked record's, byte for byte"
     );
     let audits = removed_audits(&h);
     assert_eq!(audits.len(), 2);
+    // (ii) key 24 equals the audit details' prior_state for both removals here (failed, then revoked)
+    prior_state_is_audited(&h);
     assert_eq!(
         (
             audits[1].2.installation_id.as_slice(),
@@ -552,6 +612,7 @@ fn the_removal_record_holds_the_principal_and_the_key_as_received_within_seam_17
             by: PrincipalId::from_bytes([7; 16]).unwrap(),
             key: k,
             teardown: Teardown::Drain,
+            prior: InstallationState::Active,
         }),
         ..disabled.clone()
     };

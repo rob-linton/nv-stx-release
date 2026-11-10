@@ -22,12 +22,15 @@ UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vec
 payload_version 3 (S2.2 task 5d-a, the installation DELETE; the shape pinned by the SEAM-19 owner's ruling) is the
 removal record: version 1's keys plus key 20 removed_by (bstr 16, a public PrincipalId, never all-zero), 21 removal_key
 (tstr, the Idempotency-Key as received: 16..128 bytes of [A-Za-z0-9._~-], refused outside the bound, never truncated),
-22 release_files (uint, exactly 1: the release files are kept, their reclaim pending) and 23 teardown (uint, 1 drain or
-2 cancel), all four required, with key 5 = 4 (removed). It carries no key 8: removed implies the desired state, which a
-reader derives and never stores. Version 2's discipline: any one of keys 20, 21, 22 or 23 in a version-1 or version-2
-body is UnknownKey; a version-3 body without one of them, whose key 5 is anything but 4, with key 8 (any value), whose
-key 22 is anything but uint 1 or whose key 23 is anything but uint 1 or 2 (0 included) is RemovalShape, checked right
-after the key table and before every field rule; a value rule of keys 20 and 21 is Rule. Versions 1 and 2 are unchanged
+22 release_files (uint, exactly 1: the release files are kept, their reclaim pending), 23 teardown (uint, 1 drain or
+2 cancel) and 24 prior_state (uint, the state removed from: exactly 2 active, 3 failed or 5 revoked, the removable
+states; never 1 activating or 4 removed), all five required, with key 5 = 4 (removed). Key 7 floor is kept exactly when
+key 24 is 5 (the revoked record's floor, byte for byte). It carries no key 8: removed implies the desired state, which a
+reader derives and never stores. Version 2's discipline: any one of keys 20, 21, 22, 23 or 24 in a version-1 or
+version-2 body is UnknownKey; a version-3 body without one of them, whose key 5 is anything but 4, with key 8 (any
+value), whose key 22 is anything but uint 1, whose key 23 is anything but uint 1 or 2 (0 included), whose key 24 is
+anything but uint 2, 3 or 5, with key 7 while key 24 is not 5, or without key 7 while key 24 is 5, is RemovalShape,
+checked right after the key table and before every field rule; a value rule of keys 7, 20 and 21 is Rule. Versions 1 and 2 are unchanged
 (their state 4 still decodes). Older readers refuse every version-3 body as UnknownPayloadVersion(3): a reader of
 versions 1..2 and a reader of version 1 only alike (the refuse-reader lines), so a journal holding any removal opens
 ReadOnly on an older core.
@@ -174,9 +177,13 @@ REFUSE_V2 = [
 ]
 
 
+FLOOR = 0x01020304  # key 7 of a revoked record, kept by its removal (a 4-byte uint argument, easy to find in the bytes)
+
+
 def removal(upd=None, state=REMOVED):
-    """A version-3 removal record: state 4 with keys 20..23 (teardown drain), then `upd` (None removes a key)."""
-    return rec(state, {20: BY, 21: KEY, 22: KEPT, 23: DRAIN, **(upd or {})})
+    """A version-3 removal record: state 4 with keys 20..24 (teardown drain, removed from active), then `upd` (None
+    removes a key)."""
+    return rec(state, {20: BY, 21: KEY, 22: KEPT, 23: DRAIN, 24: ACTIVE, **(upd or {})})
 
 
 # payload_version 3: the removal record
@@ -186,6 +193,8 @@ ACCEPT_V3 = [
     ("removed-key-16-bytes", REMOVED, removal({21: KEY_MIN})),
     ("removed-key-128-bytes", REMOVED, removal({21: KEY_MAX})),
     ("removed-cp-023-generation-max", REMOVED, removal({2: "cp-023", 4: MAX_GEN})),
+    ("removed-prior-failed", REMOVED, removal({24: FAILED})),
+    ("removed-prior-revoked-floor", REMOVED, removal({7: FLOOR, 24: REVOKED})),
 ]
 
 REFUSE_V3 = [
@@ -219,6 +228,18 @@ REFUSE_V3 = [
     ("teardown-as-text", "RemovalShape", removal({23: "drain"})),
     ("release-files-2-removed-by-zero", "RemovalShape", removal({20: bytes(16), 22: 2})),
     ("teardown-0-generation-0", "RemovalShape", removal({4: 0, 23: 0})),
+    # key 24 is required and one of the removable states (2, 3, 5); key 7 is there exactly when key 24 is revoked
+    ("no-prior-state", "RemovalShape", removal({24: None})),
+    ("prior-removed", "RemovalShape", removal({24: REMOVED})),
+    ("prior-activating", "RemovalShape", removal({24: ACTIVATING})),
+    ("prior-0", "RemovalShape", removal({24: 0})),
+    ("prior-6", "RemovalShape", removal({24: 6})),
+    ("prior-as-text", "RemovalShape", removal({24: "revoked"})),
+    ("floor-with-prior-active", "RemovalShape", removal({7: FLOOR})),
+    ("floor-with-prior-failed", "RemovalShape", removal({7: FLOOR, 24: FAILED})),
+    ("prior-revoked-no-floor", "RemovalShape", removal({24: REVOKED})),
+    ("prior-removed-generation-0", "RemovalShape", removal({4: 0, 24: REMOVED})),
+    ("floor-0-with-prior-active", "RemovalShape", removal({7: 0})),
     # value rules of keys 20 and 21 and the other keys' rules
     ("removed-by-15-bytes", "Rule", removal({20: BY[:15]})),
     ("removed-by-zero", "Rule", removal({20: bytes(16)})),
@@ -228,11 +249,12 @@ REFUSE_V3 = [
     ("removal-key-space", "Rule", removal({21: "ik_remove install.01"})),
     ("removal-key-as-bstr", "Rule", removal({21: KEY.encode()})),
     ("dep-code-on-removed-v3", "Rule", removal({6: "DEP_HELPER_REFUSED"})),
-    ("floor-on-removed-v3", "Rule", removal({7: 2})),
+    ("floor-0-prior-revoked", "Rule", removal({7: 0, 24: REVOKED})),
+    ("floor-as-text-prior-revoked", "Rule", removal({7: "floor", 24: REVOKED})),
     ("generation-0-v3", "Rule", removal({4: 0})),
     ("unknown-key-9-in-v3", "UnknownKey", {**removal(), 9: 0}),
     ("unknown-key-19-in-v3", "UnknownKey", {**removal(), 19: 0}),
-    ("unknown-key-24-in-v3", "UnknownKey", {**removal(), 24: 0}),
+    ("unknown-key-25-in-v3", "UnknownKey", {**removal(), 25: 0}),
 ]
 
 # keys 20..23 are version 3's only: an older version refuses each one alone (rule (b)), with a valid version-3 value,
@@ -242,6 +264,7 @@ REFUSE_REMOVAL_KEYS_V1 = [
     ("removal-key-in-v1", "UnknownKey", rec(REMOVED, {21: KEY})),
     ("release-files-in-v1", "UnknownKey", rec(REMOVED, {22: KEPT})),
     ("teardown-in-v1", "UnknownKey", rec(REMOVED, {23: DRAIN})),
+    ("prior-state-in-v1", "UnknownKey", rec(REMOVED, {24: ACTIVE})),
     ("removal-in-v1", "UnknownKey", removal()),
 ]
 REFUSE_REMOVAL_KEYS_V2 = [
@@ -249,6 +272,7 @@ REFUSE_REMOVAL_KEYS_V2 = [
     ("removal-key-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 21: KEY})),
     ("release-files-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 22: KEPT})),
     ("teardown-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 23: DRAIN})),
+    ("prior-state-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 24: ACTIVE})),
     ("removal-in-v2", "UnknownKey", removal({8: DISABLED})),
 ]
 
