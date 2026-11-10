@@ -231,33 +231,37 @@ pub enum Kms {}
 /// [`STORAGE_PILOT_ISSUED`] kinds, and nothing else. These examples sit on this `object`-only item, so they run only
 /// where `Storage` exists and a refusal cannot come from a missing marker.
 ///
-/// DENY: a non-kernel kind outside the pilot pair is refused by the type, here the tenant's 0x0001:
+/// DENY: a non-kernel kind outside the pilot pair is refused by the type, here the tenant's 0x0001 and the namespace's
+/// 0x0002 (in every build without the kernel feature `bootstrap-mint`, which admits exactly that pair for the
+/// first-tenant funnel [`crate::bootstrap`]; P9 9b-2, nv-stx's SEAM-02 ruling):
 ///
-/// ```compile_fail,E0277
-/// use nv_stx_kernel::ids::{self, Storage};
-/// use nv_stx_types::DomainError;
-/// use nv_stx_types::id::{IdEntropy, TenantKind};
-/// struct E;
-/// impl IdEntropy for E {
-///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
-/// }
-/// let _ = ids::mint::<Storage, TenantKind>(&mut E);
-/// ```
+#[cfg_attr(
+    not(feature = "bootstrap-mint"),
+    doc = "```compile_fail,E0277
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, TenantKind};
+struct E;
+impl IdEntropy for E {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+}
+let _ = ids::mint::<Storage, TenantKind>(&mut E);
+```
+
+```compile_fail,E0277
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, NamespaceKind};
+struct E;
+impl IdEntropy for E {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+}
+let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
+```
+"
+)]
 ///
-/// the namespace's 0x0002:
-///
-/// ```compile_fail,E0277
-/// use nv_stx_kernel::ids::{self, Storage};
-/// use nv_stx_types::DomainError;
-/// use nv_stx_types::id::{IdEntropy, NamespaceKind};
-/// struct E;
-/// impl IdEntropy for E {
-///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
-/// }
-/// let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
-/// ```
-///
-/// and the agent's `NodeId` 0x0010 (the kind beside the pilot's 0x000F):
+/// and, in every build, the agent's `NodeId` 0x0010 (the kind beside the pilot's 0x000F):
 ///
 /// ```compile_fail,E0277
 /// use nv_stx_kernel::ids::{self, Storage};
@@ -386,6 +390,25 @@ impl IssuedBy<Storage> for nv_stx_types::id::JobKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
+
+/// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
+/// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
+/// first-tenant funnel [`crate::bootstrap`] before its first write. SEAM-02 §3.2 names CP-023 as their issuer; this
+/// first pair is the narrow exception (no tenant exists yet for CP-023 to act under), and its "Issued by" note is owed
+/// in lane nv-stx's docs PR. check-layers refuses any other enabler of the feature and any other draw site of the pair.
+pub const STORAGE_BOOTSTRAP_ISSUED: &[u16] = &[
+    <nv_stx_types::id::TenantKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::NamespaceKind as IdKind>::KIND_CODE,
+];
+
+#[cfg(feature = "bootstrap-mint")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
+#[cfg(feature = "bootstrap-mint")]
+impl IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
+#[cfg(feature = "bootstrap-mint")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::NamespaceKind {}
+#[cfg(feature = "bootstrap-mint")]
+impl IssuedBy<Storage> for nv_stx_types::id::NamespaceKind {}
 
 /// A fresh ID of kind `K`, drawn from `entropy` for issuer `I`, which must be allowed to issue `K`.
 ///
@@ -669,6 +692,14 @@ mod tests {
         for (pkg, kinds) in ISSUED_BY {
             for c in STORAGE_PILOT_ISSUED {
                 assert!(!kinds.contains(c), "{pkg} admits pilot kind 0x{c:04X}");
+            }
+        }
+        // (P9 9b-2) nor the bootstrap pair, which is no kernel-issued kind either
+        assert_eq!(STORAGE_BOOTSTRAP_ISSUED, &[0x0001, 0x0002]);
+        for c in STORAGE_BOOTSTRAP_ISSUED {
+            assert!(!KERNEL_ISSUED.contains(c) && !doc.contains(c), "0x{c:04X}");
+            for (pkg, kinds) in ISSUED_BY {
+                assert!(!kinds.contains(c), "{pkg} admits bootstrap kind 0x{c:04X}");
             }
         }
     }

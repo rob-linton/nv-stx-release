@@ -36,6 +36,7 @@ member = {
   4 => [ * capability ],                 ; distinct
 }
 
-capability = "admission-sign" / "feed-sign" / "issue-svc" / "issue-meta" / "issue-kms"
+capability = "admission-sign" / "feed-sign" / "issue-svc" / "issue-meta" / "issue-kms" / "tenant-bootstrap"
+; "tenant-bootstrap": signs the one first-tenant bootstrap statement (tenant-bootstrap.v1.cddl); never the cluster root
 
 extension = [ critical: bool, value: any ]

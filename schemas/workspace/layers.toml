@@ -10,7 +10,8 @@ L0  = ["nv-stx-errors", "nv-stx-types",
        "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
        "nv-stx-peer-seal",   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
        "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
-L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
+L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-lb and nv-stx-storage only, never a core-only graph (INV-WS-09)
+       "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
@@ -107,6 +108,7 @@ allowed-literals = [
   { literal = "nv-stx-attest-tpm", packages = ["nv-stx-identity"], reason = "the owner column of SEAM-13's static format table, format 4 (FormatOwner::Provider)" },
   { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
   { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
+  { literal = "redfish", packages = ["nv-stx-platform"], reason = "SEAM-26 §3.11 api.kind wire value; a BMC management API, not an attestation name (ApiKind::BmcRest's serde rename)" },
   { literal = "bmc-redfish", packages = ["nv-stx-types"], reason = "the SEAM-26 §3.6 selector ABNF's `rec/bmc-redfish` recovery-path name (schemas/formats/nvp/resource-id.v1.abnf), matched by the selector grammar: a platform resource ID, not attestation" },
 ]
 
@@ -185,14 +187,14 @@ allowed-literals = [
                    "nv-stx-dcbor",                      # core-update (#1323): nv-stx-config's updater step-record codec
                    "nv-stx-mgmt-api"]                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
-"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
+"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
                    "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cuobject-rdma"]      # only under the off-by-default feature provider-cuobject-rdma
-"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
+"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
                    "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
@@ -223,7 +225,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only)
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

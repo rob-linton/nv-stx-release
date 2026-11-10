@@ -927,11 +927,10 @@ impl DataSink for ExecHost {
             );
             // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
             // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread
+            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
+            // the others' (`starts_window`)
             if let Some(b) = self.bench.as_ref()
-                && b.object_meta()
-                && !b.two_sync_everywhere()
-                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
+                && super::bench_ack::starts_window(b, self.source.source().holder_count())
             {
                 self.start_window(b);
             }
