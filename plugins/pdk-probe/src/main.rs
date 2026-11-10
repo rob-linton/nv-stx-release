@@ -17,6 +17,26 @@ use nv_stx_plugin_sdk::prelude::*;
 /// The user metadata key the probe requires.
 const PROBE_KEY: &str = "probe-id";
 
+/// The probe's bucket-binding settings (WP-D1-08 task 2): one enum, one bounded integer and one optional string, in
+/// the subset the agent admits today. A stepped integer and a dynamic-choice callback wait for that subset to widen
+/// (SEAM-17). [DESIGN] interim (slice C1): declared and packed; the worker receives the values in slice C2.
+#[config]
+#[allow(
+    dead_code,
+    reason = "slice C1 declares and packs the settings; the worker reads them from slice C2"
+)]
+pub struct Settings {
+    /// `enforce` vetoes a PUT without the key; `observe` only reports it.
+    #[config(one_of = ["enforce", "observe"])]
+    pub mode: String,
+    /// The longest admitted `probe-id` value, in bytes.
+    #[config(min = 1, max = 256)]
+    pub max_id_len: u32,
+    /// The user metadata key to require instead of `probe-id`.
+    #[config(max_len = 64)]
+    pub probe_key: Option<String>,
+}
+
 /// Admits a PUT only when it carries non-empty `probe-id` user metadata.
 #[hook("put.admit")]
 fn require_probe_id(ctx: &MetadataContext) -> Decision {
@@ -35,7 +55,12 @@ fn observe_committed(ev: &CommittedEvent) -> Result<(), Reason> {
     }
 }
 
-nv_stx_plugin_sdk::plugin!("pdk-probe", require_probe_id, observe_committed);
+nv_stx_plugin_sdk::plugin!(
+    "pdk-probe",
+    config = Settings,
+    require_probe_id,
+    observe_committed
+);
 
 /// Unit tests of the probe's own decision logic, built with the SDK's contexts only (SEAM-16 INV-EXT-58). Never host
 /// or integration evidence (INV-EXT-68): no broker, sandbox or card is involved.
@@ -67,6 +92,21 @@ mod author_unit_tests {
             md(metadata),
             "application/octet-stream",
         ))
+    }
+
+    /// The settings schema `#[config]` generates, which `pack` writes as the `bucket_binding` scope.
+    #[test]
+    fn unit_settings_schema() {
+        assert_eq!(
+            <Settings as Config>::SCHEMA,
+            concat!(
+                r#"{"additionalProperties":false,"properties":{"#,
+                r#""max_id_len":{"maximum":256,"minimum":1,"type":"integer"},"#,
+                r#""mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"#,
+                r#""probe_key":{"maxLength":64,"type":"string"}},"#,
+                r#""required":["max_id_len","mode"],"type":"object"}"#
+            )
+        );
     }
 
     #[test]
