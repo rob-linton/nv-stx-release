@@ -1688,6 +1688,39 @@ fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
     }
 }
 
+/// S1.23 P3b-2 S2 (XO ruling, 10 November 2026: retention and legal hold are refused in a product until SEAM-06
+/// `TrustedClock`; storage has no Object Lock exec path). DENY: on a signed PutObject each Object Lock header (mode,
+/// retain-until-date, legal hold), whatever its value (`OFF` and a past date included) and in any header-name case, is
+/// `501 NotImplemented` `S3_HEADER_UNSUPPORTED`, never stored without its retention. PRESERVE: the same signed PUT
+/// without them normalizes.
+#[test]
+fn put_object_lock_headers_are_refused_until_trusted_time() {
+    for (name, value) in [
+        ("x-amz-object-lock-mode", "GOVERNANCE"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        ("X-Amz-Object-Lock-Mode", "GOVERNANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2030-01-01T00:00:00Z",
+        ),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2000-01-01T00:00:00Z",
+        ),
+        ("x-amz-object-lock-legal-hold", "ON"),
+        ("x-amz-object-lock-legal-hold", "OFF"),
+    ] {
+        let e = normalized_signed("PUT", &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}: {value}");
+        assert_eq!(
+            rendered(&e),
+            (501, "NotImplemented".into()),
+            "{name}: {value}"
+        );
+    }
+    assert!(normalized_signed("PUT", &[]).is_ok(), "PUT without them");
+}
+
 /// SEAM-07 §3.10 L1101. DENY: an `x-amz-storage-class` other than `STANDARD` (the published example's
 /// `REDUCED_REDUNDANCY` included) is `400 InvalidStorageClass`. PRESERVE: `STANDARD`, and no header.
 #[test]

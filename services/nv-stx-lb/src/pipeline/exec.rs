@@ -179,6 +179,12 @@ impl PutMetadata {
         self
     }
 
+    /// What `put.admit` sees of the PUT (S2.7): its `Content-Type` (empty for none) and its `x-amz-meta-*` entries,
+    /// sorted by name, never the tags or the body (SEAM-16 INV-EXT-32).
+    pub(crate) fn gate_view(&self) -> (&[u8], &[px::UserMetadataEntry]) {
+        (&self.content_type, &self.user_metadata)
+    }
+
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
     /// (`S3_METADATA_TOO_LARGE`) and a repeated name before any dispatch; the entries are sorted by name bytes here, so
     /// the wire has one encoding and storage stores them in a deterministic order.

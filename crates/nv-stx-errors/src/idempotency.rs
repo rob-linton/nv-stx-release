@@ -31,6 +31,20 @@ pub const BINDING_DOMAIN: &[u8] = b"nv-stx/idem/v1";
 /// The longest Str or Bytes value: the u16 length's range.
 pub const MAX_FIELD_BYTES: usize = u16::MAX as usize;
 
+/// The shortest `Idempotency-Key` in bytes (SEAM-20 §3.16).
+pub const MIN_KEY_BYTES: usize = 16;
+/// The longest `Idempotency-Key` in bytes.
+pub const MAX_KEY_BYTES: usize = 128;
+
+/// Whether `key` is a well-formed `Idempotency-Key`: 16-128 bytes of `[A-Za-z0-9._~-]` (SEAM-20 §3.16).
+#[must_use]
+pub fn valid_key(key: &[u8]) -> bool {
+    (MIN_KEY_BYTES..=MAX_KEY_BYTES).contains(&key.len())
+        && key
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
 /// Which authority keeps the idempotency record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthorityScope {
@@ -146,5 +160,22 @@ impl BindingTuple<'_> {
         }
         out.extend_from_slice(&self.body_digest);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_key;
+
+    /// The key rule: 16-128 bytes of `[A-Za-z0-9._~-]`.
+    #[test]
+    fn the_key_rule() {
+        assert!(valid_key(b"ik_0123456789ABCDEFGHJKMNPQRS"));
+        assert!(valid_key(&[b'a'; 16]));
+        assert!(valid_key(&[b'~'; 128]));
+        assert!(!valid_key(&[b'a'; 15]));
+        assert!(!valid_key(&[b'a'; 129]));
+        assert!(!valid_key(b"has a space in it!"));
+        assert!(!valid_key(b"slash/is/not/allowed"));
     }
 }
