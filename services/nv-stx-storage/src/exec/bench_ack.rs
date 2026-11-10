@@ -721,6 +721,8 @@ impl BenchAck {
                 }
                 // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread)
                 match (self.window.get(), meta_scope(method, body)) {
+                    // q90 Q4: a bucket no other node lists, under a live cache lease: no blocking thread, no call
+                    (Some(w), Some(ns)) if w.fast_pass(&ns, b) => true,
                     (Some(w), Some(ns)) => {
                         let w = Arc::clone(w);
                         tokio::task::spawn_blocking(move || {
