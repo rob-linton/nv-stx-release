@@ -373,6 +373,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::WriterLockRelease => S3OperationId::WriterLockRelease,
         Op::PutObjectLegalHold => S3OperationId::PutObjectLegalHold,
         Op::GetObjectLegalHold => S3OperationId::GetObjectLegalHold,
+        Op::PutObjectRetention => S3OperationId::PutObjectRetention,
+        Op::GetObjectRetention => S3OperationId::GetObjectRetention,
         Op::WriterLockReconcile => S3OperationId::WriterLockReconcile,
         Op::WriterLockBreak => S3OperationId::WriterLockBreak,
     }
@@ -760,6 +762,29 @@ pub fn get_object_legal_hold_args(
 ) -> Result<PublicVersionSelector, S3Error> {
     get_object_tagging_args(req)?;
     version_selector(req.raw_query())
+}
+
+/// PutObjectRetention's head checks (S4.6 Object Lock slice 2): PutObjectLegalHold's, plus the GOVERNANCE bypass
+/// header, read once here (`retention::bypass_governance`: the literal `true` only) so the lb never re-reads it (the
+/// SEAM-14 owner's condition 1). The bypass is only the header half; SEAM-14 decides the permission.
+///
+/// # Errors
+/// As [`put_object_legal_hold_args`].
+pub fn put_object_retention_args(
+    req: &ParsedRequest<'_>,
+) -> Result<(PutTaggingArgs, PublicVersionSelector, bool), S3Error> {
+    let (args, selector) = put_object_legal_hold_args(req)?;
+    Ok((args, selector, crate::retention::bypass_governance(req)))
+}
+
+/// GetObjectRetention's head checks (S4.6 Object Lock slice 2): GetObjectLegalHold's.
+///
+/// # Errors
+/// As [`get_object_legal_hold_args`].
+pub fn get_object_retention_args(
+    req: &ParsedRequest<'_>,
+) -> Result<PublicVersionSelector, S3Error> {
+    get_object_legal_hold_args(req)
 }
 
 /// The writer-lock token header (S4.6 slice 3). Served on a whole PutObject ([`put_lock_token`]) and on the lock
@@ -2327,6 +2352,43 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
+            // S4.6 Object Lock slice 2: PutObjectRetention 200 with no body; GetObjectRetention 200 with the version's
+            // `Retention` document
+            SuccessOutcome::PutObjectRetention => S3Response {
+                status: 200,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
+            SuccessOutcome::GetObjectRetention {
+                compliance,
+                retain_until_ms,
+            } => match crate::retention::render_retention(crate::retention::RetentionDoc {
+                compliance,
+                retain_until_ms,
+            }) {
+                Some(body) => {
+                    headers.push(("Content-Type", "application/xml".to_owned()));
+                    S3Response {
+                        status: 200,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: body.into_bytes(),
+                    }
+                }
+                // a date before the epoch is not renderable: the handler's contract says it never reaches here
+                None => {
+                    tracing::error!(
+                        "a GetObjectRetention date before the epoch reached render_success"
+                    );
+                    S3Response {
+                        status: 500,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: Vec::new(),
+                    }
+                }
+            },
             SuccessOutcome::CreateMultipartUpload {
                 bucket,
                 key,
@@ -2705,9 +2767,9 @@ pub fn upload_id_in_query(raw_query: &[u8]) -> Result<UploadId, S3Error> {
 }
 
 /// The XML declaration every result document starts with (as the error document, §3.22).
-const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+pub(crate) const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 /// The S3 document namespace.
-const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+pub(crate) const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
 /// S4.6: `x-amz-tagging-count` on a GET or HEAD of a tagged version (S3 sends it only when the version has tags).
 fn tagging_count(headers: &mut Vec<(&'static str, String)>, tag_count: u32) {
