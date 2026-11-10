@@ -442,3 +442,76 @@ fn q90_q4_a_pre_q4_peer_row_forces_the_slow_path() {
     b.refresh(&ns(), &pb);
     assert!(b.fast_pass(&ns(), bucket(1)));
 }
+
+/// Runs `a.ensure_listed(bucket)` on its own thread; its answer arrives on the returned channel.
+fn list_on_thread(
+    a: &Arc<NodeWindows>,
+    places: &Arc<Places>,
+    b: u8,
+) -> (std::sync::mpsc::Receiver<bool>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (a, places) = (Arc::clone(a), Arc::clone(places));
+    let t = std::thread::spawn(move || {
+        let _ = tx.send(a.ensure_listed(&ns(), bucket(b), &*places));
+    });
+    (rx, t)
+}
+
+/// q90 Q4b ALLOW (the bed's PUT c32 cost: a listing check waited on the rows' mutex while a refresh held it across its
+/// TiKV write): a confirmed bucket's listing check passes while a refresh write is in flight. Red when every check
+/// takes the rows' mutex (`listed_fast` removed).
+#[test]
+fn q90_q4b_a_confirmed_buckets_listing_never_waits_on_a_refresh_write() {
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let places = Arc::new(Places::default());
+    places.take(bucket(1));
+    assert!(a.ensure_listed(&ns(), bucket(1), &*places));
+    port.hold_writes_of(A);
+    let refresh = std::thread::spawn({
+        let (a, places) = (Arc::clone(&a), Arc::clone(&places));
+        move || a.refresh(&ns(), &*places)
+    });
+    port.await_held();
+    places.take(bucket(1));
+    let (rx, t) = list_on_thread(&a, &places, 1);
+    let passed = rx.recv_timeout(Duration::from_secs(5));
+    port.open();
+    refresh.join().unwrap();
+    t.join().unwrap();
+    assert_eq!(passed, Ok(true), "the check waited for the refresh's write");
+    assert_eq!(port.row(A).unwrap().buckets, vec![vec![1; 16]]);
+}
+
+/// q90 Q4b DENY (the drop race): bucket 1 is confirmed, its PUT finishes, and a refresh that drops the drained bucket
+/// is in flight when a new PUT of it takes its place. The new PUT's listing check must not pass from the fast set: it
+/// waits for the drop, lists the bucket again in a committed row and handshakes, so its stamp is never unlisted. Red
+/// without the drop's removal from the fast set before it reads the pending places.
+#[test]
+fn q90_q4b_a_put_racing_a_drop_of_its_bucket_lists_it_again() {
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let places = Arc::new(Places::default());
+    places.take(bucket(1));
+    assert!(a.ensure_listed(&ns(), bucket(1), &*places));
+    places.finish(bucket(1));
+    port.hold_writes_of(A);
+    let refresh = std::thread::spawn({
+        let (a, places) = (Arc::clone(&a), Arc::clone(&places));
+        move || a.refresh(&ns(), &*places)
+    });
+    port.await_held();
+    // the drop is decided (bucket 1 drained) and its write is in flight: a new PUT of bucket 1 takes its place now
+    places.take(bucket(1));
+    let (rx, t) = list_on_thread(&a, &places, 1);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the listing check passed while the drop of its bucket was in flight"
+    );
+    port.open();
+    refresh.join().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    t.join().unwrap();
+    // the new PUT's bucket is listed in the committed row its stamp follows
+    assert_eq!(port.row(A).unwrap().buckets, vec![vec![1; 16]]);
+}

@@ -192,6 +192,8 @@ struct Stats {
     slow: AtomicU64,
     /// Listing checks (`ensure_listed` after `ready`), the row writes they made, and their wait for the rows' mutex.
     lists: AtomicU64,
+    /// q90 Q4b: listing checks of a confirmed bucket that passed without the rows' mutex.
+    lists_fast: AtomicU64,
     list_writes: AtomicU64,
     list_wait_us: AtomicU64,
     list_wait_max_us: AtomicU64,
@@ -241,6 +243,11 @@ pub(crate) struct NodeWindows {
     stats: Stats,
     /// The `fast + slow + lists + refresh_hold_us` at the last stats line (unchanged: no line).
     stats_logged: AtomicU64,
+    /// q90 Q4b: the confirmed buckets a listing check may pass without the rows' mutex (`listed_fast`). Changed only
+    /// under the rows' mutex. A bucket enters once it is confirmed in a committed row; a write that may drop buckets
+    /// removes every one that looks drained before it reads the pending places it decides on; a failed or unknown
+    /// write, or a re-read, empties the namespace's set.
+    listed_fast: Mutex<HashMap<NamespaceScope, HashSet<BucketId>>>,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -282,6 +289,7 @@ impl NodeWindows {
             leased: AtomicBool::new(false),
             stats: Stats::default(),
             stats_logged: AtomicU64::new(0),
+            listed_fast: Mutex::new(HashMap::new()),
         }
     }
 
@@ -291,6 +299,12 @@ impl NodeWindows {
 
     fn cache(&self) -> MutexGuard<'_, HashMap<NamespaceScope, Cache>> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn listed_fast(&self) -> MutexGuard<'_, HashMap<NamespaceScope, HashSet<BucketId>>> {
+        self.listed_fast
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One-sync writes that took two-sync because their bucket could not be listed.
@@ -317,6 +331,18 @@ impl NodeWindows {
         bucket: BucketId,
         pending: &dyn PendingPlaces,
     ) -> bool {
+        // q90 Q4b: a confirmed bucket passes without the rows' mutex, which a refresh holds across its TiKV write
+        // (bed counters, 10 Nov: 2.3 ms mean wait per PUT at c32). The caller took its place first (`BenchPut::start`),
+        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`)
+        if self.ready.load(Ordering::Acquire)
+            && self
+                .listed_fast()
+                .get(ns)
+                .is_some_and(|f| f.contains(&bucket))
+        {
+            self.stats.lists_fast.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let listed = self.ready.load(Ordering::Acquire)
             && match self.list(ns, bucket, pending) {
                 Listing::Confirmed => true,
@@ -352,6 +378,7 @@ impl NodeWindows {
         let row = rows.entry(*ns).or_default();
         let found = |row: &Row| {
             if row.confirmed.contains(&bucket) {
+                self.listed_fast().entry(*ns).or_default().insert(bucket);
                 Listing::Confirmed
             } else {
                 Listing::Unconfirmed
@@ -413,6 +440,7 @@ impl NodeWindows {
         match rows.get_mut(ns) {
             Some(row) if row.loaded && row.listed.contains(&bucket) => {
                 row.confirmed.insert(bucket);
+                self.listed_fast().entry(*ns).or_default().insert(bucket);
                 true
             }
             _ => false,
@@ -520,7 +548,7 @@ impl NodeWindows {
         let (fast, slow, lists, refresh) = (
             get(&st.fast),
             get(&st.slow),
-            get(&st.lists),
+            get(&st.lists).wrapping_add(get(&st.lists_fast)),
             get(&st.refresh_hold_us),
         );
         let mark = fast
@@ -534,6 +562,7 @@ impl NodeWindows {
             fast,
             slow,
             lists,
+            lists_fast = get(&st.lists_fast),
             list_writes = get(&st.list_writes),
             list_wait_us = get(&st.list_wait_us),
             list_wait_max_us = get(&st.list_wait_max_us),
@@ -645,6 +674,8 @@ impl NodeWindows {
         // q90 Q4: a bucket the stored row lacks was dropped (or lost): listing it again needs a new handshake
         let kept = &row.listed;
         row.confirmed.retain(|b| kept.contains(b));
+        // q90 Q4b: nothing passes without the mutex until it is confirmed again
+        self.listed_fast().remove(ns);
         row.loaded = true;
         Ok(())
     }
@@ -661,7 +692,24 @@ impl NodeWindows {
         drop: bool,
         seen: Option<u64>,
     ) -> Result<(), NvStxError> {
-        let s = self.port.tso()?;
+        if drop {
+            // q90 Q4b (`listed_fast`): every bucket that looks drained leaves the fast set before the pending places
+            // this write decides on are read, so a listing check that still found it there had taken its place
+            // before that read, and the bucket is kept
+            let mut asked = row.listed.clone();
+            asked.extend(row.owed.iter().copied());
+            let (busy, _) = pending.pending_in(&asked);
+            if let Some(f) = self.listed_fast().get_mut(ns) {
+                f.retain(|b| busy.contains(b));
+            }
+        }
+        let s = match self.port.tso() {
+            Ok(s) => s,
+            Err(e) => {
+                self.listed_fast().remove(ns);
+                return Err(e);
+            }
+        };
         saw_tso(s);
         // read after S: a place taken later reads its T after S, so it never needs this row's floor; an owed bucket
         // still holding places is written back (review HIGH-2)
@@ -688,6 +736,9 @@ impl NodeWindows {
                 row.seen = window.seen;
                 // q90 Q4: a dropped bucket's handshake no longer holds
                 row.confirmed.retain(|b| buckets.contains(b));
+                if let Some(f) = self.listed_fast().get_mut(ns) {
+                    f.retain(|b| buckets.contains(b));
+                }
                 row.listed = buckets;
                 row.owed.clear();
                 row.written = Some(Instant::now());
@@ -700,6 +751,7 @@ impl NodeWindows {
                 );
                 // re-read the stored row before the next write (another revision, or a write that did land)
                 row.loaded = false;
+                self.listed_fast().remove(ns);
                 Err(e)
             }
         }
