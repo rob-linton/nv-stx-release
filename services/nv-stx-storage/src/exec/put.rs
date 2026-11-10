@@ -1240,9 +1240,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let (kind, probe) = match &self.part {
             None => (
                 TargetKind::Put,
-                px::outcome::Kind::Committed(
-                    self.committed_outcome(self.req.generation, &prepared.etag),
-                ),
+                // the evidence probe: both version answers pass the same Completed check
+                px::outcome::Kind::Committed(self.committed_outcome(
+                    self.req.generation,
+                    &prepared.etag,
+                    false,
+                )),
             ),
             Some(part) => (
                 TargetKind::Part,
@@ -1400,7 +1403,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     .audit
                     .and_then(|at| t1_evidence(&self.ctx, audit_event_id, at))
                     .unwrap_or(audit);
-                self.complete(o.generation, &prepared.etag, audit)
+                self.complete(o.generation, &prepared.etag, audit, o.unversioned)
             }
             // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
             Ok(_) => PutAnswer::Refused(refusal(
@@ -1437,7 +1440,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 generation,
                 ..
             }) if version_commit == self.commit_id && generation == self.req.generation => {
-                self.complete(generation, etag, audit)
+                // the reconcile reads no bucket record, so the answer keeps naming the null version
+                self.complete(generation, etag, audit, false)
             }
             // §21.3 F5: a committed version that is not this stream's is never this stream's success
             Ok(Reconciled::Committed { .. }) => PutAnswer::Refused(refusal(
@@ -1467,15 +1471,22 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
     }
 
+    /// The `Committed` of this stream's version. X5-b2 publishes Null versioning: the answer names the null version,
+    /// except on a bucket that was never versioned (`unversioned`), whose answer names none, so the client gets no
+    /// `x-amz-version-id`, as AWS answers (the warp-mixed fix, 10 November 2026).
     fn committed_outcome(
         &self,
         generation: InternalGenerationId,
         etag: &[u8],
+        unversioned: bool,
     ) -> px::CommittedOutcome {
         px::CommittedOutcome {
             internal_generation: generation.as_bytes().to_vec(),
-            // X5-b2 publishes Null versioning
-            public_version_id: b"null".to_vec(),
+            public_version_id: if unversioned {
+                Vec::new()
+            } else {
+                b"null".to_vec()
+            },
             etag: etag.to_vec(),
             commit_id: self.commit_id.as_bytes().to_vec(),
         }
@@ -1539,8 +1550,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         generation: InternalGenerationId,
         etag: &[u8],
         audit: px::AuditEvidence,
+        unversioned: bool,
     ) -> PutAnswer {
-        let outcome = self.committed_outcome(generation, etag);
+        let outcome = self.committed_outcome(generation, etag, unversioned);
         // SEAM-05 INV-IO-01: success only after Committed, through WorkerPut's gate
         match self.worker.committed(outcome, audit) {
             Ok(c) => {
@@ -1975,9 +1987,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // D9: evidence that could never make a valid Completed is refused before anything is answered or published
         let probe = px::Completed {
             outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::Committed(
-                    self.committed_outcome(self.req.generation, &prepared.etag),
-                )),
+                kind: Some(px::outcome::Kind::Committed(self.committed_outcome(
+                    self.req.generation,
+                    &prepared.etag,
+                    true,
+                ))),
             }),
             audit: Some(evidence.clone()),
         };
@@ -2008,7 +2022,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
         self.publish_began = true;
-        let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
+        // a PUT is answered before its publication only in a bucket that is not two-sync, and every bucket that is not
+        // Unversioned is two-sync (S6.19: `BenchAck::admit` refuses its ticket; a versioning change must make it
+        // two-sync before it commits), so this bucket was never versioned and the answer names no version
+        let outcome = self.committed_outcome(self.req.generation, &prepared.etag, true);
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
         match self.worker.committed(outcome, audit) {
             Ok(c) => {

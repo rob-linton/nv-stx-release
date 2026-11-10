@@ -269,6 +269,9 @@ struct Pub {
     /// request with a gate runs it once per entry, as the real attempt loop does: every entry but the last stands for
     /// an attempt that then conflicted (rolled back, nothing written), and a refusal ends the publication there.
     attempts: RefCell<Vec<Attempt>>,
+    /// The committing attempt's bucket record said Unversioned (`PublishOutcome::unversioned`); `false` by default, a
+    /// versioned or suspended bucket.
+    unversioned: core::cell::Cell<bool>,
     /// Gate runs so far.
     gate_runs: core::cell::Cell<usize>,
 }
@@ -320,6 +323,7 @@ impl Pub {
             live: None,
             live_at_publish: RefCell::new(Vec::new()),
             attempts: RefCell::new(default_attempts()),
+            unversioned: core::cell::Cell::new(false),
             gate_runs: core::cell::Cell::new(0),
         }
     }
@@ -392,6 +396,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            unversioned: self.unversioned.get(),
         };
         match self.then {
             Then::Commit => {
@@ -687,6 +692,24 @@ fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
     assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
     assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
     assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+}
+
+/// The warp-mixed fix (b): ALLOW, a PUT whose publication read an Unversioned bucket record names no version (the
+/// client gets no `x-amz-version-id`, as AWS answers a never-versioned bucket). PRESERVE: the default publisher (a
+/// bucket that is not Unversioned) still names `null`, in `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn a_never_versioned_buckets_put_names_no_version() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    publisher.unversioned.set(true);
+    let c = completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    let o = committed_put(&c);
+    assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    assert!(o.public_version_id.is_empty(), "no version named");
+    assert_eq!(put.state(), PutState::Committed);
 }
 
 #[test]
@@ -2382,6 +2405,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 
@@ -3015,15 +3039,20 @@ mod bed_rerun {
                     answered.commit_id, version.commit_id,
                     "acked CommitId = published"
                 );
+                // the warp-mixed fix (b): a one-sync ack is of a never-versioned bucket (a versioned one is two-sync),
+                // so it names no version, as AWS answers; the event and the version row still record the null version
+                assert!(
+                    answered.public_version_id.is_empty(),
+                    "a never-versioned bucket's ack names no version"
+                );
                 assert_eq!(
-                    answered.public_version_id,
-                    details.public_version_id.as_bytes(),
-                    "acked version = the published event's version"
+                    details.public_version_id, "null",
+                    "the published event's version is the null version"
                 );
                 assert_eq!(
                     version.public_version,
                     nv_stx_metadata::records::publication::PublicVersionKind::Null as i32,
-                    "the version row is the unversioned (null) version the ack names"
+                    "the version row is the unversioned (null) version"
                 );
 
                 // a second replay: the version is current, nothing is added
@@ -5946,6 +5975,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 

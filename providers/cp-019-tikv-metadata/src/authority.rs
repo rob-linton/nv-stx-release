@@ -2726,6 +2726,33 @@ impl TikvTxn<'_> {
         let _ = self.txn.rollback().await;
         e
     }
+
+    /// [`crate::backup_coverage::check_backup_coverage`] over this commit's write set, with the stored values it needs
+    /// read in this transaction (before any buffered mutation is applied, so a read answers the stored row).
+    async fn check_backup_coverage(&mut self) -> Result<(), MdError> {
+        let writes: Vec<CoupledWrite<'_>> = self
+            .buf
+            .muts
+            .iter()
+            .map(|m| CoupledWrite {
+                key: m.key.as_slice(),
+                put: match &m.op {
+                    Op::Put { header, body } => Some((header.schema_version, body.as_slice())),
+                    Op::Delete => None,
+                },
+            })
+            .collect();
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::coverage_reads(&writes)? {
+            let v = self
+                .txn
+                .get(key.clone())
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_backup_coverage(&writes, &stored)
+    }
 }
 
 impl GuardedTxn for TikvTxn<'_> {
@@ -3159,6 +3186,11 @@ impl GuardedTxn for TikvTxn<'_> {
                 Op::Delete => None,
             },
         })) {
+            return Err(self.abort(e).await);
+        }
+        // SEAM-24 INV-BAK-28: (XO ruling (ii)) BackupCoverage stays monotonic, coupled to every 0x0B put and written
+        // with a namespace's creation; its stored rows are read in this transaction (one read per touched key)
+        if let Err(e) = self.check_backup_coverage().await {
             return Err(self.abort(e).await);
         }
         // S6 B1 (q40 B): every writer revokes the read leases of the leased keys it writes, inside this commit
