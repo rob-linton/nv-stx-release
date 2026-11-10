@@ -26,7 +26,7 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_kernel::ids;
-use nv_stx_locks::time::MonotonicClock;
+use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
 use nv_stx_metadata::lb_adapter::LbReadPlan;
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto::exec as px;
@@ -77,6 +77,10 @@ pub(super) struct Copy<'a, 'p> {
     pub(super) header: &'a MetaHeader,
     /// The source CP-021 parsed at the op gate.
     pub(super) source: &'a CopySource,
+    /// The request's qualified time, read once at the head (step 4). The response's `LastModified` is its upper
+    /// bound: the clock is never read again after the commit, so a clock that loses sync mid-request cannot turn a
+    /// committed copy into a 500 (P8 review M1).
+    pub(super) now: QualifiedNow,
 }
 
 /// One side of a copy: its decision and the authority built from it.
@@ -95,6 +99,12 @@ fn internal(stage: Stage) -> Failed {
     (S3Error::code(err::ERR_INTERNAL), stage)
 }
 
+/// A copy response's `LastModified`: the upper bound of the head's qualified time, in Unix milliseconds. An instant
+/// before the epoch (the head's SigV4 skew check refuses it first) renders as 0, never as an error after the commit.
+fn last_modified_ms(now: &QualifiedNow) -> u64 {
+    u64::try_from(now.upper().as_millis()).unwrap_or(0)
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// One decision and its authority, for `op` on `bucket`/`key` in the request's namespace (mod.rs steps 6-7).
     async fn copy_side(
@@ -109,6 +119,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op,
             key: Some(key),
+            names_version: false,
             evidence: c.ev,
             grant: c.grant,
             restriction: c.restriction,
@@ -182,13 +193,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
             .await
             .map_err(at(Stage::Relay))?;
-        // the qualified time after the commit; the stored time is storage's, at most this request's duration apart
-        let now = self
-            .clock
-            .as_ref()
-            .and_then(super::clock::BedClock::now)
-            .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
-            .ok_or_else(|| internal(Stage::Served))?;
+        // the head's qualified time (`Copy::now`); the stored time is storage's, at most this request's duration apart
+        let now = last_modified_ms(&c.now);
         let version = (!committed.public_version_id.is_empty())
             .then_some(committed.public_version_id.as_slice());
         Ok(self.adapter.render_success(
@@ -265,13 +271,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_part_write(&exec, &c, &dst, dst_bucket, dst_key, pc, &bytes)
             .await
             .map_err(at(Stage::Relay))?;
-        // the qualified time after the part was staged
-        let now = self
-            .clock
-            .as_ref()
-            .and_then(super::clock::BedClock::now)
-            .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
-            .ok_or_else(|| internal(Stage::Served))?;
+        // the head's qualified time (`Copy::now`), as CopyObject's
+        let now = last_modified_ms(&c.now);
         Ok(self.adapter.render_success(
             SuccessOutcome::UploadPartCopy {
                 etag: &etag,
@@ -688,5 +689,67 @@ impl<C: MonotonicClock> Pipeline<C> {
         )
         .await
         .map_err(exec_err)
+    }
+}
+
+/// P8 review M1 (nv-stx2): a copy's `LastModified` is the head's qualified time, never a second clock read after the
+/// commit. The pipeline harness's copies stop before EXEC (no storage writes there), so the rule is held here on the
+/// time source itself.
+#[cfg(test)]
+mod m1_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
+    use nv_stx_types::generation::TimePolicyGeneration;
+    use nv_stx_types::id::NodeId;
+
+    use super::last_modified_ms;
+
+    fn at(lower: i64, upper: i64) -> QualifiedNow {
+        QualifiedNow::new(
+            UnixMillis::from_millis(lower),
+            UnixMillis::from_millis(upper),
+            TimePolicyGeneration::new(1).unwrap(),
+            TimeEvidenceId::new(1).unwrap(),
+            NodeId::from_bytes([0x3B; 16]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// ALLOW: the head's interval gives the response's `LastModified`, its upper bound, with no error path left after
+    /// the commit (an instant before the epoch, which the head's skew check refuses first, renders as 0).
+    #[test]
+    fn m1_last_modified_is_the_heads_upper_bound() {
+        assert_eq!(
+            last_modified_ms(&at(1_800_000_000_000, 1_800_000_000_041)),
+            1_800_000_000_041
+        );
+        assert_eq!(last_modified_ms(&at(-5, -1)), 0);
+    }
+
+    /// DENY: no copy path reads the pipeline's clock again: a clock that loses sync between the head and the commit
+    /// can no longer turn a committed CopyObject or UploadPartCopy into a 500. The oracle is this file's own text.
+    #[test]
+    fn m1_no_copy_path_rereads_the_clock() {
+        let src = include_str!("copy.rs");
+        let (code, _tests) = src
+            .split_once("#[cfg(test)]\nmod m1_tests")
+            .expect("harness: this module follows the code");
+        for needle in [
+            "self.clock",
+            "HeadClock::now",
+            "BedClock::now",
+            "SyncedClock",
+        ] {
+            assert!(
+                !code.contains(needle),
+                "copy.rs reads the clock: `{needle}`"
+            );
+        }
+        assert_eq!(
+            code.matches("last_modified_ms(&c.now)").count(),
+            2,
+            "CopyObject and UploadPartCopy both render the head's time"
+        );
     }
 }

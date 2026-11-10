@@ -28,7 +28,7 @@ pub(crate) struct DirectSink {
     writer: Arc<dyn DirectClientWriter>,
     region: Descriptor,
     offset: u64,
-    in_flight: Option<(WriteFuture, usize, crate::bed_spans::Timer)>,
+    in_flight: Option<(WriteFuture, usize, crate::spans::Timer)>,
 }
 
 impl DirectSink {
@@ -66,7 +66,7 @@ impl AsyncWrite for DirectSink {
                     "the body does not fit the client's RDMA region",
                 )));
             }
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let fut = this.writer.write(&this.region, this.offset, buf.to_vec());
             this.in_flight = Some((fut, buf.len(), timer));
         }

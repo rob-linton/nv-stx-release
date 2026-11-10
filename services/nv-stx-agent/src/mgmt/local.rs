@@ -1,7 +1,9 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
-//! `GET /local/v1/development`, the read-only development-mode view. All are local-only: the TLS listeners have no
+//! `GET /local/v1/development`, the read-only development-mode view, and (WP-D1-01 S2.1) the console unregister
+//! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
+//! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
 //! ([`super::admin`]): any method on `/local/v1/development/enable` or `/disable` here, from any peer (uid 0 or not),
@@ -117,6 +119,9 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
+    /// route answers 503, never an empty exposition.
+    pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -148,6 +153,9 @@ pub(crate) struct ClaimHost {
     /// The local-only refusals' fold (SEAM-18 §3.7, [`super::claim_audit::RefusalFold`]), one per route.
     refusals: Mutex<super::claim_audit::RefusalFold>,
     info_refusals: Mutex<super::claim_audit::RefusalFold>,
+    recovery_refusals: Mutex<super::claim_audit::RefusalFold>,
+    /// The recovery policy behind `POST|GET /local/v1/recovery/policy` (WP-D1-18 slice 1a), over the same journal.
+    pub(crate) recovery: Arc<crate::recovery::policy::RecoveryHost>,
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
@@ -156,6 +164,8 @@ pub(crate) struct ClaimHost {
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
     /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
     mgmt_spki_sha256: Option<[u8; 32]>,
+    /// The account creates' replays (S0.7 WP-M0-07 task 7, `POST /v1/system/accounts`).
+    pub(crate) account_replays: super::accounts::Replays,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -210,6 +220,10 @@ impl ClaimHost {
             Ok(None) => RealmId::generate(&mut entropy()).map_err(|_| HostError::Entropy)?,
             Err(_) => return Err(HostError::Store),
         };
+        let recovery = Arc::new(crate::recovery::policy::RecoveryHost::open(
+            Arc::clone(&journal),
+            node,
+        ));
         let store = JournalBootstrapStore::open(journal, node, realm, wall_origin_ms)
             .map_err(|_| HostError::Store)?;
         let bootstrap = Bootstrap::new(store.clone(), realm);
@@ -251,6 +265,7 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                metrics: None,
                 ownership: None,
                 topology: None,
                 resource_policy: None,
@@ -263,10 +278,13 @@ impl ClaimHost {
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 info_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
+                recovery_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
+                recovery,
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
+                account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
             },
             created,
         ))
@@ -285,6 +303,7 @@ impl ClaimHost {
         match route {
             super::claim_audit::LocalRoute::Claim => &self.refusals,
             super::claim_audit::LocalRoute::ClaimInfo => &self.info_refusals,
+            super::claim_audit::LocalRoute::RecoveryPolicy => &self.recovery_refusals,
         }
     }
 
@@ -312,6 +331,15 @@ impl ClaimHost {
         footprint: Option<Arc<crate::footprint::FootprintHost>>,
     ) -> Self {
         self.footprint = footprint;
+        self
+    }
+
+    /// The host with its system-scope metric source (S4.22 step 2).
+    pub(crate) fn with_metrics(
+        mut self,
+        metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    ) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -358,14 +386,33 @@ impl ClaimHost {
     /// # Errors
     /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
     pub(crate) fn require_node_admin(&self, session: &VerifiedSession) -> Result<(), Refusal> {
+        self.require_any_role(session, &[NODE_ADMIN_ROLE])
+    }
+
+    /// The registry's role gate (S0.7 WP-M0-07 task 7; SEAM-14 INV-AUZ-13): the claim's restricted host-maintenance
+    /// session is refused, and only an active account holding at least one of `roles` passes. An empty `roles` passes
+    /// no one: a row that needs no role never calls this.
+    ///
+    /// # Errors
+    /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
+    pub(crate) fn require_any_role(
+        &self,
+        session: &VerifiedSession,
+        roles: &[&str],
+    ) -> Result<(), Refusal> {
         if session.restriction == Restriction::HostMaintenance {
             return Err(Refusal::problem(auz::AUZ_DENIED));
         }
         match self.store.active_account_of(session.principal_id) {
-            Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => Ok(()),
+            Ok(Some((_, _, held))) if held.iter().any(|r| roles.contains(&r.as_str())) => Ok(()),
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The password policy new verifiers are made under (the claim consume's and an account create's).
+    pub(crate) fn password_policy(&self) -> &PasswordPolicy {
+        &self.policy
     }
 
     /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
@@ -473,6 +520,7 @@ impl ClaimHost {
         for route in [
             super::claim_audit::LocalRoute::Claim,
             super::claim_audit::LocalRoute::ClaimInfo,
+            super::claim_audit::LocalRoute::RecoveryPolicy,
         ] {
             let held = self
                 .fold(route)
@@ -518,7 +566,8 @@ impl ClaimHost {
                 }
             }
         }
-        written
+        // agent.recovery.local's refused logins (WP-D1-18 slice 1b), folded per uid
+        written.saturating_add(crate::recovery::login::flush(self))
     }
 
     fn login_fold(
@@ -1069,6 +1118,18 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .map(|r| Done::Claimed(Box::new(r))),
                 Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
                 Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                Input::RecoveryPolicyGet => host.recovery.get().map(Done::Policy),
+                Input::RecoveryPolicySet { if_match, body } => host
+                    .recovery
+                    .set(&if_match, &body, &rq, host.store.now_unix_ns())
+                    .map(Done::Policy),
+                Input::Unregister(id) => host
+                    .console
+                    .as_ref()
+                    // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+                    .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+                    .and_then(|c| c.unregister(&id, peer, &rq))
+                    .map(|_| Done::NoContent),
             })
             .await
             {
@@ -1095,6 +1156,36 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
             .ok()
             .map(|b| response(200, "OK", "application/json", &b)),
         Ok(Done::View(body)) => Some(response(200, reason(200), "application/json", &body)),
+        Ok(Done::Policy(crate::recovery::policy::Answer::View { body, generation })) => {
+            // SEAM-17 INV-MGT-11: the ETag is the generation; none before a policy exists
+            let etag = if generation == 0 {
+                String::new()
+            } else {
+                format!("etag: \"{generation}\"\r\n")
+            };
+            Some(response_with(
+                200,
+                reason(200),
+                "application/json",
+                &etag,
+                &body,
+            ))
+        }
+        Ok(Done::Policy(crate::recovery::policy::Answer::Precondition {
+            code,
+            current_generation,
+        })) => {
+            let params = std::collections::BTreeMap::from([(
+                "current_generation".to_owned(),
+                nv_stx_errors::map::problem::ParamValue::Text(current_generation.to_string()),
+            )]);
+            problem_body_with(code, None, None, &rq.to_text(), None, Some(params)).map(
+                |(status, body)| {
+                    response(status, reason(status), "application/problem+json", &body)
+                },
+            )
+        }
+        Ok(Done::NoContent) => Some(response(204, reason(204), "application/json", &[])),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -1143,6 +1234,16 @@ enum Input {
     ClaimInfo,
     /// `GET /local/v1/development`.
     DevelopmentStatus,
+    /// `GET /local/v1/recovery/policy`.
+    RecoveryPolicyGet,
+    /// `POST /local/v1/recovery/policy`: its If-Match values and its body, unparsed (the handler checks If-Match first).
+    RecoveryPolicySet {
+        if_match: Vec<String>,
+        body: Vec<u8>,
+    },
+    /// `DELETE /v1/system/console-bindings/{binding_id}`: the binding ID as the path names it (checked by the
+    /// handler, so a malformed one is the concealed 404 an unknown one gets).
+    Unregister(String),
 }
 
 /// A handler's answer.
@@ -1151,6 +1252,10 @@ enum Done {
     Renewed(ClaimInfoResponse),
     /// The development-mode view's body (200).
     View(Vec<u8>),
+    /// A recovery policy route's answer.
+    Policy(crate::recovery::policy::Answer),
+    /// No body (204).
+    NoContent,
 }
 
 /// Reads and checks one request, in SEAM-17 §3.10.5's order. `route` is set once the target names an audited claim
@@ -1211,6 +1316,57 @@ async fn read_request<S: AsyncRead + Unpin>(
             return Err(malformed());
         }
         return Ok(Input::DevelopmentStatus);
+    }
+    // the recovery policy routes (SEAM-17 §3.10.4, §3.19: LocalOnly, node-root on this socket); logic in crate::recovery
+    if target == nv_stx_mgmt_api::recovery::LOCAL_RECOVERY_POLICY_PATH {
+        // a non-root refusal of the mutation is audited under its audit_code; the read row has none (residual)
+        *route = (method != "GET").then_some(super::claim_audit::LocalRoute::RecoveryPolicy);
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root), refused before its body is read (CT-MGT-77 order)
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        return match method {
+            "GET" => {
+                if headers.has("transfer-encoding")
+                    || headers.has("expect")
+                    || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+                    || buf.len() != head_end.saturating_add(4)
+                {
+                    return Err(malformed());
+                }
+                Ok(Input::RecoveryPolicyGet)
+            }
+            "POST" => {
+                let body =
+                    crate::recovery::policy::read_post_body(s, &headers, &buf, head_end).await?;
+                let if_match = headers
+                    .all("if-match")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                Ok(Input::RecoveryPolicySet { if_match, body })
+            }
+            _ => Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+        };
+    }
+    // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
+    // node-root on this socket only; the network listener conceals it and the console channel refuses it
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        // no body (the row's body kind is none): no framing header, and nothing after the head
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Unregister(id.to_owned()));
     }
     // 2. a non-root peer on a claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
     let this = match target {
@@ -1360,8 +1516,10 @@ pub(crate) fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -1446,7 +1604,7 @@ pub(crate) fn problem_body_reconciled(
                 vec![FieldError {
                     code: entry.name().to_owned(),
                     field_id: f.to_owned(),
-                    pointer: format!("/{f}"),
+                    pointer: field_pointer(f),
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
@@ -1469,6 +1627,8 @@ pub(crate) fn problem_body_reconciled(
                         "requested_groups" => {
                             "at most 16 unique SEAM-23 §3.5.3 action-group names".to_owned()
                         }
+                        "keys" => "1-8 keys, each {\"alg\":\"ed25519\",\"public_key\":<unpadded base64url of 32 bytes>}, no key twice"
+                            .to_owned(),
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()
                         }
@@ -1484,9 +1644,10 @@ pub(crate) fn problem_body_reconciled(
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()
                         }
-                        _ => {
-                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
-                        }
+                        // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
+                        _ => nv_stx_telemetry::export::sink::field_constraint(f)
+                            .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
+                            .to_owned(),
                     },
                     correction: String::new(),
                 }]
@@ -1498,6 +1659,19 @@ pub(crate) fn problem_body_reconciled(
         vendor: None,
     };
     Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`.
+fn field_pointer(f: &str) -> String {
+    if f.contains('[') {
+        format!(
+            "/{}",
+            f.replace('[', "/").replace("].", "/").replace(']', "")
+        )
+    } else {
+        format!("/{f}")
+    }
 }
 
 #[cfg(test)]

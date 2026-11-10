@@ -92,8 +92,11 @@ struct Inner {
 #[derive(Debug)]
 pub(crate) struct Packages {
     uploads: PathBuf,
-    cache: PathBuf,
+    pub(super) cache: PathBuf,
     inner: Mutex<Inner>,
+    /// Orders a complete's commit of a cache entry against an eviction's commit and unlink (WP-D3-29;
+    /// [`super::cache_evict`]).
+    pub(super) cache_lock: Mutex<()>,
 }
 
 fn private_dir(p: &Path) -> io::Result<()> {
@@ -122,6 +125,15 @@ impl Packages {
         for e in fs::read_dir(&uploads)? {
             fs::remove_file(e?.path())?;
         }
+        // a store refused by its poison marker replayed no cache entries: keep every cached file
+        if store.refused() {
+            return Ok(Self {
+                uploads,
+                cache,
+                inner: Mutex::new(Inner::default()),
+                cache_lock: Mutex::new(()),
+            });
+        }
         let keep: HashSet<String> = store
             .read(|e: &Enrollment| {
                 e.cache
@@ -141,6 +153,7 @@ impl Packages {
             uploads,
             cache,
             inner: Mutex::new(Inner::default()),
+            cache_lock: Mutex::new(()),
         })
     }
 
@@ -226,7 +239,7 @@ pub(super) async fn route(
 }
 
 async fn blocking(f: impl FnOnce() -> Answer + Send + 'static) -> Answer {
-    tokio::task::spawn_blocking(f)
+    super::audit::blocking(f)
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
@@ -621,6 +634,10 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
         return Err(unavailable());
     };
     let dst = c.packages.cache.join(format!("{h}.nvx"));
+    // WP-D3-29: held across this commit so an eviction's commit and unlink never interleave with it
+    let Ok(_cache_lock) = c.packages.cache_lock.lock() else {
+        return Err(unavailable());
+    };
     let done = c.store.transact(|e: &Enrollment| {
         // an entry is kept only with its file at its size; an entry whose file is gone takes these bytes and a new
         // record (no cache entry without its file)

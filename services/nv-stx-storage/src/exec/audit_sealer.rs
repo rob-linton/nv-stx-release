@@ -21,7 +21,8 @@
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
-//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
+//! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
@@ -31,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
-use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
@@ -92,7 +93,7 @@ fn internal(why: &'static str) -> NvStxError {
 /// Storage's `svc` leaf as the T1 sealer's signer (SEAM-13 §3.19.2 `audit-seal`; SEAM-18 §3.8 Signers: T1 is sealed
 /// by `storage`). The key never leaves its store; `Debug` shows nothing of it.
 pub(crate) struct SealSigner {
-    store: Arc<Pkcs8KeyStore>,
+    store: Arc<dyn ServiceKeyStore + Send + Sync>,
     name: &'static str,
     leaf: Vec<u8>,
     cert_sha256: [u8; 32],
@@ -111,7 +112,7 @@ impl SealSigner {
     /// The signer over key `name` of `store`, whose leaf certificate is `leaf` (DER) with SPKI SHA-256 `spki_sha256`
     /// (the batch's identity key ID). `None` for a leaf above SEAM-18's 4 KiB chain bound.
     pub(crate) fn new(
-        store: Arc<Pkcs8KeyStore>,
+        store: Arc<dyn ServiceKeyStore + Send + Sync>,
         name: &'static str,
         leaf: Vec<u8>,
         spki_sha256: [u8; 32],
@@ -157,7 +158,9 @@ pub(crate) enum SealFailpoint {
 }
 
 impl SealFailpoint {
-    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's. A bed build
+    /// only: a product host arms none.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Option<Self> {
         let spec = std::env::var(super::failpoint::ENV).ok()?;
         let fp = Self::parse(&spec);
@@ -399,6 +402,8 @@ pub(crate) struct AuditSealer {
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl AuditSealer {
@@ -406,6 +411,7 @@ impl AuditSealer {
         node: [u8; 16],
         signer: Option<SealSigner>,
         failpoint: Option<SealFailpoint>,
+        stamp: crate::stamp::StampClock,
     ) -> Self {
         if signer.is_none() {
             // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
@@ -416,6 +422,7 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
@@ -466,6 +473,10 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return SealRun::default();
+        }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
@@ -595,6 +606,36 @@ impl AuditSealer {
         }
     }
 
+    /// The page of `partition` a seal from `acked` plans from, or `Err(to)`: paused at the skip cap with the hint `to`.
+    /// WP-D0-13 task 6: the outbox also carries `gc.handoff` events, which a batch's range spans but never holds, and a
+    /// batch is never empty. A full page with no audit event is skipped and the next one read, so a run of them (a
+    /// burst of DELETEs, say) never stalls the sealer at one page; the run ends at the audit event that made the
+    /// partition dirty, and the batch's range still starts at `acked + 1`. At most MAX_SKIP_PAGES pages are read past
+    /// per transaction; then the seal pauses with its skip hint (PR-2, the #1026 review MED).
+    async fn scan<T: GuardedTxn + Send>(
+        t: &mut T,
+        partition: u16,
+        acked: u64,
+        hint: Option<(u64, u64)>,
+    ) -> Result<Result<OutboxClassPage, u64>, NvStxError> {
+        let mut after = scan_from(acked, hint);
+        let mut skipped = 0usize;
+        loop {
+            // SEAM-03 INV-MD-31: the broker answers only audit.required and how far it read
+            let page = t
+                .outbox_class_after(partition, after, MAX_OUTBOX_READ, EventClass::AuditRequired)
+                .await?;
+            match scan_step(skipped, &page) {
+                Scan::Plan => return Ok(Ok(page)),
+                Scan::Next(next) => {
+                    after = next;
+                    skipped += 1;
+                }
+                Scan::Pause(to) => return Ok(Err(to)),
+            }
+        }
+    }
+
     /// Steps 1-4 inside `t`, writes queued, not committed.
     async fn queue_seal<T: GuardedTxn + Send>(
         &self,
@@ -607,7 +648,20 @@ impl AuditSealer {
             consumer_id: CONSUMER.into(),
             partition,
         };
-        // SEAM-03 INV-MD-16: the cursor row is locked first, so two sealers of a partition serialise on it
+        // D36 (XO finding 1, 9 November 2026): look before locking. A seal with nothing to seal used to lock the cursor
+        // and then roll the lock back: one TiKV PessimisticRollback (a raft write and its sync) per idle seal, 0.73 per
+        // PUT at 64 KiB c1 (bed, 2141 of 2141 rollbacks). The cursor and the outbox are read unlocked first; with no
+        // audit event after the cursor (or a pause) nothing is locked, written or committed. A cursor that moves on
+        // only ever leaves fewer events after it, so a seal that finds none here would find none under the lock.
+        let seen = t.get::<OutboxConsumer>(&ck).await?;
+        let seen_acked = seen.as_ref().map_or(0, |c| c.record.acked_order);
+        let seen_page = match Self::scan(t, partition, seen_acked, hint).await? {
+            Ok(page) if !page.events.is_empty() => page,
+            Ok(_) => return Ok(Queued::Nothing),
+            Err(to) => return Ok(Queued::Paused(seen_acked, to)),
+        };
+        // SEAM-03 INV-MD-16: the cursor row is locked before it is written, so two sealers of a partition serialise on
+        // it; the plan is made from the locked cursor (the page read above is reused only if the cursor did not move)
         let cursor = t.get_for_update::<OutboxConsumer>(&ck).await?;
         let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
             (
@@ -616,25 +670,12 @@ impl AuditSealer {
                 c.record.consumer_fence,
             )
         });
-        // WP-D0-13 task 6: the outbox also carries `gc.handoff` events, which a batch's range spans but never holds, and
-        // a batch is never empty. A full page with no audit event is skipped and the next one read, so a run of them
-        // (a burst of DELETEs, say) never stalls the sealer at one page; the run ends at the audit event that made the
-        // partition dirty, and the batch's range still starts at `acked + 1`. At most MAX_SKIP_PAGES pages are read past
-        // per transaction; then the seal pauses with its skip hint (PR-2, the #1026 review MED).
-        let mut after = scan_from(acked, hint);
-        let mut skipped = 0usize;
-        let events = loop {
-            // SEAM-03 INV-MD-31: the broker answers only audit.required and how far it read
-            let page = t
-                .outbox_class_after(partition, after, MAX_OUTBOX_READ, EventClass::AuditRequired)
-                .await?;
-            match scan_step(skipped, &page) {
-                Scan::Plan => break page,
-                Scan::Next(next) => {
-                    after = next;
-                    skipped += 1;
-                }
-                Scan::Pause(to) => return Ok(Queued::Paused(acked, to)),
+        let events = if revision == seen.as_ref().map(|c| c.revision) {
+            seen_page
+        } else {
+            match Self::scan(t, partition, acked, hint).await? {
+                Ok(page) => page,
+                Err(to) => return Ok(Queued::Paused(acked, to)),
             }
         };
         if events.events.is_empty() {
@@ -655,9 +696,7 @@ impl AuditSealer {
             return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
             tenant,

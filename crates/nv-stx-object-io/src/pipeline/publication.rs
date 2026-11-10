@@ -226,6 +226,10 @@ pub struct PublishOutcome {
     /// `gc.handoff`, an `object.committed`, a `metering.evidence`): 1 to 4. For an outbox reserve's in-memory
     /// accounting, which must count every event an outbox consumer has to pass (S6.25 item 1(b)).
     pub outbox_events: u32,
+    /// The bucket record the committing attempt read (fenced, in the transaction) said Unversioned: the bucket was
+    /// never versioned, so the PUT's answer names no version (AWS sends no `x-amz-version-id` there). `false` for an
+    /// outcome settled by the reconcile, which read no bucket record.
+    pub unversioned: bool,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -948,7 +952,7 @@ async fn stage_chunks<Md: MetadataAuthority>(
         let marker =
             super::multipart::marker(bucket, &req.put.key, req.put.generation, c.ids.commit_id);
         let mut txn = md
-            .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+            .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let page_key = ManifestPageKey {
             bucket,
@@ -1277,6 +1281,7 @@ async fn attempt<T: GuardedTxn + Send>(
         Option<InternalGenerationId>,
         OutboxPosition,
         u32,
+        bool,
     ),
     NvStxError,
 > {
@@ -1471,7 +1476,9 @@ async fn attempt<T: GuardedTxn + Send>(
     let mut at = txn.emit_all(events).await?;
     at.truncate(1);
     let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    Ok((set, evidence, superseded, audit, emitted))
+    // the answer names no version only for a bucket record read as Unversioned (an absent record is not one)
+    let unversioned = versioning == Some(Versioning::Unversioned);
+    Ok((set, evidence, superseded, audit, emitted, unversioned))
 }
 
 /// The object's outbox partition, the audit event's (SEAM-03 §3.12; SEAM-25 §3.10 for lifecycle evidence).
@@ -1623,7 +1630,7 @@ async fn after_last_conflict<Md: MetadataAuthority>(
     version_key: &ObjectVersionKey,
 ) -> NvStxError {
     let mut txn = match md
-        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .begin(scope, TxnOptions::publication(scope.deadline()))
         .await
     {
         Ok(t) => t,
@@ -1673,6 +1680,37 @@ pub async fn publish<Md: MetadataAuthority>(
     publish_paced(md, req, &TokioPacer).await
 }
 
+/// [`publish`] under `scope`, within `scope`'s deadline: for a publication owed after its request answered (option
+/// (A): the request's own deadline is spent), with a scope the caller derived from that request's kernel-minted context
+/// (`MetadataScope::for_maintenance`: the same namespace, principal and generations, a fresh deadline).
+///
+/// # Errors
+/// As [`publish`].
+pub async fn publish_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+) -> Result<PublishOutcome, NvStxError> {
+    publish_scoped(md, scope, req, &TokioPacer, Metering::Disabled)
+        .await
+        .map(|(outcome, _none)| outcome)
+}
+
+/// [`publish_metered`] under `scope`, within `scope`'s deadline, as [`publish_in`] is [`publish`]: the option (A)
+/// publication owed after its request answered is metered as a two-sync PUT's own would be (S6.25 item 1(b);
+/// `publish_metered_in(.., Metering::Disabled)` is [`publish_in`]).
+///
+/// # Errors
+/// As [`publish_metered`].
+pub async fn publish_metered_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+    metering: Metering,
+) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
+    publish_scoped(md, scope, req, &TokioPacer, metering).await
+}
+
 /// [`publish`] with the metering capture point set (SEAM-25 §3.8, §3.22.4): the outcome, and with
 /// [`Metering::Enabled`] the version's `LifecycleDelta`, captured inside the publication transaction that committed and
 /// written in it as the version's `metering.evidence` outbox event (`None`, and no event, when disabled:
@@ -1713,15 +1751,27 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     if req.gate.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    publish_scoped(md, &scope, req, pacer, metering).await
+}
+
+/// The publication under `scope`, within `scope.deadline()` (a `from_verified` scope carries its context's).
+async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+    pacer: &P,
+    metering: Metering,
+) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
     // SEAM-25 INV-BIL-05: an enabled publication's evidence event is minted by the caller; without one it would commit
-    // the version unmetered, so it is refused before any transaction (a chunked PUT's chunks included)
+    // the version unmetered, so it is refused before any transaction (a chunked PUT's chunks included), on every
+    // entry (`publish_metered` and the renewed-deadline `publish_metered_in` alike)
     if metering == Metering::Enabled && req.metering_event_id.is_none() {
         return Err(refuse(err::ERR_INTERNAL));
     }
     let bucket = precheck(req)?.bucket;
-    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
-    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
-    let deadline = req.ctx.deadline();
+    let deadline = scope.deadline();
     let head_key = ObjectHeadKey {
         bucket,
         key: req.put.key.clone(),
@@ -1736,13 +1786,13 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     let manifest = if req.chunks.is_empty() {
         version_body(req)?
     } else {
-        VersionBody::Staged(stage_chunks(md, &scope, req, bucket).await?)
+        VersionBody::Staged(stage_chunks(md, scope, req, bucket).await?)
     };
     let mut retries = 0u32;
     loop {
-        let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        let mut txn = md.begin(scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
-            Ok((set, evidence, superseded, audit, outbox_events)) => {
+            Ok((set, evidence, superseded, audit, outbox_events, unversioned)) => {
                 // D37 K1: the publication's marker is grouped under its object
                 match commit_placed(txn, MarkerPut::object, set.marker.clone()).await {
                     // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
@@ -1755,6 +1805,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
                             superseded,
                             audit: Some(audit),
                             outbox_events,
+                            unversioned,
                         };
                         return Ok((outcome, evidence));
                     }
@@ -1778,7 +1829,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         // SEAM-05 INV-IO-52: a conflict on any guard key is retried with every guard re-evaluated, then refused
         // as IO_PUBLISH_CONFLICT, never as a precondition failure
         if retries >= PUBLISH_CONFLICT_RETRIES {
-            let e = after_last_conflict(md, &scope, req, &version_key).await;
+            let e = after_last_conflict(md, scope, req, &version_key).await;
             // one line per exhausted PUT: the client's 503 SlowDown is otherwise in no storage log
             tracing::warn!(
                 request_id = %req.ctx.request_id(),

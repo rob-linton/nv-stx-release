@@ -141,6 +141,9 @@ pub(crate) struct MemTxn {
     store: Arc<Mutex<Store>>,
     scope: MetadataScope,
     ops: Vec<Op>,
+    /// q87 MP2c: the TSO stand-in, the store's `begins` count when this transaction began (strictly increasing, as PD's
+    /// TSO is, so a transaction begun after a read has a later `start_ts`).
+    start_ts: u64,
 }
 
 /// A §3.7b read snapshot of the double: the rows as committed when it opened, read through `snapshot_key` (as every
@@ -200,11 +203,13 @@ impl MetadataAuthority for Mem {
             s.unavailable_begins -= 1;
             return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
         }
+        let start_ts = s.begins as u64;
         drop(s);
         Ok(MemTxn {
             store: self.0.clone(),
             scope: scope.clone(),
             ops: Vec::new(),
+            start_ts,
         })
     }
     async fn resolve(
@@ -304,7 +309,7 @@ impl MemTxn {
 
 impl GuardedTxn for MemTxn {
     fn start_ts(&self) -> u64 {
-        1
+        self.start_ts
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         self.store.lock().unwrap().single_reads += 1;
@@ -817,6 +822,7 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
         store: md.0.clone(),
         scope: scope(ctx),
         ops: vec![],
+        start_ts: 0,
     }
     .read::<R>(k)
     .unwrap()

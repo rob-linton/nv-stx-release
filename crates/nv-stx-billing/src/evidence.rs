@@ -12,8 +12,9 @@
 //!
 //! The payload carries no object key, version ID, user metadata, tags, ACLs or content (INV-BIL-29): no field here can
 //! hold one. Each body carries only its kind of meter (owner review of #983). Not yet here: the `LifecycleTransition`
-//! codes past 1 and 2 (transition 0 is refused; §3.8 numbers them in the daily docs PR), `MeterCounterSet`, the
-//! producer epoch packing and the intake checks that need state (sequence, cumulative, assignment).
+//! codes past 1 and 2 (transition 0 is refused; §3.8 numbers them in the daily docs PR) and the intake checks that
+//! need state (cumulative, assignment). `MeterCounterSet` and the epoch packing are [`crate::producer`]'s; the
+//! checkpoint position classifier is [`crate::ledger`]'s.
 
 use prost::Message;
 

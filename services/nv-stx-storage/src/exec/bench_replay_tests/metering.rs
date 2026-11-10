@@ -64,9 +64,17 @@ fn ambiguous(commit_id: CommitId) -> NvStxError {
 fn background(mem: &Arc<Mem>, metering: Metering) -> MdBackground<Arc<Mem>> {
     MdBackground {
         meta: Arc::clone(mem),
-        reclaim: Arc::new(Reclaimer::new(Duration::from_secs(3600))),
+        reclaim: Arc::new(Reclaimer::new(
+            Duration::from_secs(3600),
+            crate::stamp::tests::ANY,
+        )),
         cap: [0x5C; 16],
-        sealer: Arc::new(AuditSealer::new([1; 16], None, None)),
+        sealer: Arc::new(AuditSealer::new(
+            [1; 16],
+            None,
+            None,
+            crate::stamp::tests::ANY,
+        )),
         feed: None,
         index: None,
         metering,
@@ -697,8 +705,9 @@ fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
 ///
 /// Sites: `ExecHost::bench_replay`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
 /// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
-/// `MdPublisher` (route_put.rs). A new site fails the count until it is added here. PRESERVE: `ExecHost::new` stores
-/// `Disabled`, the only `Metering::` constant in the host, so a host built without `with_metering` meters nothing.
+/// `MdPublisher` (route_put.rs). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
+/// `new` and `product`) stores `Disabled`, the only `Metering::` constant in the host, so a host built without
+/// `with_metering` meters nothing.
 #[test]
 fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     let sites = publisher_sites();
@@ -758,10 +767,11 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     }
     let host = product_fns(include_str!("../serve.rs"));
     let all: String = host.iter().map(|(_, c)| c.as_str()).collect();
+    // main's P3b-2 S4 moved the fields into `ExecHost::build`, which both `new` (the bed) and `product` call
     assert!(
-        code_of(&host, "new")
+        code_of(&host, "build")
             .contains("metering:nv_stx_kernel::resources::metering::Metering::Disabled,"),
-        "PRESERVE: ExecHost::new must store Disabled"
+        "PRESERVE: ExecHost::build (behind new and product) must store Disabled"
     );
     assert_eq!(
         all.matches("Metering::").count(),
