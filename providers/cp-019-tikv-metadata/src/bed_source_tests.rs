@@ -1199,7 +1199,7 @@ fn pools_absent_or_empty_are_zero_pools() {
     ] {
         let src = load(&v).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(src.pools().is_empty(), "{what}");
-        assert_eq!(src.pool_node(), None, "{what}");
+        assert!(src.pool_nodes().is_empty(), "{what}");
     }
 }
 
@@ -1544,8 +1544,9 @@ fn deny_pools_pool_id_zero_or_of_another_kind() {
 }
 
 #[test]
-fn deny_pools_on_a_node_that_is_not_the_one_holder() {
-    // lane nv-stx's Q1 ruling (c): each row names its node, which must be a holders[] node; on the bed one node only
+fn deny_pools_on_a_node_that_is_not_a_holder() {
+    // lane nv-stx's Q1 ruling (c): each row names its node, which must be a holders[] node; since E4 rows may name
+    // several holders
     let d = Dir::new("pools-node");
     let (token, seal) = keys(&d);
     let base = doc(&token, &seal);
@@ -1589,33 +1590,55 @@ fn deny_pools_on_a_node_that_is_not_the_one_holder() {
             vec![pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported")],
         ),
     );
-    // DENY: rows naming two distinct nodes, both holders (the bed's single-node limit)
+    // DENY: a nested mount on one node is still refused
     assert_pools_field(
         load(&with_pools(
             &base,
             holders.clone(),
             vec![
                 pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
-                pool_row(0x62, "/mnt/b", 0x82, 0xa2, "host-exported"),
+                pool_row(0x61, "/mnt/a/b", 0x82, 0xa2, "host-exported"),
             ],
         )),
-        "pools[].node",
-        "names a second node; the bed's rows name one node",
-        &holder_node(0x62).to_text(),
-        "two nodes",
+        "pools[].mount",
+        "repeats or nests another row's mount",
+        "/mnt/a/b",
+        "nested on one node",
     );
-    // PRESERVE: two rows on the bed's own holder; `pool_node()` is that node, not the lb assignment's 0x4C
+    // PRESERVE: two rows on one holder; `pool_nodes()` is that node, not the lb assignment's 0x4C
     let src = load(&with_pools(
         &base,
-        holders,
+        holders.clone(),
         vec![
             pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
             pool_row(0x61, "/mnt/b", 0x82, 0xa2, "host-exported"),
         ],
     ))
     .unwrap();
-    assert_eq!(src.pool_node(), Some(holder_node(0x61)));
+    assert_eq!(src.pool_nodes(), vec![holder_node(0x61)]);
     assert!(src.pools().iter().all(|p| p.node == holder_node(0x61)));
+    // ALLOW (E4, the single-node limit lifted): rows on two holder nodes, the same mount path on each (two hosts'
+    // filesystems), each node's rows its own
+    let src = load(&with_pools(
+        &base,
+        holders,
+        vec![
+            pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+            pool_row(0x62, "/mnt/a", 0x82, 0xa2, "host-exported"),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(src.pool_nodes(), vec![holder_node(0x61), holder_node(0x62)]);
+    assert_eq!(
+        src.pools()
+            .iter()
+            .map(|p| (p.node, p.pool))
+            .collect::<Vec<_>>(),
+        vec![
+            (holder_node(0x61), pool_id(0x81)),
+            (holder_node(0x62), pool_id(0x82))
+        ]
+    );
 }
 
 #[test]
@@ -1637,7 +1660,7 @@ fn the_shared_source_serves_the_same_pool_rows() {
     let by_value = load(&v).unwrap();
     let shared = SharedBedSource::new(load(&v).unwrap());
     assert_eq!(shared.source().pools(), by_value.pools());
-    assert_eq!(shared.source().pool_node(), by_value.pool_node());
+    assert_eq!(shared.source().pool_nodes(), by_value.pool_nodes());
     assert_eq!(by_value.pools().len(), 1);
     for dbg in [format!("{by_value:?}"), format!("{shared:?}")] {
         assert!(dbg.contains("pools: 1"), "{dbg}");

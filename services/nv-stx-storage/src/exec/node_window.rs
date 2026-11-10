@@ -704,6 +704,28 @@ pub(crate) fn spawn_ticks(
         .map(|_| ())
 }
 
+/// E4c: whether `node`'s own row lists no bucket in any of `namespaces` (no row counts as none): a node with no pool
+/// of its own may then serve META reads, because it holds no answered, unpublished PUT. `false` is a crashed process
+/// that had a pool and still owes its replay.
+///
+/// # Errors
+/// The first failed read (the caller retries).
+pub(crate) fn own_rows_clear(
+    port: &dyn WindowPort,
+    node: NodeId,
+    namespaces: &[NamespaceScope],
+) -> Result<bool, NvStxError> {
+    for ns in namespaces {
+        if port
+            .read(ns, node)?
+            .is_some_and(|(w, _)| !w.buckets.is_empty())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.
 pub(crate) struct MdWindow {
     pub(crate) meta: crate::meta_host::SharedAuthority,

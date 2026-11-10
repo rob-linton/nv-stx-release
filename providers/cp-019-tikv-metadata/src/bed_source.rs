@@ -475,7 +475,6 @@ pub struct BedConfigSource {
     seal_active: Option<u32>,
     holders: Vec<(NodeId, InstanceRef)>,
     pools: Vec<BedPoolRow>,
-    pool_node: Option<NodeId>,
 }
 
 impl fmt::Debug for BedConfigSource {
@@ -662,12 +661,12 @@ fn bed_attachment(s: &str) -> Option<nv_stx_format::desc::AttachmentClass> {
 }
 
 /// The `pools[]` rows, each parsed in file order, then refused as a whole for a count above [`MAX_POOLS`], a repeated
-/// pool or fs UUID, an equal or nested mount, a node that is not a holder, or a second node. Returns the rows and the
-/// one node they name (`None` for no rows). Every refusal names the key and the rule, never a value.
+/// pool or fs UUID, an equal or nested mount on one node, or a node that is not a holder. Rows may name several holder
+/// nodes (E4: each storage node opens only its own). Every refusal names the key and the rule, never a value.
 fn pools_of(
     rows: &[PoolRow],
     holders: &[(NodeId, InstanceRef)],
-) -> Result<(Vec<BedPoolRow>, Option<NodeId>), BedSourceError> {
+) -> Result<Vec<BedPoolRow>, BedSourceError> {
     let pools = rows
         .iter()
         .map(|r| {
@@ -706,11 +705,12 @@ fn pools_of(
     if duplicate(&uuids) {
         return Err(field("pools[].fs_uuid", "is listed twice"));
     }
-    // SEAM-04 INV-PF-10: no pool root lies under another (component-wise, as storage's `pools` rule)
+    // SEAM-04 INV-PF-10: no pool root lies under another of the same node (component-wise, as storage's `pools` rule);
+    // two nodes are two hosts' filesystems
     let nested = pools.iter().enumerate().any(|(i, a)| {
-        pools[..i]
-            .iter()
-            .any(|b| a.mount.starts_with(&b.mount) || b.mount.starts_with(&a.mount))
+        pools[..i].iter().any(|b| {
+            a.node == b.node && (a.mount.starts_with(&b.mount) || b.mount.starts_with(&a.mount))
+        })
     });
     if nested {
         return Err(field(
@@ -724,15 +724,7 @@ fn pools_of(
     {
         return Err(field("pools[].node", "is not a node in holders[]"));
     }
-    // the bed's single-node limit (lane nv-stx's Q1 ruling): it goes when E4/E5 dispatch by locator
-    let node = pools.first().map(|p| p.node);
-    if pools.iter().any(|p| Some(p.node) != node) {
-        return Err(field(
-            "pools[].node",
-            "names a second node; the bed's rows name one node",
-        ));
-    }
-    Ok((pools, node))
+    Ok(pools)
 }
 
 /// Reads one ring key file: an absolute path to a regular file (not a symlink), mode 0600 or tighter, owned by this
@@ -2137,7 +2129,7 @@ impl BedConfigSource {
             return Err(field("holders[]", "lists a node or an instance twice"));
         }
         // (0.28) the pool rows, after the holders they must name
-        let (pools, pool_node) = pools_of(&file.pools, &holders)?;
+        let pools = pools_of(&file.pools, &holders)?;
         Ok(Self {
             trust_domain: domain.clone(),
             cluster,
@@ -2152,7 +2144,6 @@ impl BedConfigSource {
             seal_active: file.s3_credential_seal_active,
             holders,
             pools,
-            pool_node,
         })
     }
 
@@ -2171,13 +2162,20 @@ impl BedConfigSource {
         &self.pools
     }
 
-    /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
-    pub fn pool_node(&self) -> Option<NodeId> {
-        self.pool_node
+    /// The nodes the pool rows name, each once, in file order (empty when there are no rows). E4 lifted the bed's
+    /// single-node limit: each storage node opens only its own rows.
+    pub fn pool_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for p in &self.pools {
+            if !nodes.contains(&p.node) {
+                nodes.push(p.node);
+            }
+        }
+        nodes
     }
 
     /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read
-    /// may be sent to. Storage's option (A) refuses to start when it is more than one (its read barrier is per process).
+    /// may be sent to. With more than one, storage's one-sync runs under the q90 cross-node window.
     pub fn holder_count(&self) -> usize {
         self.holders.len()
     }
