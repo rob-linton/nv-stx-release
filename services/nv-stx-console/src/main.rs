@@ -2,11 +2,15 @@
 //!
 //! ```text
 //! nv-stx-console init  --state-dir <dir> --admin <login> [--role production|pdk]   # the password is stdin's first line
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--core-upgrade-reconnect-timeout-s <s>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
 //!                                                            # (and `role <production|pdk>` on stderr)
 //! nv-stx-console --version
 //! ```
+//!
+//! `--core-upgrade-reconnect-timeout-s` sets SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (default 600, 60-3 600;
+//! a value outside the range is refused, exit 64, never clamped): how long a core-upgrade job's card may stay away
+//! after its restart before its rollout carries `ERR_OUTCOME_UNKNOWN` (WP-D1-02 task 6).
 //!
 //! `--name` is the host cards reach the console by (their `console_url` host, a DNS name or an IP address; default
 //! `localhost`): a SAN of the certificate, the `console_identity` and the origin of `verification_uri` (SEAM-23 §3.1,
@@ -41,6 +45,7 @@
 
 mod api;
 mod log_sink;
+mod release_keys;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -103,7 +108,8 @@ const RENEW_CHECK_S: u64 = 3_600;
 
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login> [--role production|pdk]  \
                      (password on stdin)\n       \
-                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
+                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] \
+                     [--core-upgrade-reconnect-timeout-s <60-3600>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
                      nv-stx-console --version";
 
@@ -120,6 +126,8 @@ enum Command {
         state_dir: PathBuf,
         listen: SocketAddr,
         name: Option<String>,
+        /// `core_upgrade.reconnect_timeout_s`, in 60-3 600.
+        reconnect_timeout_s: u64,
     },
     Pin {
         state_dir: PathBuf,
@@ -171,8 +179,21 @@ fn parse(args: &[String]) -> Option<Command> {
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
             let name = get(&f, "--name");
-            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
+            let timeout = get(&f, "--core-upgrade-reconnect-timeout-s");
+            (f.len() == 2 + usize::from(name.is_some()) + usize::from(timeout.is_some()))
+                .then_some(())?;
+            // core_upgrade.reconnect_timeout_s (SEAM-23 §3.26): refused outside 60-3 600, never clamped; canonical
+            // decimal only
+            let reconnect_timeout_s = match timeout {
+                None => api::rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+                Some(t) => {
+                    let canonical = !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+                    canonical.then_some(())?;
+                    api::rollout::upgrade::reconnect_timeout_s(t.parse().ok()?)?
+                }
+            };
             Some(Command::Serve {
+                reconnect_timeout_s,
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 // the port is the origin's (`verification_uri`), so it is never 0
                 listen: get(&f, "--listen")?
@@ -649,6 +670,45 @@ pub(crate) fn prepare_serving(
         }
         api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
     })?;
+    // SEAM-23 INV-CON-48: no console key may be a release key; their points are taken once, here, for this check and
+    // every PUT /v1/system/trust (K9, K10)
+    let mut points: release_keys::ConsolePoints = [("", [0; 65]); 4];
+    let names = [
+        TLS_KEY,
+        ANCHOR_KEY,
+        api::issuer::DEVICE_CA_KEY,
+        api::issuer::DESIRED_STATE_KEY,
+    ];
+    for (slot, name) in points.iter_mut().zip(names) {
+        let spki = keys.public_key_spki(name).map_err(|e| key_failure(&e))?;
+        let point = release_keys::p256_point(&spki).ok_or_else(|| {
+            Failure(
+                EX_CONFIG,
+                format!("console key store: the {name} key is not an uncompressed ECDSA P-256 key"),
+            )
+        })?;
+        *slot = (name, point);
+    }
+    let stored = store
+        .trust()
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    if let Some((name, key_id)) = stored
+        .as_ref()
+        .and_then(|t| release_keys::first_release_collision(&points, &t.policy))
+    {
+        tracing::error!(
+            f.key = name,
+            f.key_id = %key_id,
+            "console: the stored trust policy lists a console key as a release-signing key; refusing to serve"
+        );
+        return Err(Failure(
+            EX_CONFIG,
+            format!(
+                "console trust policy: trust key {key_id} is the console's own {name} key, which can never sign \
+                 releases (SEAM-23 INV-CON-48); refusing to serve"
+            ),
+        ));
+    }
     // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
     // OPTIONAL client certificate verified under the device-management CA's subject and key
     let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
@@ -657,13 +717,22 @@ pub(crate) fn prepare_serving(
         .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     let packages = api::packages::Packages::open(state_dir, &store)
         .map_err(|e| Failure(EX_CONFIG, format!("console package cache: {e}")))?;
-    let console =
-        api::Console::new(store, policy, now_ms, public, issuer, packages).ok_or_else(|| {
-            Failure(
-                EX_SOFTWARE,
-                "the CSPRNG or the login verifier failed".into(),
-            )
-        })?;
+    let console = api::Console::new(
+        store,
+        policy,
+        now_ms,
+        public,
+        issuer,
+        packages,
+        state_dir.to_path_buf(),
+        points,
+    )
+    .ok_or_else(|| {
+        Failure(
+            EX_SOFTWARE,
+            "the CSPRNG or the login verifier failed".into(),
+        )
+    })?;
     Ok((Arc::new(console), Arc::new(cfg), leaf))
 }
 
@@ -707,9 +776,20 @@ pub(crate) fn pin_role(state_dir: &Path) -> Result<&'static str, Failure> {
     Ok(role_name(store.identity().role))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+fn serve(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    reconnect_timeout_s: u64,
+) -> Result<(), Failure> {
     log_sink::install();
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
+    if !console.set_reconnect_timeout_s(reconnect_timeout_s) {
+        return Err(Failure(
+            EX_USAGE,
+            "core_upgrade.reconnect_timeout_s must be 60-3600".into(),
+        ));
+    }
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -794,7 +874,8 @@ fn main() -> ExitCode {
             state_dir,
             listen,
             name,
-        } => serve(&state_dir, listen, name.as_deref()),
+            reconnect_timeout_s,
+        } => serve(&state_dir, listen, name.as_deref(), reconnect_timeout_s),
         Command::Pin { state_dir } => pin(&state_dir)
             .and_then(|(p, reused)| Ok((p, reused, pin_role(&state_dir)?)))
             .map(|(p, reused, role)| {

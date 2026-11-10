@@ -1,0 +1,1 @@
+{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"otel","kind":"otlp","endpoint":"https://otel.example:4318/v1/metrics","planes":["metrics"],"audit_ack":"none"},{"name":"otel-audit","kind":"otlp","endpoint":"https://otel.example:4318/v1/logs","planes":["metrics","audit"],"audit_ack":"none"}]}

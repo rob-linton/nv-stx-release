@@ -508,7 +508,7 @@ fn session_with(
     let files: crate::config::IdentityFiles =
         serde_json::from_value(identity["files"].clone()).unwrap();
     let topology: crate::config::TopologyValues = serde_json::from_value(topology).unwrap();
-    let ident = match crate::acceptor::BedIdentity::load(&files) {
+    let ident = match crate::acceptor::Identity::load(&files) {
         Ok(i) => i,
         Err(e) => {
             assert!(
