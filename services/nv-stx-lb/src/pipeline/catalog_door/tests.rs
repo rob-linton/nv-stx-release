@@ -393,6 +393,13 @@ mod product {
         let r = one_record(&lines, "the metadata catalog is refused");
         assert_eq!(r["sev"], "ERROR", "{r}");
         assert_eq!(r["f"]["rule"], "ID_CERT_CHAIN_INVALID", "{r}");
+        // the configuration key it refers to survives the encoder's `key`-segment redaction
+        assert!(
+            r["f"]["setting"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("metadata.catalog")),
+            "{r}"
+        );
         assert_eq!(
             r["f"]["reason"],
             "not a metadata catalog signed by the trust bundle's root: ID_CERT_CHAIN_INVALID",

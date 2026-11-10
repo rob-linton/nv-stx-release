@@ -166,7 +166,8 @@ pub(crate) fn directory(
     let Some(cfg) = cfg else {
         tracing::warn!(
             od = "OD-MD-29",
-            key = CATALOG_KEY,
+            // `setting`, never `key`: the nvstx.log.v1 encoder redacts any field named with a `key` segment
+            setting = CATALOG_KEY,
             "S3 front end: no product endpoint source is configured ([metadata] catalog, S1.23 P11); the endpoint \
              directory is empty and every lb.s3 request answers 421"
         );
@@ -183,7 +184,7 @@ pub(crate) fn directory(
             );
             if dir.len() == 0 {
                 tracing::warn!(
-                    key = CATALOG_KEY,
+                    setting = CATALOG_KEY,
                     not_bound = a.unbound,
                     "S3 front end: the metadata catalog binds no endpoint this lb's certificate serves; every lb.s3 \
                      request answers 421"
@@ -196,7 +197,7 @@ pub(crate) fn directory(
             // only, never a file value
             tracing::error!(
                 rule = e.rule(),
-                key = e.key(),
+                setting = e.key(),
                 reason = %e,
                 "S3 front end: the metadata catalog is refused; the endpoint directory is empty and every lb.s3 \
                  request answers 421"
