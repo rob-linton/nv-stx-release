@@ -477,7 +477,7 @@ fn p9_a_signed_bootstrap_and_delivered_rings_start() {
     let w = World::new("p9-allow");
     let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
-    let p = check(&s, at_now).unwrap();
+    let p = check(&s, None, at_now).unwrap();
     assert_eq!(p.rings.len(), 2);
     assert_eq!(p.rings[0].ring().purpose, RingPurpose::S3CredentialSeal);
     assert_eq!(p.rings[1].ring().purpose, RingPurpose::Cp019TokenRoot);
@@ -486,11 +486,11 @@ fn p9_a_signed_bootstrap_and_delivered_rings_start() {
     };
     assert_eq!(v.statement().tenant_name, "acme");
     // a restart with the same rings is Unchanged, and still starts
-    assert!(check(&s, at_now).is_ok());
+    assert!(check(&s, None, at_now).is_ok());
     // no statement configured: the rings alone start (the statement is only for a first-tenant bootstrap)
     let mut no_stmt = s.clone();
     no_stmt.bootstrap_statement = None;
-    assert!(check(&no_stmt, at_now).unwrap().bootstrap.is_none());
+    assert!(check(&no_stmt, None, at_now).unwrap().bootstrap.is_none());
 }
 
 /// DENY, one input each from the ALLOW: no ring configured, a ring file missing, an unsigned (corrupt) statement, a
@@ -505,7 +505,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
 
     let mut none = s.clone();
     none.secret_rings = None;
-    let e = check(&none, at_now).err().unwrap();
+    let e = check(&none, None, at_now).err().unwrap();
     assert!(e.starts_with("identity.store.secret_rings"), "{e}");
 
     let mut missing = s.clone();
@@ -513,7 +513,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
         s3_credential_seal: s.secret_rings.as_ref().unwrap().s3_credential_seal.clone(),
         cp019_token_root: w.dir.join("no-such-ring"),
     });
-    let e = check(&missing, at_now).err().unwrap();
+    let e = check(&missing, None, at_now).err().unwrap();
     assert!(
         e.starts_with("identity.store.secret_rings.cp019_token_root"),
         "{e}"
@@ -525,7 +525,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
     let last = corrupt.len() - 1;
     corrupt[last] ^= 0x01;
     fs::write(&stmt, &corrupt).unwrap();
-    let e = check(&s, at_now).err().unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
     assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
 
     // signed, but by the admission-sign member: not a tenant-bootstrap member
@@ -534,7 +534,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
         sign_bootstrap(&statement(), sign_with(&w.member)).unwrap(),
     )
     .unwrap();
-    let e = check(&s, at_now).err().unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
     assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
 
     // signed by another cluster root's tenant-bootstrap member
@@ -546,13 +546,16 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
         sign_bootstrap(&statement(), sign_with(&other_boot)).unwrap(),
     )
     .unwrap();
-    let e = check(&s, at_now).err().unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
     assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
 
     fs::write(&stmt, &good).unwrap();
-    assert!(check(&s, at_now).is_ok(), "the restored statement starts");
+    assert!(
+        check(&s, None, at_now).is_ok(),
+        "the restored statement starts"
+    );
     // an unsynchronised clock is the restartable refusal (75); every other refusal above is 78
-    let e = check(&s, unsynced).err().unwrap();
+    let e = check(&s, None, unsynced).err().unwrap();
     assert!(e.contains("unsynchronised"), "{e}");
     assert!(
         matches!(e, crate::product_start::Refused::Unsynced(_)),
@@ -561,7 +564,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
     let mut none = s.clone();
     none.secret_rings = None;
     assert!(matches!(
-        check(&none, at_now).err().unwrap(),
+        check(&none, None, at_now).err().unwrap(),
         crate::product_start::Refused::Config(_)
     ));
 }
@@ -582,7 +585,7 @@ fn p6_bed(
     let w = World::new(name);
     let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
-    let checked = check(&s, at_now).unwrap().bootstrap.unwrap();
+    let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
     let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
     let admission = crate::first_tenant::own_admission(&si).unwrap();
     (w, checked, ident, admission)
@@ -748,4 +751,116 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
         StartOutcome::Claimed
     );
     assert_eq!(mem.rows.lock().unwrap().len(), 1);
+}
+
+// ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------
+
+/// A complete v1 catalog of `w`'s trust domain and cluster: storage's node holds one pool at `/srv/pool-a`.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_doc() -> Vec<u8> {
+    use nv_stx_types::id::{
+        EndpointId, InstanceId, NamespaceId, NamespaceProfileId, PoolId, PrincipalId, TenantId,
+    };
+    let tenant = TenantId::from_bytes([0x11; 16]).unwrap().to_text();
+    let namespace = NamespaceId::from_bytes([0x22; 16]).unwrap().to_text();
+    let node = NodeId::from_bytes(STORAGE_NODE).unwrap().to_text();
+    serde_json::to_vec(&serde_json::json!({
+        "schema": nv_stx_cp_019_tikv_metadata::catalog::SCHEMA,
+        "trust_domain": TD,
+        "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+        "endpoints": [{
+            "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+            "generation": 7,
+            "tenant": tenant,
+            "namespace": namespace,
+        }],
+        "assignments": [{ "node": node, "tenant": tenant, "namespace": namespace }],
+        "namespaces": [{
+            "tenant": tenant,
+            "namespace": namespace,
+            "tenant_mirror": 2,
+            "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
+            "default_bucket_profile": "none",
+            "namespace_authority": {
+                "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                "profile_version": 2,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 3,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": "not-required",
+                "storage_provider_profile_generation": 5,
+            },
+        }],
+        "holders": [{
+            "node": node,
+            "instance": InstanceId::from_bytes([0x49; 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        }],
+        "pools": [{
+            "node": node,
+            "mount": "/srv/pool-a",
+            "pool": PoolId::from_bytes([0x50; 16]).unwrap().to_text(),
+            "fs_uuid": "51515151-5151-5151-5151-515151515151",
+            "attachment": "dpu-pcie",
+        }],
+    }))
+    .unwrap()
+}
+
+/// `[metadata] catalog` for a catalog file signed by `signer`, its floor file beside it.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_cfg(w: &World, signer: &pki::Ca, tag: &str) -> crate::config::CatalogConfig {
+    let path = w.dir.join(format!("catalog-{tag}.cbor"));
+    fs::write(&path, signer.sign_catalog(4, &p7b_catalog_doc()).unwrap()).unwrap();
+    crate::config::CatalogConfig {
+        path,
+        min_generation: core::num::NonZeroU64::new(1).unwrap(),
+        floor: w.dir.join(format!("catalog-{tag}.floor")),
+    }
+}
+
+/// P7b ALLOW: a catalog the cluster root signed loads at start, its floor file is raised to its generation, and the
+/// pools' rows are its row under its cluster, on storage's own node.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_root_signed_catalog_loads_at_start_and_gives_the_pool_rows() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-allow");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let c = p7b_catalog_cfg(&w, &w.root, "allow");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::Catalog(_)));
+    assert_eq!(fs::read(&c.floor).unwrap(), b"4\n");
+    let rows = CatalogPoolRows::of(&p.catalog).rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].mount, PathBuf::from("/srv/pool-a"));
+    assert_eq!(rows[0].node_id, p.identity.node_id());
+    assert_eq!((rows[0].cluster_id, rows[0].pool_id), (CLUSTER, [0x50; 16]));
+}
+
+/// P7b DENY (SEAM-03 OD-MD-36 C1): a catalog signed by another root is no stand-in, never a start refusal: the start
+/// passes, the floor file is not written and the pools' rows refuse (`DEP_CONFIG_INVALID`); no catalog configured is
+/// the same.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_catalog_under_another_root_holds_no_rows_and_raises_no_floor() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-deny");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let other = pki::new_root(NOW_S - 3600, NOW_S + 86_400 * 365).unwrap();
+    let c = p7b_catalog_cfg(&w, &other, "deny");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::None));
+    assert!(!c.floor.exists());
+    assert_eq!(
+        CatalogPoolRows::of(&p.catalog).rows().err(),
+        Some("DEP_CONFIG_INVALID")
+    );
+    let none = check(&s, None, at_now).unwrap();
+    assert!(matches!(none.catalog, ProductStandIns::None));
 }

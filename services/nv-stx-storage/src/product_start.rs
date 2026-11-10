@@ -18,6 +18,11 @@
 //!    `crate::first_tenant`); an unsigned or foreign statement refuses the start (78). An expired one whose signature,
 //!    signer and binding still verify is held by its digest only, which the first-tenant start accepts only when the
 //!    latch already records it (a restart after the claim; XO ruling of 10 November 2026).
+//! 5. (S1.23 P7b) The signed metadata catalog (`[metadata] catalog`), after every refuse-only step so a refused start
+//!    never raises its floor file: [`crate::catalog_source::stand_ins`] under the bundle step 2 verified, loaded once and
+//!    held for the pools' registration rows and P5b's product META host. SEAM-03 OD-MD-36 C1: none configured, or one
+//!    refused (logged at error with its rule), is `ProductStandIns::None`, never a start refusal; the pools then refuse
+//!    every mount (`no-registration-source`).
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -31,7 +36,7 @@ use nv_stx_identity::trust::VerifiedTrustBundle;
 use nv_stx_kernel_clock::KernelClockReading;
 
 use crate::acceptor::{Clock, Identity};
-use crate::config::IdentityStore;
+use crate::config::{CatalogConfig, IdentityStore};
 
 /// The largest kernel maximum error a product start accepts (P8's gate), in microseconds.
 pub(crate) const SYNC_MAX_ERROR_US: i64 = 5_000_000;
@@ -75,6 +80,16 @@ pub(crate) struct ProductStart {
     pub(crate) rings: Vec<RingInstall>,
     /// The checked first-tenant statement, for the first-tenant start (P6).
     pub(crate) bootstrap: Option<Checked>,
+    /// Step 5: the catalog's stand-ins, for the pools' rows and P5b's product META host.
+    #[cfg(feature = "provider-cp-019")]
+    #[cfg_attr(
+        any(not(feature = "provider-cp-014"), feature = "bed-config-source"),
+        allow(
+            dead_code,
+            reason = "only a product build's pools read it until P5b's product META host takes it"
+        )
+    )]
+    pub(crate) catalog: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
 }
 
 /// A configured statement after its check (step 4).
@@ -139,8 +154,12 @@ impl core::fmt::Display for Refused {
     }
 }
 
-/// Runs steps 1-4 at `clock` (the product's [`synced_clock`]; tests inject one).
-pub(crate) fn check(store: &IdentityStore, clock: Clock) -> Result<ProductStart, Refused> {
+/// Runs steps 1-5 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
+pub(crate) fn check(
+    store: &IdentityStore,
+    catalog: Option<&CatalogConfig>,
+    clock: Clock,
+) -> Result<ProductStart, Refused> {
     let (now_ms, _) = clock();
     if now_ms == 0 {
         return Err(Refused::Unsynced(
@@ -149,11 +168,16 @@ pub(crate) fn check(store: &IdentityStore, clock: Clock) -> Result<ProductStart,
                 .into(),
         ));
     }
-    check_at(store, clock, now_ms).map_err(Refused::Config)
+    check_at(store, catalog, clock, now_ms).map_err(Refused::Config)
 }
 
-/// Steps 2-4 at a synchronised `now_ms`.
-fn check_at(store: &IdentityStore, clock: Clock, now_ms: u64) -> Result<ProductStart, String> {
+/// Steps 2-5 at a synchronised `now_ms`.
+fn check_at(
+    store: &IdentityStore,
+    catalog: Option<&CatalogConfig>,
+    clock: Clock,
+    now_ms: u64,
+) -> Result<ProductStart, String> {
     let (identity, si) = Identity::load_product_with_source(store, clock, "kernel-synced")
         .map_err(|e| format!("product identity refused: {e}"))?;
     let Some(paths) = &store.secret_rings else {
@@ -191,10 +215,22 @@ fn check_at(store: &IdentityStore, clock: Clock, now_ms: u64) -> Result<ProductS
         None => None,
         Some(p) => Some(read_statement(p, si.bundle(), now_ms)?),
     };
+    #[cfg(feature = "provider-cp-019")]
+    let catalog = crate::catalog_source::stand_ins(catalog, si.bundle());
+    #[cfg(not(feature = "provider-cp-019"))]
+    if catalog.is_some() {
+        // no metadata provider in this build: nothing reads the catalog, and the pools refuse every mount
+        tracing::error!(
+            key = crate::config::CATALOG_KEY,
+            "metadata catalog configured in a build without CP-019; no stand-in is served"
+        );
+    }
     Ok(ProductStart {
         identity,
         rings,
         bootstrap,
+        #[cfg(feature = "provider-cp-019")]
+        catalog,
     })
 }
 
