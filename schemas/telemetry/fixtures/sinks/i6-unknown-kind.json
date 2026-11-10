@@ -1,0 +1,1 @@
+{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"prom","kind":"prometheus","endpoint":"https://prom.example/write","planes":["metrics"],"audit_ack":"none"}]}
