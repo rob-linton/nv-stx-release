@@ -9,7 +9,7 @@ one `nv-stx.evidence.run.v1` record.
 |---|---|
 | [`probes.sh`](probes.sh) | The read-only probe set: `probes.sh card`, `probes.sh layout` (on the card) and `probes.sh host` (on its host). Each prints `## <section>` headers followed by command output. No sudo: a root-only fact prints `UNAVAILABLE: ...` or `NEEDS_SUDO`. |
 | `tests/scenarios/src/lab_inventory.rs` | `nv-stx-scenarios lab-inventory record`: parses the probes, runs the CT-DEP-43 preflight (`nv_stx_config::bom::preflight`) against the card's BOM, checks the D24 layout and writes the record. |
-| `tests/scenarios/fixtures/lab-inventory/` | The unit tests' inputs: the 9 November 2026 fsp01 set (NoData: it lacks four facts) and a complete hand-written set. |
+| `tests/scenarios/fixtures/lab-inventory/` | The unit tests' inputs: the 9 November 2026 fsp01 set (NoData: it lacks six facts) and a complete hand-written set. |
 
 ## Where each preflight fact comes from (no sudo)
 
@@ -19,8 +19,8 @@ one `nv-stx.evidence.run.v1` record.
 | `card.psid`, `firmware` | `NIC firmware`: `board_id`, `fw_ver` of every `mlx5_N` | Every function must agree; functions that disagree read as `a\|b`, which no BOM matches. |
 | `card.generation` | `card generation (hca_type)`: `MT41692` is `bf3` | Fallback for older sets: the host probe's `card PCIe` naming BlueField-3. Any other `hca_type` is unknown, never guessed. |
 | `card.execution_mode` | `execution mode`: host-PF representors (`phys_port_name` `c<N>pf<M>`) mean `dpu` | `INTERNAL_CPU_MODEL` itself needs mlxconfig (root). With no representor visible, the section prints `NEEDS_SUDO` and the mode is unknown, not "not DPU". This is the agent's own rule (EX-D0-02). |
-| `os.bsp` | `BSP (DMI bios_version)` | Fallback for older sets: the `doca-runtime` package version's suffix after `.bf.` (marked `derived` in the raw result). |
-| `doca.release` | `DOCA release (/opt/mellanox/doca/VERSION)` | Fallback for older sets: the `doca-runtime` package version's second `-` field (marked `derived`). |
+| `os.bsp` | `BSP (DMI bios_version)` | No fallback: an older set without this section reads it as unknown (NoData). The `doca-runtime` package version names what the package was built for, never what the card runs (the agent's probe reads DMI only, INV-DEP-12). |
+| `doca.release` | `DOCA release (/opt/mellanox/doca/VERSION)` | No fallback: unknown without the VERSION file (NoData), as in the agent's probe. |
 | `os.kernel`, `os.glibc` | `uname -r`; `ldd` (last word) | |
 | `os.systemd` | `systemctl --version` (second word) | |
 | `os.cgroup_mode` | `cgroup (stat -fc %T /sys/fs/cgroup)` | |

@@ -61,6 +61,8 @@ pub const MAX_WINDOW_S: i64 = 3600;
 const S_DATE: &str = "date -u";
 const S_UNAME: &str = "uname -r";
 const S_LDD: &str = "ldd";
+// probes.sh still prints this section (the raw record keeps it); no fact is read from it (pilot review HIGH-1 on #1863)
+#[cfg(test)]
 const S_PKGS: &str = "bf-bundle / DOCA";
 const S_NIC: &str = "NIC firmware";
 const S_PART: &str = "card part number (DMI product_sku)";
@@ -350,16 +352,6 @@ fn agreed(values: Vec<String>, section: &str, key: &str) -> Observed {
     }
 }
 
-/// `doca-runtime`'s package version (`1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075`) from `## bf-bundle / DOCA`.
-fn doca_runtime_version<'a>(c: &Sections<'a>) -> Option<&'a str> {
-    c.get(S_PKGS)?.iter().find_map(|l| {
-        let mut w = l.split_whitespace();
-        (w.next() == Some("doca-runtime"))
-            .then(|| w.next())
-            .flatten()
-    })
-}
-
 /// True for a host-PF representor's `phys_port_name`, `c<N>pf<M>`.
 fn is_host_pf_port(p: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -432,38 +424,16 @@ fn observe(d: Dimension, c: &Sections<'_>, h: Option<&Sections<'_>>) -> Observed
                 }
             }
         },
+        // Read only where the agent's probe reads them (services/nv-stx-agent/src/lifecycle/probe.rs, INV-DEP-12):
+        // never derived from the doca-runtime package version, which names what the package was built for, not what
+        // the card runs (pilot review HIGH-1 on #1863). An unread value is unknown, so the run is NoData.
         Dimension::Bsp => match single_value(c, S_BSP) {
             Ok(v) => Observed::read(v, "DMI bios_version"),
-            Err(why) => match doca_runtime_version(c).and_then(|v| v.rsplit_once(".bf.")) {
-                Some((_, bsp)) if !bsp.is_empty() => Observed::read(
-                    bsp,
-                    "derived: the doca-runtime package version's suffix after `.bf.`",
-                ),
-                _ => Observed::unknown(format!("{why}; no doca-runtime package version")),
-            },
+            Err(why) => Observed::unknown(why),
         },
         Dimension::Doca => match single_value(c, S_DOCA) {
             Ok(v) => Observed::read(v, "/opt/mellanox/doca/VERSION"),
-            Err(why) => {
-                let derived = doca_runtime_version(c).and_then(|v| {
-                    let p: Vec<&str> = v.split('-').collect();
-                    match p.as_slice() {
-                        [epoch, release, _, ..]
-                            if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) =>
-                        {
-                            Some(*release)
-                        }
-                        _ => None,
-                    }
-                });
-                match derived {
-                    Some(r) if !r.is_empty() => Observed::read(
-                        r,
-                        "derived: the doca-runtime package version's second `-` field",
-                    ),
-                    _ => Observed::unknown(format!("{why}; no doca-runtime package version")),
-                }
-            }
+            Err(why) => Observed::unknown(why),
         },
         Dimension::Kernel => match single_value(c, S_UNAME) {
             Ok(v) => Observed::read(v, "uname -r"),
@@ -1288,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn lab_inventory_nov9_layout_passes_and_preflight_is_nodata_on_exactly_the_four_unread_dimensions()
+    fn lab_inventory_nov9_layout_passes_and_preflight_is_nodata_on_exactly_the_six_unread_dimensions()
      {
         let b = run(&load(NOV9));
         let v = assert_valid(&b);
@@ -1296,11 +1266,15 @@ mod tests {
             assert_eq!(status(&b, id), Status::Pass, "{id}: {:?}", b.check(id));
         }
         assert_eq!(status(&b, "bom-preflight"), Status::Unknown);
+        // BSP and DOCA are never derived from the doca-runtime package version (pilot review HIGH-1 on #1863): the
+        // 9 Nov set has no DMI bios_version or DOCA VERSION section, so both are unread
         assert_eq!(
             b.unknown_dimensions,
             vec![
                 "card.part_number",
                 "card.execution_mode",
+                "os.bsp",
+                "doca.release",
                 "os.systemd",
                 "os.cgroup_mode"
             ]
@@ -1329,7 +1303,9 @@ mod tests {
             v.no_data_reasons
         );
         let raw: Value = serde_json::from_slice(&b.raw).unwrap();
-        assert_eq!(raw["unknown_dimensions"].as_array().unwrap().len(), 4);
+        assert_eq!(raw["unknown_dimensions"].as_array().unwrap().len(), 6);
+        assert_eq!(raw["facts"]["os.bsp"]["status"], "unknown");
+        assert_eq!(raw["facts"]["doca.release"]["status"], "unknown");
         assert_eq!(raw["facts"]["card.part_number"]["status"], "unknown");
         assert_eq!(raw["facts"]["card.psid"]["value"], "MT_0000000884");
         assert_eq!(raw["facts"]["card.generation"]["value"], "bf3");
