@@ -685,3 +685,69 @@ fn a_revoke_request_verifies_to_its_op_and_revokes_and_an_assertion_for_another_
     );
     assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
 }
+
+/// Op 0x0222's admitted nonce is persisted on both paths (SEAM-14 OD-AUZ-27, owner decision 9 Nov 2026, amended):
+/// with the revocation's own transaction when it is applied, and in the one separate write when the handler refuses
+/// (here v1, `Retired`: `KMS_STATE_CONFLICT`). After the store is reopened, the replay cache seeded from it
+/// ([`open_admin_replay`]) holds both nonces and refuses each request's exact bytes `AUZ_REPLAY`, so neither can be
+/// replayed across a restart. PRESERVE: a fresh assertion still verifies after the reopen.
+#[test]
+fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_after_reopen() {
+    let mut bed = Bed::new("wire-revoke-nonce");
+    let pki = Pki::storage("wire-revoke-nonce-pki");
+    let cas = [pki.root.certificate()];
+    let revoke = |n: u64, nonce: [u8; 16]| -> Vec<u8> {
+        let body = wire::RevokeKeyBody {
+            key_id: kid_a().as_bytes().to_vec(),
+            version: n,
+            reason: 2,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = assertion(&body);
+        a.op = 0x0222;
+        a.nonce = nonce;
+        let mut m = request_msg(sign(&pki.key, pki.chain(), &a), body, scope_a());
+        m.op = wire::OP_REVOKE_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+    let applied = revoke(3, [0x31; 16]);
+    let refused_op = revoke(1, [0x32; 16]);
+
+    let mut replay = open_admin_replay(bed.store()).unwrap();
+    assert!(replay.is_empty());
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let verified = verify_admin_request(&applied, &e, &mut replay).unwrap();
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let verified = verify_admin_request(&refused_op, &e, &mut replay).unwrap();
+    let err = handle_admin(bed.store.as_mut().unwrap(), verified).unwrap_err();
+    assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
+
+    bed.reopen();
+    let mut restored = open_admin_replay(bed.store()).unwrap();
+    assert_eq!(
+        restored.len(),
+        2,
+        "the applied op's nonce and the refused op's nonce"
+    );
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    for bytes in [&applied, &refused_op] {
+        refused_as(
+            verify_admin_request(bytes, &e, &mut restored),
+            AdminRefusal::Assertion(AssertionRefusal::Replay),
+            "AUZ_REPLAY",
+        );
+    }
+    // PRESERVE: a fresh assertion verifies after the reopen
+    assert!(verify_admin_request(&revoke(1, [0x33; 16]), &e, &mut restored).is_ok());
+}
