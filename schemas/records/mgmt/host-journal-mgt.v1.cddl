@@ -35,8 +35,9 @@ operation-record-v1 = {
 ;   previous rev + 1, a change of kind, target, initiated_by, origin, idempotency_key, development_epoch or
 ;   accepted_unix_ms, and any record after a terminal state (corruption, never "latest wins"; ADMIN §1.1 L36).
 
-; Kind table (append-only, never 0): 1 upload_complete
-operation-kind = 1
+; Kind table (append-only, never 0): 1 upload_complete, 2 plugin_installation (S1.7 PR-2: POST
+; /v1/system/plugin-installations, SEAM-17 §3.14.3's 202 operation; code first, the seam row in the PR body)
+operation-kind = 1 / 2
 
 ; State table: 1 queued, 2 running, 3 cancelling, 4 awaiting_reconciliation, 5 succeeded, 6 failed, 7 cancelled.
 ; 5, 6 and 7 are terminal.

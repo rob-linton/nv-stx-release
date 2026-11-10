@@ -466,8 +466,12 @@ async fn route<S: AsyncRead + Unpin>(
     }
     let session = match bearer(&head.headers, host) {
         Ok(s) => s,
-        // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again
-        Err(code) if code == auz::AUZ_DEPENDENCY_UNAVAILABLE => {
+        // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again; a
+        // session whose account is no longer active (disabled, S0.7 WP-M0-07 task 7) is its own 403: as a 401 it had
+        // no rendering, and the connection closed with no answer
+        Err(code)
+            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE =>
+        {
             return Answer::Refused(Refusal::problem(code));
         }
         Err(code) => return Answer::Unauthenticated(code),
@@ -484,10 +488,23 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
         return package::trust_update_route(s, head, &session, host, request).await;
     }
+    // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
+    if head.method == "POST"
+        && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
+            || head
+                .target
+                .starts_with(&format!("{}/", nv_stx_mgmt_api::accounts::ACCOUNTS_PATH)))
+    {
+        return super::accounts::post_route(s, head, &session, host, request).await;
+    }
     // WP-D1-03 T6a: the core-upgrade plan, start and view read their Idempotency-Key from the head (the list stays the
     // registry's Reserved row, below)
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
+    }
+    // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body
+    if super::installations::is_route(&head.method, &head.target) {
+        return super::installations::route(s, head, &session, host).await;
     }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
@@ -534,23 +551,27 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.readiness.get" => readiness(host),
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
-        "system.footprint.get" => footprint(&session, host).await,
+        "system.footprint.get" => footprint(row.roles, &session, host).await,
         // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
         "system.config.get" => system_config(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
-        "system.nodes.get" => node_view(&params, &session, host),
+        "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
         "system.trust.get" => package::trust_route(&session, host),
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
-        "system.nodes.roles.list" => node_roles(&params, &session, host),
-        "system.nodes.services.list" => node_services(&params, &session, host),
-        "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
+        "system.nodes.roles.list" => node_roles(&params, row.roles, &session, host),
+        "system.nodes.services.list" => node_services(&params, row.roles, &session, host),
+        "system.nodes.resource_ownership.get" => {
+            node_resource_ownership(&params, row.roles, &session, host)
+        }
         // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
-        "system.nodes.topology.get" => node_topology(&params, &session, host),
+        "system.nodes.topology.get" => node_topology(&params, row.roles, &session, host),
         // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
-        "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
+        "system.nodes.resource_policy.get" => {
+            node_resource_policy(&params, row.roles, &session, host)
+        }
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
         "system.audit.list" => {
             system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
@@ -565,6 +586,8 @@ async fn route<S: AsyncRead + Unpin>(
         "auth.sessions.delete_current" => logout(&session, host).await,
         // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
         "system.console_bindings.get" => console::view_route(path, &session, host),
+        // S0.7 WP-M0-07 task 7: node-local accounts, node.admin only (create and disable are served above)
+        "system.accounts.list" => super::accounts::list(&session, host),
         // the rows served before this point (login, uploads, console registration) and the LocalOnly rows, which
         // exist only on agent.mgmt.local (SEAM-17 §3.1), are not routes of this listener
         _ => concealed(),
@@ -672,8 +695,13 @@ fn readiness(host: &ClaimHost) -> Answer {
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
-fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    let own = match own_node_admin(params, v, host) {
+fn node_view(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
         Ok(own) => own,
         Err(a) => return a,
     };
@@ -706,8 +734,9 @@ fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> 
 }
 
 /// The node routes' gate (S6-R7, S6-R11): this node's own ID text when `params` names it and `v` is node.admin.
-fn own_node_admin(
+fn own_node(
     params: &[(&str, &str)],
+    roles: &[&str],
     v: &VerifiedSession,
     host: &ClaimHost,
 ) -> Result<String, Answer> {
@@ -720,8 +749,9 @@ fn own_node_admin(
             err::ERR_CONCEALED_NOT_FOUND,
         )));
     }
-    // SEAM-14 INV-AUZ-13: node inventory is node.admin's, never the claim's restricted session
-    host.require_node_admin(v).map_err(Answer::Refused)?;
+    // SEAM-14 INV-AUZ-13: node inventory is for the row's roles (S0.7 WP-M0-07 task 7: node.admin, node.operator and
+    // node.read-only), never the claim's restricted session
+    host.require_any_role(v, roles).map_err(Answer::Refused)?;
     Ok(own)
 }
 
@@ -734,8 +764,13 @@ fn json_200(body: &impl serde::Serialize) -> Answer {
 }
 
 /// `GET /v1/system/nodes/{node_id}/roles` (S1.6 S6-R11): the role list readiness and the node view report.
-fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    match own_node_admin(params, v, host) {
+fn node_roles(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    match own_node(params, roles, v, host) {
         Ok(own) => json_200(&node::NodeRoles::empty_host(own)),
         Err(a) => a,
     }
@@ -743,8 +778,13 @@ fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) ->
 
 /// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed, and
 /// the CP-023 and CP-020 provider processes in the states their supervisors report (S1.18 slice 1; WP-D3-21 slice 3).
-fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    match own_node_admin(params, v, host) {
+fn node_services(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    match own_node(params, roles, v, host) {
         Ok(own) => json_200(&node::NodeServices {
             node_id: own,
             services: host_services(host),
@@ -775,8 +815,13 @@ fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
 /// and budgets this agent applies, self only at node.admin. The self-only check and node.admin run before the source is
 /// looked at, so a 503 never tells a restricted or foreign caller whether configuration is attached. No configuration
 /// attached is 503, never invented values (SEAM-17 INV-MGT-34); `policy_revision` is null, so there is no entity tag.
-fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    let own = match own_node_admin(params, v, host) {
+fn node_resource_policy(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
         Ok(own) => own,
         Err(a) => return a,
     };
@@ -842,8 +887,13 @@ fn resource_policy_view(
 /// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12; SEAM-11 §3.6 view v1): node.toml's label and placement
 /// tags as declared, self only at node.admin, with no entity tag. No node configuration attached is 503, never
 /// invented tags (SEAM-17 INV-MGT-34).
-fn node_topology(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    let own = match own_node_admin(params, v, host) {
+fn node_topology(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
         Ok(own) => own,
         Err(a) => return a,
     };
@@ -879,10 +929,11 @@ fn topology_view(
 /// attached is 503, never an empty list (SEAM-17 INV-MGT-34).
 fn node_resource_ownership(
     params: &[(&str, &str)],
+    roles: &[&str],
     v: &VerifiedSession,
     host: &ClaimHost,
 ) -> Answer {
-    let own = match own_node_admin(params, v, host) {
+    let own = match own_node(params, roles, v, host) {
         Ok(own) => own,
         Err(a) => return a,
     };
@@ -1261,8 +1312,9 @@ fn health() -> Answer {
 
 /// `GET /v1/system/footprint` (EX-D0-11; `crate::footprint::FootprintHost`): the node's core footprint report for an
 /// unrestricted `node.admin` session. No footprint host is 503, never an empty report (SEAM-17 INV-MGT-34).
-async fn footprint(v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    if let Err(r) = host.require_node_admin(v) {
+async fn footprint(roles: &[&str], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // S0.7 WP-M0-07 task 7: diagnostics, the row's node.admin and node.operator
+    if let Err(r) = host.require_any_role(v, roles) {
         return Answer::Refused(r);
     }
     match footprint_body(host).await {

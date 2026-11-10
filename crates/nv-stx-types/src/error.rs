@@ -78,6 +78,14 @@ pub enum DomainError {
     /// A change to a bucket's encryption profile (SEAM-02 §3.10, INV-DM-13): a new bucket and a copy instead;
     /// `DM_IMMUTABLE`.
     EncryptionProfileImmutable,
+    /// A lifecycle event the §3.15 table does not allow from the current state (SEAM-02 §3.15, INV-DM-28);
+    /// `DM_ILLEGAL_TRANSITION`, kind `state_conflict`.
+    IllegalTransition {
+        /// The current state's code (`NamespaceState::code`).
+        from: u16,
+        /// The refused event's code.
+        event: u16,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -116,6 +124,12 @@ impl fmt::Display for DomainError {
             Self::EncryptionProfileImmutable => f.write_str(
                 "the bucket encryption profile cannot change; create a new bucket and copy",
             ),
+            Self::IllegalTransition { from, event } => {
+                write!(
+                    f,
+                    "lifecycle event {event} is not allowed from state {from}"
+                )
+            }
         }
     }
 }
@@ -151,6 +165,7 @@ impl DomainError {
             | Self::TrustClassImmutable
             | Self::EncryptionProfileImmutable => dm::DM_IMMUTABLE,
             Self::MissingRepresentation => dm::DM_REPRESENTATION_UNKNOWN,
+            Self::IllegalTransition { .. } => dm::DM_ILLEGAL_TRANSITION,
         }
     }
 }

@@ -13,7 +13,7 @@
 //! - **The session:** `issue_restricted` with `Audience::Recovery(this node)`, 10 minutes, no refresh, the key's
 //!   principal in the node realm, factor bit 1 `public_key`; its standing is (key_generation, policy_generation), read
 //!   from the current policy at every use ([`standing`]).
-//! - **Audit** (SEAM-18): success is `mgt.session.created` with `action` 39 and `origin_flags` bit 1, written before the
+//! - **Audit** (SEAM-18): success is `mgt.session.created` with `action` 55 and `origin_flags` bit 1, written before the
 //!   201 (a record that cannot be written revokes the session and fails closed); refusals are
 //!   `mgt.session.login_failed` / `login_throttled`, folded per uid and written after the answer, `reason` the internal
 //!   code. Never a nonce, signature, token or key byte.
@@ -55,8 +55,9 @@ pub(crate) const CHALLENGE_TTL_MS: u64 = 60_000;
 pub(crate) const MAX_CHALLENGES: usize = 64;
 /// Live challenges of one uid.
 pub(crate) const MAX_CHALLENGES_PER_UID: usize = 8;
-/// SEAM-17's MGT audit_code of `recovery.sessions.create` (the next free code after 1a's 38).
-pub(crate) const ACTION_RECOVERY_SESSION_CREATE: u32 = 39;
+/// SEAM-17's MGT audit_code of `recovery.sessions.create`: 55, the next free code after the register's held 40-54
+/// (39 and 40 went to `system.accounts.create`/`.disable`, which merged first; SEAM-17 owner ruling, lane nv-stx3).
+pub(crate) const ACTION_RECOVERY_SESSION_CREATE: u32 = 55;
 /// SEAM-18 §3.5 `origin_flags` bit 1, recovery-role.
 pub(crate) const ORIGIN_RECOVERY_ROLE: u32 = 1 << 1;
 /// SEAM-14 §3.6 factor bit 1, `public_key`.
@@ -562,7 +563,7 @@ pub(crate) fn status(host: &ClaimHost, v: &VerifiedSession) -> Reply {
 }
 
 /// The `mgt.session.created` event of recovery session `sid` of `principal`: the password login's event with `action`
-/// 39 and `origin_flags` bit 1 (SEAM-14 §3.21: a recovery login is told apart by its origin).
+/// 55 and `origin_flags` bit 1 (SEAM-14 §3.21: a recovery login is told apart by its origin).
 pub(crate) fn created_event(
     event_id: [u8; 16],
     node: [u8; 16],
