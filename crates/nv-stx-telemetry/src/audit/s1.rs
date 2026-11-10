@@ -318,6 +318,38 @@ impl RejectionFold {
         out
     }
 
+    /// `count` rejections a full admission queue refused (§3.7 "Visible loss"), from `first` to `last`: counted into
+    /// the key they would have taken, so its next admitted record writes them as `folded`. Returns that key.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one occurrence's fields, as observe takes them, plus the count"
+    )]
+    pub fn lost(
+        &mut self,
+        now_ms: u64,
+        listener: u16,
+        reason: i32,
+        peer: FoldPeer,
+        verified: Option<[u8; 16]>,
+        first: [u8; 16],
+        last: [u8; 16],
+        count: u64,
+    ) -> FoldKey {
+        let key = self.key_for(listener, reason, peer);
+        self.restore(
+            FoldRecord {
+                key,
+                listener,
+                peer: verified,
+                first,
+                last,
+                folded: count,
+            },
+            now_ms,
+        );
+        key
+    }
+
     /// A record that was not admitted (reserve tier, a full queue, a failed write): its count returns to the key's
     /// pending count, so the key's next admitted record writes it (§3.9 "(0.15) Rejection records").
     pub fn restore(&mut self, r: FoldRecord, now_ms: u64) {
@@ -440,6 +472,14 @@ impl<K: Eq + Hash + Clone> Dedupe<K> {
         let e = self.entries.entry(k.clone()).or_default();
         e.pending = false;
         e.unadmitted = e.unadmitted.saturating_add(1);
+        self.touch(k);
+    }
+
+    /// `n` occurrences of `k` a full admission queue refused (§3.7 "Visible loss"): counted, and written by `k`'s
+    /// first admitted event. An event in flight is left in flight.
+    pub fn lost(&mut self, k: &K, n: u32) {
+        let e = self.entries.entry(k.clone()).or_default();
+        e.unadmitted = e.unadmitted.saturating_add(n);
         self.touch(k);
     }
 

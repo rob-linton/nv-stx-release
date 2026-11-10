@@ -4,8 +4,10 @@
 //!
 //! - **Answer first, never waiting.** A producer calls [`S1Audit::rejected`] or [`S1Audit::superseded`] after its
 //!   answer is written. The call is one `try_send` on a bounded queue: it never blocks, never touches the spool and
-//!   returns nothing the answer could depend on. A full queue is counted per kind and logged at most once per window
-//!   (the bounded per-kind loss of this slice; the per-key count rides only on what reaches the writer).
+//!   returns nothing the answer could depend on. An occurrence the full queue refuses is counted per key in a
+//!   bounded side table the producer reaches with `try_lock` (`Lost`), which the writer merges on its next pass: a
+//!   rejection's count goes to its fold key (written as `folded`), an alarm's to its dedupe entry (written as
+//!   `unadmitted`). Only a held lock or a full side table leaves an occurrence in the global `queue_full` count alone.
 //! - **Admission.** The writer builds each event (`event_id` minted as the storage kernel's `AuditEventId`, SEAM-02
 //!   0x00A3), encodes it with `nv_stx_telemetry::audit::encode`, and appends a batch with one `fdatasync`. Refusal
 //!   kinds are admitted at `normal`, `warn` and `mutation-floor` and not at `recovery-floor`; every tier change is
@@ -17,9 +19,9 @@
 //!   partition; the codec's kind rules refuse anything else for both kinds (INV-TEL-55).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,62 @@ const STORAGE_ACTOR: &str = "nv-stx-storage";
 const TIER_ACTION: u32 = 1;
 /// Superseded alarms held for reserve relief, at most the dedupe set's size.
 const HELD_MAX: usize = DEDUPE_ENTRIES;
+/// Keys per kind in the full-queue side table.
+const LOST_KEYS: usize = DEDUPE_ENTRIES;
+
+/// One fold key's occurrences the full queue refused.
+struct LostRejection {
+    first: Rejection,
+    last: [u8; 16],
+    count: u64,
+}
+
+/// Occurrences the full queue refused, per key, until the writer's next pass (§3.7 "Visible loss").
+#[derive(Default)]
+struct Lost {
+    rejections: HashMap<(u16, i32, [u8; 16]), LostRejection>,
+    superseded: HashMap<[u8; 16], (Superseded, u32)>,
+}
+
+impl Lost {
+    /// Counts `m` under its key; `false` when the table has no room for a new key.
+    fn record(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Rejected(r) => {
+                let k = (r.listener, r.reason as i32, r.peer);
+                if let Some(l) = self.rejections.get_mut(&k) {
+                    l.last = r.request_id;
+                    l.count = l.count.saturating_add(1);
+                    true
+                } else if self.rejections.len() < LOST_KEYS {
+                    self.rejections.insert(
+                        k,
+                        LostRejection {
+                            first: r,
+                            last: r.request_id,
+                            count: 1,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Msg::Superseded(s) => {
+                if let Some((_, n)) = self.superseded.get_mut(&s.commit_id) {
+                    *n = n.saturating_add(1);
+                    true
+                } else if self.superseded.len() < LOST_KEYS {
+                    self.superseded.insert(s.commit_id, (s, 1));
+                    true
+                } else {
+                    false
+                }
+            }
+            Msg::Flush(_) => false,
+        }
+    }
+}
 
 /// One refused nvrpc/1 request from an admitted peer (SEAM-08 §7), handed over after its answer was written.
 #[derive(Debug, Clone, Copy)]
@@ -123,7 +181,8 @@ pub struct S1Audit {
     tx: Option<SyncSender<Msg>>,
     thread: Option<JoinHandle<()>>,
     counters: Arc<S1Counters>,
-    last_full_log: std::sync::Mutex<Option<Instant>>,
+    last_full_log: Mutex<Option<Instant>>,
+    lost: Arc<Mutex<Lost>>,
 }
 
 impl std::fmt::Debug for S1Audit {
@@ -146,6 +205,7 @@ struct Writer<E> {
     epoch: Instant,
     clock: WallClock,
     counters: Arc<S1Counters>,
+    lost: Arc<Mutex<Lost>>,
 }
 
 /// The caller's wall clock in Unix nanoseconds, for `occurred_unix_ns`. The kernel reads no wall clock itself
@@ -164,8 +224,21 @@ impl S1Audit {
         entropy: E,
         clock: WallClock,
     ) -> std::io::Result<Self> {
+        Self::start_gated(spool, node, entropy, clock, None)
+    }
+
+    /// [`start`](Self::start), with a writer that waits for `gate` (a message or its sender dropped) before its first
+    /// pass: lets a test fill the queue.
+    pub(crate) fn start_gated<E: IdEntropy + Send + 'static>(
+        spool: Option<Spool>,
+        node: [u8; 16],
+        entropy: E,
+        clock: WallClock,
+        gate: Option<Receiver<()>>,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let counters = Arc::new(S1Counters::default());
+        let lost = Arc::new(Mutex::new(Lost::default()));
         let tier = spool.as_ref().map(Spool::tier);
         let mut w = Writer {
             spool,
@@ -179,15 +252,22 @@ impl S1Audit {
             epoch: Instant::now(),
             clock,
             counters: Arc::clone(&counters),
+            lost: Arc::clone(&lost),
         };
         let thread = std::thread::Builder::new()
             .name("nvstx-audit-s1".into())
-            .spawn(move || w.run(&rx))?;
+            .spawn(move || {
+                if let Some(g) = gate {
+                    let _ = g.recv();
+                }
+                w.run(&rx);
+            })?;
         Ok(Self {
             tx: Some(tx),
             thread: Some(thread),
             counters,
-            last_full_log: std::sync::Mutex::new(None),
+            last_full_log: Mutex::new(None),
+            lost,
         })
     }
 
@@ -195,8 +275,10 @@ impl S1Audit {
         let Some(tx) = &self.tx else { return };
         match tx.try_send(m) {
             Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                // §3.7 "Visible loss": never waited on; counted and logged at most once a second
+            Err(TrySendError::Full(m) | TrySendError::Disconnected(m)) => {
+                // SEAM-18 INV-TEL-03: never waited on; counted under its key for the writer's next pass (a held lock or
+                // a full side table leaves only the global count), and logged at most once a second
+                let keyed = self.lost.try_lock().is_ok_and(|mut l| l.record(m));
                 let n = self.counters.queue_full.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut last) = self.last_full_log.try_lock()
                     && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -204,6 +286,7 @@ impl S1Audit {
                     *last = Some(Instant::now());
                     tracing::error!(
                         kind,
+                        keyed,
                         queue_full = n.saturating_add(1),
                         "audit S1: an occurrence was not admitted: the queue is full"
                     );
@@ -327,6 +410,7 @@ impl<E: IdEntropy> Writer<E> {
             let mut drafts = Vec::new();
             let mut flushes = Vec::new();
             let now = self.now_ms();
+            self.merge_lost(now);
             for m in msgs {
                 match m {
                     Msg::Rejected(r) => drafts.extend(self.observe(now, r)),
@@ -358,6 +442,36 @@ impl<E: IdEntropy> Writer<E> {
             }
             if stop {
                 return;
+            }
+        }
+    }
+
+    /// §3.7 "Visible loss": what the full queue refused since the last pass goes to its keys. A rejection's count is
+    /// written as `folded` by its key's next record; an alarm's as `unadmitted` by its commit's next admitted event,
+    /// which reserve relief retries like an alarm that was not admitted.
+    fn merge_lost(&mut self, now: u64) {
+        let lost = std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner));
+        for ((listener, reason, peer), l) in lost.rejections {
+            let key = self.fold.lost(
+                now,
+                listener,
+                reason,
+                FoldPeer::Verified(peer),
+                Some(peer),
+                l.first.request_id,
+                l.last,
+                l.count,
+            );
+            self.meta.entry(key).or_insert(RejectMeta {
+                role: l.first.peer_role,
+                action: l.first.action,
+                code: l.first.code,
+            });
+        }
+        for (commit, (s, n)) in lost.superseded {
+            self.dedupe.lost(&commit, n);
+            if self.held.len() < HELD_MAX && !self.held.iter().any(|h| h.commit_id == commit) {
+                self.held.push(s);
             }
         }
     }

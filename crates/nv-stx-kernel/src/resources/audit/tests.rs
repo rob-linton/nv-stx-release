@@ -23,7 +23,7 @@ use nv_stx_types::id::IdEntropy;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 
 use super::spool::{OpenError, Spool, SpoolConfig};
-use super::writer::{Rejection, S1Audit, Superseded};
+use super::writer::{QUEUE, Rejection, S1Audit, Superseded};
 
 const NODE: [u8; 16] = [0x4e; 16];
 /// Small budgets keep the builder's disk free; the tier rule is the same at 256 MiB (`tier_of`).
@@ -180,6 +180,76 @@ fn superseded(commit: u8) -> Superseded {
 
 fn kinds(evs: &[AuditEvent]) -> Vec<u32> {
     evs.iter().map(|e| e.kind_code).collect()
+}
+
+/// §3.7 "Visible loss" (ruling 4; #1853 review HIGH): an occurrence the full queue refuses is counted under its key and
+/// written by that key's next admitted event, a rejection as `folded` and an alarm as `unadmitted`. Without the
+/// per-key side table neither key would be in the stream at all.
+#[test]
+fn a_full_queue_counts_each_lost_occurrence_under_its_key_and_writes_it_next() {
+    let bed = Bed::new("queue-full");
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let w = S1Audit::start_gated(
+        Some(bed.open().unwrap()),
+        NODE,
+        Counter(0),
+        wall,
+        Some(gate),
+    )
+    .unwrap();
+    // the writer waits at its gate, so peer 0x11's rejections fill the queue
+    for i in 0..QUEUE {
+        // a RequestId is never all zero (the codec refuses it), so the filler's start at 1
+        w.rejected(rejection(0x11, u8::try_from(1 + i % 250).unwrap()));
+    }
+    assert_eq!(w.counters().queue_full.load(Ordering::Relaxed), 0);
+    w.rejected(rejection(0x22, 0xb1));
+    w.rejected(rejection(0x22, 0xb2));
+    w.rejected(rejection(0x22, 0xb3));
+    w.superseded(superseded(7));
+    w.superseded(superseded(7));
+    assert_eq!(
+        w.counters().queue_full.load(Ordering::Relaxed),
+        5,
+        "the five occurrences after the fill were refused by the full queue"
+    );
+    drop(open);
+    w.stop();
+    let evs = events(&bed.segment(1));
+    let rejected = |peer: u8| -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+        evs.iter()
+            .filter_map(|e| match e.details.as_ref()?.details.as_ref()? {
+                Details::RpcRequestRejected(d) if d.peer_node_id == vec![peer; 16] => Some((
+                    d.folded,
+                    d.first_request_id.clone(),
+                    d.last_request_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        rejected(0x22),
+        [(3, vec![0xb1; 16], vec![0xb3; 16])],
+        "the lost rejections are one record of their own key, folded 3"
+    );
+    assert_eq!(
+        rejected(0x11).iter().map(|r| r.0).sum::<u64>(),
+        u64::try_from(QUEUE).unwrap(),
+        "the queued ones are all counted"
+    );
+    let alarms: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e.details.as_ref()?.details.as_ref()? {
+            Details::IoPublicationSuperseded(d) => Some((d.commit_id.clone(), d.unadmitted)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        alarms,
+        [(vec![7; 16], 2)],
+        "the lost alarm is written once, carrying its two lost occurrences"
+    );
 }
 
 #[test]
