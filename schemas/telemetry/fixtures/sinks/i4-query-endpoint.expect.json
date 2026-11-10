@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].endpoint","basis":"S5: no query and no fragment in an endpoint"}
