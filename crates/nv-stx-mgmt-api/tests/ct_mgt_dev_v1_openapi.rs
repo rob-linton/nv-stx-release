@@ -1,0 +1,318 @@
+//! `schemas/openapi/nv-stx-dev.v1.openapi.json`, the `/dev/v1` extension schema document (SEAM-17 §3.18.5, §3.26
+//! "/dev/v1" row; OD-MGT-16 (a)), against the seam text. The independent source is the hand-written route list below,
+//! taken from SEAM-17 §3.18.5 (cited by line on main at 61d385cfa), never from the document. The served-route side
+//! (that every non-planned operation is what nv-stx-console routes) is the console's own test,
+//! `services/nv-stx-console/src/tests/dev_openapi.rs`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+const DOC: &str = include_str!("../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
+const D: &str = "/dev/v1/sessions/{session_id}";
+
+fn doc() -> Value {
+    serde_json::from_str(DOC).expect("the document is JSON")
+}
+
+/// Every `(METHOD, path)` the document lists.
+fn operations(v: &Value) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (path, item) in v["paths"].as_object().unwrap() {
+        for (m, _) in item.as_object().unwrap() {
+            if m != "parameters" {
+                assert!(
+                    out.insert((m.to_uppercase(), path.clone())),
+                    "{m} {path} twice"
+                );
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-17 §3.18.5's routes. The family table (L2586-L2594) names the verbs; their methods follow the as-built
+/// D/builds forms (create POST collection, list GET collection, detail GET item, cancel/attach/stop/restore/export
+/// POST item/<verb>, remove DELETE item). `served` is what the as-built text (L2596-L2614) says the console serves,
+/// or `None` where the text does not say.
+fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
+    let d = |s: &str| format!("{D}{s}");
+    let mut v = vec![
+        // L2586 session lifecycle: `POST`/`GET /dev/v1/sessions`, `GET D`, `POST D/start`, `D/stop`, `D/reset`, `D/reseed`
+        ("POST", "/dev/v1/sessions".to_owned(), None),
+        ("GET", "/dev/v1/sessions".to_owned(), None),
+        ("GET", D.to_owned(), None),
+        // L2598: `POST D/start` answers 200 with the session view (as built)
+        ("POST", d("/start"), Some(true)),
+        ("POST", d("/stop"), None),
+        ("POST", d("/reset"), None),
+        ("POST", d("/reseed"), None),
+        // L2587 build/artifacts: `D/builds` create/list/detail/cancel, `D/artifacts`
+        ("POST", d("/builds"), None),
+        ("GET", d("/builds"), None),
+        ("GET", d("/builds/{seq}"), None),
+        ("POST", d("/builds/{seq}/cancel"), None),
+        ("POST", d("/artifacts"), None),
+        ("GET", d("/artifacts"), None),
+        ("GET", d("/artifacts/{artifact_digest}"), None),
+        // L2588 deployment/configuration: `D/deployments`
+        ("POST", d("/deployments"), None),
+        ("GET", d("/deployments"), None),
+        ("GET", d("/deployments/{deployment_id}"), None),
+        // L2589 workloads/tests: `D/runs` submit/list/detail/cancel; as built (WP-D1-09) a run is keyed by its `{seq}`
+        // in the session, as a build is
+        ("POST", d("/runs"), None),
+        ("GET", d("/runs"), None),
+        ("GET", d("/runs/{seq}"), None),
+        ("POST", d("/runs/{seq}/cancel"), None),
+        // L2590 causal inspection: the two explanations and trace/log/event queries
+        ("GET", d("/requests/{request_id}/explanation"), None),
+        ("GET", d("/jobs/{job_id}/explanation"), None),
+        ("GET", d("/traces"), None),
+        ("GET", d("/logs"), None),
+        ("GET", d("/events"), None),
+        // L2591 debug sessions: none. The whole `D/debug-sessions` family is retired by operator ruling q78, which
+        // removed the live debugger (SEAM-17 owner ruling, 10 November 2026; #1637 marks the row "Retired (q78)")
+        // L2592 failure control: `D/faults` create/list/detail/remove
+        ("POST", d("/faults"), None),
+        ("GET", d("/faults"), None),
+        ("GET", d("/faults/{fault_id}"), None),
+        ("DELETE", d("/faults/{fault_id}"), None),
+        // L2594 core bootstrap records: `POST D/core-bootstraps`, `GET D/core-bootstraps`, `GET D/core-bootstraps/{seq}`
+        ("POST", d("/core-bootstraps"), None),
+        ("GET", d("/core-bootstraps"), None),
+        ("GET", d("/core-bootstraps/{seq}"), None),
+        // L2600: `GET D/cards/{node_id}/capabilities` and `GET D/cards/{node_id}/state` (as built)
+        ("GET", d("/cards/{node_id}/capabilities"), Some(true)),
+        ("GET", d("/cards/{node_id}/state"), Some(true)),
+    ];
+    // L2593 reproduction/export: `D/checkpoints`, `D/bundles` create/list/detail/restore/export
+    for (c, item) in [("/checkpoints", "{checkpoint_id}"), ("/bundles", "{seq}")] {
+        v.push(("POST", d(c), None));
+        v.push(("GET", d(c), None));
+        v.push(("GET", d(&format!("{c}/{item}")), None));
+        v.push(("POST", d(&format!("{c}/{item}/restore")), None));
+        v.push(("POST", d(&format!("{c}/{item}/export")), None));
+    }
+    v
+}
+
+/// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
+/// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
+/// SEAM-17 owner; the document follows the code.
+const CODE_ONLY: [(&str, &str); 2] = [("POST", "/os-actions"), ("GET", "/os-actions")];
+
+fn is_planned(op: &Value) -> bool {
+    op.get("x-nv-stx-stage").is_some()
+}
+
+/// The document's operations are exactly SEAM-17 §3.18.5's routes plus the code-only ones; the as-built rows are
+/// served (no planned marker).
+#[test]
+fn the_operations_are_seam_17_s_3_18_5_routes() {
+    let v = doc();
+    let text = seam_text();
+    let mut want: BTreeSet<(String, String)> = BTreeSet::new();
+    for (m, p, _) in &text {
+        assert!(
+            want.insert(((*m).to_owned(), p.clone())),
+            "{m} {p} twice in the list"
+        );
+    }
+    for (m, s) in CODE_ONLY {
+        assert!(want.insert((m.to_owned(), format!("{D}{s}"))));
+    }
+    assert_eq!(operations(&v), want);
+    for (m, p, served) in &text {
+        let op = &v["paths"][p.as_str()][m.to_lowercase()];
+        if *served == Some(true) {
+            assert!(
+                !is_planned(op),
+                "{m} {p}: the as-built text says it is served"
+            );
+        }
+    }
+    // operationIds are unique
+    let ids: Vec<&str> = v["paths"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|i| i.as_object().unwrap().iter())
+        .filter(|(k, _)| *k != "parameters")
+        .map(|(_, op)| op["operationId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+}
+
+/// SEAM-17 §3.26: OpenAPI 3.1, owned by SEAM-17 at the crate's seam version (the same stamp as the management
+/// document).
+#[test]
+fn the_header_is_seam_17_openapi_3_1() {
+    let v = doc();
+    assert_eq!(v["openapi"], "3.1.0");
+    assert_eq!(v["x-nv-stx-seam"], "SEAM-17");
+    assert_eq!(v["x-nv-stx-seam-version"], nv_stx_mgmt_api::SEAM_VERSION);
+    assert!(v["info"]["version"].as_str().is_some_and(|s| !s.is_empty()));
+    let p = &v["components"]["schemas"]["Problem"]["required"];
+    assert_eq!(p, &serde_json::json!(["type", "title", "status", "code"]));
+}
+
+/// A planned operation carries the management document's marker, read by the crate's own reader
+/// ([`nv_stx_mgmt_api::discovery::served_document_of`] drops it), its stage is DEV-1 (SEAM-17 §9 DEV-1 row: "`/dev/v1`
+/// sessions, deployments, runs, causal inspection, debug sessions, faults, bundles"), and it claims no body. Every
+/// operation, planned or not, documents the problem responses of the console's session gate and concealed 404.
+#[test]
+fn planned_operations_carry_the_management_marker_and_no_body() {
+    let v = doc();
+    let served =
+        nv_stx_mgmt_api::discovery::served_document_of(DOC, &BTreeSet::new()).expect("served");
+    let mut planned = 0;
+    for (path, item) in v["paths"].as_object().unwrap() {
+        for (m, op) in item.as_object().unwrap() {
+            if m == "parameters" {
+                continue;
+            }
+            let kept = served["paths"].get(path).and_then(|i| i.get(m)).is_some();
+            assert_eq!(kept, !is_planned(op), "{m} {path}");
+            for code in ["401", "403", "404", "503"] {
+                assert_eq!(
+                    op["responses"][code]["$ref"], "#/components/responses/Problem",
+                    "{m} {path} {code}"
+                );
+            }
+            assert_eq!(op["x-nv-stx-feature"], "API-P06", "{m} {path}");
+            if is_planned(op) {
+                planned += 1;
+                assert_eq!(op["x-nv-stx-stage"], "DEV-1", "{m} {path}");
+                assert!(op.get("requestBody").is_none(), "{m} {path}");
+                assert!(op.get("x-nv-stx-action").is_none(), "{m} {path}");
+                for (code, r) in op["responses"].as_object().unwrap() {
+                    if !code.starts_with('4') && !code.starts_with('5') {
+                        assert!(r.get("content").is_none(), "{m} {path} {code}");
+                    }
+                }
+            } else {
+                let ok = op["responses"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(c, _)| c.starts_with('2'))
+                    .count();
+                assert!(
+                    ok >= 1,
+                    "{m} {path}: a served operation has its success body"
+                );
+            }
+        }
+    }
+    // 21: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
+    // and the four D/runs operations served since WP-D1-09
+    assert_eq!(planned, 21);
+    // the reader drops a planned feature's operations too, the same as the management document's
+    let none = nv_stx_mgmt_api::discovery::served_document_of(
+        DOC,
+        &BTreeSet::from(["API-P06".to_owned()]),
+    )
+    .unwrap();
+    assert!(none["paths"].as_object().unwrap().is_empty());
+}
+
+/// SEAM-17 §3.18.5 L2611-L2614: `/capabilities` is `{ops, debug, faults}`; `/state` is the eight members, every u64 a
+/// decimal string, `mode` the SEAM-19 `NodeMode` name and `loaded_core` `sha256:<hex>` or `null`.
+#[test]
+fn the_card_views_are_the_seam_text_s() {
+    let v = doc();
+    let s = &v["components"]["schemas"];
+    let props = |n: &str| -> BTreeSet<String> {
+        s[n]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let set = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(props("CapabilitiesView"), set(&["ops", "debug", "faults"]));
+    let u64s = [
+        "binding_generation",
+        "credential_generation",
+        "delegation_revision",
+        "key_epoch",
+        "development_epoch",
+        "journal_high_seq",
+    ];
+    let mut all = u64s.to_vec();
+    all.extend(["mode", "loaded_core"]);
+    assert_eq!(props("StateView"), set(&all));
+    for f in u64s {
+        assert_eq!(s["StateView"]["properties"][f]["type"], "string", "{f}");
+    }
+    let core = &s["StateView"]["properties"]["loaded_core"];
+    assert_eq!(core["type"], serde_json::json!(["string", "null"]));
+    assert_eq!(core["pattern"], "^sha256:[0-9a-f]{64}$");
+    // the five snake_case NodeMode names of SEAM-19 §3.21
+    let modes = s["StateView"]["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(modes.len(), 5);
+    let paths = &v["paths"];
+    let schema_of = |p: &str| {
+        paths[format!("{D}{p}").as_str()]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"]
+            .clone()
+    };
+    assert_eq!(
+        schema_of("/cards/{node_id}/capabilities"),
+        "#/components/schemas/CapabilitiesView"
+    );
+    assert_eq!(
+        schema_of("/cards/{node_id}/state"),
+        "#/components/schemas/StateView"
+    );
+}
+
+/// Every `$ref` names a component that exists, and every `{name}` of a path is declared as a path parameter there.
+#[test]
+fn every_reference_resolves_and_every_path_parameter_is_declared() {
+    let v = doc();
+    fn walk(x: &Value, root: &Value) {
+        match x {
+            Value::Object(m) => {
+                if let Some(Value::String(r)) = m.get("$ref") {
+                    let ptr = r.strip_prefix('#').expect("a local reference");
+                    assert!(root.pointer(ptr).is_some(), "{r} does not resolve");
+                }
+                m.values().for_each(|y| walk(y, root));
+            }
+            Value::Array(a) => a.iter().for_each(|y| walk(y, root)),
+            _ => {}
+        }
+    }
+    walk(&v, &v);
+    for (path, item) in v["paths"].as_object().unwrap() {
+        let names: BTreeSet<&str> = path
+            .split('/')
+            .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+            .collect();
+        let declared: BTreeSet<&str> = item
+            .get("parameters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let ptr = p["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+                let param = v.pointer(ptr).unwrap();
+                assert_eq!(param["in"], "path");
+                assert_eq!(param["required"], true);
+                param["name"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(names, declared, "{path}");
+    }
+}

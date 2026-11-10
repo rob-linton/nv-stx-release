@@ -198,6 +198,7 @@ fn object(m: &mut MemPolicyStore, s: &NamespaceScope, id: u8, k: &str, kind: Ent
                 etag: if object { b"\"e1\"".to_vec() } else { vec![] },
                 last_modified_ns: 1_762_000_000_123_456_789,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 1,
             last_commit_id: vec![0x99; 16],

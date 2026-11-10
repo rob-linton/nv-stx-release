@@ -40,6 +40,10 @@ pub enum NetError {
     SocketVerifyFailed,
     /// §3.4 unix half: a SEAM-19 §3.9 group name is not exactly one well-formed `/etc/group` entry, or is gid 0.
     GroupUnresolved,
+    /// §3.4 unix half: the row's socket path is a per-role template (`<role>`, 0x0005 `svc.supervisor`) and the
+    /// process's role is not one of the role services the row names (nv-stx-lb, nv-stx-storage, nv-stx-kms). The
+    /// service exits 78 (configuration).
+    SocketRoleUnknown,
     /// §3.4 unix half: an OS call failed (`op` names it; `errno` is the raw value, 0 when none). Operator detail only.
     SocketIo {
         /// The failing call.
@@ -64,7 +68,8 @@ impl NetError {
             | NetError::SocketPathUnsafe
             | NetError::SocketGroupDenied
             | NetError::SocketVerifyFailed
-            | NetError::GroupUnresolved => net::NET_BIND_SOCKET_UNSAFE,
+            | NetError::GroupUnresolved
+            | NetError::SocketRoleUnknown => net::NET_BIND_SOCKET_UNSAFE,
             NetError::SocketIo { .. } => net::NET_BIND_SOCKET_FAILED,
         }
     }

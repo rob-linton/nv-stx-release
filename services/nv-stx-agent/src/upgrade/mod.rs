@@ -3,6 +3,8 @@
 //! trusted on the `fstat` of the opened descriptors). Nothing calls this module yet; the service wires it in with the
 //! upgrade path. `start` plans a core update and, for an all-pass plan, queues `request` (the local `core update` verb).
 
+pub(crate) mod reconcile;
 pub(crate) mod request;
+pub(crate) mod sources;
 pub(crate) mod start;
 pub(crate) mod updater_journal;

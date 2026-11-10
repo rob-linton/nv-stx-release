@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 1.2
+// x-nv-stx-seam-version: 1.0
 //
 // nvrpc/1 exec service (C1) bodies, SEAM-08 0.5 (§3.9-§3.14): the walking-skeleton subset of ReserveCredits,
 // ReleaseCredits, Dispatch (DelegatedOperation) and Reconcile, the exec stream events, CANCEL, and the
@@ -117,8 +117,21 @@ message TargetIdentity {
     BucketTarget bucket = 9;                  // bucket ops: CreateBucket (PR2b) / DeleteBucket (PR2c), unary
     PrincipalTarget principal = 10;           // S1.14 task 3 (pilot): CreateTenantPrincipal, unary
     MetadataTarget metadata = 7;              // S4.6 tagging slice 2: Put/DeleteObjectTagging, unary (§3.10 Metadata)
+    WriterLockTarget writer_lock = 11;        // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release, unary
   }
   reserved 6;                                 // copy (§3.10, §3.15)
+}
+
+// S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
+// on one exact key, carrying a SEAM-14 kind 15 WriterLock token with exactly LOCK. The Dispatch's op is the 2-byte
+// big-endian S3OperationId of its operation (58, 59, 60). Unary; answered WriterLockDone. No feature bit: a storage
+// release without this member refuses the unknown target (INV-RPC-05), so every version mix fails closed.
+message WriterLockTarget {
+  uint32 op = 1;                              // WriterLockOp: 1 ACQUIRE, 2 HEARTBEAT, 3 RELEASE; 0 and others refused
+  bytes bucket = 2;                           // 16-byte BucketId
+  bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
+  bytes lock_token = 4;                       // HEARTBEAT, RELEASE: the SEAM-06 §3.8 token, exactly 210 bytes (secret
+                                              // class: Debug shows the length); ACQUIRE: empty
 }
 
 // S4.6 tagging slice 2 (the SEAM-08 §3.10 row is owed in the docs PR). A write of one resolved version's metadata,
@@ -349,7 +362,19 @@ message Outcome {
     MetaDone meta = 4;                        // pilot multipart: a Create or Abort that committed (§3.9)
     BucketDone bucket = 5;                    // bucket ops: a CreateBucket or DeleteBucket that committed
     PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
+    WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
   }
+}
+
+// S4.6 writer locks (pilot): the lock record a committed WriterLockTarget left. The new token is a bearer secret,
+// carried once from storage to the lb: never logged (Debug shows its length), wiped on drop.
+message WriterLockDone {
+  uint32 state = 1;                           // SEAM-06 §3.6 LockState: 1 ACTIVE (acquire, heartbeat), 4 RELEASED
+  uint64 fencing_counter = 2;                 // >= 1
+  uint64 namespace_epoch = 3;                 // >= 1
+  uint64 heartbeat_seq = 4;                   // the record's heartbeat_seq after the operation
+  bytes lock_token = 5;                       // ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty
+  bytes commit_id = 6;                        // 16-byte CommitId, storage-minted for this transaction
 }
 
 // The one message that carries a new S3 secret (SEAM-07 INV-S3-39 pilot exception, XO ruling (a), 7 November 2026):

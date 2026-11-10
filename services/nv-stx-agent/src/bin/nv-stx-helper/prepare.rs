@@ -1158,7 +1158,7 @@ pub(crate) fn report_summary(s: &Summary) {
     clippy::print_stderr,
     reason = "the refusal and summary lines journald files under the unit; no subscriber yet"
 )]
-fn stderr_line(line: &str) {
+pub(crate) fn stderr_line(line: &str) {
     eprintln!("{line}");
 }
 
