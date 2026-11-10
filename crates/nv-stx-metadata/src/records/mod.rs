@@ -16,12 +16,16 @@ pub mod multipart;
 pub mod object_tags;
 // The NamespaceFence 0x0F body, SEAM-06 §3.17 `namespace-fence.v1` (WP-D0-13 task 5).
 pub mod namespace_fence;
+// The WriterLock 0x12 body (SEAM-06 §3.6 `writer-lock.v1`, 0x0602) and its 0x18 state-index entry (0x0322), S4.6.
+pub mod writer_lock;
 // The outbox bodies: OutboxEvent 0x70 and OutboxPartitionHead 0x71 (SEAM-03 §3.6.6, §3.6.11; WP-D0-11 (e)).
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
 pub mod audit_batch;
 // The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
 pub mod principal_mirror;
+// PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
+pub mod plugin_binding;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
 // ProtectedTimestampLease 0x05 of the Deployment domain (SEAM-03 §3.6.9, §3.14; WP-D3-02 task 3).
 pub mod deployment_gc;
@@ -34,3 +38,9 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// BackupRecord 0xB0 kinds 0x0C BackupCoverage and 0x0B BackupKeyDependency (SEAM-24 §3.12.1; pilot 0x0325/0x0326).
+pub mod backup;
+// NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
+pub mod node_window;
+// P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
+pub mod cluster_bootstrap;

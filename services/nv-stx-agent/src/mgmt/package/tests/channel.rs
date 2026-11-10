@@ -405,6 +405,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         console_role: ConsoleRole::Production,
         mode: ModeCode::Production,
         development_epoch: NonZeroU64::MIN,
+        loaded_core: [0; 32],
+        core_generation: 0,
     };
     let keys = mk_store(&d.0.join("mk"));
     let renew_journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -578,4 +580,44 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
     // the console delegate's session is not the node administrator's
     let id = body(&answers[2])["upload_id"].as_str().unwrap().to_owned();
     assert_eq!(get(&h, &admin, &id).0, 404);
+}
+
+/// CT-MGT-69 (off-card half, allow; nv-stx3's SEAM-17/23 ruling C1-C4): over the console channel `system.trust.get`
+/// (group `observe`) runs the local route's handler body: the same body byte for byte, `application/json` and the
+/// same ETag, for the operator policy at generation 7.
+#[test]
+fn the_channel_trust_get_answers_what_the_local_route_answers() {
+    use nv_stx_console_proto::envelope::ResponseHeader;
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    let d = tmp("trust-channel");
+    let (h, operator, _) = trust_host(&d.0);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    let (_, admin) = tokens(&h);
+    let (status, head, local) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{local}");
+    assert!(head.contains("etag: \"7\"\r\n"), "{head}");
+    let resp = call(
+        &h,
+        BINDING,
+        op(
+            ActionGroup::Observe,
+            "GET",
+            TRUST_PATH.to_owned(),
+            None,
+            Vec::new(),
+            b"",
+        ),
+    );
+    assert_eq!((resp.http_status, code(&resp)), (200, None), "{resp:?}");
+    assert_eq!(
+        resp.headers,
+        vec![
+            (ResponseHeader::ContentType, "application/json".to_owned()),
+            (ResponseHeader::Etag, "\"7\"".to_owned()),
+        ]
+    );
+    let BodyDescriptor::Inline(b) = resp.body else {
+        panic!("an inline trust view")
+    };
+    assert_eq!(String::from_utf8(b).unwrap(), local);
 }

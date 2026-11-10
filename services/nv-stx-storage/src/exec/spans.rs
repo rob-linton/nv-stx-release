@@ -1,5 +1,10 @@
 //! WP-D0-11 (S1.11) task 4, PR-4a, the bed build: one span per EXEC `Dispatch` to the storage spool.
 //!
+//! P3b-2 S4: the module compiles in every `data-path` build (the exec server's timers name it), but only a
+//! `bed-config-source` build has the spool ([`ExecSpans::attach`]) or reads the wall clock for a span's start
+//! ([`now_unix_ns`]): a product build writes no span and its timers read only the monotonic clock (SEAM-18's sink for
+//! a product is deferred).
+//!
 //! The lb mints the request's `RequestId` and `TraceContext` and carries both on every `Dispatch` envelope (SEAM-08
 //! `RequestIds.request_id`, `Envelope.trace`; SEAM-18 §3.13). Storage writes one `nv-stx.span.v1` line per Dispatch it
 //! answers to `<mount>/nv-stx-spool/storage/span.v1.jsonl`, so the storage half of one S3 request is found by the
@@ -47,6 +52,7 @@
 //! arrives during an EXEC stream) writes none.
 
 use std::cell::RefCell;
+#[cfg(feature = "bed-config-source")]
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -57,6 +63,7 @@ use nv_stx_telemetry::sampling::Sampler;
 use nv_stx_telemetry::trace::{TraceContext, TraceFlags};
 use nv_stx_types::id::RequestId;
 
+#[cfg(feature = "bed-config-source")]
 use crate::pools::spool::{LineWriter, Lines, QUEUE_LINES, SpoolFile, spool_dir};
 
 /// The span file in the storage spool directory.
@@ -79,6 +86,7 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Metadata(_)) => "tagging",
         Some(Kind::Bucket(_)) => "bucket",
         Some(Kind::Principal(_)) => "principal",
+        Some(Kind::WriterLock(_)) => "writer_lock",
         None => "unknown",
     }
 }
@@ -193,9 +201,10 @@ pub(crate) fn close() -> Vec<Child> {
     OPEN.with(|o| o.borrow_mut().take().unwrap_or_default())
 }
 
-/// The bed system clock in nanoseconds (this module exists only in a bed build): every span line's `start_unix_ns`, the
+/// The bed system clock in nanoseconds (a bed build only): every span line's `start_unix_ns`, the
 /// Dispatch's and its children's, so the phases of one Dispatch can be ordered and the gaps between them measured (the
 /// XO's order of 7 November 2026; a millisecond start hid 1.7 ms of every 64 KiB c1 PUT).
+#[cfg(feature = "bed-config-source")]
 #[allow(
     clippy::disallowed_methods,
     reason = "the bed span line's start is the producer's wall clock, informational like SEAM-18 §3.4 `ts` (spool.rs); SEAM-06 TrustedTime is not wired to the spans"
@@ -204,6 +213,12 @@ pub(crate) fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// A product build (P3b-2 S2/S4): no span is ever written (no spool), so no wall clock is read: always 0.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn now_unix_ns() -> u64 {
+    0
 }
 
 /// Times one provider call; [`Timer::end`] records it in the open Dispatch's collector, if any.
@@ -438,9 +453,21 @@ impl MetaSpan {
 /// serving thread only queues the line; a full queue drops it and counts it, SEAM-18 INV-TEL-36).
 #[derive(Debug, Default)]
 pub(crate) struct ExecSpans {
+    #[cfg(feature = "bed-config-source")]
     writer: OnceLock<LineWriter>,
 }
 
+/// A product build: never attached, so nothing is formatted or written.
+#[cfg(not(feature = "bed-config-source"))]
+impl ExecSpans {
+    pub(crate) fn attached(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn record(&self, _line: &str) {}
+}
+
+#[cfg(feature = "bed-config-source")]
 impl ExecSpans {
     /// Opens the span file in the spool of the pool at `mount`. A failure is logged and spans stay off.
     pub(crate) fn attach(&self, mount: &Path) {
@@ -481,7 +508,8 @@ impl ExecSpans {
     }
 }
 
-#[cfg(test)]
+// the spool and the span clock are the bed's
+#[cfg(all(test, feature = "bed-config-source"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

@@ -23,6 +23,10 @@ nv-stx-config = { workspace = true }
 # `scc`: the service-control.proto mirror (SEAM-17 §3.21.1), prost derive only (no prost-build, no protoc, no build.rs)
 prost = { workspace = true }
 
+[dev-dependencies]
+# tests/ct_mgt_pcfg_schema_files.rs runs schemas/config/pcfg/exact-number.v1.schema.json's own pattern (layer T use)
+regex = { workspace = true }
+
 [features]
 client = []
 dev = []

@@ -260,10 +260,13 @@ pub fn verifier_api_server_config(
 }
 
 /// The `verifier.api` server-certificate check of a caller: the chain verifies to `anchors` with serverAuth at the
-/// handshake time, and the leaf's URI names role `verifier` in `trust_domain`.
+/// handshake time, and the leaf's URI names role `verifier` in `trust_domain` (and, built with
+/// [`VerifierServerCheck::for_node`], the one verifier member's `node`: SEAM-13 §3.3 item 8 (r11), an answer counts for
+/// voter M only over a session whose server leaf names M's node).
 pub struct VerifierServerCheck {
     anchors: Vec<TrustAnchor<'static>>,
     trust_domain: String,
+    node: Option<NodeId>,
 }
 
 impl fmt::Debug for VerifierServerCheck {
@@ -271,6 +274,7 @@ impl fmt::Debug for VerifierServerCheck {
         f.debug_struct("VerifierServerCheck")
             .field("anchors", &self.anchors.len())
             .field("trust_domain", &self.trust_domain)
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -281,6 +285,15 @@ impl VerifierServerCheck {
         Self {
             anchors,
             trust_domain: trust_domain.to_owned(),
+            node: None,
+        }
+    }
+
+    /// [`VerifierServerCheck::new`] for one verifier member's endpoint: the leaf's URI must also name `node`.
+    pub fn for_node(anchors: Vec<TrustAnchor<'static>>, trust_domain: &str, node: NodeId) -> Self {
+        Self {
+            node: Some(node),
+            ..Self::new(anchors, trust_domain)
         }
     }
 
@@ -317,6 +330,12 @@ impl ServerCertVerifier for VerifierServerCheck {
             .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
         // The server is the `svc` leaf `verifier` of the expected trust domain (SEAM-13 §3.13).
         if uri.role() != ServiceRole::Verifier || uri.trust_domain() != self.trust_domain {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        // SEAM-13 INV-ID-10: (r11) a member-bound session is that member's own endpoint, or no answer counts for it
+        if self.node.is_some_and(|n| uri.node() != n) {
             return Err(Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ));

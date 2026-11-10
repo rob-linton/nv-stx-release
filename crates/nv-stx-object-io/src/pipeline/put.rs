@@ -715,8 +715,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// BENCH ARM (A) 1-sync ONLY: holds the body's record for the caller when the body is exactly one record on the
     /// shared lane (not inline, no stream lane) and nothing is gathered or written yet. Returns whether it holds.
     pub fn defer_single_record(&mut self) -> bool {
-        if self.inline.is_none()
-            && self.stream.is_none()
+        // S6.21 (q79): an inline body (B4) is held too: its bytes are also written as the one record that carries the
+        // OBJECT_META, so it is durable under one fdatasync before the answer, and it is still published inline
+        if self.stream.is_none()
             && self.planned == 1
             && self.receipts.is_empty()
             && self.pending.is_empty()
@@ -745,6 +746,39 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let d = self.sha.finish();
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(d.as_ref());
+        if let Some(bytes) = self.inline.take() {
+            // S6.21 (q79): an inline body is published inline (GET reads it from its version, as B4 does), and its
+            // bytes are also the held record, which carries only the commit mark and the crash replay's copy (it gets
+            // no RecordDirectory row; CP-017's orphan sweep reclaims it once published)
+            if !self.receipts.is_empty()
+                || !self.pending.is_empty()
+                || u64::try_from(bytes.len()).ok() != Some(logical_length)
+            {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            let lane = CommitLane {
+                store: self.store,
+                scope: self.scope,
+                profile_context: self.profile_context,
+                security_domain: self.security_domain,
+                staging_lease: self.staging_lease,
+            };
+            return Ok((
+                PutReady {
+                    logical_length,
+                    sha256,
+                    receipts: Vec::new(),
+                    inline: Some(InlineBody {
+                        bytes: bytes.clone(),
+                        sha256,
+                    }),
+                },
+                Some(DeferredRecord {
+                    lane,
+                    payload: bytes,
+                }),
+            ));
+        }
         let payload = self.pending.pop();
         // SEAM-05 INV-IO-01: the one record is still in hand, so no receipt may exist yet
         let (Some(payload), true, true) =
@@ -792,6 +826,17 @@ impl<St: EncodedStore> core::fmt::Debug for DeferredRecord<'_, St> {
     }
 }
 
+/// BENCH ARM (A) 1-sync ONLY: a failed [`DeferredRecord::write`].
+#[cfg(feature = "object-meta")]
+#[derive(Debug)]
+pub struct DeferredWriteFailed {
+    /// The error.
+    pub error: NvStxError,
+    /// The store answered the write as done, but its receipts do not name exactly this record: the record, and an
+    /// OBJECT_META mark it carries, may be durable.
+    pub written: bool,
+}
+
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
     /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
@@ -800,12 +845,14 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
     /// comes after the `fdatasync` (INV-PF-11); [`PutReady::push_deferred_receipt`] adds it to the body.
     ///
     /// # Errors
-    /// The store's; `ERR_INTERNAL` for anything but exactly one receipt.
+    /// The store's (`written` false); `ERR_INTERNAL` for anything but exactly one receipt naming the record (`written`
+    /// true: the store reported it written).
     pub async fn write(
         &self,
         record_id: RecordId,
         meta: Option<Vec<u8>>,
-    ) -> Result<DurabilityReceipt, NvStxError> {
+    ) -> Result<DurabilityReceipt, DeferredWriteFailed> {
+        let failed = |error, written| DeferredWriteFailed { error, written };
         let mut tlvs = vec![self.lane.profile_context.clone()];
         if let Some(value) = meta {
             tlvs.push(Tlv {
@@ -820,7 +867,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
             security_domain: self.lane.security_domain,
             representation: RAW,
             logical_length: u64::try_from(self.payload.len())
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                .map_err(|_| failed(refuse(err::ERR_INTERNAL), false))?,
             payload: &self.payload,
             tlvs: &tlvs,
             staging_lease: self.lane.staging_lease,
@@ -837,11 +884,12 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     stream: None,
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| failed(e, false))?;
         // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync
         match (receipts.pop(), receipts.is_empty()) {
             (Some(r), true) if r.record_id == record_id => Ok(r),
-            _ => Err(refuse(err::ERR_INTERNAL)),
+            _ => Err(failed(refuse(err::ERR_INTERNAL), true)),
         }
     }
 }

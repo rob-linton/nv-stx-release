@@ -6,7 +6,8 @@
 //! ([`CommittedFeed::committed`]), as it does to the audit sealer. Every [`FEED_TICK`] a background thread
 //! ([`CommittedFeed::run_once`]) drains each queued partition:
 //! 1. one metadata transaction reads the consumer row [`CONSUMER`] (OutboxConsumer `0x72`), the partition's outbox
-//!    events after its `acked_order` (at most 256, SEAM-03 `outbox_after`), and for each `object.committed` event the
+//!    `object.committed` events after its `acked_order` (at most 256 read, SEAM-03 `outbox_class_after`: the broker
+//!    answers only that class and how far it read, so other classes are passed unseen), and for each event the
 //!    bucket's name (BucketRecord `0x05`) and the version's `Content-Type` and user metadata (ObjectVersion `0x11`);
 //!    it is rolled back, never held across a delivery;
 //! 2. each event is delivered in commit order through the [`Deliver`] port, outside any transaction, as one
@@ -32,18 +33,31 @@
 //! skipped and logged. Residuals, as the sealer's: a namespace is drained again only after a PUT notes it in this
 //! process (the first note of a namespace queues all its partitions, the resume after a restart); the cursor commit's
 //! PublicationMarker names the noting PUT's bucket, the key [`MARKER_KEY`] and a fresh generation.
-use std::collections::{BTreeSet, HashMap};
+//!
+//! S6.25 (F) (SEAM-14 rulings of 9 and 10 November 2026): an idle namespace (one no PUT notes after a restart) is
+//! drained under a sealed [`OutboxScanGrant`] instead ([`CommittedFeed::scan_idle`], `super::outbox_scan`). After the
+//! start replay its namespaces are handed here; on the next pass each is granted by the kernel from a fresh live view,
+//! probed read-only for owed partitions (`OutboxScan`), and only those are queued under the grant. Every page under a
+//! grant (the resume read, each delivery page with its jobs and cursor advance) first revalidates the grant against a
+//! fresh live view and runs under that page's own `FeedDelivery` scope; a refusal drops the namespace until its next
+//! commit or start. A PUT that notes the namespace replaces the grant with its context. Under a grant: no dead-letter
+//! replay (it moves the cursor backwards, which `FeedDelivery` refuses: it waits for a commit's context), the cursor
+//! commit's marker names the page's first event's bucket, and a page with no `object.committed` event is left
+//! unadvanced (nothing to deliver; a later commit's context consumes it). A grant lives [`GRANT_TTL`]: a namespace
+//! still undelivered after that waits for its next commit or start.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
+use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
     ObjectVersionKey, OutboxConsumerKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
-use nv_stx_metadata::records::outbox::{OutboxConsumer, event_type};
+use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
 use nv_stx_object_io::pipeline::committed_event::Committed;
@@ -51,9 +65,13 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
     BucketId, CommitKind, InternalGenerationKind, OutboxEventId, OutboxEventKind,
 };
+use nv_stx_types::scope::NamespaceScope;
 
+use super::binding_gate::{Plan, committed_plan_in};
 use super::entropy::OsEntropy;
+use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs};
+use super::outbox_scan::{self, GrantLive, ProbeStop};
 use super::spans::{self, ExecSpans};
 use nv_stx_metadata::records::job::JobState;
 
@@ -70,8 +88,14 @@ const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 const MARKER_KEY: &[u8] = b"object-committed-feed";
 /// The most events whose job this process remembers until it succeeds (one page per partition in flight is far less).
 const PENDING_CAP: usize = 4_096;
+/// (Slice 6) A lagging namespace logs its `ext.feed.lag` line at most this often.
+const LAG_LOG_EVERY_MS: u64 = 60_000;
+/// (Slice 5) The most dead-letter jobs one look replays.
+const REVIVE_CAP: usize = 64;
 /// The hook a delivery job delivers.
 const HOOK: &str = "object.committed";
+/// (S6.25 (F)) How long an idle namespace's grant lives (its deadline; every page revalidates it).
+pub(crate) const GRANT_TTL: Duration = Duration::from_secs(3_600);
 
 type NsKey = ([u8; 16], [u8; 16]);
 
@@ -86,6 +110,8 @@ pub(crate) struct CommittedEvent {
     pub(crate) content_type: Vec<u8>,
     /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
     pub(crate) user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// (Slice 5) The version's InternalGenerationId: the source of the job's idempotency key.
+    pub(crate) generation: [u8; 16],
 }
 
 /// What one delivery came to.
@@ -95,6 +121,9 @@ pub(crate) enum Delivery {
     Delivered,
     /// Not delivered (no provider, a broken session, a timeout): the event is delivered again later.
     Retry,
+    /// (WP-D2-04 slice 5) The provider refused it for good (a denial, a suspended or revoked binding, a call outside
+    /// its capabilities): its job is dead-lettered with that code at once and never replayed automatically.
+    Refused,
 }
 
 /// The feed's delivery port: one provider session of its own.
@@ -115,13 +144,49 @@ pub(crate) const ACK: &str = "ack";
 /// The outcome of a delivery the observer answered with its own error (`EXT_HOOK_ERROR` is not registered yet).
 pub(crate) const OBSERVER_ERROR: &str = "error";
 
-/// A namespace the feed has seen, with the latest kernel-minted context and bucket handed over for it.
+/// What a namespace's pages run under.
+#[derive(Clone)]
+enum FeedAuthority {
+    /// The latest kernel-minted context and bucket a commit handed over (each page's maintenance scope).
+    Live {
+        ctx: Box<RequestContext>,
+        bucket: BucketId,
+    },
+    /// (S6.25 (F)) An idle namespace's grant: each page revalidates it and runs under its own `FeedDelivery` scope.
+    /// Shared within this feed only (never copied: the grant is not `Clone`).
+    Grant(Arc<OutboxScanGrant>),
+}
+
+/// One namespace's share of a [`CommittedFeed::run_once`] pass, taken under the table's lock.
+struct Work {
+    ns: NsKey,
+    auth: FeedAuthority,
+    partitions: Vec<u16>,
+    resumed: bool,
+    revive: bool,
+}
+
+/// What one page runs under ([`CommittedFeed::page_scope`]).
+enum PageScope {
+    /// The page's scope, and the bucket its commits' markers name (`None` under a grant: the page's own events').
+    /// (boxed: a scope is over 200 bytes since the bootstrap scope's CommitId, P9 9b-1)
+    Ready(Box<MetadataScope>, Option<BucketId>),
+    /// The grant was refused at revalidation: the namespace is dropped.
+    Dropped,
+    /// The live view was not read: retried next tick.
+    Failed(NvStxError),
+}
+
+/// A namespace the feed has seen, with what its pages run under.
 struct Space {
-    ctx: RequestContext,
-    bucket: BucketId,
+    auth: FeedAuthority,
     dirty: BTreeSet<u16>,
     /// (WP-D2-04 task 2, slice 2) Whether this process has loaded the namespace's unfinished jobs into `pending`.
     resumed: bool,
+    /// (Slice 5) When to look for dead-letter jobs to replay (Unix ms); `None` when none is known.
+    revive_at: Option<u64>,
+    /// (Slice 6) When the namespace's last `ext.feed.lag` line was logged (Unix ms); `None` while it has no backlog.
+    lag_logged: Option<u64>,
 }
 
 /// What one [`CommittedFeed::run_once`] did.
@@ -130,9 +195,24 @@ pub(crate) struct FeedRun {
     pub(crate) delivered: usize,
     pub(crate) retried: usize,
     pub(crate) failed: usize,
+    /// (Slice 5) Dead-letter jobs replayed (their partition's cursor moved back to them).
+    pub(crate) revived: usize,
+    /// (Slice 6, report-lag) `object.committed` events left undelivered behind a stopped partition this pass.
+    pub(crate) backlog_events: usize,
+    /// (Slice 6) Whether a stopped partition had more events beyond the page read, so the backlog is larger.
+    pub(crate) backlog_more: bool,
+    /// (Slice 6) The publication time (`time_ns`) of the oldest undelivered event.
+    pub(crate) backlog_oldest_ns: Option<i64>,
+    /// (Slice 6) Namespaces that logged an `ext.feed.lag` line this pass.
+    pub(crate) lag_reported: usize,
+    /// (Slice 6) Namespaces that logged their `ext.feed.lag: caught up` line this pass.
+    pub(crate) caught_up: usize,
     /// (Slice 4) Events whose job ended with a recorded outcome other than success (dead-letter, cancelled): consumed
     /// and accounted for by the job, not delivered.
     pub(crate) recorded: usize,
+    /// (WP-D1-07 task 3 part 2) Events of a bucket whose stored binding records observe nothing now: consumed with no
+    /// job and no delivery.
+    pub(crate) skipped: usize,
 }
 
 /// What came of one event's job ([`CommittedFeed::deliver_job`]).
@@ -140,6 +220,8 @@ pub(crate) struct FeedRun {
 enum Settled {
     /// Its job succeeded: delivered.
     Delivered,
+    /// Its bucket's binding records observe nothing now: consumed with no job.
+    Skipped,
     /// Its job ended `dead-letter` or `cancelled`: the outcome is on the durable job, and the cursor moves past it.
     Recorded,
     /// Not settled: delivered again later.
@@ -152,11 +234,19 @@ pub(crate) struct CommittedFeed {
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The storage span spool, shared with the exec host: one `ext.hook` root line per delivery (WP-D1-07 task 6).
     spans: Arc<ExecSpans>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the observer; `None` binds every bucket.
+    only: Option<Arc<GateBuckets>>,
     /// (WP-D2-04 task 2) The job coordinator each delivery runs under; `None` when its holder token could not be drawn,
     /// and then nothing is delivered (every event is retried).
     jobs: Option<Jobs>,
     /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
     pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
+    /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
+    stamp: crate::stamp::TickStamp,
+    /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
+    grant_live: Option<Box<dyn GrantLive>>,
+    /// (S6.25 (F)) Namespaces handed over after the start replay, granted and probed on the next pass.
+    idle: Mutex<Vec<NamespaceScope>>,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -166,14 +256,162 @@ impl core::fmt::Debug for CommittedFeed {
 }
 
 impl CommittedFeed {
-    pub(crate) fn new(deliver: Box<dyn Deliver>, spans: Arc<ExecSpans>) -> Self {
+    pub(crate) fn new(
+        deliver: Box<dyn Deliver>,
+        spans: Arc<ExecSpans>,
+        stamp: crate::stamp::StampClock,
+    ) -> Self {
         Self {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
-            jobs: Jobs::new(super::jobs::bed_now_ms),
+            only: None,
+            jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
+            grant_live: None,
+            idle: Mutex::new(Vec::new()),
         }
+    }
+
+    /// (S6.25 (F)) This feed with `port` as the live view its idle namespaces' grants are minted and revalidated
+    /// against.
+    pub(crate) fn with_grant_live(mut self, port: Box<dyn GrantLive>) -> Self {
+        self.grant_live = Some(port);
+        self
+    }
+
+    /// (S6.25 (F)) After the start replay: `scopes` (the replay's namespaces) are granted and probed on the next pass;
+    /// each one with an undelivered event is then drained under its grant until a commit hands over a context.
+    pub(crate) fn scan_idle(&self, scopes: &[NamespaceScope]) {
+        if self.grant_live.is_none() {
+            return;
+        }
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.extend_from_slice(scopes);
+        }
+    }
+
+    /// (S6.25 (F)) The idle namespaces handed over since the last pass: each one no commit noted meanwhile is granted
+    /// from a fresh live view, probed read-only, and its owed partitions queued under the grant. A probe that could not
+    /// read is tried again next pass; a refused grant is dropped.
+    async fn adopt_idle<M: MetadataAuthority>(&self, md: &M) {
+        let Some(port) = self.grant_live.as_deref() else {
+            return;
+        };
+        let scopes: Vec<NamespaceScope> = match (self.idle.lock(), self.spaces.lock()) {
+            (Ok(mut idle), Ok(spaces)) => std::mem::take(&mut *idle)
+                .into_iter()
+                .filter(|s| !spaces.contains_key(&ns_key(s)))
+                .collect(),
+            _ => return,
+        };
+        if scopes.is_empty() {
+            return;
+        }
+        let deadline = Deadline::after(Instant::now(), GRANT_TTL);
+        for grant in outbox_scan::mint_grants(port, &scopes, deadline).await {
+            match outbox_scan::owed_partitions(md, port, &grant, CONSUMER).await {
+                Ok(owed) if owed.is_empty() => {}
+                Ok(owed) => self.granted(grant, owed),
+                // logged by the probe (namespace, epoch, actor)
+                Err(ProbeStop::Dropped(_)) => {}
+                Err(ProbeStop::Failed(e)) => {
+                    tracing::warn!(
+                        namespace = %grant.namespace(),
+                        actor = ?grant.minted_by(),
+                        code = %e.code(),
+                        "object.committed feed: an idle namespace's probe failed; retried next tick"
+                    );
+                    if let Ok(mut idle) = self.idle.lock() {
+                        idle.push(grant.scope());
+                    }
+                }
+            }
+        }
+    }
+
+    /// (S6.25 (F)) Queues `owed` of `grant`'s namespace under the grant, unless a commit noted the namespace meanwhile
+    /// (its context wins).
+    fn granted(&self, grant: OutboxScanGrant, owed: Vec<u16>) {
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return;
+        };
+        let ns = ns_key(&grant.scope());
+        if spaces.contains_key(&ns) {
+            return;
+        }
+        if spaces.len() >= NAMESPACES_CAP {
+            tracing::warn!(
+                "object.committed feed: namespace table full; this idle namespace is not delivered"
+            );
+            return;
+        }
+        tracing::info!(
+            namespace = %grant.namespace(),
+            namespace_epoch = grant.namespace_epoch().get(),
+            actor = ?grant.minted_by(),
+            partitions = owed.len(),
+            "object.committed feed: an idle namespace's undelivered events are delivered under its outbox grant"
+        );
+        spaces.insert(
+            ns,
+            Space {
+                auth: FeedAuthority::Grant(Arc::new(grant)),
+                dirty: owed.into_iter().collect(),
+                resumed: false,
+                // no dead-letter replay under a grant (module doc)
+                revive_at: None,
+                lag_logged: None,
+            },
+        );
+    }
+
+    /// (S6.25 (F)) `ns`'s grant was refused: the namespace leaves the table (unless a commit replaced the grant), until
+    /// its next commit or start.
+    fn drop_grant(&self, ns: NsKey) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && spaces
+                .get(&ns)
+                .is_some_and(|s| matches!(s.auth, FeedAuthority::Grant(_)))
+        {
+            spaces.remove(&ns);
+        }
+    }
+
+    /// The scope of one page of a namespace under `auth`: a live context's maintenance scope, or under a grant the
+    /// `FeedDelivery` scope of this page's own revalidation against a fresh live view (ruling condition 1).
+    async fn page_scope(&self, auth: &FeedAuthority) -> PageScope {
+        let deadline = Deadline::after(Instant::now(), STEP_DEADLINE);
+        match auth {
+            FeedAuthority::Live { ctx, bucket } => PageScope::Ready(
+                Box::new(MetadataScope::for_maintenance(ctx, deadline)),
+                Some(*bucket),
+            ),
+            FeedAuthority::Grant(grant) => {
+                let Some(port) = self.grant_live.as_deref() else {
+                    return PageScope::Dropped;
+                };
+                let live = match port.live(grant.scope()).await {
+                    Ok(l) => l,
+                    Err(e) => return PageScope::Failed(e),
+                };
+                // SEAM-14 INV-AUZ-30: S6.25 (F) condition 1, revalidated before every page; a refusal is logged there
+                match outbox_scan::delivery_scope(&*live, &port.local(), grant, CONSUMER, deadline)
+                {
+                    Ok(s) => PageScope::Ready(Box::new(s), None),
+                    Err(_) => PageScope::Dropped,
+                }
+            }
+        }
+    }
+
+    /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
+    /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
+    /// gone (its name is then unknown). `None` delivers every bucket's events.
+    pub(crate) fn with_buckets(mut self, only: Option<Arc<GateBuckets>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// This feed with `jobs` as its job coordinator (a test's clock and holder).
@@ -242,22 +480,45 @@ impl CommittedFeed {
         ns: NsKey,
         partition: u16,
         order: u64,
-        ev: &CommittedEvent,
+        (plan, ev): (Plan, &CommittedEvent),
     ) -> Settled {
+        let at = (ns, partition, order);
+        let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
+        // part 2: an event whose job exists is recorded work and runs on; a new one follows its bucket's records
+        // (`plan`, read with the page), and only a bucket without records keeps the list's answer
+        let bound = known.is_some()
+            || match plan {
+                Plan::Run => true,
+                Plan::NoRecords => false,
+                Plan::Empty => return Settled::Skipped,
+                Plan::Refuse(code) => {
+                    // SEAM-16 INV-EXT-18: a binding that must observe the event cannot now; it is held, never dropped
+                    tracing::warn!(code = %code, "object.committed feed: the bucket's binding cannot take the event now; held");
+                    return Settled::Retry;
+                }
+            };
+        if !bound && self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
+            return Settled::Delivered;
+        }
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
             return Settled::Retry;
         };
-        let at = (ns, partition, order);
-        let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
         let job = match known {
             Some(j) => j,
             None => {
+                // slice 5: the §3.18.3 key of this version's delivery; never the event's ID or order
+                let Some(idempotency) =
+                    super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
+                else {
+                    return Settled::Retry;
+                };
                 let input = JobInput {
                     hook: HOOK,
                     partition,
                     order,
                     commit_id: Some(ev.operation_id.to_be_bytes()),
+                    idempotency,
                 };
                 match jobs.enqueue(md, scope, bucket, input).await {
                     Ok(j) => {
@@ -308,10 +569,11 @@ impl CommittedFeed {
         {
             return Settled::Retry;
         }
-        let how = if delivery == Delivery::Delivered {
-            Finish::Done
-        } else {
-            Finish::Retry(outcome)
+        let how = match delivery {
+            Delivery::Delivered => Finish::Done,
+            Delivery::Retry => Finish::Retry(outcome),
+            // slice 5: a refusal is recorded once, never retried or replayed
+            Delivery::Refused => Finish::Refused(outcome),
         };
         let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
             Ok(JobState::Succeeded) => Settled::Delivered,
@@ -335,20 +597,28 @@ impl CommittedFeed {
         let Ok(mut spaces) = self.spaces.lock() else {
             return;
         };
-        let s = ctx.scope();
-        let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+        let ns = ns_key(ctx.scope());
+        let auth = FeedAuthority::Live {
+            ctx: Box::new(ctx.clone()),
+            bucket,
+        };
         if let Some(space) = spaces.get_mut(&ns) {
-            space.ctx = ctx.clone();
-            space.bucket = bucket;
+            // S6.25 (F): a commit's context replaces a grant; the dead-letter look the grant skipped is due now
+            if matches!(space.auth, FeedAuthority::Grant(_)) {
+                space.revive_at.get_or_insert(0);
+            }
+            space.auth = auth;
             space.dirty.insert(partition);
         } else if spaces.len() < NAMESPACES_CAP {
             spaces.insert(
                 ns,
                 Space {
-                    ctx: ctx.clone(),
-                    bucket,
+                    auth,
                     dirty: (0..PARTITIONS).collect(),
                     resumed: false,
+                    // a dead-letter a previous process left is looked for on the first pass
+                    revive_at: Some(0),
+                    lag_logged: None,
                 },
             );
         } else {
@@ -377,40 +647,92 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
-        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>, bool)> = match self.spaces.lock()
-        {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return FeedRun::default();
+        }
+        let Some(now) = self.jobs.as_ref().map_or(Some(0), Jobs::clock) else {
+            return FeedRun::default();
+        };
+        // S6.25 (F): the idle namespaces handed over after the start replay are granted and probed first
+        self.adopt_idle(md).await;
+        // no dead-letter replay under a grant (module doc)
+        let revive_due = |s: &Space| {
+            self.jobs.is_some()
+                && matches!(s.auth, FeedAuthority::Live { .. })
+                && s.revive_at.is_some_and(|t| now >= t)
+        };
+        let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
-                .filter(|(_, s)| !s.dirty.is_empty())
-                .map(|(ns, s)| {
-                    (
-                        *ns,
-                        s.ctx.clone(),
-                        s.bucket,
-                        std::mem::take(&mut s.dirty).into_iter().collect(),
-                        s.resumed,
-                    )
+                .filter(|(_, s)| !s.dirty.is_empty() || revive_due(s))
+                .map(|(ns, s)| Work {
+                    ns: *ns,
+                    revive: revive_due(s),
+                    auth: s.auth.clone(),
+                    partitions: std::mem::take(&mut s.dirty).into_iter().collect(),
+                    resumed: s.resumed,
                 })
                 .collect(),
             Err(_) => return FeedRun::default(),
         };
         let mut run = FeedRun::default();
-        for (ns, ctx, bucket, partitions, resumed) in work {
+        for Work {
+            ns,
+            auth,
+            partitions,
+            resumed,
+            revive,
+        } in work
+        {
+            // slice 6: this namespace's backlog is what its partitions add to the run's
+            let (events_before, oldest_before) = (run.backlog_events, run.backlog_oldest_ns.take());
+            let more_before = std::mem::take(&mut run.backlog_more);
             // slice 2: before this process first drains a namespace, the jobs a restart left unfinished are taken up
             // again, so their events are delivered as those jobs, never enqueued a second time
-            if !resumed && !self.resume(md, ns, &ctx).await {
-                run.failed = run.failed.saturating_add(1);
-                for p in partitions {
-                    self.requeue(ns, p);
+            if !resumed {
+                let resumed = match self.page_scope(&auth).await {
+                    PageScope::Ready(scope, _) => self.resume(md, ns, &scope).await,
+                    PageScope::Dropped => {
+                        self.drop_grant(ns);
+                        run.backlog_oldest_ns = oldest_before;
+                        run.backlog_more |= more_before;
+                        continue;
+                    }
+                    PageScope::Failed(e) => {
+                        tracing::warn!(code = %e.code(), "object.committed feed: the live view was not read; retried next tick");
+                        false
+                    }
+                };
+                if !resumed {
+                    run.failed = run.failed.saturating_add(1);
+                    for p in partitions {
+                        self.requeue(ns, p);
+                    }
+                    run.backlog_oldest_ns = oldest_before;
+                    run.backlog_more |= more_before;
+                    continue;
                 }
-                continue;
             }
-            for p in partitions {
+            // a failed page leaves this namespace's backlog unknown: it is neither reported nor caught up
+            let mut errored = false;
+            let mut dropped = false;
+            'partitions: for p in partitions {
                 loop {
-                    let scope = MetadataScope::for_maintenance(
-                        &ctx,
-                        Deadline::after(Instant::now(), STEP_DEADLINE),
-                    );
+                    let (scope, bucket) = match self.page_scope(&auth).await {
+                        PageScope::Ready(scope, bucket) => (scope, bucket),
+                        PageScope::Dropped => {
+                            dropped = true;
+                            break 'partitions;
+                        }
+                        PageScope::Failed(e) => {
+                            tracing::warn!(partition = p, code = %e.code(), "object.committed feed: the live view was not read; retried next tick");
+                            run.failed = run.failed.saturating_add(1);
+                            self.requeue(ns, p);
+                            errored = true;
+                            break;
+                        }
+                    };
                     match self.drain_page(md, &scope, bucket, ns, p, &mut run).await {
                         Ok(Drained::More) => {}
                         Ok(Drained::Done) => break,
@@ -423,24 +745,228 @@ impl CommittedFeed {
                             tracing::warn!(partition = p, code = %e.code(), "object.committed feed: a page failed; retried next tick");
                             run.failed = run.failed.saturating_add(1);
                             self.requeue(ns, p);
+                            errored = true;
                             break;
                         }
                     }
                 }
             }
+            if dropped {
+                // the grant was refused: the namespace's backlog is unknown, and it leaves the table
+                self.drop_grant(ns);
+                errored = true;
+            } else if revive && let FeedAuthority::Live { ctx, bucket } = &auth {
+                self.revive(md, ns, ctx, *bucket, &mut run).await;
+            }
+            let oldest = run.backlog_oldest_ns;
+            run.backlog_oldest_ns = match (oldest_before, oldest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let more = run.backlog_more;
+            run.backlog_more |= more_before;
+            if errored {
+                continue;
+            }
+            match self.report_lag(ns, run.backlog_events - events_before, more, oldest, now) {
+                Some(Lag::Reported) => run.lag_reported = run.lag_reported.saturating_add(1),
+                Some(Lag::CaughtUp) => run.caught_up = run.caught_up.saturating_add(1),
+                None => {}
+            }
         }
         run
     }
 
+    /// (Slice 6) SEAM-16 §3.18.6 `report-lag`, the default backlog policy: a namespace whose feed left events
+    /// undelivered logs one `ext.feed.lag` line with their count and the oldest one's age, at most once a
+    /// [`LAG_LOG_EVERY_MS`], and one line when its backlog is delivered. The storage log is its read surface until the
+    /// management API serves it. No source is throttled (`throttle-source` needs a required-gate binding, OD-EXT-21).
+    fn report_lag(
+        &self,
+        ns: NsKey,
+        events: usize,
+        more: bool,
+        oldest_ns: Option<i64>,
+        now: u64,
+    ) -> Option<Lag> {
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return None;
+        };
+        let s = spaces.get_mut(&ns)?;
+        // the namespace's opaque ID (hex), never its name: which of a node's namespaces is held
+        let namespace = String::from_utf8_lossy(&hex(&ns.1)).into_owned();
+        if events == 0 {
+            s.lag_logged.take()?;
+            tracing::info!(%namespace, backlog_events = 0, "ext.feed.lag: caught up");
+            return Some(Lag::CaughtUp);
+        }
+        if s.lag_logged
+            .is_some_and(|t| now < t.saturating_add(LAG_LOG_EVERY_MS))
+        {
+            return None;
+        }
+        s.lag_logged = Some(now);
+        let age_ms = oldest_ns.map_or(0, |t| {
+            now.saturating_sub(u64::try_from(t).unwrap_or(0) / 1_000_000)
+        });
+        // `backlog_more`: a stopped partition had more events than one page, so the count is a lower bound
+        tracing::info!(
+            %namespace,
+            backlog_events = events,
+            backlog_more = more,
+            backlog_age_ms = age_ms,
+            "ext.feed.lag"
+        );
+        Some(Lag::Reported)
+    }
+
+    /// (Slice 5) The automatic dead-letter replay (XO, M1 of slice 4): the namespace's replayable dead-letter jobs
+    /// (spent attempts on an availability failure, never a refusal) whose [`super::jobs::revive_due_ms`] passed are
+    /// queued again, after each one's partition cursor is moved back to just before its event. The partition is then
+    /// drained again from there: the replayed job delivers on the normal claim path (backoff, attempts, dead-letter),
+    /// and every event between that already settled resolves by its idempotency key to its ended job, so the observer
+    /// never sees it twice. The cursor moves back first: if the process stops between the two writes, the events are
+    /// read again and settle as recorded, and the next look replays them. Until a look finds none, the namespace is
+    /// looked at again at the earliest due time, or [`super::jobs::REVIVE_BASE_MS`] after a failed look.
+    async fn revive<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ns: NsKey,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        run: &mut FeedRun,
+    ) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        // P3b-2 S2: no reading, no look (the next tick's look retries)
+        let Some(now) = jobs.clock() else {
+            return;
+        };
+        let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        let found = match jobs.replayable(md, &scope, REVIVE_CAP).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "object.committed feed: dead-letters not read; retried later");
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        };
+        let (due, later): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .filter(|(_, j)| j.hook == HOOK)
+            .partition(|(_, j)| super::jobs::revive_due_ms(j) <= now);
+        let next = later
+            .iter()
+            .map(|(_, j)| super::jobs::revive_due_ms(j))
+            .min();
+        if due.is_empty() {
+            self.set_revive(ns, next);
+            return;
+        }
+        // each partition's cursor goes back to just before its earliest replayed event, before any job is queued
+        let mut back: BTreeMap<u16, u64> = BTreeMap::new();
+        for (_, j) in &due {
+            let Ok(p) = u16::try_from(j.input_partition) else {
+                continue;
+            };
+            let to = j.input_order.saturating_sub(1);
+            back.entry(p)
+                .and_modify(|o| *o = (*o).min(to))
+                .or_insert(to);
+        }
+        for (&p, &to) in &back {
+            if let Err(e) = self.rewind(md, &scope, bucket, p, to).await {
+                tracing::warn!(partition = p, code = %e.code(), "object.committed feed: no dead-letter replayed");
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        }
+        let mut revived = 0usize;
+        for (job, j) in &due {
+            if u16::try_from(j.input_partition).is_ok_and(|p| back.contains_key(&p))
+                && jobs.replay(md, &scope, bucket, *job).await.is_ok()
+            {
+                revived = revived.saturating_add(1);
+            }
+        }
+        for &p in back.keys() {
+            self.requeue(ns, p);
+        }
+        run.revived = run.revived.saturating_add(revived);
+        tracing::info!(
+            jobs = revived,
+            "object.committed feed: dead-letter jobs replayed"
+        );
+        // look again: more may be beyond the cap, and a replayed job may dead-letter again
+        self.set_revive(ns, Some(next.map_or(retry_at, |n| n.min(retry_at))));
+    }
+
+    fn set_revive(&self, ns: NsKey, at: Option<u64>) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.revive_at = at;
+        }
+    }
+
+    /// (Slice 5) A job of `ns` ended dead-letter or cancelled: look for replayable dead-letters once the first could be
+    /// due.
+    fn note_recorded(&self, ns: NsKey) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        // P3b-2 S2: no reading, no revive scheduled (the next recorded job schedules it)
+        let Some(at) = jobs
+            .clock()
+            .map(|c| c.saturating_add(super::jobs::REVIVE_BASE_MS))
+        else {
+            return;
+        };
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.revive_at = Some(s.revive_at.map_or(at, |t| t.min(at)));
+        }
+    }
+
+    /// (Slice 5) Moves `partition`'s cursor back to `to` when it is past it (a cursor at or before `to` stays).
+    async fn rewind<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        partition: u16,
+        to: u64,
+    ) -> Result<(), NvStxError> {
+        let ck = OutboxConsumerKey {
+            consumer_id: CONSUMER.into(),
+            partition,
+        };
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let acked = t
+            .get::<OutboxConsumer>(&ck)
+            .await
+            .map(|c| c.map_or(0, |c| c.record.acked_order));
+        let _ = t.rollback().await;
+        let acked = acked?;
+        if acked > to {
+            self.advance(md, scope, bucket, &ck, acked, to).await?;
+        }
+        Ok(())
+    }
+
     /// Loads `ns`'s unfinished jobs into `pending` by their event's partition and commit order (the first one found
     /// for an event), and marks the namespace resumed; `false` when the queue could not be read (retried next tick).
-    async fn resume<M: MetadataAuthority>(&self, md: &M, ns: NsKey, ctx: &RequestContext) -> bool {
+    async fn resume<M: MetadataAuthority>(&self, md: &M, ns: NsKey, scope: &MetadataScope) -> bool {
         let Some(jobs) = self.jobs.as_ref() else {
             return false;
         };
-        let scope =
-            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
-        let found = match jobs.unfinished(md, &scope, PENDING_CAP).await {
+        let found = match jobs.unfinished(md, scope, PENDING_CAP).await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(code = %e.code(), "object.committed feed: unfinished jobs not read; retried next tick");
@@ -486,12 +1012,13 @@ impl CommittedFeed {
         }
     }
 
-    /// Steps 1-3 of the module doc for one page of `partition`.
+    /// Steps 1-3 of the module doc for one page of `partition`. `bucket` names the cursor and job commits' markers;
+    /// `None` (under a grant): the page's first `object.committed` event's bucket.
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
         scope: &MetadataScope,
-        bucket: BucketId,
+        bucket: Option<BucketId>,
         ns: NsKey,
         partition: u16,
         run: &mut FeedRun,
@@ -504,34 +1031,45 @@ impl CommittedFeed {
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        let page = read_page(&mut t, &ck, partition).await;
+        let page = read_page(&mut t, &ck, partition, self.deliver.package()).await;
         let _ = t.rollback().await;
         let Page {
             acked,
             events,
+            through,
+            times,
             full,
+            first_bucket,
         } = page?;
-        if events.is_empty() {
+        if through == acked {
             return Ok(Drained::Done);
         }
-        // step 2: deliver in commit order, stopping at the first event not delivered
-        let mut last = acked;
-        let mut stopped = false;
-        for (order, ev) in &events {
-            if let Some(ev) = ev {
-                match self
-                    .deliver_job(md, scope, bucket, ns, partition, *order, ev)
-                    .await
-                {
-                    Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
-                    Settled::Recorded => run.recorded = run.recorded.saturating_add(1),
-                    Settled::Retry => {
-                        stopped = true;
-                        break;
-                    }
+        // S6.25 (F): under a grant a page with no object.committed event names no bucket: left unadvanced (module doc)
+        let Some(bucket) = bucket.or(first_bucket) else {
+            return Ok(Drained::Done);
+        };
+        // step 2: deliver in commit order, stopping at the first event not delivered; the orders are gap-free
+        // (INV-MD-31), so stopping at `order` consumes everything before it, other classes included
+        let mut last = through;
+        let mut stopped = None;
+        for (i, (order, ev)) in events.iter().enumerate() {
+            let Some((plan, ev)) = ev else { continue };
+            match self
+                .deliver_job(md, scope, bucket, ns, partition, *order, (*plan, ev))
+                .await
+            {
+                Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
+                Settled::Recorded => {
+                    run.recorded = run.recorded.saturating_add(1);
+                    self.note_recorded(ns);
+                }
+                Settled::Skipped => run.skipped = run.skipped.saturating_add(1),
+                Settled::Retry => {
+                    stopped = Some(i);
+                    last = order.saturating_sub(1);
+                    break;
                 }
             }
-            last = *order;
         }
         // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
         // once that commits are the settled events' jobs forgotten
@@ -541,7 +1079,19 @@ impl CommittedFeed {
                 p.retain(|&(n, q, o), _| !(n == ns && q == partition && o > acked && o <= last));
             }
         }
-        Ok(if stopped {
+        // slice 6 (report-lag, SEAM-16 §3.18.6): what is left behind the stop is the partition's backlog: its
+        // object.committed events from the stopped one on (more beyond a full page), the oldest published first
+        if let Some(i) = stopped {
+            let left = events
+                .get(i..)
+                .map_or(0, |r| r.iter().filter(|(_, e)| e.is_some()).count());
+            run.backlog_events = run.backlog_events.saturating_add(left);
+            run.backlog_more |= full;
+            if let Some(&t) = times.get(i) {
+                run.backlog_oldest_ns = Some(run.backlog_oldest_ns.map_or(t, |o| o.min(t)));
+            }
+        }
+        Ok(if stopped.is_some() {
             Drained::Stopped
         } else if full {
             Drained::More
@@ -576,9 +1126,7 @@ impl CommittedFeed {
             if acked != from {
                 return Err(internal("the cursor moved while its events were delivered"));
             }
-            let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1_000_000);
+            let now_ns = self.stamp.unix_ns()?;
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
@@ -614,6 +1162,14 @@ impl CommittedFeed {
     }
 }
 
+/// (Slice 6) What [`CommittedFeed::report_lag`] logged.
+enum Lag {
+    /// An `ext.feed.lag` line with the backlog.
+    Reported,
+    /// The `caught up` line.
+    CaughtUp,
+}
+
 /// What one [`CommittedFeed::drain_page`] came to.
 enum Drained {
     /// A full page was consumed: read the next.
@@ -624,33 +1180,49 @@ enum Drained {
     Stopped,
 }
 
-/// One page read in step 1: the cursor, each event's commit order with its delivery (`None`: consumed unseen), and
-/// whether the page was full.
+/// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
+/// (part 2, read once per bucket in the same transaction) and its delivery (`None`: its payload does not decode,
+/// consumed unseen), the last order the read covered (other classes up to it are consumed unseen), and whether the page
+/// was full.
 struct Page {
     acked: u64,
-    events: Vec<(u64, Option<CommittedEvent>)>,
+    events: Vec<(u64, Option<(Plan, CommittedEvent)>)>,
+    through: u64,
+    /// (Slice 6) Each event's `time_ns`, by the index of `events`: when its publication committed.
+    times: Vec<i64>,
     full: bool,
+    /// (S6.25 (F)) The bucket of the page's first `object.committed` event.
+    first_bucket: Option<BucketId>,
 }
 
+/// Step 1 for `partition`; `package` is the release the feed's port delivers to (`binding_gate::committed_plan_in`).
 async fn read_page<T: GuardedTxn + Send>(
     t: &mut T,
     ck: &OutboxConsumerKey,
     partition: u16,
+    package: Option<[u8; 32]>,
 ) -> Result<Page, NvStxError> {
     let acked = t
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    let rows = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
-    let full = rows.len() >= MAX_OUTBOX_READ as usize;
-    let wanted = event_type(EventClass::ObjectCommitted);
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
+    let rows = t
+        .outbox_class_after(
+            partition,
+            acked,
+            MAX_OUTBOX_READ,
+            EventClass::ObjectCommitted,
+        )
+        .await?;
+    let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
-    let mut events = Vec::with_capacity(rows.len());
-    for (k, ev) in rows {
-        if ev.r#type != wanted {
-            events.push((k.commit_order, None));
-            continue;
-        }
+    let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
+    let mut events = Vec::with_capacity(rows.events.len());
+    let mut times = Vec::with_capacity(rows.events.len());
+    let mut first_bucket = None;
+    for (k, ev) in rows.events {
+        times.push(ev.time_ns);
         let Some(c) = Committed::decode(&ev.data) else {
             tracing::warn!(
                 partition,
@@ -660,6 +1232,7 @@ async fn read_page<T: GuardedTxn + Send>(
             events.push((k.commit_order, None));
             continue;
         };
+        first_bucket = first_bucket.or(Some(c.bucket));
         let name = match names.get(c.bucket.as_bytes()) {
             Some(n) => n.clone(),
             None => {
@@ -669,6 +1242,15 @@ async fn read_page<T: GuardedTxn + Send>(
                     .map_or_else(|| hex(c.bucket.as_bytes()), |b| b.record.name);
                 names.insert(*c.bucket.as_bytes(), n.clone());
                 n
+            }
+        };
+        // part 2: a read failure fails the page, so its events are held and read again (never guessed, INV-EXT-18)
+        let plan = match plans.get(c.bucket.as_bytes()) {
+            Some(p) => *p,
+            None => {
+                let p = committed_plan_in(t, c.bucket, package).await?;
+                plans.insert(*c.bucket.as_bytes(), p);
+                p
             }
         };
         let version = t
@@ -690,21 +1272,33 @@ async fn read_page<T: GuardedTxn + Send>(
         });
         events.push((
             k.commit_order,
-            Some(CommittedEvent {
-                operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
-                bucket: name,
-                key: c.key.as_bytes().to_vec(),
-                size: c.length,
-                content_type,
-                user_metadata,
-            }),
+            Some((
+                plan,
+                CommittedEvent {
+                    operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
+                    bucket: name,
+                    key: c.key.as_bytes().to_vec(),
+                    size: c.length,
+                    content_type,
+                    user_metadata,
+                    generation: *c.generation.as_bytes(),
+                },
+            )),
         ));
     }
     Ok(Page {
         acked,
         events,
+        through,
+        times,
         full,
+        first_bucket,
     })
+}
+
+/// The table key of a namespace.
+fn ns_key(s: &NamespaceScope) -> NsKey {
+    (*s.tenant.as_bytes(), *s.namespace.as_bytes())
 }
 
 fn hex(b: &[u8]) -> Vec<u8> {
@@ -792,6 +1386,20 @@ impl Deliver for GateDeliver {
             Err(ExtError::HookError) => {
                 tracing::warn!("object.committed feed: the observer answered an error (consumed)");
                 (Delivery::Delivered, OBSERVER_ERROR)
+            }
+            Err(
+                e @ (ExtError::HookDenied
+                | ExtError::BindingSuspended
+                | ExtError::BindingRevoked
+                | ExtError::CapabilityDenied),
+            ) => {
+                tracing::warn!(error = ?e, "object.committed feed: the provider refused the delivery; dead-lettered (the PUT stands)");
+                let name = if e == ExtError::HookDenied {
+                    "EXT_HOOK_DENIED"
+                } else {
+                    failure_name(e)
+                };
+                (Delivery::Refused, name)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");

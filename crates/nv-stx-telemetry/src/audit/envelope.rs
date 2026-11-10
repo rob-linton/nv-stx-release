@@ -301,19 +301,39 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
+        (kinds::EXT_INSTALLATION_FAILED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_POLICY_SET, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
         (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::CON_DEV_SESSION_INVALIDATED, &LEAF),
+        (kinds::CON_ADMIN_ROLE_CHANGED, &LEAF),
         (kinds::CON_DEVICE_GROUP_CHANGED, &LEAF),
+        (kinds::CON_SOURCE_CHANGED, &LEAF),
+        (kinds::CON_ENROLLMENT_REQUESTED, &LEAF),
+        (kinds::CON_ENROLLMENT_APPROVED, &LEAF),
+        (kinds::CON_ENROLLMENT_DENIED, &LEAF),
+        (kinds::CON_ENROLLMENT_REDEEMED, &LEAF),
+        (kinds::CON_DEVICE_UPDATED, &LEAF),
+        (kinds::CON_JOB_CREATED, &LEAF),
+        (kinds::CON_DEV_SESSION_CREATED, &LEAF),
+        (kinds::CON_DEV_SESSION_OPERATION, &LEAF),
+        (kinds::CON_STORE_RECOVERED, &LEAF),
+        (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
+        (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -370,19 +390,39 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
+        Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
+        Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
+        Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtRecoveryPolicySet(_) => kinds::MGT_RECOVERY_POLICY_SET,
+        Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
+        Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
         Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::ConDevSessionInvalidated(_) => kinds::CON_DEV_SESSION_INVALIDATED,
+        Details::ConAdminRoleChanged(_) => kinds::CON_ADMIN_ROLE_CHANGED,
         Details::ConDeviceGroupChanged(_) => kinds::CON_DEVICE_GROUP_CHANGED,
+        Details::ConSourceChanged(_) => kinds::CON_SOURCE_CHANGED,
+        Details::ConEnrollmentRequested(_) => kinds::CON_ENROLLMENT_REQUESTED,
+        Details::ConEnrollmentApproved(_) => kinds::CON_ENROLLMENT_APPROVED,
+        Details::ConEnrollmentDenied(_) => kinds::CON_ENROLLMENT_DENIED,
+        Details::ConEnrollmentRedeemed(_) => kinds::CON_ENROLLMENT_REDEEMED,
+        Details::ConDeviceUpdated(_) => kinds::CON_DEVICE_UPDATED,
+        Details::ConJobCreated(_) => kinds::CON_JOB_CREATED,
+        Details::ConDevSessionCreated(_) => kinds::CON_DEV_SESSION_CREATED,
+        Details::ConDevSessionOperation(_) => kinds::CON_DEV_SESSION_OPERATION,
+        Details::ConStoreRecovered(_) => kinds::CON_STORE_RECOVERED,
+        Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
+        Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -712,6 +752,21 @@ fn error_code_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// The fields every `ext.installation.*` member shares: the hosted instance (1-64 bytes, `[a-z][a-z0-9-]*`), the
+/// 32-byte `ArtifactDigest` and a generation of at least 1. `code` is checked per kind by the caller.
+fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditCodecError> {
+    let i = c.instance.as_bytes();
+    ensure(
+        i.len() <= 64
+            && i.first().is_some_and(u8::is_ascii_lowercase)
+            && i.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
+        "details.instance",
+    )?;
+    ensure(c.artifact.len() == 32, "details.artifact")?;
+    ensure(c.generation >= 1, "details.generation")
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -783,6 +838,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.policy_class",
             )
         }
+        Details::MgtRecoveryPolicySet(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // SEAM-18 INV-TEL-07: digests only, 32 bytes each, at most the policy's 8 keys
+            ensure(
+                !m.key_ids.is_empty()
+                    && m.key_ids.len().is_multiple_of(32)
+                    && m.key_ids.len() <= 256,
+                "details.key_ids",
+            )
+        }
+        Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure((1..=3).contains(&m.role_set), "details.role_set")
+        }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(
@@ -838,9 +912,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConBindingRemoved(c) => {
             ensure(id16(&c.binding_id), "details.binding_id")?;
-            ensure(id16(&c.claim_id), "details.claim_id")?;
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
-            ensure((1..=8).contains(&c.cause), "details.cause")
+            // (SEAM-23 §3.7.3) a local unregister names no claim; a claim failure names its claim and cause. The two
+            // forms never mix, so a failed claim cannot pass for an unregister or the reverse
+            if c.initiator == 0 {
+                ensure(id16(&c.claim_id), "details.claim_id")?;
+                ensure((1..=8).contains(&c.cause), "details.cause")?;
+                ensure(c.from_state == 0, "details.from_state")?;
+                ensure(
+                    c.credential_generation == 0,
+                    "details.credential_generation",
+                )?;
+                ensure(!c.unchanged, "details.unchanged")
+            } else {
+                ensure(c.initiator == 1, "details.initiator")?;
+                ensure(c.claim_id.is_empty(), "details.claim_id")?;
+                ensure(c.cause == 0, "details.cause")?;
+                ensure(matches!(c.from_state, 1 | 3 | 4), "details.from_state")?;
+                ensure(c.unchanged == (c.from_state == 4), "details.unchanged")
+            }
         }
         Details::ConDevSessionInvalidated(c) => {
             ensure(id16(&c.node_id), "details.node_id")?;
@@ -872,6 +962,107 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::ConSourceChanged(c) => {
+            ensure(id16(&c.source_id), "details.source_id")?;
+            ensure((1..=3).contains(&c.change), "details.change")
+        }
+        Details::ConEnrollmentRequested(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(c.key_fingerprint.len() == 32, "details.key_fingerprint")
+        }
+        Details::ConEnrollmentApproved(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                c.action_groups.len() <= 8
+                    && c.action_groups.iter().all(|b| (1..=8).contains(b))
+                    && c.action_groups.windows(2).all(|w| w.first() < w.get(1)),
+                "details.action_groups",
+            )?;
+            ensure(c.unrecognized_count <= 16, "details.unrecognized_count")
+        }
+        Details::ConEnrollmentDenied(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")
+        }
+        Details::ConEnrollmentRedeemed(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                c.binding_id.is_empty() || id16(&c.binding_id),
+                "details.binding_id",
+            )?;
+            ensure((1..=2).contains(&c.delivery), "details.delivery")
+        }
+        Details::ConDeviceUpdated(c) => {
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                !c.changed_fields.is_empty()
+                    && c.changed_fields.iter().all(|b| (1..=3).contains(b))
+                    && c.changed_fields.windows(2).all(|w| w.first() < w.get(1)),
+                "details.changed_fields",
+            )
+        }
+        Details::ConJobCreated(c) => {
+            ensure(id16(&c.job_id), "details.job_id")?;
+            ensure((1..=2).contains(&c.job_kind), "details.job_kind")?;
+            ensure(c.device_count >= 1, "details.device_count")
+        }
+        Details::ConDevSessionCreated(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure(
+                !c.node_ids.is_empty()
+                    && c.node_ids.len() <= 16 * 16
+                    && c.node_ids.len() % 16 == 0
+                    && c.node_ids.chunks(16).all(id16),
+                "details.node_ids",
+            )
+        }
+        Details::ConDevSessionOperation(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure((1..=7).contains(&c.op), "details.op")?;
+            ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
+            ensure(opt_len(&c.digest, 32), "details.digest")
+        }
+        Details::ConStoreRecovered(c) => {
+            ensure(id16(&c.poisoned_boot_id), "details.poisoned_boot_id")?;
+            ensure(
+                id16(&c.current_boot_id) && c.current_boot_id != c.poisoned_boot_id,
+                "details.current_boot_id",
+            )
+        }
+        Details::ConEnrollmentMismatch(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                opt_len(&c.expected_fingerprint, 32),
+                "details.expected_fingerprint",
+            )?;
+            ensure(
+                c.presented_fingerprint.len() == 32,
+                "details.presented_fingerprint",
+            )
+        }
+        Details::ConEnrollmentExpired(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure((1..=3).contains(&c.observed_by), "details.observed_by")
+        }
+        Details::ConAdminRoleChanged(c) => {
+            ensure(id16(&c.actor), "details.actor")?;
+            ensure(id16(&c.target), "details.target")?;
+            ensure(
+                c.from_role.is_none_or(|f| (1..=255).contains(&f)),
+                "details.from_role",
+            )?;
+            ensure(
+                c.to_role.is_none_or(|t| (1..=2).contains(&t))
+                    && (c.from_role.is_some() || c.to_role.is_some())
+                    && (c.to_role.is_none() || c.to_role != c.from_role),
+                "details.to_role",
+            )
+        }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
@@ -901,6 +1092,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
         }
+        Details::IoReplayRecordQuarantined(q) => {
+            ensure(id16(&q.segment_id), "details.segment_id")?;
+            ensure(q.reason_code != 0, "details.reason_code")?;
+            // both identities name the record's decoded OBJECT_META, or neither does (a scan-level quarantine)
+            ensure(
+                q.commit_id.is_empty() == q.internal_generation.is_empty()
+                    && opt_len(&q.commit_id, 16)
+                    && opt_len(&q.internal_generation, 16)
+                    && (q.commit_id.is_empty()
+                        || (id16(&q.commit_id) && id16(&q.internal_generation))),
+                "details.commit_id",
+            )
+        }
+        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+            installation_change_ok(c)?;
+            ensure(c.code.is_empty(), "details.code")
+        }
+        Details::ExtInstallationFailed(c) => {
+            installation_change_ok(c)?;
+            ensure(error_code_ok(&c.code), "details.code")
+        }
         Details::RpcRequestRejected(r) => {
             ensure(
                 !matches!(
@@ -927,9 +1139,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     }
 }
 
-/// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-7 are the members of one oneof of leaf positions.
+/// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-8 are the members of one oneof of leaf positions.
 const REF_STREAM: Shape = WITH_SCOPE;
-const REF_POSITIONS: [u32; 5] = [3, 4, 5, 6, 7];
+const REF_POSITIONS: [u32; 6] = [3, 4, 5, 6, 7, 8];
 
 /// Encodes an `AuditRef` (§3.5, 0.15), refusing one the contract does not allow.
 ///
@@ -1004,10 +1216,13 @@ fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
     )?;
     ensure(id16(&r.event_id), "event_id")?;
     position_ok(r.position.as_ref())?;
-    // and its position: T1 outbox, T2 head, S1 spool, J1 journal, K1/V1/C1 external with the matching store
+    // and its position: T1 outbox or carried, T2 head, S1 spool, J1 journal, K1/V1/C1 external with the matching store
     let store = |s: proto::ExternalStore| matches!(r.position.as_ref(), Some(Position::External(e)) if e.store == s as i32);
     let matched = match kind {
-        proto::StreamKind::T1 => matches!(r.position, Some(Position::Outbox(_))),
+        // a carried position names its carrier commit, not yet an outbox commit order (S6.20 E3b-1)
+        proto::StreamKind::T1 => {
+            matches!(r.position, Some(Position::Outbox(_) | Position::Carried(_)))
+        }
         proto::StreamKind::T2 => matches!(r.position, Some(Position::Head(_))),
         proto::StreamKind::S1 => matches!(r.position, Some(Position::Spool(_))),
         proto::StreamKind::J1 => matches!(r.position, Some(Position::Journal(_))),
@@ -1017,7 +1232,7 @@ fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
         proto::StreamKind::Unspecified => false,
     };
     ensure(matched, "position")?;
-    // a T1 partition is the outbox partition, written twice: the two copies agree
+    // a T1 outbox partition is written twice: the two copies agree (a carried position has no partition of its own)
     match r.position.as_ref() {
         Some(Position::Outbox(o)) => ensure(
             stream.partition == u16::try_from(o.partition).unwrap_or(0).to_be_bytes(),
@@ -1045,6 +1260,8 @@ fn position_ok(p: Option<&proto::audit_ref::Position>) -> Result<(), AuditCodecE
             ),
             "position.store",
         ),
+        // a SEAM-02 CommitId: 16 bytes, never all zero
+        Some(Position::Carried(c)) => ensure(id16(&c.commit_id), "position.carried"),
         None => Err(AuditCodecError::Missing("position")),
     }
 }
@@ -1597,7 +1814,8 @@ mod tests {
         assert!(decode_audit_ref(&canonical).is_ok());
         let malformed = |b: &[u8]| decode_audit_ref(b).map_err(|e| e.reason());
         let mut unknown = canonical.clone();
-        unknown.extend_from_slice(&[0x40, 0x01]); // field 8, varint 1
+        // field 8 as varint 1: since S6.20 E3b-1 field 8 is `carried`, so a second, wrongly typed position
+        unknown.extend_from_slice(&[0x40, 0x01]);
         assert_eq!(malformed(&unknown), Err("Malformed".into()));
         // an external position with index 0 written out (`index` is implicit-presence)
         let ext = proto::AuditRef {
@@ -1722,6 +1940,124 @@ mod tests {
         assert_eq!(
             reason(&make(*k, vec![0x00, 0x08], pos.clone())),
             Err("Invalid(stream.partition)".into())
+        );
+    }
+
+    /// S6.20 E3b-1: a T1 event carried by its commit's carrier record. PRESERVE: a T1 `carried` reference (any 2-byte
+    /// partition, since it has no outbox partition to agree with) round-trips byte for byte and its largest form stays
+    /// under the 99-byte maximum, its carried member pinned byte for byte; DENY: a non-canonical carried encoding
+    /// (commit_id twice, the member out of order), a commit_id that is not 16 non-zero bytes, a carried position under
+    /// every other kind, a T1 partition of the wrong shape, and carried beside a second position.
+    #[test]
+    fn audit_ref_carried_is_t1_only_both_halves() {
+        use proto::StreamKind as K;
+        use proto::audit_ref::Position as P;
+        let commit = vec![0x63; 16];
+        let carried = |commit_id: Vec<u8>| P::Carried(proto::CarriedPosition { commit_id });
+        let make = |k: K, partition: Vec<u8>, p: P| proto::AuditRef {
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: proto::ScopeKind::Namespace as i32,
+                    node_id: vec![],
+                    tenant_id: vec![0x74; 16],
+                    namespace_id: vec![0x6e; 16],
+                }),
+                stream_kind: k as i32,
+                partition,
+            }),
+            event_id: vec![0xA0; 16],
+            position: Some(p),
+        };
+        let reason = |r: &proto::AuditRef| encode_audit_ref(r).map_err(|e| e.reason());
+        for partition in [vec![0x01, 0x2c], vec![0x00, 0x00], vec![0xff, 0xff]] {
+            let ok = make(K::T1, partition, carried(commit.clone()));
+            let bytes = encode_audit_ref(&ok).unwrap();
+            assert_eq!(decode_audit_ref(&bytes).unwrap(), ok);
+            // hand-counted: stream 2 + (2 + 38 scope + 2 kind + 4 partition) = 48, event_id 18, carried 2 + 18 = 20;
+            // a commit_id is always 16 bytes, so this is also its largest form (the S1 spool form stays the 99 maximum)
+            assert_eq!(bytes.len(), 86);
+            assert!(bytes.len() <= encode_audit_ref(&largest_ref()).unwrap().len());
+            // the canonical carried member, written out: field 8 (42), 18 bytes, then commit_id as CarriedPosition
+            // field 1 (0a), 16 bytes; nothing else, last in the reference
+            let mut tail = vec![0x42, 0x12, 0x0A, 0x10];
+            tail.extend_from_slice(&commit);
+            assert!(bytes.ends_with(&tail), "{bytes:02x?}");
+        }
+        // Q3 for the carried member (SEAM-08 co-owner): commit_id written twice inside it is not canonical
+        let canonical =
+            encode_audit_ref(&make(K::T1, vec![0x01, 0x2c], carried(commit.clone()))).unwrap();
+        let mut twice = canonical[..canonical.len() - 20].to_vec();
+        twice.extend_from_slice(&[0x42, 0x24, 0x0A, 0x10]);
+        twice.extend_from_slice(&commit);
+        twice.extend_from_slice(&[0x0A, 0x10]);
+        twice.extend_from_slice(&commit);
+        assert_eq!(
+            decode_audit_ref(&twice).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
+        );
+        // and the carried member moved before event_id (fields out of number order)
+        let st = 2 + usize::from(canonical[1]);
+        let mut swapped = canonical[..st].to_vec();
+        swapped.extend_from_slice(&canonical[canonical.len() - 20..]);
+        swapped.extend_from_slice(&canonical[st..canonical.len() - 20]);
+        assert_eq!(swapped.len(), canonical.len());
+        assert_eq!(
+            decode_audit_ref(&swapped).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
+        );
+        // the commit_id is a SEAM-02 CommitId: 16 bytes, never all zero
+        for bad in [vec![], vec![0; 16], vec![0x63; 15], vec![0x63; 17]] {
+            assert_eq!(
+                reason(&make(K::T1, vec![0x01, 0x2c], carried(bad.clone()))),
+                Err("Invalid(position.carried)".into()),
+                "{bad:?}"
+            );
+        }
+        // T1 only: under every other kind (with that kind's partition shape) the position is refused
+        for (k, partition) in [
+            (K::T2, vec![0x01, 0x2c]),
+            (K::S1, vec![]),
+            (K::J1, vec![]),
+            (K::K1, vec![]),
+            (K::V1, vec![]),
+            (K::C1, vec![]),
+        ] {
+            assert_eq!(
+                reason(&make(k, partition, carried(commit.clone()))),
+                Err("Invalid(position)".into()),
+                "{k:?}"
+            );
+        }
+        // T1's partition is still two bytes
+        for partition in [vec![], vec![0x01], vec![0x00, 0x01, 0x2c]] {
+            assert_eq!(
+                reason(&make(K::T1, partition.clone(), carried(commit.clone()))),
+                Err("Invalid(stream.partition)".into()),
+                "{partition:?}"
+            );
+        }
+        // exactly one position: carried beside an outbox position, in either order, is refused on the wire
+        let one =
+            encode_audit_ref(&make(K::T1, vec![0x01, 0x2c], carried(commit.clone()))).unwrap();
+        let outbox = [0x1A, 0x05, 0x08, 0xAC, 0x02, 0x10, 0x01]; // outbox {partition: 300, commit_order: 1}
+        let (head, tail) = one.split_at(one.len() - 20);
+        let mut before = head.to_vec();
+        before.extend_from_slice(&outbox);
+        before.extend_from_slice(tail);
+        let mut after = one.clone();
+        after.extend_from_slice(&outbox);
+        for two in [before, after] {
+            assert_eq!(
+                decode_audit_ref(&two).map_err(|e| e.reason()),
+                Err("Malformed".to_owned())
+            );
+        }
+        // a field 9 is a true unknown field: not canonical
+        let mut unknown = one;
+        unknown.extend_from_slice(&[0x48, 0x01]);
+        assert_eq!(
+            decode_audit_ref(&unknown).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
         );
     }
 

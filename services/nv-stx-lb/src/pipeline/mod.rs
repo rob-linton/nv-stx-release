@@ -1,10 +1,10 @@
-//! The bed lb's S3 front end up to "authenticated and authorized" (WP-D0-16 P5-3d-2; plan
-//! `/var/tmp/nvstx-nv-stx8/plan-p5-3d-2.md` D1-D9). Built only with `provider-cp-021` and `bed-file-identity`: the
-//! storage session, its META client and the `lb.s3` listener are bed-only, and without CP-021 the listener keeps
-//! #608's not-ready 503 (SEAM-07 §3.26).
+//! The lb's S3 front end up to "authenticated and authorized" (WP-D0-16 P5-3d-2; plan
+//! `/var/tmp/nvstx-nv-stx8/plan-p5-3d-2.md` D1-D9). Built with `provider-cp-021`, bed or product (S1.23); without CP-021
+//! the listener keeps #608's not-ready 503 (SEAM-07 §3.26).
 //!
 //! Per request, in order (each refusal rendered by CP-021's `render_error`, SEAM-07 §3.22):
-//! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
+//! 1. the endpoint, from the TLS SNI only, in the endpoint directory ([`endpoint`]; no alias: 421). A product build's
+//!    directory is empty until a product endpoint source exists (S1.23 P11), so every product request is 421;
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
 //! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, GetBucketLocation, ListBuckets,
@@ -55,6 +55,8 @@ use crate::signing::LbSigningKeyProvider;
 
 pub(crate) mod authn;
 pub(crate) mod authz;
+/// S1.23 P11: the product endpoint directory from the signed metadata catalog (the lb's one catalog door).
+pub(crate) mod catalog_door;
 pub(crate) mod clock;
 pub(crate) mod connection;
 mod copy;
@@ -69,20 +71,31 @@ pub(crate) mod exec;
 mod list;
 mod list_buckets;
 mod md5x;
+/// WP-D3-20 task 1: the lb's producer checkpoints (sealed and inspected, never appended).
+pub(crate) mod metering;
 mod mpl_list;
 mod multipart;
+pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
+mod writer_lock;
 
 #[cfg(test)]
 pub(crate) mod double;
+// the front end's tests run on the bed's session fixtures and endpoint directory; the product start's are in
+// `session/product_tests.rs`
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clock::{BedClock, BoottimeClock};
+#[cfg(feature = "bed-file-identity")]
+pub(crate) use clock::BedClock;
+#[cfg(any(not(feature = "bed-file-identity"), test))]
+pub(crate) use clock::SyncedClock;
+pub(crate) use clock::{BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
@@ -128,7 +141,12 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectTagging and DeleteObjectTagging likewise (S4.6 tagging slice 2): their oracles are CP-021's
 /// `put_object_tagging_args` and `delete_object_tagging_args`; the current version is resolved, then the write is
 /// dispatched as a `Metadata` target under a kind 14 `ObjectMetadata` token (`tag_write`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 30] = [
+/// CreateDestinationGrant and RevokeDestinationGrant likewise (WP-D2-05 task 2 PR-2, pilot): their oracles are CP-021's
+/// `create_destination_grant_args` and `revoke_destination_grant_args`, authorized on the bucket target for its owner
+/// alone, and dispatched as `Bucket` targets whose storage mints a create's grant ID.
+/// The three writer-lock operations likewise (S4.6 writer locks): their oracle is CP-021's `writer_lock_args`; each is
+/// dispatched as a `WriterLock` target under a kind 15 `WriterLock` token (`writer_lock`), never normalized.
+pub(crate) const SERVED: [S3OperationId; 35] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -159,6 +177,11 @@ pub(crate) const SERVED: [S3OperationId; 30] = [
     S3OperationId::DeleteBucketPolicy,
     S3OperationId::CreateTenantPrincipal,
     S3OperationId::ListObjectVersions,
+    S3OperationId::CreateDestinationGrant,
+    S3OperationId::RevokeDestinationGrant,
+    S3OperationId::WriterLockAcquire,
+    S3OperationId::WriterLockHeartbeat,
+    S3OperationId::WriterLockRelease,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -201,7 +224,7 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bed's endpoint view (D5).
     pub(crate) endpoints: EndpointDirectory,
     /// The qualified-time producer (D6); `None`: no producer, every request 503.
-    pub(crate) clock: Option<BedClock>,
+    pub(crate) clock: Option<HeadClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
@@ -220,6 +243,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) exec: Option<exec::ExecPool>,
     /// WP-D0-11 PR-2b: the PUT ingest and GET emit meters, and their spool writer when one is configured.
     pub(crate) stage: stage::LbStage,
+    /// WP-D3-20 task 1: the `LbRelay` producer; `None` without an installed `ProducerId` (SEAM-25 owner ruling B2), and
+    /// then nothing is counted.
+    pub(crate) metering: Option<std::sync::Arc<metering::LbMetering>>,
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
     /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
     pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
@@ -229,6 +255,10 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The budget for the WARN lines anyone can raise (SEAM-18; [`warn_gate::PRE_AUTH`] in the service, a test's own
     /// gate in the tests that count lines).
     pub(crate) warns: &'static warn_gate::WarnGate,
+    /// S2.7 (SEAM-16 OD-EXT-04 (a)): the `put.admit` metadata gate a PutObject passes before its Dispatch, its
+    /// `100 Continue` and its first body byte. `None` is the zero-plugin host (no binding can exist, so no hook runs,
+    /// INV-EXT-79); a `dev-worker` bed with a `[dev_worker]` table runs the worker supervisor's gate.
+    pub(crate) gate: Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -246,6 +276,10 @@ pub(crate) struct Probe {
     pub(crate) facts_missing: std::sync::atomic::AtomicUsize,
     /// `from_s3` built an authority.
     pub(crate) authorities: std::sync::atomic::AtomicUsize,
+    /// DeleteObjects entries in flight now, and the most at once (#1855: a serial handler peaks at 1).
+    pub(crate) entries_live: std::sync::atomic::AtomicUsize,
+    /// See `entries_live`.
+    pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -336,7 +370,7 @@ pub(crate) struct AnswerCode(Option<ErrorCode>);
 
 impl AnswerCode {
     /// The error's code; `None` for a success.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn error(self) -> Option<ErrorCode> {
         self.0
     }
@@ -399,7 +433,7 @@ pub(crate) struct Root {
 
 impl Root {
     /// A root whose trace is neither sampled nor forced.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn unsampled(id: RequestId) -> Self {
         Self {
             id,
@@ -466,9 +500,23 @@ impl<C: MonotonicClock> Pipeline<C> {
         body: &mut R,
     ) -> Answer {
         let mut counted = counted::Counted::new(body);
+        let mut facts = metering::MeterFacts::default();
         // boxed to keep the request future's size bounded (clippy large_futures)
-        let mut answer =
-            Box::pin(self.answer_counted(conn, head, root, deadline, last, &mut counted)).await;
+        let mut answer = Box::pin(self.answer_counted(
+            conn,
+            head,
+            root,
+            deadline,
+            last,
+            &mut counted,
+            &mut facts,
+        ))
+        .await;
+        // SEAM-25 INV-BIL-24: the one counting point of an external request, at its terminal response, once per
+        // RequestId whatever internal calls answering it took
+        if let Some(m) = &self.metering {
+            m.count(&facts, answer.op, answer.stage, answer.response.status);
+        }
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
         // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)
@@ -513,6 +561,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         answer
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the request's own inputs plus the facts its count reads"
+    )]
     async fn answer_counted<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         conn: &ConnFacts,
@@ -521,6 +573,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         deadline: Deadline,
         last: bool,
         body: &mut counted::Counted<'_, R>,
+        facts: &mut metering::MeterFacts,
     ) -> Answer {
         let Root {
             id: request_id,
@@ -688,6 +741,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Err(e) = tagging_args {
             return fail(e, Stage::Parse);
         }
+        // S4.6 writer locks: target, no body, refused headers and the token rule, before any lookup
+        if matches!(
+            p.op(),
+            S3OperationId::WriterLockAcquire
+                | S3OperationId::WriterLockHeartbeat
+                | S3OperationId::WriterLockRelease
+        ) && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
         if p.op() == S3OperationId::ListBuckets
             && let Err(e) = nv_stx_cp_021_s3::bucket::list_buckets_args(&p)
@@ -706,6 +769,23 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // WP-D2-05 task 2 PR-2: a destination-grant write has DeleteBucket's head and its one argument (the release
+        // digest, the grant's text), each malformed one 400 before any lookup
+        let grant_write = match p.op() {
+            S3OperationId::CreateDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::create_destination_grant_args(&p) {
+                    Ok(digest) => Some(create_bucket::BucketWrite::CreateGrant(digest)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::RevokeDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(&p) {
+                    Ok(grant) => Some(create_bucket::BucketWrite::RevokeGrant(grant)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            _ => None,
+        };
         // WP-D0-17 PR-2: a policy operation's name, refused headers and body (PUT: 1..=20 KiB; GET, DELETE: none),
         // before any lookup
         let policy_args = match p.op() {
@@ -759,9 +839,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             None
         };
         // 4. Qualified time
-        // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
-        // clock
-        let Some(now) = self.clock.as_ref().and_then(BedClock::now) else {
+        // SEAM-06 OD-LK-25: the bed producer (dev trust domain, bed-file-identity) or the product's synced kernel clock;
+        // none, or no synchronised time: 503, never the system clock as a fallback
+        let Some(now) = self.clock.as_ref().and_then(HeadClock::now) else {
             return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
         };
         if let Err(e) = self.adapter.precheck_time(&p, &now) {
@@ -781,7 +861,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let authenticated =
             authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget).await;
         timer.end("lb.authn", authenticated.is_ok());
@@ -790,6 +870,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             Err(e) => return fail(e, Stage::Authn),
         };
         let ev = &verified.evidence;
+        // SEAM-25 INV-BIL-24: (section 3.7) the count's namespace and actor are the verified request's, never a new lookup
+        facts.namespace = Some(ev.namespace);
+        facts.principal = Some(ev.principal);
         // 6. Authorization
         // 6d. DeleteObjects: the body, then one decision and one key DELETE per key (the first decision gates the
         // request)
@@ -829,6 +912,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 cluster: self.cluster,
                 op: p.op(),
                 key: None,
+                names_version: false,
                 evidence: ev,
                 grant: verified.grant,
                 restriction: verified.restriction.as_ref(),
@@ -935,6 +1019,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source,
+                now,
             };
             return match self.copy(c).await {
                 Ok(response) => Answer {
@@ -960,6 +1045,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source: &pc.source,
+                now,
             };
             return match self.part_copy(c, pc).await {
                 Ok(response) => Answer {
@@ -995,6 +1081,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: p.op(),
             key,
+            // CP-021 admits exactly `versionId=null` on a GET or HEAD; any other version ID never reached this point
+            names_version: nv_stx_cp_021_s3::op::null_version_selected(p.raw_query()),
             evidence: ev,
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),
@@ -1006,10 +1094,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // (authz::read_policy_state_hinted)
         let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
-        let authz_timer = crate::bed_spans::Timer::start();
+        let authz_timer = crate::spans::Timer::start();
         let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
         // R4 (bed_spans): the policy-state read alone, named by where it was answered from (the cache or C2)
-        let read_timer = crate::bed_spans::Timer::start();
+        let read_timer = crate::spans::Timer::start();
         let decided = match read.await {
             Ok((answer, cached)) => {
                 read_timer.end(policy_read_class(cached), true);
@@ -1029,7 +1117,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 from_cache = false;
                 let read =
                     authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
-                let read_timer = crate::bed_spans::Timer::start();
+                let read_timer = crate::spans::Timer::start();
                 match read.await {
                     Ok((answer, cached)) => {
                         read_timer.end(policy_read_class(cached), true);
@@ -1048,6 +1136,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
         };
+        facts.bucket = Some(decided.bucket.bucket);
         #[cfg(test)]
         self.probe
             .accepted
@@ -1191,7 +1280,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
                 // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
                 let body_key = if relay::takes_body(p.op()) {
-                    let timer = crate::bed_spans::Timer::start();
+                    let timer = crate::spans::Timer::start();
                     let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
                     timer.end("lb.body_grant", grant.is_ok());
                     match grant {
@@ -1281,6 +1370,34 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                if let Some(write) = grant_write {
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    let w = create_bucket::Delete {
+                        p: &p,
+                        ev,
+                        decided: &decided,
+                        authority: &authority,
+                        header: &header,
+                    };
+                    return match Box::pin(self.bucket_write(&exec, w, write)).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::Relay),
+                    };
+                }
                 // 8c. DeleteBucket (bucket ops PR2c): authorization found the bucket and its owner allowed; one unary
                 // `Bucket` dispatch, never relayed as an object operation
                 if p.op() == S3OperationId::DeleteBucket {
@@ -1343,6 +1460,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.tag_write(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::WriterLockAcquire
+                        | S3OperationId::WriterLockHeartbeat
+                        | S3OperationId::WriterLockRelease
+                ) {
+                    // S4.6 writer locks: one unary WriterLock dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.writer_lock(&exec, r))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     if let Err(e) = self.cuobject_precheck(&p) {
@@ -1373,6 +1505,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // `from_cache` is false for it and this arm is never reached; storage re-reads its carried guards
                     // before step 6 (`rereads_carried_guards`), so a revocation after the decision refuses it
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
+                    // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
+                    S3OperationId::WriterLockAcquire
+                    | S3OperationId::WriterLockHeartbeat
+                    | S3OperationId::WriterLockRelease => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

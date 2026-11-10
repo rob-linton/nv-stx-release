@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].audit_ack","basis":"S4: a non-R2 kind that declares durable is ill-formed (field audit_ack): OTLP never acknowledges audit (SEAM-18 §3.8)"}

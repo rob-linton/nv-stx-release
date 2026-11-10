@@ -1256,6 +1256,14 @@ impl Bed {
             [
                 OsString::from("--verifier-api"),
                 OsString::from(addr.to_string()),
+                // the node the stub's verifier leaf names (StubVerifier::start), checked at each handshake
+                OsString::from("--verifier-node"),
+                OsString::from(
+                    VERIFIER_HOST
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                ),
                 OsString::from("--svc-cert-chain"),
                 chain.into_os_string(),
                 OsString::from("--svc-key-dir"),

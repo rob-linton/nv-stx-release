@@ -80,7 +80,12 @@ use crate::{TLS_CERT_FILE, init, prepare};
 
 /// The injected heartbeat of the session tests: milliseconds, so R-C7 runs in well under a second.
 const HB_MS: u64 = 60;
-const BINDING: [u8; 16] = [0x33; 16];
+
+/// The heartbeat of session tests that read the views while the card is silent: the console closes a card silent for
+/// 3 heartbeats, and at `HB_MS` (180 ms) a slow view request on a loaded builder saw the session already closed
+/// ("channel never connected" with the view `disconnected`). R-C7 itself is tested at `HB_MS`.
+const VIEW_HB_MS: u64 = 2_000;
+pub(super) const BINDING: [u8; 16] = [0x33; 16];
 const OTHER_BINDING: [u8; 16] = [0x34; 16];
 
 /// The card's TLS client identity: its credential chain over `MK` in its key store.
@@ -97,15 +102,15 @@ impl ResolvesClientCert for Credential {
 }
 
 /// A card: its node, `MK` in a temp file key store, and the chain the console issued it.
-struct Card {
-    node: NodeId,
+pub(super) struct Card {
+    pub(super) node: NodeId,
     keys: Arc<dyn ServiceKeyStore + Send + Sync>,
     spki: Vec<u8>,
-    chain: Vec<CertificateDer<'static>>,
+    pub(super) chain: Vec<CertificateDer<'static>>,
 }
 
 impl Card {
-    fn new(console: &Console, tag: u8, g: u64) -> Self {
+    pub(super) fn new(console: &Console, tag: u8, g: u64) -> Self {
         let keys: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(
             FileKeyStore::create(scratch(&format!("chan-mk-{tag}")).join("keys")).unwrap(),
         );
@@ -120,7 +125,10 @@ impl Card {
         }
     }
 
-    fn certified(&self, chain: Vec<CertificateDer<'static>>) -> Option<Arc<CertifiedKey>> {
+    pub(super) fn certified(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+    ) -> Option<Arc<CertifiedKey>> {
         let key = KeyStoreTlsKey::new(Arc::clone(&self.keys), MK_KEY_NAME).unwrap();
         Some(Arc::new(CertifiedKey::new(chain, Arc::new(key))))
     }
@@ -128,7 +136,10 @@ impl Card {
 
 /// The h2 client config: the console's pinned leaf as the root, ALPN exactly `h2`, no resumption, and `cred` as the
 /// client certificate (none when `None`).
-fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustls::TlsConnector {
+pub(super) fn h2_client(
+    server_cert: &[u8],
+    cred: Option<Arc<CertifiedKey>>,
+) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(server_cert.to_vec()))
@@ -149,7 +160,7 @@ fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustl
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }
 
-fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
+pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
     Hello {
         proto_minor: 0,
         features_required: FeatureSet::EMPTY.with(feature::CHANNEL_CORE),
@@ -198,7 +209,7 @@ fn frame(t: FrameType, body: &[u8]) -> Bytes {
 }
 
 /// The card's open channel: the request body it writes and the response body it reads.
-struct Session {
+pub(super) struct Session {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     buf: Vec<u8>,
@@ -247,7 +258,12 @@ type Opened = Result<(u16, Option<Session>, String), String>;
 
 /// Opens `POST /v1/system/registered-devices/{device}/channel`; the status, and the session on a 200. `Err` names the
 /// stage when no TLS or h2 session (or no response) was established.
-async fn open(c: &tokio_rustls::TlsConnector, addr: SocketAddr, device: &NodeId, g: u64) -> Opened {
+pub(super) async fn open(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    device: &NodeId,
+    g: u64,
+) -> Opened {
     open_cg(c, addr, device, g, 1).await
 }
 
@@ -342,7 +358,7 @@ fn code_of(code: ErrorCode) -> u32 {
 }
 
 /// HELLO, then the HELLO_ACK.
-async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
+pub(super) async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
     s.send(FrameType::Hello, &h.encode().unwrap());
     let (fh, body) = s.next_non_ping().await.expect("HELLO_ACK");
     assert_eq!(fh.frame_type, FrameType::HelloAck);
@@ -382,7 +398,9 @@ async fn views(
     (serde_json::from_str(&item).unwrap(), entry)
 }
 
-/// Waits up to 3 s for the item view's channel state to be `state`.
+/// Polls (every 20 ms) for the item view's channel state to be `state`, for at most 30 s. The deadline only bounds a
+/// real failure: the condition returns as soon as it holds. A session test that waits here while its card is silent
+/// sets `VIEW_HB_MS`, or the console may close the card before the first view answers.
 async fn await_state(
     http: &tokio_rustls::TlsConnector,
     addr: SocketAddr,
@@ -390,7 +408,7 @@ async fn await_state(
     node: &NodeId,
     state: &str,
 ) -> serde_json::Value {
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         let (item, entry) = views(http, addr, token, node).await;
         if item["channel"]["state"] == state && entry["channel"] == item["channel"] {
@@ -506,6 +524,7 @@ fn channel_dev_is_enabled_only_when_the_card_offers_it_and_only_by_a_pdk_console
 fn channel_allow_and_paired_authn_denies() {
     rt().block_on(async {
         let b = bed("chan-allow").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let g = 3;
         let card = Card::new(&b.console, 0x41, g);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
@@ -521,7 +540,7 @@ fn channel_allow_and_paired_authn_denies() {
         assert_eq!(ack.console_role, ConsoleRole::Pdk);
         assert_eq!(ack.binding_generation.get(), g);
         assert_eq!(ack.credential_status, CredentialStatus::Ok);
-        assert_eq!(ack.heartbeat_ms.get(), HB_MS);
+        assert_eq!(ack.heartbeat_ms.get(), VIEW_HB_MS);
         assert!(ack.features_required.is_empty());
         // T6a: key 12, the card's offer (channel.core) ∩ the console's
         assert_eq!(
@@ -537,7 +556,8 @@ fn channel_allow_and_paired_authn_denies() {
             (FrameType::Pong, &b"card-png"[..])
         );
         // and the console pings within a heartbeat or two
-        let (fh, body) = tokio::time::timeout(Duration::from_secs(2), s.next())
+        let ping_within = Duration::from_millis(2 * VIEW_HB_MS + 1_000);
+        let (fh, body) = tokio::time::timeout(ping_within, s.next())
             .await
             .unwrap()
             .unwrap();
@@ -646,6 +666,7 @@ fn channel_allow_and_paired_authn_denies() {
 fn channel_a_second_session_supersedes_the_first_with_goaway() {
     rt().block_on(async {
         let b = bed("chan-supersede").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let card = Card::new(&b.console, 0x51, 1);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
         let (_, s1, _) = open(&c, b.addr, &card.node, 1).await.unwrap();
@@ -2423,6 +2444,65 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
     });
 }
 
+/// WP-D1-02 task 6 (SEAM-23 §3.10.1, §3.19): the live session's view carries what the card's HELLO said about its
+/// core, keys 14-16 and 21 (process, loaded core, core generation, pending operations), which a core-upgrade job reads
+/// after the card's restart. DENY: no session, no view. ALLOW: a new HELLO (a restarted process) replaces the view.
+#[test]
+fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
+    use nv_stx_console_proto::hello::PendingOperation;
+    use nv_stx_types::id::OperationId;
+
+    rt().block_on(async {
+        let b = bed("chan-core-hello").await;
+        let a = Card::new(&b.console, 0x7C, 1);
+        let node = a.node.to_text();
+        assert!(b.console.channels.observed(&node).is_none());
+        let op = OperationId::from_bytes([0x31; 16]).unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.loaded_core = ArtifactDigest([0x5c; 32]);
+        h.core_generation = 7;
+        h.process = ProcessInstance {
+            boot_id: [3; 16],
+            start_counter: 4,
+        };
+        h.pending_operations = vec![PendingOperation {
+            op_id: op,
+            idempotency_key: "ik_core_hello_000000001".to_owned(),
+            state: 9,
+        }];
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &h).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (
+                o.loaded_core,
+                o.core_generation,
+                o.process,
+                o.pending_operations
+            ),
+            (h.loaded_core, 7, h.process, vec![op])
+        );
+
+        // the restarted process dials again: its HELLO is the view now
+        let mut h2 = hello(&a, b.console_id, 1, BINDING);
+        h2.loaded_core = ArtifactDigest([0x6d; 32]);
+        h2.core_generation = 8;
+        h2.process.start_counter = 5;
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h2).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (o.loaded_core, o.core_generation, o.process.start_counter),
+            (ArtifactDigest([0x6d; 32]), 8, 5)
+        );
+        assert!(o.pending_operations.is_empty());
+        drop((s, s2));
+    });
+}
+
 /// WP-D1-01 T6b: marks `node` delegated `dev` (the registry write T5b's PATCH makes once the card answers).
 fn delegate_dev(console: &Console, node: &NodeId) {
     use crate::store::{Rec, RegisteredDevice};
@@ -2631,7 +2711,7 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
         assert_eq!(started["state"], "active");
         assert_eq!(
             started["development_epochs"],
-            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": 5}])
+            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": "5"}])
         );
         assert_eq!(session_view(&b, &ds).await, started);
         let r = records(&b, "con.dev_session.started");
@@ -3130,6 +3210,149 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
         // DENY: a card the session did not pin
         let (st, body) = read(other.node.to_text()).await.unwrap();
         assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
+/// nv-stx3's ruling (3), 10 November 2026: `GET D/cards/{node_id}/capabilities` and `…/state` are `dev.session` read
+/// rows of the action gate, through the real route. ALLOW: the session's owner, demoted to console.read-only, reads
+/// both (200, the card's answer). DENY: as console.read-only, `D/start` and `D/stop` stay console.admin (403
+/// `AUZ_DENIED`, the session stays `active`); with a role that holds no `dev.session` row (an unknown role code) both
+/// reads are 403 `AUZ_DENIED` before anything is sent to the card.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_card_reads_are_read_rows_and_start_and_stop_stay_console_admin() {
+    use crate::store::{ConsoleRole as AdminRole, DevSessionState};
+    use nv_stx_console_proto::envelope::{
+        DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+    };
+    use nv_stx_types::id::PrincipalId;
+    rt().block_on(async {
+        let b = bed("chan-dev-read-role").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x4f, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |what: &'static str| {
+            let (http, addr, token, ds, node) =
+                (b.http.clone(), b.addr, b.token.clone(), ds.clone(), node.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{node}/{what} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let inline = |req: &ChannelRequest, body: Vec<u8>| ChannelResponse {
+            request_id: req.request_id,
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(body),
+            critical_keys: Vec::new(),
+        };
+        let owner = PrincipalId::parse_text(
+            &b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.created_by.clone()))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        b.console
+            .store()
+            .set_role(owner, AdminRole::ReadOnly)
+            .unwrap();
+
+        // ALLOW: console.read-only reads the card's capabilities
+        let p = read("capabilities");
+        let (stream, req) = s.dev_request().await;
+        let caps = DevCapabilities {
+            ops: vec!["dev.capabilities.get".to_owned()],
+            ..DevCapabilities::default()
+        };
+        s.respond(stream, &inline(&req, caps.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+        );
+
+        // ALLOW: and its state
+        let p = read("state");
+        let (stream, req) = s.dev_request_of(DEV_STATE_SNAPSHOT_OP).await;
+        let snapshot = DevStateSnapshot {
+            binding_generation: NonZeroU64::new(g).unwrap(),
+            credential_generation: NonZeroU64::MIN,
+            delegation_revision: 2,
+            key_epoch: 1,
+            mode: ModeCode::Development,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+            journal_high_seq: 9,
+            loaded_core: None,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline(&req, snapshot.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["mode"].clone(), v["development_epoch"].clone()), (serde_json::json!("development"), serde_json::json!("5")));
+
+        // DENY: D/start and D/stop stay console.admin; the session is still active
+        for verb in ["start", "stop"] {
+            let (st, body) = ask(
+                &b.http,
+                b.addr,
+                admin_req("POST", &format!("/dev/v1/sessions/{ds}/{verb}"), &b.token, ""),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{verb}: {body}"
+            );
+        }
+        assert_eq!(
+            b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.state))
+                .unwrap(),
+            Some(DevSessionState::Active)
+        );
+
+        // DENY: a role without dev.session (an unknown role code): both reads refused before the card is asked
+        b.console
+            .store()
+            .set_role(owner, AdminRole::Unknown(9))
+            .unwrap();
+        for what in ["capabilities", "state"] {
+            let (st, body) = read(what).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{what}: {body}"
+            );
+        }
+        // the next frame the card sees is the PONG to its PING: no dev.* REQUEST was sent
         s.still_up().await;
     });
 }

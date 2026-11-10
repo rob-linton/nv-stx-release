@@ -289,6 +289,7 @@ fn head(g: InternalGenerationId, seq: u64) -> ObjectHead {
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: vec![0x33; 16],
@@ -730,7 +731,6 @@ fn ct_md_66_a_snapshot_held_past_its_deadline_reads_nothing_and_cannot_be_pinned
 
 /// D37 item 2: a raw snapshot CP-019 opened for storage's exec view, re-scoped for the GET (`scoped_from_open`), reads at
 /// the view's own timestamp with no snapshot or TSO of its own, and its hold bound counts from the view's open.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn ct_md_66_a_held_view_snapshot_reads_at_the_views_timestamp_and_hold() {
     let src = Source::default();

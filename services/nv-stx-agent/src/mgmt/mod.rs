@@ -2,6 +2,7 @@
 //! `agent.mgmt` listener ([`listener`]). Routes, sessions and the local sockets arrive with local accounts and node
 //! bootstrap (PR-2, PR-3).
 
+pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod audit_read;
 pub(crate) mod claim_audit;
@@ -14,9 +15,16 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+pub(crate) mod idempotency;
 pub(crate) mod identity;
+// WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
+pub(crate) mod installations;
 pub(crate) mod listener;
 pub(crate) mod local;
+// S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
+pub(crate) mod metrics_read;
+// WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
+pub(crate) mod observability;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
@@ -26,3 +34,5 @@ pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
 pub(crate) mod trust_record;
+// WP-D1-03 T6a: the core-upgrade routes (plan, start, view) on agent.mgmt and over the console channel
+pub(crate) mod upgrades;

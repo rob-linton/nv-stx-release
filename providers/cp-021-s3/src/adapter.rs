@@ -10,7 +10,7 @@ use core::num::NonZeroU64;
 use nv_stx_errors::map::s3::S3Resource;
 use nv_stx_errors::map::s3::{RetryAfterRule, to_s3};
 use nv_stx_errors::registry::lookup;
-use nv_stx_errors::{ErrorCode, ErrorKind, NvStxError, auz, dm, err, net, s3 as codes};
+use nv_stx_errors::{ErrorCode, ErrorKind, NvStxError, auz, dm, err, lk, net, s3 as codes};
 use nv_stx_locks::time::QualifiedNow;
 use nv_stx_s3::adapter::{
     BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, Fed, FinalValidation,
@@ -334,7 +334,7 @@ fn addressing(host: &[u8], alias: &[u8]) -> Result<Addressing, ErrorCode> {
 }
 
 /// The DEV-0 operation's §3.9 identifier.
-fn operation_id(op: Op) -> S3OperationId {
+pub(crate) fn operation_id(op: Op) -> S3OperationId {
     match op {
         Op::ListBuckets => S3OperationId::ListBuckets,
         Op::CreateBucket => S3OperationId::CreateBucket,
@@ -366,6 +366,11 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
         Op::ListParts => S3OperationId::ListParts,
         Op::CreateTenantPrincipal => S3OperationId::CreateTenantPrincipal,
+        Op::CreateDestinationGrant => S3OperationId::CreateDestinationGrant,
+        Op::RevokeDestinationGrant => S3OperationId::RevokeDestinationGrant,
+        Op::WriterLockAcquire => S3OperationId::WriterLockAcquire,
+        Op::WriterLockHeartbeat => S3OperationId::WriterLockHeartbeat,
+        Op::WriterLockRelease => S3OperationId::WriterLockRelease,
     }
 }
 
@@ -720,6 +725,46 @@ pub fn put_object_tagging_args(req: &ParsedRequest<'_>) -> Result<PutTaggingArgs
 /// As [`get_object_tagging_args`].
 pub fn delete_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     get_object_tagging_args(req)
+}
+
+/// The head checks of the three S4.6 writer-lock operations (58-60): GetObjectTagging's (a valid bucket and key, no
+/// body, no header this version cannot honour), then the `x-nv-stx-lock-token` rule. Acquire carries none; heartbeat
+/// and release carry exactly one, returned as its text. SigV4 already refused an unsigned `x-nv-stx-*` header
+/// (INV-S3-25), so a token that reaches here was signed (SEAM-06 §3.8 step 1, INV-LK-10). Only the token's shape is
+/// left to the kernel and storage (steps 2-7).
+///
+/// # Errors
+/// As [`get_object_tagging_args`]; `LK_TOKEN_INVALID` (400 `InvalidArgument`) for a token on acquire, a missing or
+/// repeated token on heartbeat or release, or one that is not ASCII.
+pub fn writer_lock_args(req: &ParsedRequest<'_>) -> Result<Option<String>, S3Error> {
+    get_object_tagging_args(req)?;
+    let mut tokens = req
+        .headers()
+        .iter()
+        .filter(|&&(n, _)| n.eq_ignore_ascii_case(b"x-nv-stx-lock-token"))
+        .map(|&(_, v)| v);
+    let first = tokens.next();
+    let second = tokens.next();
+    // SEAM-06 INV-LK-17: every token failure is the one LK_TOKEN_INVALID (§3.8), whatever the cause
+    let bad = || fail(lk::LK_TOKEN_INVALID);
+    match (req.op(), first, second) {
+        (S3OperationId::WriterLockAcquire, None, None) => Ok(None),
+        (S3OperationId::WriterLockHeartbeat | S3OperationId::WriterLockRelease, Some(v), None) => {
+            let text = core::str::from_utf8(v.trim_ascii()).map_err(|_| bad())?;
+            if text.is_empty() || !text.is_ascii() {
+                return Err(bad());
+            }
+            Ok(Some(text.to_owned()))
+        }
+        (
+            S3OperationId::WriterLockAcquire
+            | S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease,
+            _,
+            _,
+        ) => Err(bad()),
+        _ => Err(fail(err::ERR_INTERNAL)),
+    }
 }
 
 /// A CopyObject's source (SEAM-07 §3.16): a bucket the lb resolves inside the request's own namespace, and a key, both
@@ -1607,13 +1652,24 @@ impl S3ProtocolAdapter for Cp021Adapter {
             _ => Conditions::default(),
         };
         let (bucket, key) = target(req)?;
+        // SEAM-07 INV-S3-32: a GET's or HEAD's `versionId=null` (the only version ID `classify` admits) is the null
+        // version, which nv-stx-lb resolves to a generation before any capability exists; every other operation, and
+        // a GET or HEAD without it, names the current version
+        let version = match req.op() {
+            S3OperationId::GetObject | S3OperationId::HeadObject
+                if crate::op::null_version_selected(req.raw_query()) =>
+            {
+                PublicVersionSelector::Null
+            }
+            _ => PublicVersionSelector::Current,
+        };
         Ok(NormalizedOperation {
             op: req.op(),
             request_id: *req.request_id(),
             evidence: ev.clone(),
             bucket,
             key,
-            version: PublicVersionSelector::Current,
+            version,
             args,
             body,
             required_capabilities: Vec::new(),
@@ -1789,14 +1845,90 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
+            SuccessOutcome::WriterLock { result } => {
+                // SEAM-06 INV-LK-40: the token appears only in acquire's 2xx body, never in a header, error or log
+                headers.push(("Cache-Control", "no-store".to_owned()));
+                // The SEAM-06 §3.8 text form is exactly 280 base64url characters; anything else is a 500 with no
+                // body, never a partial document
+                let token_ok = result.token().is_none_or(|t| {
+                    t.len() == 280
+                        && t.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                });
+                if !token_ok || !matches!(result.state(), "active" | "released") {
+                    return S3Response {
+                        status: 500,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: Vec::new(),
+                    };
+                }
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                let mut body = String::with_capacity(512);
+                body.push_str(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WriterLockResult><State>",
+                );
+                body.push_str(result.state());
+                body.push_str("</State><FencingCounter>");
+                body.push_str(&result.fencing_counter().to_string());
+                body.push_str("</FencingCounter><NamespaceEpoch>");
+                body.push_str(&result.namespace_epoch().to_string());
+                body.push_str("</NamespaceEpoch><HeartbeatSeq>");
+                body.push_str(&result.heartbeat_seq().to_string());
+                body.push_str("</HeartbeatSeq>");
+                if let Some(t) = result.token() {
+                    body.push_str("<LockToken>");
+                    body.push_str(t);
+                    body.push_str("</LockToken>");
+                }
+                body.push_str("</WriterLockResult>");
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: body.into_bytes(),
+                }
+            }
             SuccessOutcome::DeleteBucket
             | SuccessOutcome::PutBucketPolicy
-            | SuccessOutcome::DeleteBucketPolicy => S3Response {
+            | SuccessOutcome::DeleteBucketPolicy
+            | SuccessOutcome::RevokeDestinationGrant => S3Response {
                 status: 204,
                 headers,
                 meta_headers: Vec::new(),
                 body: Vec::new(),
             },
+            // WP-D2-05 task 2 PR-2 (pilot; SEAM-07 text owed in nv-stx's docs PR): the minted grant's canonical text,
+            // the one value in the document; anything but `gt_` and its closed alphabet is a 500 with no body
+            SuccessOutcome::CreateDestinationGrant { grant_id } => {
+                let canonical = grant_id.len() == 29
+                    && grant_id.starts_with("gt_")
+                    && grant_id
+                        .bytes()
+                        .skip(3)
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                if !canonical {
+                    return S3Response {
+                        status: 500,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: Vec::new(),
+                    };
+                }
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                let mut body = String::with_capacity(128);
+                body.push_str(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateDestinationGrantResult><GrantId>",
+                );
+                body.push_str(grant_id);
+                body.push_str("</GrantId></CreateDestinationGrantResult>");
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: body.into_bytes(),
+                }
+            }
             SuccessOutcome::PutBucketVersioning => S3Response {
                 status: 200,
                 headers,

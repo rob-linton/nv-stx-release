@@ -1157,11 +1157,12 @@ fn aborted_upload(abort_commit: u8) -> AbortedUpload {
     }
 }
 
-/// Abort: once the upload is `Aborted`, every committed part's records retire (parts 1 and 3 of a sparse upload). While
-/// it is still `Initiated` (a live upload that a Complete may still reference) nothing is touched.
+/// Abort (q87 MP2c: through the upload gate): once the upload is `Aborted` and the low-water mark is past its stamped
+/// `abort_ts`, every committed part's records retire (parts 1 and 3 of a sparse upload). While it is still `Initiated`
+/// (a live upload that a Complete may still reference) nothing is touched.
 #[test]
 fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
-    use crate::pipeline::multipart::tests::{abort, create, part};
+    use crate::pipeline::multipart::tests::{abort, create, part, upload_id};
     let ctx = context();
     let md = Mem::default();
     seed_bucket(&md, &ctx, Versioning::Unversioned);
@@ -1172,23 +1173,44 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
     let u = aborted_upload(0xA1);
     // deny: a live upload
     assert_eq!(
-        block_on(retire_aborted_upload(&md, &scope, &u, RETIRED_AT, mint())).unwrap(),
-        0
+        block_on(reclaim_upload(
+            &md,
+            &scope,
+            &u,
+            u64::MAX,
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
+        Some(0)
     );
     for g in [0x21, 0x23] {
         assert_eq!(state(&md, &ctx, record_of(g)), ProtectionState::Protected);
     }
     abort(&md, &ctx, KEY, 0xA1).unwrap();
+    // the first pass stamps abort_ts and is not due
     assert_eq!(
-        block_on(retire_aborted_upload(&md, &scope, &u, RETIRED_AT, mint())).unwrap(),
-        2
+        block_on(reclaim_upload(&md, &scope, &u, 0, RETIRED_AT, mint())).unwrap(),
+        None
+    );
+    let upload_key = MultipartUploadKey {
+        bucket: bucket_ctx().bucket,
+        upload: upload_id(),
+    };
+    let ts = read::<MultipartUpload>(&md, &ctx, &upload_key)
+        .unwrap()
+        .record
+        .abort_ts;
+    assert_eq!(
+        block_on(reclaim_upload(&md, &scope, &u, ts + 1, RETIRED_AT, mint())).unwrap(),
+        Some(2)
     );
     for g in [0x21, 0x23] {
         assert_eq!(state(&md, &ctx, record_of(g)), ProtectionState::Retiring);
     }
     assert_eq!(
-        block_on(retire_aborted_upload(&md, &scope, &u, 9_999, mint())).unwrap(),
-        0,
+        block_on(reclaim_upload(&md, &scope, &u, ts + 1, 9_999, mint())).unwrap(),
+        Some(0),
         "idempotent: nothing left to flip"
     );
     // another key's upload under the same ID is not this one
@@ -1197,15 +1219,16 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
         ..u
     };
     assert_eq!(
-        block_on(retire_aborted_upload(
+        block_on(reclaim_upload(
             &md,
             &scope,
             &other,
+            u64::MAX,
             RETIRED_AT,
             mint()
         ))
         .unwrap(),
-        0
+        Some(0)
     );
 }
 
@@ -1598,6 +1621,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
         p,
         bucket_ctx().bucket,
         &live,
+        u64::MAX,
         RETIRED_AT,
         mint(),
     ))
@@ -1612,6 +1636,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
         p,
         bucket_ctx().bucket,
         &live,
+        u64::MAX,
         RETIRED_AT,
         mint(),
     ))
@@ -1628,6 +1653,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
         p,
         bucket_ctx().bucket,
         &live,
+        u64::MAX,
         RETIRED_AT,
         mint(),
     ))
@@ -1661,6 +1687,7 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
         partition(bucket_ctx().bucket, &key),
         bucket_ctx().bucket,
         &LiveLeases::default(),
+        u64::MAX,
         RETIRED_AT,
         mint(),
     ))
@@ -1671,4 +1698,79 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
         state(&md, &ctx, record_of(0x21)),
         ProtectionState::Protected
     );
+}
+
+/// q87 MP2a DENY (design v2 H1; the MP2a review's HIGH): acked Completes A and B of one upload share part 2, and a
+/// PUT P is ordered between them (A 100 < P 150 < B 200), published A, P, B. P hands A off; A is linked to its upload
+/// (ObjectVersion field 23), so retire walks none of A's parts and B, the head, keeps every record it names. A DELETE
+/// of B hands off its upload (`CompletionRemoved`), never its root, and still retires no part. PRESERVE: P's own
+/// version, superseded by B, retires its record as any overwrite's does.
+#[test]
+fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::multipart::tests::{
+        E1, E2, T0, head_current, ordered, plan, two_parts, upload_id,
+    };
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let second = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut p = case.req(&ctx);
+    p.committed_at_ns = T0 + 150;
+    p.tso_ordered = true;
+    block_on(publish(&md, &p)).unwrap();
+    ordered(&md, &ctx, &second, 0xD2, 200).unwrap();
+    assert_eq!(head_current(&md, &ctx), vec![0xD2 ^ 0x0F; 16]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let consume = |md: &Mem| {
+        block_on(consume_handoffs(
+            md,
+            &maintenance(&ctx),
+            partition(bucket_ctx().bucket, &key),
+            bucket_ctx().bucket,
+            &LiveLeases::default(),
+            u64::MAX,
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    consume(&md);
+    assert_eq!(state(&md, &ctx, record_of(0x43)), ProtectionState::Retiring);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x22)),
+        ProtectionState::Protected,
+        "part 2, the head B's"
+    );
+    // q87 MP2c: the gate (run by A's Superseded handoff, a linked version) retires part 1, which only A listed
+    assert_eq!(state(&md, &ctx, record_of(0x21)), ProtectionState::Retiring);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: InternalGenerationId::from_bytes([0xD2 ^ 0x0F; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            now_ns: T0 + 300,
+        },
+    ))
+    .unwrap();
+    let (_, _, last) = handoffs(&md, &ctx)
+        .into_iter()
+        .max_by_key(|(_, o, _)| *o)
+        .unwrap();
+    assert!(
+        matches!(last, Handoff::CompletionRemoved { upload, .. } if upload == upload_id()),
+        "{last:?}"
+    );
+    // q87 MP2c: with no live completion and no hold, the gate run by the CompletionRemoved handoff retires the rest
+    consume(&md);
+    assert_eq!(state(&md, &ctx, record_of(0x22)), ProtectionState::Retiring);
 }

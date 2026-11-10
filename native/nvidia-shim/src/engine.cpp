@@ -574,11 +574,14 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
   // Task 2b-ii (plan E5): STOP, or a fail-stopped engine: a task still in the device after the drain has no proof of
   // completion (fence_proof is qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
   // the device later reports it, drain_device_locked no longer finds it and ignores the report; its references are
-  // never released.
+  // never released. SEAM-10 INV-FFI-09: nor is the Task itself (`fenced`), so no later task can take its address and
+  // with it the late report. Reserved first: a bad_alloc here changes nothing.
+  eng.fenced.reserve(eng.fenced.size() + eng.in_device.size() + eng.lost.size());
   while (!eng.in_device.empty()) {
     std::shared_ptr<Task> t = eng.in_device.back();
     eng.in_device.pop_back();
     push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);
+    eng.fenced.push_back(t);
     ++synthesized;
     quarantined += task_range_bytes(*t);
   }
@@ -586,6 +589,7 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
     std::shared_ptr<Task> t = eng.lost.back();
     // SEAM-10 INV-FFI-08: no proof that the device is done: FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED.
     push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);
+    eng.fenced.push_back(t);
     eng.lost.pop_back();
     ++synthesized;
     quarantined += task_range_bytes(*t);

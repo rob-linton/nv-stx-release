@@ -27,8 +27,10 @@
 //! 78).
 //!
 //! **The feed source** is exactly one of (both is a start refusal, exit 78):
-//! - **`verifier.api`** (`--verifier-api ADDR`, `values.admin.verifier_api`; SEAM-13 §3.16/§3.17, SEAM-12 E-19; WP-D3-14
-//!   task 6 slice 3c): SEAM-13's `FeedClient` holds one session to the verifier, a snapshot and then the watch, and
+//! - **`verifier.api`** (`--verifier-api ADDR --verifier-node HEX`, `values.admin.verifier_api` and `verifier_node`;
+//!   SEAM-13 §3.16/§3.17, SEAM-12 E-19; WP-D3-14 task 6 slice 3c): SEAM-13's `FeedClient` reads the one verifier member
+//!   at that address whose leaf names that node (the restart read's single voter, r11; `verifier_members` names exactly
+//!   that member), a snapshot and then the watch, and
 //!   applies every verified message to the view `KmsAdmin` reads. The client authenticates with this member's own `svc`
 //!   leaf of role `kms` (`--svc-cert-chain`, PEM, leaf first) whose key stays in the role key store
 //!   (`--svc-key-dir`, `keystore::FileKeyStore`, key `kms-service`; every handshake signature is a store `sign`, SEAM-13
@@ -56,7 +58,7 @@ use nv_stx_identity::cert::{self, CertificateDer};
 use nv_stx_identity::decision::MemberKey;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::revocation::client::{
-    FeedClient, FeedClientConfig, FeedMember, svc_leaf_client_config,
+    FeedClient, FeedClientConfig, FeedVoter, svc_leaf_client_config,
 };
 use nv_stx_identity::revocation::{FEED_CAP, MAX_MEMBER_KEYS, RevocationView};
 use nv_stx_identity::signing::LeafRevocation;
@@ -80,6 +82,9 @@ pub(crate) const FEED_MAX_STALENESS_MS: u64 = 120_000;
 /// How far past this member's trusted time a feed snapshot's `issued_at_ms` may lie (the stand-in clock's width and
 /// more); a later one is refused and never refreshes the view.
 const FEED_MAX_SKEW_MS: u64 = 5_000;
+/// The trust-bundle generation the `verifier_members` file is read as (the development bundle's, as storage's bed
+/// reader): an answer announcing a higher one keeps the restart read open, so `KmsAdmin` stays refused (fail closed).
+const VERIFIER_MEMBERS_BUNDLE_GENERATION: u64 = 1;
 /// Largest `--svc-ca` and `--verifier-members` file read.
 const INPUT_MAX: u64 = 64 * 1024;
 /// A `--trust-domain` is 1..=255 bytes of printable ASCII.
@@ -98,6 +103,8 @@ pub(crate) struct AdminArgs {
     pub(crate) verifier_members: Option<PathBuf>,
     /// `verifier.api`'s address (`host:port` as a socket address).
     pub(crate) verifier_api: Option<String>,
+    /// The node the verifier member's `verifier` leaf names (32 hex), checked at each handshake (SEAM-13 r11).
+    pub(crate) verifier_node: Option<String>,
     pub(crate) svc_cert_chain: Option<PathBuf>,
     pub(crate) svc_key_dir: Option<PathBuf>,
 }
@@ -228,10 +235,11 @@ pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
     }
     let client_identity = a.svc_cert_chain.is_some() || a.svc_key_dir.is_some();
     if a.verifier_api.is_some() != client_identity
+        || a.verifier_api.is_some() != a.verifier_node.is_some()
         || a.svc_cert_chain.is_some() != a.svc_key_dir.is_some()
     {
         return Err(
-            "`verifier_api`, `svc_cert_chain` and `svc_key_dir` are given together or not at all"
+            "`verifier_api`, `verifier_node`, `svc_cert_chain` and `svc_key_dir` are given together or not at all"
                 .to_owned(),
         );
     }
@@ -281,16 +289,19 @@ pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
     let feed = match (
         &a.feed_file,
         &a.verifier_api,
+        &a.verifier_node,
         &a.svc_cert_chain,
         &a.svc_key_dir,
     ) {
-        (Some(f), None, None, None) => FeedSource::File(f.clone()),
-        (None, Some(addr), Some(chain), Some(dir)) => {
+        (Some(f), None, None, None, None) => FeedSource::File(f.clone()),
+        (None, Some(addr), Some(vnode), Some(chain), Some(dir)) => {
             let verifier: SocketAddr = addr
                 .parse()
                 .map_err(|_| "`verifier_api` is not a socket address (host:port)".to_owned())?;
+            let verifier_node = NodeId::from_bytes(hex16("verifier_node", vnode)?)
+                .map_err(|_| "`verifier_node` is not a node ID".to_owned())?;
             FeedSource::Verifier(start_feed_client(
-                verifier,
+                (verifier, verifier_node),
                 &ca_pem,
                 trust_domain,
                 cluster,
@@ -312,9 +323,11 @@ pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
     }))
 }
 
-/// Starts SEAM-13's feed client on `verifier.api` with this member's own `svc` leaf (module docs).
+/// Starts SEAM-13's feed client on `verifier.api` with this member's own `svc` leaf (module docs). The restart read
+/// (SEAM-13 §3.3 item 8, r11) has one voter: the one verifier member at `verifier` = (address, node its leaf names),
+/// so `members` must name exactly that member; a voter list for several members is owed (a refusal, never a guess).
 fn start_feed_client(
-    verifier: SocketAddr,
+    (verifier, verifier_node): (SocketAddr, NodeId),
     ca_pem: &[u8],
     trust_domain: &str,
     cluster: ClusterId,
@@ -335,20 +348,33 @@ fn start_feed_client(
     // SEAM-13 INV-ID-14: the svc key stays in the role key store; the client signs each handshake through it
     let store = FileKeyStore::open(key_dir).map_err(|e| format!("`svc_key_dir`: {e}"))?;
     let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
-    let tls = svc_leaf_client_config(store, SVC_KEY_NAME, &chain, anchors, trust_domain)
-        .map_err(|e| format!("`svc_key_dir`/`svc_cert_chain`: {e}"))?;
+    let [(member_id, public_key)] = members else {
+        return Err(
+            "`verifier_api` reads one verifier member: `verifier_members` must name exactly one"
+                .to_owned(),
+        );
+    };
+    let tls = svc_leaf_client_config(
+        store,
+        SVC_KEY_NAME,
+        &chain,
+        anchors,
+        trust_domain,
+        verifier_node,
+    )
+    .map_err(|e| format!("`svc_key_dir`/`svc_cert_chain`: {e}"))?;
     let client = FeedClient::spawn(FeedClientConfig {
-        verifier,
-        tls,
-        members: members
-            .iter()
-            .map(|(member_id, public_key)| FeedMember {
-                member_id: *member_id,
-                public_key: public_key.clone(),
-            })
-            .collect(),
+        voters: vec![FeedVoter {
+            member_id: *member_id,
+            node: verifier_node,
+            addr: verifier,
+            public_key: public_key.clone(),
+            tls,
+        }],
         trust_domain: trust_domain.to_owned(),
         cluster_id: *cluster.as_bytes(),
+        bundle_generation: VERIFIER_MEMBERS_BUNDLE_GENERATION,
+        max_staleness_ms: FEED_MAX_STALENESS_MS,
         max_skew_ms: FEED_MAX_SKEW_MS,
         now_ms: feed_clock_ms,
     })
@@ -578,11 +604,17 @@ mod tests {
         let p = |s: &str| Some(PathBuf::from(s));
         let full = AdminArgs {
             verifier_api: Some("127.0.0.1:7443".to_owned()),
+            verifier_node: Some("0c".repeat(16)),
             svc_cert_chain: p("/chain.pem"),
             svc_key_dir: p("/keys"),
             ..AdminArgs::default()
         };
         for bad in [
+            // the restart read's voter names the verifier's node: an address without it refuses the start
+            AdminArgs {
+                verifier_node: None,
+                ..full.clone()
+            },
             AdminArgs {
                 feed_file: p("/feed.v1"),
                 ..full.clone()

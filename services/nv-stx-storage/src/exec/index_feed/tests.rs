@@ -104,6 +104,7 @@ fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) 
         owner_principal: vec![6; 16],
         payload_sha256: vec![],
         inline_payload: vec![],
+        upload_id: vec![],
         provider_attachment: vec![],
     };
     let vk = ObjectVersionKey {
@@ -137,6 +138,7 @@ fn head(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, kind: EntryKind) {
             etag: if object { b"\"e\"".to_vec() } else { vec![] },
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: vec![g.wrapping_add(1); 16],
@@ -215,7 +217,7 @@ fn s42d_the_watermark_is_behind_until_the_consumer_runs_then_names_the_partition
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     // before the consumer runs: no definition, no entry
     assert!(definition(&mem, &c).is_none());
     assert!(entry_rows(&mem).is_empty());
@@ -297,7 +299,7 @@ fn s42d_no_content_type_a_gone_version_and_a_bad_payload_advance_with_no_entry()
         committed(b"gone", 0x32),
     );
     emitted(&mem, P, 3, EventClass::ObjectCommitted, vec![0xFF; 3]);
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let run = block_on(f.run_once(&mem));
     assert_eq!((run.indexed, run.pages, run.failed), (0, 1, 0));
@@ -321,7 +323,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
         );
     }
     version(&mem, &c, b"k7", 0x41, b"text/csv");
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = mem.counts();
     let run = block_on(f.run_once(&mem));
@@ -335,7 +337,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
 #[test]
 fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = block_on(f.run_once(&mem));
     version(&mem, &c, b"lost", 0x51, b"text/plain");
@@ -363,7 +365,7 @@ fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
 #[test]
 fn s42d_first_sight_is_building_and_a_stored_ready_state_is_kept() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     version(&mem, &c, b"k1", 0x21, b"text/plain");
     emitted(
         &mem,
@@ -431,7 +433,7 @@ fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_re
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     // the consumer alone: Building, only k1's entry
@@ -533,7 +535,7 @@ fn s42d_an_interrupted_backfill_resumes_from_its_stored_position_in_a_fresh_feed
         .unwrap()
         .retain(|k, _| read_header(k).unwrap().0.record_family != FAMILY_INDEX_ENTRY);
     // a fresh process: one PUT notes the namespace (no event names the bucket)
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     let run = block_on(f.backfill_once(&mem));
@@ -561,7 +563,7 @@ fn s42d_a_building_definition_no_page_names_is_backfilled_after_the_first_drain(
     let (mem, c) = (Mem::default(), ctx());
     let objects = objects_without_events(&mem, &c, 3);
     store_definition(&mem, &c, &building_at(b""));
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     // nothing queued before a drain of the namespace
     assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
     f.committed(&c, bucket(), P);
