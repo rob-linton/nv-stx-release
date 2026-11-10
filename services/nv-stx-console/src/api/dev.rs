@@ -500,10 +500,38 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                                 })
                             }),
                     );
-                    let cancelled_runs = recs.len() - cancelled;
+                    let run_seqs: Vec<u32> = recs[cancelled..]
+                        .iter()
+                        .filter_map(|r| match r {
+                            Rec::Run(r) => Some(r.seq),
+                            _ => None,
+                        })
+                        .collect();
+                    let cancelled_runs = run_seqs.len();
                     let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
-                    recs.push(op_record(e, &c, now, who, &ds, OP_STOP, None, None)?);
+                    // SEAM-18 INV-TEL-43: each run the stop cancels gets its own run_cancel record (op 9) after the
+                    // stop's, in this batch, so an audit search by run finds the cancellation (owner ruling, 10 Nov 2026)
+                    let id = DevSessionId::parse_text(&ds).map_err(|_| err::ERR_INTERNAL)?;
+                    let mut drafts = vec![audit::dev_operation(
+                        who,
+                        *id.as_bytes(),
+                        OP_STOP.0,
+                        OP_STOP.1,
+                        None,
+                        None,
+                    )];
+                    drafts.extend(run_seqs.iter().map(|&seq| {
+                        audit::dev_operation(
+                            who,
+                            *id.as_bytes(),
+                            OP_RUN_CANCEL.0,
+                            OP_RUN_CANCEL.1,
+                            Some(seq),
+                            None,
+                        )
+                    }));
+                    recs.extend(audit::records(e, c.store.console_id_bytes(), now, &drafts)?);
                     Ok((recs, answer))
                 }
             }
