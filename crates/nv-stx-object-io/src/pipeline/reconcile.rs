@@ -160,6 +160,9 @@ pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
         match attempt(md, &scope, ctx, commit_id, target, &mut cas_sent).await {
             Ok(Step::Done(r)) => {
                 tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
+                // SEAM-05 OD-IO-05: a settled commit can no longer commit later, so a policy writer's drain (G2)
+                // stops waiting for it
+                md.commit_settled(commit_id);
                 return Ok(r);
             }
             Ok(Step::Again) => {}

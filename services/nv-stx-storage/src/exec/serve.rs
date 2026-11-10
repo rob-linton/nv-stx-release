@@ -37,7 +37,7 @@ use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current, written_marker};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -521,7 +521,7 @@ impl ExecHost {
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
         spawn_gc(meta.clone(), rt.clone());
-        let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
+        let warm = super::warm::WarmWorker::from_env(&rt);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -668,7 +668,7 @@ impl ExecHost {
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
         upto: Option<u64>,
-        quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        quarantine: &super::bench_replay::Quarantine,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
@@ -718,7 +718,32 @@ impl ExecHost {
                     .map(|r| r.segment_id)
                     .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
             );
+            // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
+            // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
+            let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
+                .quarantined
+                .iter()
+                .map(|r| super::bench_replay::QuarantineAudit {
+                    at: (r.segment_id, r.offset),
+                    len: r.len,
+                    reason: quarantine
+                        .get(&(r.segment_id, r.offset))
+                        .copied()
+                        .unwrap_or(nv_stx_errors::pf::PF_CHECKSUM_MISMATCH),
+                    named: None,
+                })
+                .collect();
             if metas.is_empty() {
+                for q in &scan_quarantined {
+                    tracing::error!(
+                        namespace = %scope.namespace,
+                        segment = %segment_hex(&q.at.0),
+                        offset = q.at.1,
+                        reason = %q.reason,
+                        "BENCH REPLAY: no audit event for this quarantine: no meta of the namespace lends a scope \
+                         (interim: this ERROR is its only report)"
+                    );
+                }
                 settle_floor(store, &read, &scanned, "start");
                 if damaged > 0 || quarantined > 0 || tail_unverified > 0 {
                     tracing::warn!(
@@ -778,6 +803,7 @@ impl ExecHost {
                 },
                 &mut wait,
                 quarantine,
+                &scan_quarantined,
             )?;
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
@@ -1205,11 +1231,13 @@ pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
-    quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
 ) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, super::bench_replay::ReplayFailure> {
     use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
+    let at: std::collections::BTreeSet<super::bench_replay::RecordAt> =
+        quarantine.keys().copied().collect();
     let scan = store
-        .scan_object_meta_bounded_quarantining(read, quarantine)
+        .scan_object_meta_bounded_quarantining(read, &at)
         .map_err(|e| {
             if let Some(s) = e.stop {
                 tracing::error!(
@@ -1748,10 +1776,12 @@ impl SessionExec {
     ) -> Option<super::bed_authority::ExecView> {
         let peer = &self.session.peer;
         let t = super::spans::Timer::start();
+        let waiting = super::warm::awaiting();
         let v = self
             .host
             .rt
             .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket));
+        drop(waiting);
         t.end("cp019.view", v.is_ok());
         v.ok()
     }
@@ -1771,6 +1801,7 @@ impl SessionExec {
     ) {
         let peer = &self.session.peer;
         let t = super::spans::Timer::start();
+        let waiting = super::warm::awaiting();
         let v = self.host.rt.block_on(self.host.reads.view_held(
             peer,
             self.lb_admission,
@@ -1779,6 +1810,7 @@ impl SessionExec {
             object,
             guards,
         ));
+        drop(waiting);
         t.end("cp019.view", v.is_ok());
         match v {
             Ok((view, held)) => (Some(view), held),
@@ -2813,12 +2845,21 @@ impl SessionExec {
             document,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(put_bucket_policy(self.host.meta.authority(), &req))
-        {
-            Ok(_) => {
+        let authority = self.host.meta.authority();
+        let outcome = self.host.rt.block_on(async {
+            let CommitOutcome::Committed { commit_ts } = put_bucket_policy(authority, &req).await?;
+            // SEAM-05 OD-IO-05: G2 option 2, the change is answered only after every publication this process started
+            // before its commit has ended, so none that read the old document commits after the answer
+            authority
+                .drain_writers_before(commit_ts, md_scope.deadline())
+                .await?;
+            // option (A): PUTs answered under the old policy publish in the background, after their answer, where the
+            // drain above cannot see them; the change is answered only once they have finished
+            super::bench_ack::policy_drain(self.host.bench.as_deref(), bucket, md_scope.deadline())
+                .await
+        });
+        match outcome {
+            Ok(()) => {
                 tracing::info!("exec: bucket policy committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
@@ -2836,7 +2877,12 @@ impl SessionExec {
             }
             Err(e) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                if e.effect() == Effect::Committed {
+                    // SEAM-05 OD-IO-05: committed and in effect, but its G2 drain did not finish by the deadline
+                    tracing::warn!(status = status.name(), code = %e.code(), "exec: bucket policy committed; its drain is incomplete");
+                } else {
+                    tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                }
                 failure(status, &e)
             }
         }
@@ -3725,10 +3771,11 @@ impl ExecConn for SessionExec {
         // EX-D0-11: the provider calls it makes become child spans under its own span ID
         // the span start in ns, from the span clock its children use too (record times stay on `unix_ns`)
         let (start_ns, started) = (super::spans::now_unix_ns(), Instant::now());
-        // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B)
+        // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B);
+        // D36 (q66): only while one is awaited (`warm::awaiting` at the write's metadata waits), never for its whole life
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
-            .map(super::warm::WarmWorker::busy);
+            .map(super::warm::WarmWorker::arm);
         super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
@@ -3878,10 +3925,12 @@ impl SessionExec {
                 Some(match (h, &carried) {
                     (Some(h), Ok(set)) => {
                         let t = super::spans::Timer::start();
+                        let waiting = super::warm::awaiting();
                         let r = self
                             .host
                             .rt
                             .block_on(self.host.reads.guards_current(h, &scope, set));
+                        drop(waiting);
                         // in the view's snapshot, its own span class (D37 item C (b) step 2: the cost split from the view)
                         t.end("cp019.guards", r.is_ok());
                         r
@@ -3971,8 +4020,11 @@ impl SessionExec {
                 }
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
-                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. A bucket the
-                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
+                // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
+                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
+                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
+                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -3983,7 +4035,7 @@ impl SessionExec {
                 match super::put_admit::then_put(
                     &*gate,
                     package,
-                    list.as_deref().map(|l| (l, meta.authority())),
+                    package.map(|_| (list.as_deref(), meta.authority())),
                     |f| rt.block_on(f),
                     &ctx,
                     t,

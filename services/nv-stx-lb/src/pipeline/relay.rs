@@ -906,7 +906,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
             // R4: the GET's capability is the child span `lb.capability`, as the PUT's (bed_spans)
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let token = issue_with(None, None, all, CapKind::ObjectRead);
             timer.end("lb.capability", token.is_ok());
             let token = token?;
@@ -1074,7 +1074,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead);
             timer.end("lb.capability", token.is_ok());
             let token = token?;
@@ -1193,7 +1193,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let token = issue_object_io(
             &ctx,
             r.decided,
@@ -1311,13 +1311,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Ok(Relayed::Response(rendered));
         };
         Self::send_continue(&r, body).await?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let pumped = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
             .await;
         timer.end("lb.body", pumped.is_ok());
         let (md5, sha256, validated) = pumped?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let committed = put.finish(peer, md5, sha256, validated).await;
         timer.end("exec.finish", committed.is_ok());
         let committed = committed.map_err(exec_err)?;
@@ -1606,7 +1606,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
     let framed = super::render::frame(&rendered, true, close);
     // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
-    let timer = crate::bed_spans::Timer::start();
+    let timer = crate::spans::Timer::start();
     let replied = body.write_all(&framed).await.and(body.flush().await);
     timer.end("lb.reply_head", replied.is_ok());
     replied.map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
@@ -1738,7 +1738,7 @@ mod md5_lane_tests {
             .collect();
         for len in [0, 1, INLINE_WINDOW, body.len()] {
             let part = body.get(..len).unwrap_or_default();
-            let got = crate::session::tests::rt().block_on(async {
+            let got = crate::session::harness::rt().block_on(async {
                 let mut lane = Md5Lane::spawn();
                 for w in part.chunks(INLINE_WINDOW) {
                     lane.push(w.to_vec()).await.expect("push");

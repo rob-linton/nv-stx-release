@@ -50,6 +50,10 @@ mod legal_hold_tests;
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
 
+// S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
+
 const T: [u8; 16] = [0x11; 16];
 /// The namespace the endpoint binds.
 const A: [u8; 16] = [0x22; 16];
@@ -1833,6 +1837,7 @@ fn answers_logged(
     gate: &'static super::warn_gate::WarnGate,
     heads: Vec<Vec<u8>>,
 ) -> (Vec<Answer>, Vec<String>) {
+    crate::log::hold_a_second_dispatcher();
     let log = Arc::new(AllLog::default());
     let out = tracing::subscriber::with_default(Arc::clone(&log), || {
         tracing::callsite::rebuild_interest_cache();
@@ -1898,6 +1903,7 @@ fn pre_auth_warnings_are_rate_limited_and_verified_ones_are_not() {
             .all(|a| a.response.status == 503 && a.stage == Stage::Authorized)
     );
     let log = Arc::new(AllLog::default());
+    crate::log::hold_a_second_dispatcher();
     tracing::subscriber::with_default(Arc::clone(&log), || {
         tracing::callsite::rebuild_interest_cache();
         // the next window's first line carries the count
@@ -1942,6 +1948,7 @@ fn a_signed_connections_end_is_never_hidden_by_the_anonymous_budget() {
         why: "transport",
     };
     let log = Arc::new(AllLog::default());
+    crate::log::hold_a_second_dispatcher();
     tracing::subscriber::with_default(Arc::clone(&log), || {
         tracing::callsite::rebuild_interest_cache();
         for _ in 0..5 {
@@ -2033,6 +2040,7 @@ fn create_tenant_principal_renders_the_secret_once_and_logs_none_of_it() {
     let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
     let rid = mint();
     let log = Arc::new(AllLog::default());
+    crate::log::hold_a_second_dispatcher();
     let (ok, short, lower) = tracing::subscriber::with_default(Arc::clone(&log), || {
         tracing::callsite::rebuild_interest_cache();
         (
@@ -2523,6 +2531,7 @@ fn principal_create(inline: bool) {
     ];
     let seen_in = Arc::clone(&seen);
     let log = Arc::new(AllLog::default());
+    crate::log::hold_a_second_dispatcher();
     let ((a, written, verdicts), held, _) =
         tracing::subscriber::with_default(Arc::clone(&log), || {
             tracing::callsite::rebuild_interest_cache();
