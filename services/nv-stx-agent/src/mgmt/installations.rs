@@ -4,7 +4,9 @@
 //! helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
 //! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
-//! then the outcome).
+//! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
+//! instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the latest
+//! active record and rate-limited.
 //!
 //! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13); the cluster listener never
 //!   reaches here (`session::route` answers it first).
@@ -116,6 +118,28 @@ struct Started {
     from: u64,
     epoch: DevelopmentEpoch,
     /// The `0x8032` `activating` record's seq: the helper requests' `journal_seq`.
+    seq: u64,
+}
+
+impl Started {
+    /// What its helper requests are bound to, at `seq`.
+    const fn bound(&self, seq: u64) -> Bound {
+        Bound {
+            installation_id: self.installation_id,
+            node: self.node,
+            epoch: self.epoch,
+            seq,
+        }
+    }
+}
+
+/// What one helper request is bound to: the installation it serves (for the logs), the node, the persisted
+/// development epoch and the `0x8032` record's seq.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    installation_id: InstallationId,
+    node: NodeId,
+    epoch: DevelopmentEpoch,
     seq: u64,
 }
 
@@ -538,16 +562,17 @@ fn name(code: ErrorCode) -> String {
 fn run(p: &PackageHost, s: &Started) {
     // plan decision 1: the `activating` record was just appended; the instance leaves the run set until it is active
     p.reconcile_providers();
+    let bound = s.bound(s.seq);
     let step = match ask(
         p,
-        s,
+        &bound,
         HelperAction::InstallRelease {
             artifact: s.artifact,
         },
     ) {
         Step::Executed => ask(
             p,
-            s,
+            &bound,
             HelperAction::ActivateGeneration {
                 target: ActivationTarget::Installation(s.instance),
                 artifact: s.artifact,
@@ -557,56 +582,114 @@ fn run(p: &PackageHost, s: &Started) {
         other => other,
     };
     if let Some(active_seq) = finish(p, s, step) {
-        start_unit(p, s, active_seq);
+        start_unit(p, &s.bound(active_seq), s.instance, s.artifact);
     }
     p.reconcile_providers();
 }
 
-/// The helper `UnitControl Start` of `s`'s provider socket, authorized by the `active` record at `active_seq` (S2.2
-/// task 5d-b-1). The helper reads that record itself; its answer is logged, and the effective state comes from the
-/// supervisor's HELLO, never from this answer.
-fn start_unit(p: &PackageHost, s: &Started, active_seq: u64) {
-    let unit = provider_run::provider_socket(s.instance);
+/// The helper `UnitControl Start` of `instance`'s provider socket, authorized by the `active` record at `b.seq` (S2.2
+/// task 5d-b-1). The helper reads that record itself; its answer is logged and returned, and the effective state comes
+/// from the supervisor's HELLO, never from this answer.
+fn start_unit(
+    p: &PackageHost,
+    b: &Bound,
+    instance: HostedInstance,
+    artifact: ArtifactDigest,
+) -> Step {
+    let unit = provider_run::provider_socket(instance);
     let Ok(unit) = unit.parse() else {
         tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");
-        return;
-    };
-    let authorized = Started {
-        seq: active_seq,
-        ..s.clone()
+        return Step::Refused(name(err::ERR_INTERNAL));
     };
     let step = ask(
         p,
-        &authorized,
+        b,
         HelperAction::UnitControl {
             unit,
             op: UnitOp::Start,
-            expected_release: s.artifact,
+            expected_release: artifact,
             // SEAM-19 INV-DEP-34: a provider unit takes no instance token
             instance_token: None,
         },
     );
-    match step {
+    match &step {
         Step::Executed => tracing::info!(
-            f.installation_id = %s.installation_id.to_text(),
-            f.instance = s.instance.as_str(),
-            f.journal_seq = active_seq,
+            f.installation_id = %b.installation_id.to_text(),
+            f.instance = instance.as_str(),
+            f.journal_seq = b.seq,
             "plugin installation: the provider socket started"
         ),
         other => tracing::warn!(
-            f.installation_id = %s.installation_id.to_text(),
-            f.instance = s.instance.as_str(),
-            f.journal_seq = active_seq,
+            f.installation_id = %b.installation_id.to_text(),
+            f.instance = instance.as_str(),
+            f.journal_seq = b.seq,
             outcome = ?other,
             "plugin installation: the provider socket did not start; the provider stays unavailable"
         ),
     }
+    step
 }
 
-/// Queues one helper request for `s` and waits for its result, through [`helper::submit`]: one request in the helper
-/// queue at a time, for every producer that names the same queue directory. A failed submit is a refusal only when
-/// the request provably never reached the helper; otherwise the outcome is unknown.
-fn ask(p: &PackageHost, s: &Started, action: HelperAction) -> Step {
+/// The [`Starter`](super::providers::Starter) the provider set re-issues a missing socket's Start through (S2.2 task
+/// 5d-b-1, fsp01 10 November 2026: a refused Start was never re-issued). It holds the store weakly (the store holds
+/// the set).
+pub(crate) fn starter(p: &Arc<PackageHost>) -> super::providers::Starter {
+    let weak = Arc::downgrade(p);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        weak.upgrade()
+            .is_some_and(|p| restart_unit(&p, instance, seq) == Step::Executed)
+    })
+}
+
+/// Re-issues `instance`'s `UnitControl Start` bound to the `0x8032` record at `seq`, only while that record is still
+/// the instance's latest and runs (active and enabled): its artifact is the `expected_release`, the persisted epoch
+/// and the node ID are read now, under the store's hold. Anything else queues nothing. Blocking (the helper wait).
+fn restart_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
+    let read = p.install_txn(|t| {
+        let fold = provider_run::fold(t.journal.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        // SEAM-19 INV-DEP-34: the Start is bound to the instance's latest record, and only an active, enabled one
+        let (installation_id, artifact) = fold
+            .latest(instance.as_str())
+            .filter(|(s, r)| *s == seq && provider_run::runs(r))
+            .map(|(_, r)| (r.installation_id, r.artifact))
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        Ok((
+            Bound {
+                installation_id,
+                node,
+                epoch: t.mode.epoch,
+                seq,
+            },
+            ArtifactDigest(artifact),
+        ))
+    });
+    match read {
+        Ok((b, artifact)) => start_unit(p, &b, instance, artifact),
+        Err(code) => {
+            tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
+                "installations: the provider start is no longer owed; nothing queued");
+            Step::Refused(name(code))
+        }
+    }
+}
+
+/// Queues one helper request bound to `s` and waits for its result, through [`helper::submit`]: one request in the
+/// helper queue at a time, for every producer that names the same queue directory. A failed submit is a refusal only
+/// when the request provably never reached the helper; otherwise the outcome is unknown.
+fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
         return Step::Refused(name(err::ERR_INTERNAL));

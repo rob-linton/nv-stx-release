@@ -646,6 +646,138 @@ fn s22_5db1_after_active_a_start_is_queued_with_the_active_records_seq() {
     assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
 }
 
+/// The `UnitControl` requests [`refuses_the_first_start`] has answered (only the test below uses it).
+static STARTS_ANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Executes everything but the first `UnitControl`, which it refuses as the card's helper did (fsp01, 10 November
+/// 2026: no `/usr/local/lib/systemd/system`).
+fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl { .. } if STARTS_ANSWERED.fetch_add(1, Ordering::SeqCst) == 0 => {
+            (Outcome::Refused, Some("DEP_HELPER_REFUSED"))
+        }
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// S2.2 task 5d-b-1 fix (fsp01, 10 November 2026: a refused Start was never re-issued). The helper refuses the
+/// installation's `UnitControl Start`; the provider set, its supervisor finding no socket, re-issues it through the
+/// same store, bound to the `active` record's seq with the installed artifact, and the second attempt executes. The
+/// provider then listens (as systemd's socket start would make it) and the supervisor's session comes up: `running`.
+/// Nothing more is re-issued once the socket is there.
+#[test]
+fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use nv_stx_cp_023_admin::provider::{self as cp023, ProviderConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-restart");
+    stage(&d.0);
+    // the admitted release the supervisor derives before it dials (the helper's ActivateGeneration lays it out)
+    crate::release::tests::lay_out(&d.0, &[]);
+    fs::create_dir_all(d.0.join("run/providers/cp-023")).unwrap();
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = h.packages.as_ref().unwrap();
+    let uid = fs::metadata(&d.0).unwrap().uid();
+    let dir = d.0.clone();
+    let set = Arc::new(
+        ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        // the first re-issue is at once (none before); the interval keeps a third from racing the socket's bind below
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(20)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(p),
+    );
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_the_first_start);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // the refused start does not fail the installation: it is active
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(4),
+        [
+            "install_release",
+            "activate_generation",
+            "unit_control",
+            "unit_control"
+        ]
+    );
+    let active = journal_frames(&h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version).unwrap().state
+                    == InstallationState::Active
+        })
+        .unwrap()
+        .seq;
+    {
+        let seen = helper.seen.lock().unwrap();
+        let (first, again) = (&seen[2], &seen[3]);
+        assert_ne!(first.request_id, again.request_id);
+        for start in [first, again] {
+            assert_eq!(start.journal_seq, active);
+            assert_eq!(start.node_id, seen[0].node_id);
+            assert_eq!(
+                start.expected_development_epoch,
+                seen[0].expected_development_epoch
+            );
+            match &start.action {
+                HelperAction::UnitControl {
+                    unit,
+                    op,
+                    expected_release,
+                    instance_token,
+                } => {
+                    assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                    assert_eq!(*op, nv_stx_config::helper::UnitOp::Start);
+                    assert_eq!(*expected_release, provider());
+                    assert_eq!(*instance_token, None);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    // the start path: the socket now listens, and the supervisor's verified session comes up
+    let listener =
+        std::os::unix::net::UnixListener::bind(d.0.join("run/providers/cp-023/nvpv.sock")).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = Arc::clone(&stop);
+    let release = crate::release::tests::D;
+    let mut digest = [0u8; 32];
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&release[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let cfg = ProviderConfig {
+        release_digest: digest,
+        host_uid: uid,
+    };
+    let served = std::thread::spawn(move || cp023::serve_listener(&listener, &cfg, &s2));
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Running);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        helper.verbs().len(),
+        4,
+        "a start was re-issued with the socket up"
+    );
+    set.stop_all();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(d.0.join("run/providers/cp-023/nvpv.sock"));
+    assert!(served.join().unwrap() >= 1);
+    drop(helper);
+}
+
 fn refuses_install(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
     match req.action {
         HelperAction::InstallRelease { .. } => {

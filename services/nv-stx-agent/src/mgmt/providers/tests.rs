@@ -147,7 +147,12 @@ struct Provider {
 
 impl Provider {
     fn start(b: &Bed, digest: [u8; 32], host_uid: u32) -> Self {
-        let path = b.0.join("run").join(SOCKET);
+        Self::start_at(&b.0, digest, host_uid)
+    }
+
+    /// [`Provider::start`] on the bed directory `dir`.
+    fn start_at(dir: &Path, digest: [u8; 32], host_uid: u32) -> Self {
+        let path = dir.join("run").join(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let cfg = ProviderConfig {
@@ -1150,4 +1155,182 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
         p23.finish() >= 1,
         "the clean journal's supervisor never reached the provider"
     );
+}
+
+// S2.2 task 5d-b-1 fix (fsp01, 10 November 2026): a refused Start was never re-issued.
+
+/// The starts a test's [`Starter`] was asked for, in order.
+type Asked = Arc<Mutex<Vec<(HostedInstance, u64)>>>;
+
+/// Polls until `asked` holds at least `n` entries (or `within` passes); the count then.
+fn asked_at_least(asked: &Asked, n: usize, within: Duration) -> usize {
+    let until = Instant::now() + within;
+    while asked.lock().unwrap().len() < n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    asked.lock().unwrap().len()
+}
+
+/// Polls until the set's supervisor reports the socket missing.
+fn wait_missing(set: &ProviderSet) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !set.any_missing() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    set.any_missing()
+}
+
+/// ALLOW: CP-023 in the run set from the journal (active at seq 4) with no socket: its Start is re-issued bound to seq
+/// 4; the first is refused and re-issued after the restart interval, never sooner (rate limit); the second executes
+/// (the starter binds the socket, as systemd's socket start would) and the supervisor's session comes up, after which
+/// nothing more is re-issued.
+#[test]
+fn s22_5db1_a_refused_start_is_reissued_by_reconcile_and_the_second_starts_it() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("restart");
+    let uid = own_uid(&b);
+    // longer than the fast backoff's 400 ms cap, so the supervisor redials the new socket before the next re-issue
+    let interval = Duration::from_millis(1200);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(20)),
+    );
+    let journal = journal_of(vec![install_frame(4, "cp-023", Active, 1)], false);
+    set.reconcile(&journal);
+    assert!(
+        wait_missing(&set),
+        "the supervisor never reported the socket missing"
+    );
+    let asked: Asked = Arc::default();
+    let provider: Arc<Mutex<Option<Provider>>> = Arc::default();
+    let (a, p, dir) = (Arc::clone(&asked), Arc::clone(&provider), b.0.clone());
+    let started = Instant::now();
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            let mut a = a.lock().unwrap();
+            a.push((instance, seq));
+            if a.len() == 1 {
+                return false; // the helper refused it
+            }
+            *p.lock().unwrap() = Some(Provider::start_at(&dir, exe_digest(), uid));
+            true
+        }),
+    );
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let first = started.elapsed();
+    assert!(asked_at_least(&asked, 2, Duration::from_secs(5)) >= 2);
+    let second = started.elapsed();
+    assert!(
+        second.saturating_sub(first) >= interval.saturating_sub(Duration::from_millis(30)),
+        "re-issued {:?} after the first, inside the {interval:?} interval",
+        second.saturating_sub(first)
+    );
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
+    let [s23, s20] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    // the socket is there: nothing more is re-issued
+    std::thread::sleep(interval.saturating_mul(2));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    set.stop_all();
+    let p = provider.lock().unwrap().take().unwrap();
+    assert!(p.finish() >= 1);
+}
+
+/// DENY: a persistent refusal is re-issued at most once per restart interval, never spun.
+#[test]
+fn s22_5db1_a_persistent_refusal_is_rate_limited() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("restart-limit");
+    let uid = own_uid(&b);
+    let interval = Duration::from_millis(300);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(5)),
+    );
+    let journal = journal_of(vec![install_frame(4, "cp-023", Active, 1)], false);
+    set.reconcile(&journal);
+    assert!(wait_missing(&set));
+    let asked: Asked = Arc::default();
+    let a = Arc::clone(&asked);
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            a.lock().unwrap().push((instance, seq));
+            false
+        }),
+    );
+    let window = Duration::from_millis(1300);
+    std::thread::sleep(window);
+    let n = asked.lock().unwrap().len();
+    // one at once, then at most one per interval: 1 + 1300/300 = 5 at the very most
+    assert!((2..=5).contains(&n), "{n} starts in {window:?}");
+    // reconcile itself respects the same limit
+    for _ in 0..20 {
+        set.reconcile(&journal);
+    }
+    assert!(asked.lock().unwrap().len() <= n + 1);
+    set.stop_all();
+}
+
+/// DENY: a node.toml-fallback instance (no `0x8032` record ever) never gets a helper Start, socket missing or not;
+/// A1: on an unreadable journal nothing is started either.
+#[test]
+fn s22_5db1_no_start_for_a_node_toml_instance_or_an_unreadable_journal() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("restart-deny");
+    let uid = own_uid(&b);
+    let tick = Duration::from_millis(10);
+    let window = Duration::from_millis(500);
+    // node.toml hosts CP-023 and the journal has no record of it
+    let set =
+        Arc::new(provider_set(&b, uid, &["cp-023"]).with_restart_timing(Duration::ZERO, tick));
+    let empty = journal_of(Vec::new(), false);
+    set.reconcile(&empty);
+    assert!(wait_missing(&set));
+    let asked: Asked = Arc::default();
+    let a = Arc::clone(&asked);
+    set.start_restarts(
+        Arc::clone(&empty),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            a.lock().unwrap().push((instance, seq));
+            false
+        }),
+    );
+    std::thread::sleep(window);
+    set.reconcile(&empty);
+    assert!(asked.lock().unwrap().is_empty());
+    set.stop_all();
+
+    // A1: CP-023 runs from a clean journal, then the journal becomes read-only: no Start
+    let set = Arc::new(provider_set(&b, uid, &[]).with_restart_timing(Duration::ZERO, tick));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    assert!(wait_missing(&set));
+    frames.lock().unwrap().1 = true;
+    let asked: Asked = Arc::default();
+    let a = Arc::clone(&asked);
+    set.start_restarts(
+        Arc::clone(&journal),
+        Arc::new(move |instance: HostedInstance, seq: u64| {
+            a.lock().unwrap().push((instance, seq));
+            false
+        }),
+    );
+    std::thread::sleep(window);
+    set.reconcile(&journal);
+    assert!(asked.lock().unwrap().is_empty());
+    // PRESERVE: the same set, the journal clean again, re-issues it
+    frames.lock().unwrap().1 = false;
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    assert_eq!(asked.lock().unwrap()[0].1, 4);
+    set.stop_all();
 }

@@ -29,15 +29,16 @@ use std::io::Read;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_config::bootstrap::Providers;
+use nv_stx_config::helper::HostedInstance;
 use nv_stx_config::provider_run::{self, RunSource};
 use nv_stx_extension_api::provider_channel::host::{
-    FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
 
 use crate::bootstrap_store::Journal;
@@ -298,6 +299,9 @@ impl Control {
 pub(crate) struct Supervisor {
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
+    /// Set while the last dial found no socket at the instance's path (`EXT_PROVIDER_MISSING`): the unit is not
+    /// listening, so a `UnitControl Start` may be owed ([`ProviderSet::restart_missing`]).
+    missing: Arc<AtomicBool>,
 }
 
 impl Supervisor {
@@ -320,21 +324,28 @@ impl Supervisor {
     fn spawn(status: &ProviderStatus, cfg: SupervisorConfig) -> Option<Self> {
         status.set(ProviderState::Unavailable);
         let control = Arc::new(Control::default());
-        let (s, c) = (status.clone(), Arc::clone(&control));
+        let missing = Arc::new(AtomicBool::new(false));
+        let (s, c, m) = (status.clone(), Arc::clone(&control), Arc::clone(&missing));
         let instance = cfg.spec.instance;
         match std::thread::Builder::new()
             .name(cfg.spec.thread.to_owned())
-            .spawn(move || run(&cfg, &s, &c))
+            .spawn(move || run(&cfg, &s, &c, &m))
         {
             Ok(thread) => Some(Self {
                 control,
                 thread: Some(thread),
+                missing,
             }),
             Err(e) => {
                 tracing::warn!(provider = instance, error = %e, "provider supervisor: the thread did not start");
                 None
             }
         }
+    }
+
+    /// Whether the last dial found no socket at the instance's path.
+    fn socket_missing(&self) -> bool {
+        self.missing.load(Ordering::SeqCst)
     }
 
     /// Ends supervision: an open session gets `SHUTDOWN`, then the thread is joined. Blocking; call it off the
@@ -378,15 +389,41 @@ pub(crate) fn run_set(journal: &dyn Journal, hosted: &Providers) -> Result<RunSe
 /// How a [`ProviderSet`] builds an instance's supervisor configuration.
 pub(crate) type ConfigFor = Box<dyn Fn(&'static ProviderSpec) -> SupervisorConfig + Send + Sync>;
 
+/// Queues the helper's `UnitControl Start` of `instance`'s socket bound to the `0x8032` record at `seq`, and waits for
+/// its result (through `helper::submit`, one request in the helper queue at a time); true when the helper executed it.
+/// Blocking: [`ProviderSet`] runs it on its own short-lived thread.
+pub(crate) type Starter = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>;
+
+/// The least time between two `UnitControl Start` requests the agent re-issues for one instance
+/// ([`ProviderSet::restart_missing`]), so that a persistent refusal cannot spin the helper queue.
+pub(crate) const RESTART_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the restart ticker ([`ProviderSet::start_restarts`]) looks for a journal-started instance whose socket
+/// is missing. Its first look, a tick after agent start, is the "once at agent start" re-issue.
+pub(crate) const RESTART_TICK: Duration = Duration::from_secs(5);
+
+/// One instance's re-issued Start: whether one is in flight, and when the last one was queued.
+#[derive(Default)]
+struct Restart {
+    in_flight: Arc<AtomicBool>,
+    last: Option<Instant>,
+}
+
 /// The agent's provider supervisors, matched to the run set (S2.2 task 5d-b-1, plan decision 1): one fixed status per
 /// [`HOSTED`] instance, shared with the routes, and a running [`Supervisor`] for each instance in the run set. The run
 /// set is computed at start and after every `0x8032` append ([`ProviderSet::reconcile`]); supervisors are added and
-/// removed to match it.
+/// removed to match it. A journal-started instance whose socket is missing gets its `UnitControl Start` re-issued
+/// ([`ProviderSet::restart_missing`]).
 pub(crate) struct ProviderSet {
     hosted: Providers,
     statuses: [ProviderStatus; 2],
     cfg: ConfigFor,
     running: Mutex<[Option<Supervisor>; 2]>,
+    starter: OnceLock<Starter>,
+    restarts: Mutex<[Restart; 2]>,
+    restart_interval: Duration,
+    restart_tick: Duration,
+    ticker: Mutex<Option<(Arc<Control>, JoinHandle<()>)>>,
 }
 
 impl ProviderSet {
@@ -400,6 +437,46 @@ impl ProviderSet {
             ],
             cfg,
             running: Mutex::new([None, None]),
+            starter: OnceLock::new(),
+            restarts: Mutex::new([Restart::default(), Restart::default()]),
+            restart_interval: RESTART_INTERVAL,
+            restart_tick: RESTART_TICK,
+            ticker: Mutex::new(None),
+        }
+    }
+
+    /// The same set with a test's restart interval and tick.
+    #[cfg(test)]
+    pub(crate) fn with_restart_timing(mut self, interval: Duration, tick: Duration) -> Self {
+        self.restart_interval = interval;
+        self.restart_tick = tick;
+        self
+    }
+
+    /// Sets how a missing socket's Start is re-issued (once), then starts the restart ticker: every
+    /// [`RESTART_TICK`] it re-runs [`Self::restart_missing`] over `journal`'s run set, on its own thread, until
+    /// [`Self::stop_all`]. The ticker holds the set weakly.
+    pub(crate) fn start_restarts(
+        self: &Arc<Self>,
+        journal: Arc<Mutex<dyn Journal>>,
+        starter: Starter,
+    ) {
+        if self.starter.set(starter).is_err() {
+            return;
+        }
+        let control = Arc::new(Control::default());
+        let (weak, c) = (Arc::downgrade(self), Arc::clone(&control));
+        let tick = self.restart_tick;
+        match std::thread::Builder::new()
+            .name("nvstx-provider-restart".to_owned())
+            .spawn(move || restart_ticker(&weak, &journal, &c, tick))
+        {
+            Ok(t) => {
+                *self.ticker.lock().unwrap_or_else(PoisonError::into_inner) = Some((control, t));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "providers: the restart ticker did not start; a refused provider start is re-issued only at the next 0x8032 append");
+            }
         }
     }
 
@@ -418,13 +495,80 @@ impl ProviderSet {
             .map_or(ProviderState::NotInstalled, |(_, st)| st.get())
     }
 
-    /// The run set of `journal` (read under its lock, released before any supervisor changes), applied.
+    /// The run set of `journal` (read under its lock, released before any supervisor changes), applied, then any
+    /// owed Start re-issued ([`Self::restart_missing`]).
     pub(crate) fn reconcile(&self, journal: &Mutex<dyn Journal>) {
-        let run = match journal.lock() {
+        let run = self.read_run_set(journal);
+        self.apply(&run);
+        self.restart_missing(&run);
+    }
+
+    fn read_run_set(&self, journal: &Mutex<dyn Journal>) -> Result<RunSet, String> {
+        match journal.lock() {
             Ok(j) => run_set(&*j, &self.hosted),
             Err(_) => Err("the host journal's lock is poisoned".to_owned()),
+        }
+    }
+
+    /// Whether any supervised instance's socket is missing (the ticker reads the journal only then).
+    fn any_missing(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flatten()
+            .any(Supervisor::socket_missing)
+    }
+
+    /// Re-issues the `UnitControl Start` of every instance that is in `run` from the journal
+    /// (`RunSource::Journal { seq }`: its latest `0x8032` record is active and enabled) and whose supervisor reports
+    /// its socket missing, bound to that record's seq, unless one is in flight for it or the last was queued less than
+    /// the restart interval ago (none yet: at once). Each runs the [`Starter`] on its own thread, so this never blocks.
+    /// Never for a node.toml-fallback instance (no `0x8032` record: the helper would refuse it), and nothing on `Err`
+    /// (A1: an unreadable journal starts nothing).
+    pub(crate) fn restart_missing(&self, run: &Result<RunSet, String>) {
+        let (Ok(run), Some(starter)) = (run, self.starter.get()) else {
+            return;
         };
-        self.apply(&run);
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut restarts = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+        for ((spec, slot), restart) in HOSTED.iter().zip(running.iter()).zip(restarts.iter_mut()) {
+            // SEAM-19 INV-DEP-34: only the journal starts a provider unit; a node.toml-hosted instance is never started
+            let Some(RunSource::Journal { seq }) = run.get(spec.instance) else {
+                continue;
+            };
+            if !slot.as_ref().is_some_and(Supervisor::socket_missing)
+                || restart.in_flight.load(Ordering::SeqCst)
+                || restart
+                    .last
+                    .is_some_and(|t| t.elapsed() < self.restart_interval)
+            {
+                continue;
+            }
+            let Ok(instance) = spec.instance.parse::<HostedInstance>() else {
+                continue;
+            };
+            let seq = *seq;
+            restart.in_flight.store(true, Ordering::SeqCst);
+            restart.last = Some(Instant::now());
+            tracing::warn!(
+                provider = spec.instance,
+                f.journal_seq = seq,
+                "providers: the provider socket is missing; re-issuing its start"
+            );
+            let (start, flag) = (Arc::clone(starter), Arc::clone(&restart.in_flight));
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-provider-start".to_owned())
+                .spawn(move || {
+                    let executed = start(instance, seq);
+                    flag.store(false, Ordering::SeqCst);
+                    executed
+                });
+            if let Err(e) = spawned {
+                restart.in_flight.store(false, Ordering::SeqCst);
+                tracing::warn!(provider = spec.instance, error = %e, "providers: the start thread did not start");
+            }
+        }
     }
 
     /// Matches the supervisors to `run`. A1: on `Err`, nothing new starts, running supervisors stay as they are and
@@ -461,8 +605,18 @@ impl ProviderSet {
         }
     }
 
-    /// Ends every supervisor (agent stop). Blocking; call it off the async runtime.
+    /// Ends the restart ticker and every supervisor (agent stop). Blocking; call it off the async runtime. A Start
+    /// already handed to the helper is not withdrawn; its thread ends with its result or the helper wait.
     pub(crate) fn stop_all(&self) {
+        let ticker = self
+            .ticker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((control, t)) = ticker {
+            control.signal();
+            let _ = t.join();
+        }
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         for slot in running.iter_mut() {
             if let Some(sup) = slot.take() {
@@ -479,12 +633,36 @@ impl Drop for Supervisor {
     }
 }
 
+/// The restart ticker ([`ProviderSet::start_restarts`]): every `tick`, while the set lives and is not stopped, the
+/// owed Starts of the journal's run set. The journal is read only when some socket is missing.
+fn restart_ticker(
+    set: &Weak<ProviderSet>,
+    journal: &Mutex<dyn Journal>,
+    control: &Control,
+    tick: Duration,
+) {
+    while !control.wait(tick) {
+        let Some(set) = set.upgrade() else {
+            return;
+        };
+        if set.any_missing() {
+            let run = set.read_run_set(journal);
+            set.restart_missing(&run);
+        }
+    }
+}
+
 /// The supervision loop (R3).
-fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
+fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missing: &AtomicBool) {
     let instance = cfg.spec.instance;
     let mut delay = cfg.backoff.initial;
     while !control.stopped() {
-        match open(cfg) {
+        let opened = open(cfg);
+        missing.store(
+            matches!(&opened, Err(e) if e.socket_missing),
+            Ordering::SeqCst,
+        );
+        match opened {
             Ok((session, watch, digest)) => {
                 control.set_live(watch.try_clone().ok());
                 if control.stopped() {
@@ -504,9 +682,9 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                 }
                 tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
-            Err(why) => {
+            Err(e) => {
                 status.set(ProviderState::Unavailable);
-                tracing::warn!(provider = instance, reason = %why, "provider unavailable");
+                tracing::warn!(provider = instance, reason = %e.why, "provider unavailable");
             }
         }
         if control.wait(delay) {
@@ -516,14 +694,33 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
     }
 }
 
+/// Why [`open`] did not bring a session up.
+struct OpenError {
+    why: String,
+    /// The dial found no socket at the path (`ChannelError::Missing`): the unit is not listening.
+    socket_missing: bool,
+}
+
+impl From<String> for OpenError {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            socket_missing: false,
+        }
+    }
+}
+
 /// Derive the admitted release, resolve the account, connect and run the handshake. Nothing is dialled unless the
 /// release is admitted and the account resolves.
-fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
+fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), OpenError> {
     let spec = cfg.spec;
     let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
-    let stream = HostSession::dial(&cfg.socket).map_err(|e| format!("{e:?}"))?;
+    let stream = HostSession::dial(&cfg.socket).map_err(|e| OpenError {
+        socket_missing: matches!(e, ChannelError::Missing(_)),
+        why: format!("{e:?}"),
+    })?;
     let watch = stream
         .try_clone_stream()
         .map_err(|e| format!("socket clone failed: {}", e.kind()))?;

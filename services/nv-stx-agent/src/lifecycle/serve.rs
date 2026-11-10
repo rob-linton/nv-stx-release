@@ -580,6 +580,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // a journal-started instance whose socket is missing gets its Start re-issued: a tick after start, then at
+        // most once per RESTART_INTERVAL (fsp01, 10 November 2026: a refused Start was never re-issued)
+        provider_set.start_restarts(
+            std::sync::Arc::clone(&provider_journal),
+            mgmt::installations::starter(p),
+        );
     }
     let [cp023_status, cp020_status] = provider_set.statuses();
     let claim_host = claim_host
