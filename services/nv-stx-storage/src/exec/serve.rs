@@ -790,7 +790,9 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         };
-        let namespaces = self.source.source().namespaces();
+        // main's `ExecSource::window_source`: the bed's (holder count, namespaces); a product source keeps no window
+        let window = self.source.window_source();
+        let namespaces = window.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
         loop {
             match super::node_window::own_rows_clear(&port, node, &namespaces) {
                 Ok(true) => break,
@@ -809,9 +811,10 @@ impl<S: ExecSource> ExecHost<S> {
         }
         // #1870: every node of a multi-holder bed starts its window, a one-sync-off or two-sync node too (review L1)
         if let Some(b) = self.bench.as_ref()
-            && super::bench_ack::starts_window(b, self.source.source().holder_count())
+            && let Some((holders, namespaces)) = window
+            && super::bench_ack::starts_window(b, holders)
         {
-            self.start_window(b);
+            self.start_window(b, namespaces);
         }
         if let Some(b) = self.bench.as_ref() {
             b.mark_replayed();
