@@ -43,7 +43,8 @@ use nv_stx_auth::session::{
     VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
-    CONCEALED_CODES, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry, http_status_for,
+    CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    http_status_for,
 };
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
@@ -70,6 +71,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
+pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
@@ -141,6 +143,8 @@ pub(crate) struct Console {
     /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
     change_failed: std::sync::Mutex<audit::RefusalFold>,
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
+    pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -157,6 +161,10 @@ pub(crate) struct Console {
     /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
     /// INV-CON-48; [`crate::release_keys`]).
     release_points: crate::release_keys::ConsolePoints,
+    /// The egress policy and resolver of [`import`]'s dial (WP-D3-29 task 2 slice 2, R6): always nv-stx-net's
+    /// production pair outside tests; no configuration selects another.
+    egress_policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+    resolver: Arc<dyn nv_stx_net::egress::Resolve>,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -232,6 +240,7 @@ impl Console {
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
+            enrollment_polls: crate::metrics::EnrollmentPolls::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -240,9 +249,28 @@ impl Console {
             reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
                 rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
             ),
-            state_dir,
+            // R8: a part file left by an interrupted import is never a staged artifact
+            state_dir: {
+                import::clean_staging(&state_dir);
+                state_dir
+            },
             release_points,
+            // SEAM-12 INV-NET-28: the production policy and resolver, the only pair main can reach
+            egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+            resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
+    }
+
+    /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
+    #[cfg(test)]
+    pub(crate) fn with_egress(
+        mut self,
+        policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+        resolver: Arc<dyn nv_stx_net::egress::Resolve>,
+    ) -> Self {
+        self.egress_policy = policy;
+        self.resolver = resolver;
+        self
     }
 
     /// The wall clock in Unix milliseconds (the console's system clock at start plus its monotonic time since).
@@ -528,6 +556,8 @@ pub(crate) enum Answer {
     Tagged(u16, String, Vec<u8>),
     /// A problem document already rendered (one with `field_errors`, [`trust`]).
     ProblemBody(u16, Vec<u8>),
+    /// `200 OK` with a non-JSON body of the given `content-type` (`GET /v1/system/metrics`).
+    Text(&'static str, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -804,6 +834,10 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // SEAM-17 INV-MGT-34: a planned D/… row answers unsupported_feature, past the session, action and owner checks
+    if dev::planned(&head.method, &head.target) {
+        return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
+    }
     // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
     if let Some(rest) = head
         .target
@@ -826,7 +860,16 @@ async fn route<S: AsyncRead + Unpin>(
     if let Some(p) = jobs::path(&head.target) {
         return match (head.method.as_str(), p) {
             ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
-                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Ok(key) => {
+                    jobs::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
                 Err(code) => Answer::Problem(code, None),
             },
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
@@ -865,6 +908,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
+    let dev_run = dev::run_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -907,8 +951,19 @@ async fn route<S: AsyncRead + Unpin>(
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
         .filter(|r| !r.is_empty());
+    // `S/audit`'s request_id lookup: the bare path (no query, refused by the handler) or the path and a query
+    let audit_query = head.target.strip_prefix(audit::AUDIT_PATH).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('?')
+        }
+    });
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("GET", _) if audit_query.is_some() => {
+            audit::lookup(audit_query.unwrap_or_default(), console)
+        }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
             change_password(&body, &session, source.clone(), console).await
@@ -1026,6 +1081,8 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
+        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
@@ -1070,6 +1127,9 @@ async fn route<S: AsyncRead + Unpin>(
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
         }
+        // nv-stx3's ruling R1 + A1: the sys-scope Prometheus text (console:administrators.admin, past the gate above);
+        // a read, no audit record
+        ("GET", crate::metrics::SYSTEM_METRICS_PATH) => system_metrics(console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(&session, console),
@@ -1120,6 +1180,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::BuildPath::Collection(ds))) => dev::builds(ds, console),
             ("GET", Some(dev::BuildPath::Item(ds, n))) => dev::build(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/runs routes (SEAM-17 §3.18.5; WP-D1-09)
+        (method, _) if dev_run.is_some() => match (method, dev_run) {
+            ("POST", Some(dev::RunPath::Collection(ds))) => {
+                dev::submit_run(ds, &body, &session, console).await
+            }
+            ("POST", Some(dev::RunPath::Cancel(ds, n))) => {
+                dev::cancel_run(ds, n, &session, console).await
+            }
+            ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
+            ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {
@@ -1402,6 +1474,19 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
 }
 
+/// `GET /v1/system/metrics` (nv-stx3's ruling R1 + A1; SEAM-18 §3.11, scope class sys): the console's metric families
+/// through `export::prometheus::render` in the system scope, as `text/plain; version=0.0.4`. A render refusal is the
+/// internal 500.
+fn system_metrics(console: &Console) -> Answer {
+    match console.enrollment_polls.render_sys() {
+        Ok(text) => Answer::Text(crate::metrics::CONTENT_TYPE, text.into_bytes()),
+        Err(e) => {
+            tracing::error!(error = ?e, "console metrics: the sys-scope exposition was refused by the renderer");
+            Answer::Problem(err::ERR_INTERNAL, None)
+        }
+    }
+}
+
 const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1437,6 +1522,34 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     let request_id = RequestId::generate(&mut entropy()).ok()?;
     problem_of(code, status, &request_id, None)
+}
+
+/// The 422 `MGT_FIELD_INVALID` problem of one field: its `field_errors` names `field` at `pointer` with `constraint`,
+/// and never echoes the value.
+pub(crate) fn field_invalid(field: &str, pointer: String, constraint: &str) -> Answer {
+    let code = mgt::MGT_FIELD_INVALID;
+    let Some((status, body)) = problem(code, None) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let fe = FieldError {
+        code: "MGT_FIELD_INVALID".to_owned(),
+        field_id: field.to_owned(),
+        pointer,
+        schema_digest: String::new(),
+        constraint: constraint.to_owned(),
+        correction: String::new(),
+    };
+    let (Some(obj), Ok(fe)) = (doc.as_object_mut(), serde_json::to_value(vec![fe])) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    obj.insert("field_errors".to_owned(), fe);
+    serde_json::to_vec(&doc).map_or_else(
+        |_| Answer::Problem(err::ERR_INTERNAL, None),
+        |b| Answer::ProblemBody(status, b),
+    )
 }
 
 /// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or
@@ -1511,6 +1624,7 @@ fn render(a: Answer, scope: &audit::RequestScope) -> Option<Vec<u8>> {
         Answer::ProblemBody(status, body) => {
             Some(response(status, "application/problem+json", "", &body))
         }
+        Answer::Text(content_type, body) => Some(response(200, content_type, "", &body)),
         Answer::Problem(code, status) => problem_of(code, status, rq, reconcile_of(code, scope))
             .map(|(st, b)| response(st, "application/problem+json", "", &b)),
         Answer::Unauthenticated(code) => problem_of(code, Some(401), rq, None).map(|(st, b)| {
