@@ -104,15 +104,17 @@ fn carry(lo: i64, hi: i64, from_ns: u64, to_ns: u64, ppm: u32) -> Option<(i64, i
     ))
 }
 
-/// The largest set of intersecting intervals and its intersection (Marzullo); touching intervals intersect.
-fn marzullo(intervals: &[(i64, i64)]) -> (usize, i64, i64) {
+/// The largest set of intersecting intervals and its intersection (Marzullo); touching intervals intersect. `tied`
+/// is true when another region, disjoint from the returned one, is reached by an equally large set: the sources then
+/// agree on two different times and neither may be chosen (review HIGH, 10 November 2026; §3.15.4 step 3).
+fn marzullo(intervals: &[(i64, i64)]) -> (usize, i64, i64, bool) {
     // (value, 0 = start, 1 = end): starts sort before ends at the same value
     let mut edges: Vec<(i64, u8)> = intervals
         .iter()
         .flat_map(|&(l, h)| [(l, 0), (h, 1)])
         .collect();
     edges.sort_unstable();
-    let (mut count, mut best, mut lo, mut hi) = (0usize, 0usize, 0i64, 0i64);
+    let (mut count, mut best, mut lo, mut hi, mut tied) = (0usize, 0usize, 0i64, 0i64, false);
     for (i, &(v, kind)) in edges.iter().enumerate() {
         if kind == 0 {
             count += 1;
@@ -121,12 +123,16 @@ fn marzullo(intervals: &[(i64, i64)]) -> (usize, i64, i64) {
                 lo = v;
                 // the next edge is an end: another start would raise the count and replace this one
                 hi = edges.get(i + 1).map_or(v, |e| e.0);
+                tied = false;
+            } else if count == best && v > hi {
+                // SEAM-06 §3.15.4 step 3: an equally large agreeing set elsewhere is a disagreement, never the first
+                tied = true;
             }
         } else {
             count = count.saturating_sub(1);
         }
     }
-    (best, lo, hi)
+    (best, lo, hi, tied)
 }
 
 /// The per-node qualification state.
@@ -228,8 +234,8 @@ impl Qualifier {
         if fresh.len() < need {
             return self.unavailable(TimeState::Degraded);
         }
-        let (agreeing, lo, hi) = marzullo(&fresh);
-        if agreeing < need {
+        let (agreeing, lo, hi, tied) = marzullo(&fresh);
+        if agreeing < need || tied {
             return self.block(BlockReason::SourceDisagreement);
         }
         if (hi - lo) / 2 > i64::from(p.max_uncertainty_ms) * NS_PER_MS {
@@ -489,16 +495,66 @@ mod tests {
 
     #[test]
     fn marzullo_finds_the_largest_intersecting_set() {
-        assert_eq!(marzullo(&[(0, 10), (5, 15), (20, 30)]), (2, 5, 10));
+        assert_eq!(marzullo(&[(0, 10), (5, 15), (20, 30)]), (2, 5, 10, false));
         assert_eq!(
             marzullo(&[(0, 10), (10, 20)]),
-            (2, 10, 10),
+            (2, 10, 10, false),
             "touching intersects"
         );
         assert_eq!(marzullo(&[(0, 1), (2, 3)]).0, 1);
         assert_eq!(
             marzullo(&[(0, 100), (10, 20), (15, 30), (18, 19)]),
-            (4, 18, 19)
+            (4, 18, 19, false)
+        );
+        // equally large agreeing sets in two disjoint regions are a tie, whichever order the sources come in
+        assert!(marzullo(&[(0, 1), (2, 3)]).3);
+        assert!(marzullo(&[(100, 110), (100, 110), (0, 10), (0, 10)]).3);
+        assert!(marzullo(&[(0, 10), (7, 10), (-10, 2)]).3);
+        // a strictly larger set later clears an earlier tie
+        assert_eq!(
+            marzullo(&[(0, 1), (2, 3), (5, 9), (6, 9), (7, 9)]),
+            (3, 7, 9, false)
+        );
+    }
+
+    /// Review HIGH (10 November 2026): two disjoint agreeing groups block instead of qualifying on the lower one.
+    #[test]
+    fn deny_two_disjoint_agreeing_groups_block() {
+        let mut p = TimePolicyParams::defaults(TimePolicyGeneration::FIRST);
+        p.min_agreeing_sources = 2;
+        // four sources: two honest at T0 + 100 ms, two at T0
+        let mut four = Qualifier::new(p, node(), 4, None);
+        four.observe(0, sample(10, T0 + 100 * NS_PER_MS, 5));
+        four.observe(1, sample(10, T0 + 100 * NS_PER_MS, 5));
+        four.observe(2, sample(10, T0, 5));
+        four.observe(3, sample(10, T0, 5));
+        assert_eq!(
+            four.evaluate(10 * S).unwrap_err().state,
+            TimeState::Blocked(BlockReason::SourceDisagreement)
+        );
+        // three sources: A and B honest, C bad, overlapping A only below B
+        let mut three = Qualifier::new(p, node(), 3, None);
+        let iv = |lo_ms: i64, hi_ms: i64| SourceSample {
+            boottime_ns: 10 * S,
+            lower_unix_ns: T0 + lo_ms * NS_PER_MS,
+            upper_unix_ns: T0 + hi_ms * NS_PER_MS,
+        };
+        three.observe(0, iv(0, 10));
+        three.observe(1, iv(7, 10));
+        three.observe(2, iv(-10, 2));
+        assert_eq!(
+            three.evaluate(10 * S).unwrap_err().state,
+            TimeState::Blocked(BlockReason::SourceDisagreement)
+        );
+        // PRESERVE: the same three with C agreeing qualify on the larger set
+        let mut ok = Qualifier::new(p, node(), 3, None);
+        ok.observe(0, iv(0, 10));
+        ok.observe(1, iv(7, 10));
+        ok.observe(2, iv(6, 12));
+        let n = ok.evaluate(10 * S).unwrap();
+        assert_eq!(
+            (n.lower().as_millis(), n.upper().as_millis()),
+            (T0 / NS_PER_MS + 7, T0 / NS_PER_MS + 10)
         );
     }
 }
