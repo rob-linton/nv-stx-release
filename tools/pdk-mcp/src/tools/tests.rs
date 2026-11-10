@@ -430,10 +430,242 @@ fn bad_create_arguments_are_refused() {
     assert!(t.argv(None).is_err());
 }
 
-/// The listing is exactly nine tools with closed schemas. Only the two dev-session writes are not read-only; no tool
-/// name or word logs in, logs out, changes mode, delivers or reaches SSH.
+/// A report request that passes every check; each refusal case changes one member of it.
+fn report_ok() -> Value {
+    json!({"session_id": DS, "card": ND1, "action": "restart", "unit": "nv-stx-agent.service"})
+}
+
+/// `report_ok` with `key` set to `v`.
+fn report_with(key: &str, v: Value) -> Value {
+    let mut a = report_ok();
+    if let Some(m) = a.as_object_mut() {
+        m.insert(key.to_owned(), v);
+    }
+    a
+}
+
+/// ALLOW: the two OS-action tools build exactly #1590's `console dev os-actions` argv, `--output json` and `--profile`
+/// before the console words, the session ID as the one positional word and each report option's value as the one word
+/// after it; the unit's bounds and every byte of its set pass.
 #[test]
-fn listing_is_closed_and_only_the_two_dev_session_tools_write() {
+fn each_dev_os_action_tool_builds_its_exact_argv() {
+    let cases: &[(&str, Value, &[&str])] = &[
+        (
+            "dev_os_actions_list",
+            json!({"session_id": DS}),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "os-actions",
+                "list",
+                DS,
+            ],
+        ),
+        (
+            "dev_os_actions_list",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "os-actions",
+                "list",
+                DS,
+            ],
+        ),
+        (
+            "dev_os_actions_report",
+            report_ok(),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "os-actions",
+                "report",
+                DS,
+                "--card",
+                ND1,
+                "--action",
+                "restart",
+                "--unit",
+                "nv-stx-agent.service",
+            ],
+        ),
+        (
+            "dev_os_actions_report",
+            json!({
+                "profile": "pdk",
+                "session_id": DS,
+                "card": ND2,
+                "action": "inspect",
+                "unit": "getty@tty1.service",
+            }),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "os-actions",
+                "report",
+                DS,
+                "--card",
+                ND2,
+                "--action",
+                "inspect",
+                "--unit",
+                "getty@tty1.service",
+            ],
+        ),
+    ];
+    for (name, args, want) in cases {
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, *want, "{name} {args}");
+        assert_eq!(wait, None, "{name}");
+    }
+    let t = find("dev_os_actions_report").unwrap();
+    for unit in [
+        "u".to_owned(),
+        "u".repeat(256),
+        r"AZaz09:_.@\-".to_owned(),
+        "a-".to_owned(),
+        "sys-devices-pci0000:00.device".to_owned(),
+        // the console's and the CLI's `\`, for systemd's escapes
+        r"dev-disk-by\x2duuid-1.device".to_owned(),
+        r"\x2dleading.service".to_owned(),
+        r"\".to_owned(),
+    ] {
+        let (argv, _) = t
+            .argv(Some(&report_with("unit", json!(unit))))
+            .unwrap_or_else(|e| panic!("{unit}: {e}"));
+        assert_eq!(argv.last(), Some(&unit));
+    }
+}
+
+/// Every value the report tool passes is one word that cannot start with `-`: no value can become an option.
+#[test]
+fn no_dev_os_action_value_can_be_an_option() {
+    let (argv, _) = find("dev_os_actions_report")
+        .unwrap()
+        .argv(Some(&report_with("unit", json!("_x-"))))
+        .unwrap();
+    // after the six fixed words: the session ID, then options and values alternating
+    assert_eq!(argv[6], DS);
+    assert!(!argv[6].starts_with('-'));
+    let tail = &argv[7..];
+    assert_eq!(tail.len(), 6, "{argv:?}");
+    for pair in tail.chunks(2) {
+        assert!(pair[0].starts_with("--"), "{pair:?}");
+        assert!(!pair[1].starts_with('-'), "{pair:?}");
+    }
+    let (argv, _) = find("dev_os_actions_list")
+        .unwrap()
+        .argv(Some(&json!({"session_id": DS})))
+        .unwrap();
+    assert_eq!(argv.last().map(String::as_str), Some(DS));
+}
+
+/// DENY: a bad session ID, card, action or unit (empty, 257 bytes, `/`, a space, a leading `-`, a byte outside the
+/// set), a missing member and a property the tool does not take; list takes only `session_id`. Each case is one change
+/// to a request that passes. Paired with `report_ok` and the ALLOW above.
+#[test]
+fn bad_dev_os_action_arguments_are_refused() {
+    let t = find("dev_os_actions_report").unwrap();
+    assert!(t.argv(Some(&report_ok())).is_ok());
+    let cases: &[(&str, Value)] = &[
+        // session_id: an option, a path, another kind, the wrong length, upper case, all zeros, not a string
+        ("session_id", json!("-ds_0123456789abcdefghjkmnpqrs")),
+        ("session_id", json!("--card")),
+        ("session_id", json!(format!("{DS}/../../v1/system"))),
+        ("session_id", json!(format!("{DS}/os-actions"))),
+        ("session_id", json!("ds_0123456789abcdefghjkmnpqr")),
+        ("session_id", json!("DS_0123456789abcdefghjkmnpqrs")),
+        ("session_id", json!("ds_00000000000000000000000000")),
+        ("session_id", json!(ND1)),
+        ("session_id", json!(1)),
+        ("session_id", json!(null)),
+        // card: an option, another kind, the wrong length, upper case, all zeros, a list, not a string
+        ("card", json!("-nd_00000000000000000000000001")),
+        ("card", json!("--unit")),
+        ("card", json!(DS)),
+        ("card", json!("nd_0000000000000000000000001")),
+        ("card", json!("ND_00000000000000000000000001")),
+        ("card", json!("nd_00000000000000000000000000")),
+        ("card", json!(format!("{ND1}/x"))),
+        ("card", json!([ND1])),
+        ("card", json!(null)),
+        // action: not one of the two names
+        ("action", json!("")),
+        ("action", json!("Restart")),
+        ("action", json!("stop")),
+        ("action", json!("restart ")),
+        ("action", json!("-restart")),
+        ("action", json!("--unit")),
+        ("action", json!(["restart"])),
+        ("action", json!(1)),
+        ("action", json!(null)),
+        // unit: empty, 257 bytes, `/`, a space, a leading `-`, bytes outside the set, not a string
+        ("unit", json!("")),
+        ("unit", json!("u".repeat(257))),
+        ("unit", json!("a/b")),
+        ("unit", json!("../x.service")),
+        ("unit", json!("a b")),
+        ("unit", json!(" a")),
+        ("unit", json!("-a")),
+        ("unit", json!("--profile")),
+        ("unit", json!("-")),
+        ("unit", json!("a\nb")),
+        ("unit", json!("a\tb")),
+        ("unit", json!("a;b")),
+        ("unit", json!("a,b")),
+        ("unit", json!(r"-\x2db")),
+        ("unit", json!("é.service")),
+        ("unit", json!(["a"])),
+        ("unit", json!(1)),
+        ("unit", json!(null)),
+        // properties the tool does not take
+        ("units", json!("a")),
+        ("cards", json!([ND1])),
+        ("ds", json!(DS)),
+        ("op_id", json!("op_00000000000000000000000001")),
+    ];
+    for (key, v) in cases {
+        assert!(
+            t.argv(Some(&report_with(key, v.clone()))).is_err(),
+            "{key} {v}"
+        );
+    }
+    for key in ["session_id", "card", "action", "unit"] {
+        let mut a = report_ok();
+        a.as_object_mut().unwrap().remove(key);
+        assert!(t.argv(Some(&a)).is_err(), "{key}");
+    }
+    assert!(t.argv(None).is_err());
+    let list = find("dev_os_actions_list").unwrap();
+    assert!(list.argv(Some(&json!({"session_id": DS}))).is_ok());
+    for args in [
+        json!({}),
+        json!({"session_id": "-evil"}),
+        json!({"session_id": format!("{DS}/x")}),
+        json!({"session_id": DS, "card": ND1}),
+        json!({"session_id": DS, "unit": "u"}),
+    ] {
+        assert!(list.argv(Some(&args)).is_err(), "{args}");
+    }
+    assert!(list.argv(None).is_err());
+}
+
+/// The listing is exactly eleven tools with closed schemas. Only the two dev-session writes and the OS-action report
+/// are not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
+#[test]
+fn listing_is_closed_and_only_the_three_dev_tools_write() {
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(
         names,
@@ -447,6 +679,8 @@ fn listing_is_closed_and_only_the_two_dev_session_tools_write() {
             "dev_sessions_show",
             "dev_sessions_create",
             "dev_sessions_stop",
+            "dev_os_actions_list",
+            "dev_os_actions_report",
         ]
     );
     let writers: Vec<&str> = TOOLS
@@ -454,7 +688,20 @@ fn listing_is_closed_and_only_the_two_dev_session_tools_write() {
         .filter(|t| t.listing()["annotations"]["readOnlyHint"] != json!(true))
         .map(|t| t.name)
         .collect();
-    assert_eq!(writers, ["dev_sessions_create", "dev_sessions_stop"]);
+    assert_eq!(
+        writers,
+        [
+            "dev_sessions_create",
+            "dev_sessions_stop",
+            "dev_os_actions_report"
+        ]
+    );
+    let write_flags: Vec<&str> = TOOLS
+        .iter()
+        .filter(|t| t.writes())
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(write_flags, writers);
     for t in TOOLS {
         let l = t.listing();
         assert_eq!(l["inputSchema"]["additionalProperties"], json!(false));
@@ -494,4 +741,12 @@ fn listing_is_closed_and_only_the_two_dev_session_tools_write() {
     let stop = find("dev_sessions_stop").unwrap().listing();
     assert_eq!(stop["annotations"]["idempotentHint"], json!(true));
     assert_eq!(stop["annotations"]["destructiveHint"], json!(true));
+    // each report appends a record, and it destroys nothing
+    let report = find("dev_os_actions_report").unwrap().listing();
+    assert_eq!(report["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(report["annotations"]["destructiveHint"], json!(false));
+    assert_eq!(report["annotations"]["idempotentHint"], json!(false));
+    let text = report["description"].as_str().unwrap();
+    assert!(text.contains("RECORDS"), "{text}");
+    assert!(text.contains("performs nothing on the card"), "{text}");
 }
