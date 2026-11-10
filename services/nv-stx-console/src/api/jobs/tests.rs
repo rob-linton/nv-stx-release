@@ -95,6 +95,9 @@ fn device(node: &str, actions: &[&str], state: &str) -> RegisteredDevice {
         desired: None,
         desired_receipt: None,
         desired_state_revision_seen: None,
+        observed_roles: Vec::new(),
+        role_assignment: false,
+        roles_as_of_unix_ms: None,
     }
 }
 
@@ -1008,4 +1011,6 @@ fn job_paths_parse() {
 }
 
 mod core_upgrade;
+mod groups_eligibility;
 mod install;
+mod roles;

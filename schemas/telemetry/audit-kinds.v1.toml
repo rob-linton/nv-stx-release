@@ -746,6 +746,68 @@ details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"
 
+# S4.6 writer locks, slice 3 (nv-stx3's SEAM-18 ruling, 9 November 2026; code first, the §3.6 rows in the docs PR): the
+# first lk.* rows. A writer-lock state or ownership change is written as the T1 `audit.required` event of the lock's own
+# CP-019 transaction, beside its `lock.changed` event (SEAM-06 §3.7, §3.18), so the change and its record commit
+# together or not at all. `acquire_denied` is written by storage after the refused transaction (outcome denied with the
+# LK code). Actor the request's principal; target the bucket; `action` the S3 operation code (58 acquire, 60 release,
+# 61 reconcile, 62 break; an orphaning carries the reconcile's or break's code that observed it). No details but the
+# break's (the XO's ruling: an administrative override names its reason and the counter it named); the key and the
+# session travel only in `lock.changed`; never a lock token, its fingerprint or a hash of either.
+[[kind]]
+code           = 0x00030001
+name           = "lk.writer_lock.acquired"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L568 (writer acquire audited, quorum transaction); SEAM-06 §3.7 (acquire), §3.19"
+
+[[kind]]
+code           = 0x00030002
+name           = "lk.writer_lock.released"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L570 (writer release audited); SEAM-06 §3.7 (release), §3.12, §3.19"
+
+[[kind]]
+code           = 0x00030003
+name           = "lk.writer_lock.orphaned"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L570 (lost contact moves a lock to orphaned); SEAM-06 §3.7 (sweeper observation), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030004
+name           = "lk.writer_lock.reconciled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L570 (quorum-backed reconciliation); SEAM-06 §3.7 (reconcile), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030005
+name           = "lk.writer_lock.broken"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#LkWriterLockBroken"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L570 (break with scoped authority and an audit event); SEAM-06 §3.7 (administrative break), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030006
+name           = "lk.writer_lock.acquire_denied"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L560 (one owner); SEAM-06 §3.7 (acquire by anyone else), §3.19 (A1, denials included)"
+
 # WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
 # an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
 # the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.
