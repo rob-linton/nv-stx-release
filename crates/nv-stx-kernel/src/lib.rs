@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+// P9 9b-2: the first-tenant bootstrap funnel, the one draw site of the first TenantId and NamespaceId
+#[cfg(feature = "bootstrap-mint")]
+pub mod bootstrap;
 // the buffer seal's compile-fail cases (CT-WS-66, SEAM-01 0.69); doctests only, compiled in every feature set
 #[cfg(doctest)]
 pub mod buffer_seal_cases;

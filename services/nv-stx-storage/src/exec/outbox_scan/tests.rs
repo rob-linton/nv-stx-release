@@ -1,0 +1,801 @@
+//! S6.25 (F) over the in-memory metadata double (`audit_sealer::run_tests::Mem`, whose transaction asks the same
+//! `ScopeGate` CP-019's does): grants minted by the kernel from a storage live view, the per-page revalidation, the
+//! read-only probe, the per-page `FeedDelivery` scope, and the committed feed delivering an idle namespace under its
+//! grant, each against the scope gate. Test-only, never integration evidence (the real-TiKV half is the bed).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nv_stx_errors::md;
+use nv_stx_kernel::authority::LiveNamespace;
+use nv_stx_metadata::authority::{BucketRecordKey, ObjectVersionKey, RecordKey};
+use nv_stx_metadata::authority::{
+    JobKey, MarkerPut, MdError, OutboxEventKey, ScopePurpose, Versioned,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::job::Job;
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+use nv_stx_metadata::records::publication::{
+    EntryKind, ManifestRootRef, MarkerOutcome, MetadataEntry, ObjectVersion, PublicationMarker,
+    Representation,
+};
+use nv_stx_object_io::pipeline::committed_event::Committed;
+use nv_stx_types::canon::Cbe as _;
+use nv_stx_types::context::{
+    AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, NamespaceEpoch, PipelineGeneration, PolicyGeneration,
+    ProfileVersion,
+};
+use nv_stx_types::id::{CommitId, InternalGenerationId, OutboxEventId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+use super::*;
+use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope, tid};
+use crate::exec::bench_replay::RecoveryLive;
+use crate::exec::committed_feed::{
+    ACK, CONSUMER, CommittedEvent, CommittedFeed, Deliver, Delivery, FeedRun,
+};
+use crate::exec::jobs::{Finish, JobInput, Jobs};
+use nv_stx_metadata::records::job::JobState;
+
+const P: u16 = 2;
+
+/// The namespace of `ctx()` (tenant 0x01, namespace 0x02).
+fn ns() -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(0x02),
+    }
+}
+
+fn other_ns() -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(0x03),
+    }
+}
+
+/// This storage instance, admitted (the instance `ctx()` was minted by).
+fn local() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x1F),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// The namespace's live values (those `ctx()` carries), at `epoch`.
+fn live_ns(epoch: u64) -> LiveNamespace {
+    LiveNamespace {
+        profile: NamespaceProfileRef {
+            profile_id: tid(0x09),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        storage_format: StorageFormatVersion(1),
+        namespace_epoch: NamespaceEpoch::new(epoch).unwrap(),
+    }
+}
+
+/// The live view of `scope` as `recovery_live` answers it: `None` for a namespace that is unknown or not Active.
+fn live(scope: NamespaceScope, namespace: Option<LiveNamespace>) -> RecoveryLive {
+    RecoveryLive {
+        local: local(),
+        admission: Some(local().admission),
+        scope,
+        namespace,
+        buckets: HashMap::new(),
+    }
+}
+
+fn deadline() -> Deadline {
+    Deadline::after(Instant::now(), Duration::from_secs(30))
+}
+
+/// What one live read answers for a namespace: its values (`None`: unknown or not Active), or a failed read.
+type Answer = Result<Option<LiveNamespace>, NvStxError>;
+
+/// How the double answers a read: `(scope, nth read)` to its answer.
+type AnswerFn = dyn Fn(&NamespaceScope, usize) -> Answer + Send + Sync;
+
+/// The [`GrantLive`] double: `local` (the minter) and, for each read, `answer(scope, nth read)`; counts its reads.
+struct Views {
+    local: LocalService,
+    answer: Box<AnswerFn>,
+    reads: AtomicUsize,
+}
+
+impl GrantLive for Views {
+    fn local(&self) -> LocalService {
+        self.local
+    }
+
+    fn live(&self, scope: NamespaceScope) -> LiveFuture<'_> {
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        let r = (self.answer)(&scope, n).map(|namespace| {
+            let mut l = live(scope, namespace);
+            l.local = self.local;
+            Box::new(l) as Box<dyn LiveAuthority + Send>
+        });
+        Box::pin(async move { r })
+    }
+}
+
+fn views(answer: impl Fn(&NamespaceScope, usize) -> Answer + Send + Sync + 'static) -> Views {
+    Views {
+        local: local(),
+        answer: Box::new(answer),
+        reads: AtomicUsize::new(0),
+    }
+}
+
+/// Every read answers the namespace Active at epoch 1 (the values `ctx()` carries).
+fn steady() -> Views {
+    views(|_, _| Ok(Some(live_ns(1))))
+}
+
+fn grant() -> OutboxScanGrant {
+    let mut grants = block_on(mint_grants(&steady(), &[ns()], deadline()));
+    assert_eq!(grants.len(), 1);
+    grants.pop().unwrap()
+}
+
+/// An `object.committed` event at `order` of `p`, as a publication commits it (its own transaction, not this test's).
+fn emitted(mem: &Mem, p: u16, order: u64) {
+    let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap() + 1; 16]).unwrap();
+    mem.outbox.lock().unwrap().insert(
+        (p, order),
+        (
+            OutboxEventKey {
+                partition: p,
+                commit_order: order,
+                event: id,
+            },
+            OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: event_type(EventClass::ObjectCommitted),
+                time_ns: 1,
+                partition: u32::from(p),
+                commit_order: order,
+                commit_id: vec![0x33; 16],
+                policy_generation: 4,
+                trace_id: Vec::new(),
+                data: vec![1; 8],
+            },
+        ),
+    );
+}
+
+fn cursor(consumer: &str, acked: u64) -> OutboxConsumer {
+    OutboxConsumer {
+        consumer_id: consumer.into(),
+        mandatory: false,
+        class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+        max_evidence_version: 0,
+        acked_order: acked,
+        consumer_fence: 1,
+        updated_ns: 1,
+    }
+}
+
+fn cursor_key(consumer: &str, p: u16) -> OutboxConsumerKey {
+    OutboxConsumerKey {
+        consumer_id: consumer.into(),
+        partition: p,
+    }
+}
+
+fn marker() -> MarkerPut {
+    MarkerPut::standalone(PublicationMarker {
+        commit_id: vec![0x44; 16],
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket().as_bytes().to_vec(),
+        key: b"object-committed-feed".to_vec(),
+        generation: vec![0x45; 16],
+        expires_after_ns: 0,
+    })
+    .unwrap()
+}
+
+/// The feed's cursor moved to `acked` under a live context's maintenance scope (the delivering commit's path).
+fn cursor_at(mem: &Mem, acked: u64) {
+    let s = scope(&ctx());
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let rev = t
+            .get_for_update::<OutboxConsumer>(&cursor_key(CONSUMER, P))
+            .await
+            .unwrap()
+            .map(|c| c.revision);
+        t.put_if_revision(&cursor_key(CONSUMER, P), &cursor(CONSUMER, acked), rev)
+            .unwrap();
+        t.commit(Some(marker())).await.unwrap();
+    });
+}
+
+fn violation<T: core::fmt::Debug>(r: Result<T, MdError>, what: &str) {
+    assert_eq!(r.unwrap_err().code(), md::MD_SCOPE_VIOLATION, "{what}");
+}
+
+/// ALLOW and DENY (d) at the storage call site: one grant per namespace whose live view answers it Active; a namespace
+/// the view does not answer (unknown or not Active) and one whose view could not be read are skipped; an instance that
+/// is not storage mints none.
+#[test]
+fn s625f_one_grant_per_live_namespace_and_a_refused_one_is_skipped() {
+    let grants = block_on(mint_grants(
+        &views(|s, _| {
+            if s.namespace == tid(0x04) {
+                Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+            } else if *s == ns() {
+                Ok(Some(live_ns(1)))
+            } else {
+                Ok(None)
+            }
+        }),
+        &[
+            ns(),
+            other_ns(),
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: tid(0x04),
+            },
+        ],
+        deadline(),
+    ));
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].scope(), ns());
+    assert_eq!(grants[0].minted_by(), local().issuer);
+    // an lb instance (not storage) mints nothing, though its view answers the namespace
+    let mut lb = local();
+    lb.issuer.role = ServiceRole::Lb;
+    lb.admission.service = lb.issuer;
+    let mut lb_views = steady();
+    lb_views.local = lb;
+    let none = block_on(mint_grants(&lb_views, &[ns()], deadline()));
+    assert!(none.is_empty());
+}
+
+/// ALLOW, the read-only probe: an idle namespace's undelivered event (no cursor yet) is found in its partition and
+/// nowhere else, and nothing is written; once the cursor is past it, nothing is owed.
+#[test]
+fn s625f_the_probe_finds_an_undelivered_event_and_writes_nothing() {
+    let mem = Mem::default();
+    emitted(&mem, P, 1);
+    let g = grant();
+    let _ = mem.counts();
+    let owed = block_on(owed_partitions(&mem, &steady(), &g, CONSUMER)).unwrap();
+    assert_eq!(owed, vec![P]);
+    let (begins, commits, _) = mem.counts();
+    assert_eq!(
+        begins,
+        usize::from(OUTBOX_PARTITIONS),
+        "one page per partition"
+    );
+    assert_eq!(commits, 0, "the probe writes nothing");
+    cursor_at(&mem, 1);
+    let owed = block_on(owed_partitions(&mem, &steady(), &g, CONSUMER)).unwrap();
+    assert!(owed.is_empty(), "delivered: nothing owed");
+}
+
+/// DENY (e) at the storage call site: once the namespace epoch advanced (or the namespace is no longer Active) the
+/// next page's revalidation refuses the grant, the probe stops with `Dropped`, and no page is read.
+#[test]
+fn s625f_e_the_probe_drops_the_grant_when_the_namespace_moved() {
+    let mem = Mem::default();
+    emitted(&mem, P, 1);
+    let g = grant();
+    let _ = mem.counts();
+    for (what, view) in [("epoch advanced", Some(live_ns(2))), ("not Active", None)] {
+        let r = block_on(owed_partitions(
+            &mem,
+            &views(move |_, _| Ok(view)),
+            &g,
+            CONSUMER,
+        ));
+        assert!(matches!(r, Err(ProbeStop::Dropped(_))), "{what}: {r:?}");
+        assert_eq!(mem.counts(), (0, 0, 0), "{what}: nothing read");
+    }
+}
+
+/// DENY (h): a `FeedDelivery` scope is never built from a grant whose revalidation failed (epoch advanced, policy
+/// generation advanced, namespace not Active), and nothing is begun or written. PRESERVE: the unmoved view builds it.
+#[test]
+fn s625f_h_no_delivery_scope_from_a_grant_that_failed_revalidation() {
+    let mem = Mem::default();
+    emitted(&mem, P, 1);
+    let g = grant();
+    let before = mem.rows.lock().unwrap().clone();
+    let _ = mem.counts();
+    let mut policy = live_ns(1);
+    policy.policy_generation = PolicyGeneration::new(5).unwrap();
+    for (what, view) in [
+        ("epoch advanced", Some(live_ns(2))),
+        ("policy generation advanced", Some(policy)),
+        ("not Active", None),
+    ] {
+        let r = delivery_scope(&live(ns(), view), &local(), &g, CONSUMER, deadline());
+        assert!(r.is_err(), "{what}");
+    }
+    assert_eq!(mem.counts(), (0, 0, 0), "nothing begun");
+    assert_eq!(*mem.rows.lock().unwrap(), before, "nothing written");
+    let s = delivery_scope(
+        &live(ns(), Some(live_ns(1))),
+        &local(),
+        &g,
+        CONSUMER,
+        deadline(),
+    )
+    .unwrap();
+    assert_eq!(s.purpose(), ScopePurpose::FeedDelivery);
+    assert!(s.principal().is_none(), "a grant scope names no principal");
+}
+
+/// DENY (a), (b) through the storage double, under the real grant's `OutboxScan` scope: a job row, the job queue and the
+/// heads are refused; the cursor is read but never written, and the commit's marker is refused. PRESERVE: the outbox
+/// page and the cursor read.
+#[test]
+fn s625f_a_b_outbox_scan_through_the_storage_double() {
+    let mem = Mem::default();
+    emitted(&mem, P, 1);
+    cursor_at(&mem, 0);
+    let g = grant();
+    let s = MetadataScope::for_outbox_scan(&g, deadline());
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        violation(
+            t.get::<Job>(&JobKey { job: tid(0x51) }).await,
+            "(a) a job row",
+        );
+        violation(t.job_queue_after(1, None, 8).await, "(a) the job queue");
+        violation(t.heads_after(bucket(), None, 8).await, "(a) the heads");
+        assert_eq!(t.outbox_after(P, 0, 8).await.unwrap().len(), 1);
+        let c = t
+            .get::<OutboxConsumer>(&cursor_key(CONSUMER, P))
+            .await
+            .unwrap()
+            .unwrap();
+        violation(
+            t.put_if_revision(
+                &cursor_key(CONSUMER, P),
+                &cursor(CONSUMER, 1),
+                Some(c.revision),
+            ),
+            "(b) the cursor",
+        );
+        violation(t.commit(Some(marker())).await, "(b) the marker");
+    });
+}
+
+/// DENY (g) and PRESERVE through the storage double, under one page's `FeedDelivery` scope: another consumer's cursor
+/// (the index feed's) and a backwards cursor write are refused; the own cursor moves forward by CAS and commits with
+/// its marker.
+#[test]
+fn s625f_g_feed_delivery_through_the_storage_double() {
+    let mem = Mem::default();
+    emitted(&mem, P, 1);
+    emitted(&mem, P, 2);
+    cursor_at(&mem, 1);
+    let g = grant();
+    let page = || {
+        delivery_scope(
+            &live(ns(), Some(live_ns(1))),
+            &local(),
+            &g,
+            CONSUMER,
+            deadline(),
+        )
+        .unwrap()
+    };
+    let s = page();
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        violation(
+            t.put_if_revision(
+                &cursor_key(crate::exec::index_feed::CONSUMER, P),
+                &cursor(crate::exec::index_feed::CONSUMER, 2),
+                None,
+            ),
+            "another consumer's cursor",
+        );
+        let c: Versioned<OutboxConsumer> = t
+            .get_for_update::<OutboxConsumer>(&cursor_key(CONSUMER, P))
+            .await
+            .unwrap()
+            .unwrap();
+        violation(
+            t.put_if_revision(
+                &cursor_key(CONSUMER, P),
+                &cursor(CONSUMER, 0),
+                Some(c.revision),
+            ),
+            "backwards",
+        );
+        t.put_if_revision(
+            &cursor_key(CONSUMER, P),
+            &cursor(CONSUMER, 2),
+            Some(c.revision),
+        )
+        .unwrap();
+        t.commit(Some(marker())).await.unwrap();
+    });
+    let s = page();
+    assert_eq!(
+        mem.get::<OutboxConsumer>(&s, &cursor_key(CONSUMER, P))
+            .unwrap()
+            .acked_order,
+        2
+    );
+}
+
+/// Ruling condition 3 at the job layer: one event's HookDelivery job enqueued, claimed and finished under a page's
+/// `FeedDelivery` scope (the grant) and under a live context's maintenance scope gives Job rows equal field by field,
+/// apart from the job's own fresh ID: nothing of the grant reaches the job, and no principal.
+#[test]
+fn s625f_condition_3_a_job_under_the_grant_equals_one_under_a_live_context() {
+    fn now() -> u64 {
+        90_000_000
+    }
+    let input = JobInput {
+        hook: "object.committed",
+        partition: P,
+        order: 1,
+        commit_id: Some([0x33; 16]),
+        idempotency: [0x5A; 32],
+    };
+    let run = |mem: &Mem, s: &MetadataScope| {
+        let jobs = Jobs::with_holder([0xA1; 16], now);
+        block_on(async {
+            let job = jobs.enqueue(mem, s, bucket(), input).await.unwrap();
+            let lease = jobs.claim(mem, s, bucket(), job).await.unwrap();
+            jobs.heartbeat(mem, s, bucket(), &lease).await.unwrap();
+            jobs.checkpoint(mem, s, bucket(), &lease, b"ack")
+                .await
+                .unwrap();
+            assert_eq!(
+                jobs.finish(mem, s, bucket(), &lease, Finish::Done)
+                    .await
+                    .unwrap(),
+                JobState::Succeeded
+            );
+        });
+        let mut rows = mem.rows_of::<Job>();
+        assert_eq!(rows.len(), 1);
+        let mut j = rows.pop().unwrap();
+        j.job_id.clear();
+        j
+    };
+    let g = grant();
+    let (granted, live_ctx) = (Mem::default(), Mem::default());
+    let under_grant = run(
+        &granted,
+        &delivery_scope(
+            &live(ns(), Some(live_ns(1))),
+            &local(),
+            &g,
+            CONSUMER,
+            deadline(),
+        )
+        .unwrap(),
+    );
+    let under_ctx = run(&live_ctx, &scope(&ctx()));
+    assert_eq!(under_grant, under_ctx);
+}
+
+/// The bucket the delivered events name, and its record's name.
+const BUCKET_NAME: &[u8] = b"photos-s625f";
+
+/// `bucket()`'s BucketRecord `0x03`, as its create committed it.
+fn bucket_row(mem: &Mem) {
+    let ctx_bytes = BucketContext {
+        bucket: bucket(),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    }
+    .to_cbe_vec();
+    let b = BucketRecord {
+        bucket_id: bucket().as_bytes().to_vec(),
+        name: BUCKET_NAME.to_vec(),
+        owner_principal: vec![0x50; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Enabled as i32,
+        encryption_profile: tid::<nv_stx_types::id::BucketEncryptionProfileKind>(0x0E)
+            .as_bytes()
+            .to_vec(),
+        pipeline_generation: 1,
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: ctx_bytes,
+    };
+    put_row(mem, &BucketRecordKey { bucket: bucket() }, &b);
+}
+
+/// The ObjectVersion `0x11` of `key` at generation 0x45, with a `Content-Type` and one user metadata entry.
+fn version_row(mem: &Mem, key: &[u8]) {
+    let v = ObjectVersion {
+        generation: vec![0x45; 16],
+        version_seq: 1,
+        public_version: 2,
+        kind: EntryKind::Object as i32,
+        commit_id: vec![0x46; 16],
+        committed_at_ns: 1,
+        logical_length: 5,
+        etag: b"\"e\"".to_vec(),
+        checksums: vec![],
+        content_type: b"image/png".to_vec(),
+        system_metadata: vec![],
+        user_metadata: vec![MetadataEntry {
+            name: b"colour".to_vec(),
+            value: b"blue".to_vec(),
+        }],
+        manifest_root: Some(ManifestRootRef {
+            manifest_id: vec![0x34; 16],
+            page_count: 1,
+            root_digest: vec![0x35; 32],
+            page_format_version: 1,
+        }),
+        representation: Some(Representation {
+            encryption_profile: vec![0x36; 16],
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        pipeline_generation: 0,
+        placement_generation: 0,
+        binding_set_generation: 0,
+        owner_principal: vec![6; 16],
+        payload_sha256: vec![],
+        inline_payload: vec![],
+        upload_id: vec![],
+        provider_attachment: vec![],
+    };
+    put_row(
+        mem,
+        &ObjectVersionKey {
+            bucket: bucket(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+            generation: InternalGenerationId::from_bytes([0x45; 16]).unwrap(),
+        },
+        &v,
+    );
+}
+
+/// Stores `v` at `k` in `ctx()`'s namespace, as the record's own publication wrote it.
+fn put_row<R: nv_stx_metadata::authority::Record>(mem: &Mem, k: &R::Key, v: &R) {
+    let mut body = Vec::new();
+    v.encode_body(&mut body).unwrap();
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(k.encode(&scope(&ctx())).unwrap(), (1, body));
+}
+
+/// What a two-sync PUT of `key` left behind once its reply was lost (S6.25 (F)'s case): its publication committed the
+/// version and its `object.committed` event (at order 1 of `P`) in one transaction, and no OBJECT_META mark carries it
+/// into the start replay, so nothing re-drives it and no PUT notes the namespace after the restart. The bucket record
+/// is the bucket's.
+fn two_sync_put_left(mem: &Mem, key: &[u8]) {
+    bucket_row(mem);
+    version_row(mem, key);
+    let data = Committed {
+        bucket: bucket(),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        generation: InternalGenerationId::from_bytes([0x45; 16]).unwrap(),
+        commit_id: CommitId::from_bytes([0x46; 16]).unwrap(),
+        version_seq: 1,
+        length: 5,
+    }
+    .encode()
+    .unwrap();
+    emitted(mem, P, 1);
+    if let Some((_, e)) = mem.outbox.lock().unwrap().get_mut(&(P, 1)) {
+        e.data = data;
+    }
+}
+
+/// The observer double: takes every event and keeps what it was handed.
+#[derive(Default)]
+struct Seen(Mutex<Vec<CommittedEvent>>);
+
+struct Port(Arc<Seen>);
+
+impl Deliver for Port {
+    fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+        self.0.0.lock().unwrap().push(ev.clone());
+        (Delivery::Delivered, ACK)
+    }
+}
+
+fn now() -> u64 {
+    90_000_000
+}
+
+/// A fresh committed feed (a started process: nothing of a previous one's table or jobs in memory), its job holder,
+/// and `port` as its grants' live view (`None`: no grant path, the feed before S6.25 (F)).
+fn feed(port: Option<Views>) -> (CommittedFeed, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let mut f = CommittedFeed::new(Box::new(Port(seen.clone())), Arc::default())
+        .with_jobs(Jobs::with_holder([0xA1; 16], now));
+    if let Some(p) = port {
+        f = f.with_grant_live(Box::new(p));
+    }
+    (f, seen)
+}
+
+/// The feed passes the acceptance allows (S6.25 (F)): the event is delivered within them, and never again after.
+const FEED_PASSES: usize = 3;
+
+fn passes(f: &CommittedFeed, mem: &Mem) -> FeedRun {
+    let mut total = FeedRun::default();
+    for _ in 0..FEED_PASSES {
+        let r = block_on(f.run_once(mem));
+        total.delivered += r.delivered;
+        total.failed += r.failed;
+        total.retried += r.retried;
+    }
+    total
+}
+
+/// The Job rows, each with its own fresh ID cleared (the only field two deliveries may differ in).
+fn jobs(mem: &Mem) -> Vec<Job> {
+    mem.rows_of::<Job>()
+        .into_iter()
+        .map(|mut j| {
+            j.job_id.clear();
+            j
+        })
+        .collect()
+}
+
+fn acked(mem: &Mem) -> u64 {
+    mem.get::<OutboxConsumer>(&scope(&ctx()), &cursor_key(CONSUMER, P))
+        .map_or(0, |c| c.acked_order)
+}
+
+/// Ruling condition 3, end to end through the feed: the same event delivered under a grant (an idle namespace after a
+/// restart) and under a live context (a PUT noted it) hands the observer EQUAL `CommittedEvent`s, the bucket's name and
+/// the version's `Content-Type` and user metadata included (read under `FeedDelivery`'s 0x03 and 0x11 reads), and
+/// leaves equal Job rows (apart from the job's own ID) and the same cursor. The event carries no trace or time.
+#[test]
+fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_live_context() {
+    let (granted, noted) = (Mem::default(), Mem::default());
+    two_sync_put_left(&granted, b"k");
+    two_sync_put_left(&noted, b"k");
+    let (fg, under_grant) = feed(Some(steady()));
+    fg.scan_idle(&[ns()]);
+    assert_eq!(block_on(fg.run_once(&granted)).delivered, 1);
+    let (fc, under_ctx) = feed(None);
+    fc.committed(&ctx(), bucket(), P);
+    assert_eq!(block_on(fc.run_once(&noted)).delivered, 1);
+    let (g, c) = (
+        under_grant.0.lock().unwrap().clone(),
+        under_ctx.0.lock().unwrap().clone(),
+    );
+    assert_eq!(g, c);
+    assert_eq!(
+        g,
+        vec![CommittedEvent {
+            operation_id: u128::from_be_bytes([0x46; 16]),
+            bucket: BUCKET_NAME.to_vec(),
+            key: b"k".to_vec(),
+            size: 5,
+            content_type: b"image/png".to_vec(),
+            user_metadata: vec![(b"colour".to_vec(), b"blue".to_vec())],
+            generation: [0x45; 16],
+        }]
+    );
+    let (jg, jc) = (jobs(&granted), jobs(&noted));
+    assert_eq!(jg.len(), 1);
+    assert_eq!(jg, jc);
+    assert_eq!((acked(&granted), acked(&noted)), (1, 1));
+}
+
+/// ACCEPTANCE (S6.25 (F)), committed-once style: an idle namespace whose only undelivered event came from a two-sync
+/// PUT (no replay carrier) is delivered after a restart with NO new commit (no PUT notes the namespace, no event is
+/// added), within [`FEED_PASSES`]: one job, the observer called once, the cursor past it. A further restart redelivers
+/// nothing and adds no job. Control: the feed without the grant path delivers nothing in the same passes.
+#[test]
+fn s625f_acceptance_an_idle_namespaces_two_sync_event_is_delivered_once_after_restart_without_a_commit()
+ {
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    // control: the feed before S6.25 (F): no commit notes the namespace, so nothing is delivered
+    let (before, seen) = feed(None);
+    before.scan_idle(&[ns()]);
+    assert_eq!(passes(&before, &mem).delivered, 0);
+    assert!(seen.0.lock().unwrap().is_empty());
+    assert!(jobs(&mem).is_empty());
+    // restart: the start replay hands over its namespaces; no PUT follows
+    let (f, seen) = feed(Some(steady()));
+    f.scan_idle(&[ns()]);
+    let run = passes(&f, &mem);
+    assert_eq!((run.delivered, run.failed, run.retried), (1, 0, 0));
+    assert_eq!(
+        seen.0.lock().unwrap().len(),
+        1,
+        "the observer is called once"
+    );
+    assert_eq!(seen.0.lock().unwrap()[0].key, b"k".to_vec());
+    let j = mem.rows_of::<Job>();
+    assert_eq!(j.len(), 1, "one job");
+    assert_eq!(
+        j[0].job_state(),
+        Some(nv_stx_metadata::records::job::JobState::Succeeded)
+    );
+    assert_eq!(acked(&mem), 1);
+    assert_eq!(
+        mem.outbox.lock().unwrap().len(),
+        1,
+        "no new event: no commit"
+    );
+    // a further restart: nothing is owed, nothing is redelivered, no job is added
+    let (again, seen) = feed(Some(steady()));
+    again.scan_idle(&[ns()]);
+    assert_eq!(passes(&again, &mem).delivered, 0);
+    assert!(seen.0.lock().unwrap().is_empty(), "never delivered twice");
+    assert_eq!(mem.rows_of::<Job>().len(), 1);
+}
+
+/// DENY (e) in the feed: the grant is minted and the probe finds the event, then the namespace's epoch advances before
+/// the first delivery page; that page's revalidation refuses the grant, so nothing is delivered, no job is enqueued
+/// and nothing is committed, and the namespace leaves the table (later passes do nothing). PRESERVE: a PUT that notes
+/// the namespace afterwards delivers the event under its own context.
+#[test]
+fn s625f_e_the_feed_drops_a_grant_refused_at_a_delivery_page() {
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    // the mint (1 read) and the probe (one read per partition) see epoch 1; every later read sees epoch 2
+    let probe_reads = 1 + usize::from(OUTBOX_PARTITIONS);
+    let (f, seen) = feed(Some(views(move |_, n| {
+        Ok(Some(live_ns(if n < probe_reads { 1 } else { 2 })))
+    })));
+    f.scan_idle(&[ns()]);
+    let _ = mem.counts();
+    let run = passes(&f, &mem);
+    assert_eq!(run.delivered, 0);
+    assert!(seen.0.lock().unwrap().is_empty());
+    assert!(mem.rows_of::<Job>().is_empty(), "no job enqueued");
+    assert_eq!(mem.counts().1, 0, "nothing committed");
+    assert_eq!(acked(&mem), 0);
+    // PRESERVE: the namespace's next PUT hands over a context, which delivers it
+    f.committed(&ctx(), bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    assert_eq!(seen.0.lock().unwrap().len(), 1);
+}

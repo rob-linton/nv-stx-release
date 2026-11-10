@@ -302,18 +302,24 @@ const DETAILS: Shape = Shape {
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
+        (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
+        (kinds::EXT_INSTALLATION_FAILED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
+        (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
         (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::CON_DEV_SESSION_INVALIDATED, &LEAF),
+        (kinds::CON_ADMIN_ROLE_CHANGED, &LEAF),
         (kinds::CON_DEVICE_GROUP_CHANGED, &LEAF),
         (kinds::CON_SOURCE_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
@@ -373,18 +379,24 @@ fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
+        Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
+        Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
+        Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
+        Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
         Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::ConDevSessionInvalidated(_) => kinds::CON_DEV_SESSION_INVALIDATED,
+        Details::ConAdminRoleChanged(_) => kinds::CON_ADMIN_ROLE_CHANGED,
         Details::ConDeviceGroupChanged(_) => kinds::CON_DEVICE_GROUP_CHANGED,
         Details::ConSourceChanged(_) => kinds::CON_SOURCE_CHANGED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
@@ -716,6 +728,21 @@ fn error_code_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// The fields every `ext.installation.*` member shares: the hosted instance (1-64 bytes, `[a-z][a-z0-9-]*`), the
+/// 32-byte `ArtifactDigest` and a generation of at least 1. `code` is checked per kind by the caller.
+fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditCodecError> {
+    let i = c.instance.as_bytes();
+    ensure(
+        i.len() <= 64
+            && i.first().is_some_and(u8::is_ascii_lowercase)
+            && i.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
+        "details.instance",
+    )?;
+    ensure(c.artifact.len() == 32, "details.artifact")?;
+    ensure(c.generation >= 1, "details.generation")
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -786,6 +813,11 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
                 "details.policy_class",
             )
+        }
+        Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure((1..=3).contains(&m.role_set), "details.role_set")
         }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {
             common_ok(m.common.as_ref())?;
@@ -880,6 +912,20 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&c.source_id), "details.source_id")?;
             ensure((1..=3).contains(&c.change), "details.change")
         }
+        Details::ConAdminRoleChanged(c) => {
+            ensure(id16(&c.actor), "details.actor")?;
+            ensure(id16(&c.target), "details.target")?;
+            ensure(
+                c.from_role.is_none_or(|f| (1..=255).contains(&f)),
+                "details.from_role",
+            )?;
+            ensure(
+                c.to_role.is_none_or(|t| (1..=2).contains(&t))
+                    && (c.from_role.is_some() || c.to_role.is_some())
+                    && (c.to_role.is_none() || c.to_role != c.from_role),
+                "details.to_role",
+            )
+        }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
@@ -912,6 +958,14 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::IoPublicationSuperseded(s) => {
             ensure(id16(&s.commit_id), "details.commit_id")?;
             ensure(error_code_ok(&s.refusal_code), "details.refusal_code")
+        }
+        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+            installation_change_ok(c)?;
+            ensure(c.code.is_empty(), "details.code")
+        }
+        Details::ExtInstallationFailed(c) => {
+            installation_change_ok(c)?;
+            ensure(error_code_ok(&c.code), "details.code")
         }
         Details::RpcRequestRejected(r) => {
             ensure(

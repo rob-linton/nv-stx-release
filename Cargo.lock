@@ -1998,6 +1998,11 @@ dependencies = [
 [[package]]
 name = "nv-stx-admission"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-admission",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-agent"
@@ -2531,6 +2536,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-kernel-clock"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nv-stx-kms"
 version = "0.1.0"
 dependencies = [
@@ -2624,6 +2636,7 @@ dependencies = [
  "nv-stx-fabric-transport",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2767,6 +2780,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
+ "rustix",
  "serde_json",
 ]
 
@@ -2925,6 +2939,7 @@ dependencies = [
  "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2957,6 +2972,7 @@ dependencies = [
  "aws-lc-rs",
  "prost 0.14.4",
  "serde_json",
+ "toml",
  "tracing",
 ]
 

@@ -475,6 +475,16 @@ pub fn spawn(
     if !missing.is_empty() {
         return Err(SpawnError::NotImplemented(missing));
     }
+    // an in-unit plan leaves namespaces, mounts, the uid and the cgroup to its systemd unit: spawned from a service
+    // it would run the worker with none of them, so it is refused here and runs only through `exec_in_place`
+    if plan.in_unit {
+        return Err(SpawnError::NotImplemented(vec![
+            Control::Namespaces,
+            Control::Mounts,
+            Control::UidMap,
+            Control::Cgroup,
+        ]));
+    }
     let ruleset = landlock_ruleset(plan)?;
     let devnull = File::options()
         .read(true)
@@ -586,6 +596,85 @@ pub fn spawn(
             Err(SpawnError::Setup(io::ErrorKind::UnexpectedEof))
         }
     }
+}
+
+/// The trusted launcher's in-place exec (SEAM-16 §12.2 R-22): this process applies `plan`'s controls to itself
+/// and becomes the worker by `execveat` on `exe`, with `conn` on fd 3. There is no `clone3`: systemd already started
+/// the process in its unit, under its slot uid. The steps are `child_main`'s, in its order, plus one Landlock file
+/// rule (execute and read) on `exe` itself, so the executable is reached through the broker's fd and no package path.
+///
+/// Returns only on failure. A failure while preparing (the plan, the rule set, the fd copies) is returned; one in
+/// `child_main`'s sequence (rlimits to exec) is written as the 8-byte `(stage, errno)` report on `conn`, which the
+/// broker reads in place of `HELLO`, and the process exits 127. Call it only from the launcher, a process that
+/// ends here, never from a service.
+pub fn exec_in_place(
+    plan: &SpawnPlan,
+    exe: OwnedFd,
+    conn: OwnedFd,
+    devnull: OwnedFd,
+) -> SpawnError {
+    let missing = plan.unimplemented();
+    if !missing.is_empty() {
+        return SpawnError::NotImplemented(missing);
+    }
+    // only the in-unit plan: any other would leave out controls that no systemd unit applied
+    if !plan.in_unit {
+        return SpawnError::Setup(io::ErrorKind::InvalidInput);
+    }
+    let ruleset = match landlock_ruleset(plan) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if let Some(rs) = &ruleset {
+        // R-12 (SEAM-16 §12.2): the executable is reached only through the passed fd; a file rule grants exactly it
+        let attr = PathBeneathAttr {
+            allowed_access: super::landlock::EXECUTE | super::landlock::READ_FILE,
+            parent_fd: exe.as_raw_fd(),
+        };
+        if sys_landlock_add(rs.as_fd(), &attr) != 0 {
+            return SpawnError::ControlFailed {
+                stage: Stage::Landlock,
+                errno: errno(),
+            };
+        }
+    }
+    let high = (|| -> Result<_, SpawnError> {
+        Ok((
+            dup_high(devnull.as_fd())?,
+            dup_high(conn.as_fd())?,
+            dup_high(exe.as_fd())?,
+            ruleset.as_ref().map(|r| dup_high(r.as_fd())).transpose()?,
+        ))
+    })();
+    let (devnull_h, conn_h, exe_h, ruleset_h) = match high {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let Ok(len) = u16::try_from(plan.seccomp.len()) else {
+        return SpawnError::Setup(io::ErrorKind::InvalidInput);
+    };
+    let mut argv: Vec<*const c_char> = plan.argv.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let envp: [*const c_char; 1] = [std::ptr::null()];
+    let ctx = ChildCtx {
+        plan,
+        // the parent-alive check holds for the launcher's own parent (systemd), which the death signal follows
+        parent: getppid(),
+        devnull: devnull_h.as_fd(),
+        worker: conn_h.as_fd(),
+        err: conn_h.as_fd(),
+        exe: exe_h.as_fd(),
+        ruleset: ruleset_h.as_ref().map(|r| r.as_fd()),
+        prog: libc::sock_fprog {
+            len,
+            filter: plan.seccomp.as_ptr().cast_mut(),
+        },
+        argv: &argv,
+        envp: &envp,
+    };
+    // the low copies are closed by child_main's close_range; their owners never drop (it ends in exec or _exit)
+    let _keep = (exe, conn, devnull, ruleset);
+    child_main(&ctx)
 }
 
 #[cfg(test)]

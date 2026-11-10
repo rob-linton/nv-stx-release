@@ -35,6 +35,16 @@ recovery-mint = []
 # nv-stx-journal (the NVJ1 codec), rustix (`fs`) and nv-stx-telemetry, all optional and enabled by nothing else, so
 # the lb, kms and core-only kernel builds never resolve them (INV-WS-61, feature-resolved)
 audit-spool = ["buffers", "object", "dep:nv-stx-journal", "dep:rustix", "dep:nv-stx-telemetry"]
+# S6.25 (F) (SEAM-14 ruling of 9 November 2026): `authority::mint_outbox_scan_grant` and
+# `authority::revalidate_outbox_scan`, the sealed read-only grant an idle namespace's outbox is delivered under after a
+# restart. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its data path
+# (`bed-config-source`); check-layers refuses every other enabler (INV-WS-09)
+outbox-scan-mint = []
+# P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026): the first-tenant bootstrap funnel [`bootstrap`], the
+# only place a TenantId 0x0001 and a NamespaceId 0x0002 are drawn (the storage marker admits the pair only under this
+# feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and
+# any other draw site of the pair
+bootstrap-mint = ["object"]
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }

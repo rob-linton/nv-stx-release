@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].endpoint","basis":"S5: no userinfo (MVP §16 L1157 no credentials in URLs; SEAM-18 §3.29 secrets are references only); the refusal never echoes the value"}
