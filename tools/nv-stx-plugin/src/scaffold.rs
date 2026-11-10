@@ -896,19 +896,34 @@ mod tests {
     }
 
     /// WP-D2-01 task 2 ("keep the generated manifest and descriptor; do not hand-write what the template generates"):
-    /// the first-party CP-007 validator's source, author manifest and descriptor are byte for byte what `new` renders
-    /// for its name. Its `Cargo.toml` and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    /// the first-party CP-007 validator's author manifest and descriptor are byte for byte what `new` renders for its
+    /// name. Its source is the author's (WP-D2-08 grows the template's hook bodies into CP-007's schema check), so it
+    /// is held only to the template's hooks: every `#[hook(…)]` the render declares is still declared. Its `Cargo.toml`
+    /// and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
     #[test]
     fn the_cp007_validator_is_what_the_template_renders() {
         let name = "nv-stx-cp-007-validator";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-007-validator");
         let f = render(name, TEMPLATE, None).unwrap();
-        for rel in ["src/main.rs", "nv-stx-plugin.toml", "config.schema.json"] {
+        for rel in ["nv-stx-plugin.toml", "config.schema.json"] {
             let checked_in = std::fs::read(dir.join(rel)).unwrap();
             assert_eq!(
                 std::str::from_utf8(&checked_in).unwrap(),
                 file(&f, rel),
                 "plugins/cp-007-validator/{rel} differs from the template's render"
+            );
+        }
+        let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+        let hooks: Vec<&str> = file(&f, "src/main.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("#[hook("))
+            .collect();
+        assert!(!hooks.is_empty(), "harness: the template declares hooks");
+        for h in hooks {
+            assert!(
+                source.lines().any(|l| l.trim() == h),
+                "plugins/cp-007-validator/src/main.rs no longer declares the template's {h}"
             );
         }
     }
