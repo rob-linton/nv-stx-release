@@ -1703,3 +1703,60 @@ fn ct_dep_40_the_host_uid_comes_from_etc_passwd() {
     mode(&b.dir.join("etc/passwd"), 0o664);
     assert!(agent_ids(&b.host.root, uid).is_err());
 }
+
+/// S2.2 5d-b-1 ALLOW (fsp01, 10 November 2026: the card had no `/usr/local/lib/systemd`): Start on a root without the
+/// unit directory creates each missing component, owned by the host's root and 0755 whatever the umask, then writes
+/// both drop-ins and runs `[daemon-reload, start]`.
+#[test]
+fn s22_5db1_allow_start_creates_a_missing_unit_directory() {
+    let b = bed();
+    std::fs::remove_dir_all(b.dir.join("usr/local/lib/systemd")).unwrap();
+    put(&b, &start(&b));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(cp023())]);
+    for rel in ["usr/local/lib/systemd", "usr/local/lib/systemd/system"] {
+        let m = std::fs::symlink_metadata(b.dir.join(rel)).unwrap();
+        assert!(m.is_dir(), "{rel}");
+        assert_eq!(m.uid(), b.host.root_uid, "{rel}");
+        assert_eq!(m.mode() & 0o7777, 0o755, "{rel}");
+    }
+    assert!(dropin(&b, SERVICE).is_file());
+    assert!(dropin(&b, SOCKET).is_file());
+    assert_eq!(r.service_dropin_at_start.len(), 1);
+    assert!(r.service_dropin_at_start[0].is_some());
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// S2.2 5d-b-1 DENY: an existing component of the unit directory that is a symlink (even to a trusted directory) is
+/// refused and never followed: nothing is created through it and systemctl never runs.
+#[test]
+fn s22_5db1_deny_a_unit_directory_component_that_is_a_symlink() {
+    let b = bed();
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("system")).unwrap();
+    mode(&elsewhere, 0o755);
+    mode(&elsewhere.join("system"), 0o755);
+    std::fs::remove_dir_all(b.dir.join("usr/local/lib/systemd")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, b.dir.join("usr/local/lib/systemd")).unwrap();
+    put(&b, &start(&b));
+    denied(&b, "usr/local/lib/systemd is not a root-owned");
+    assert!(
+        std::fs::read_dir(elsewhere.join("system"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "a drop-in was written through the symlink"
+    );
+}
+
+/// S2.2 5d-b-1 DENY: an existing group-writable component, a parent or the unit directory itself, is refused.
+#[test]
+fn s22_5db1_deny_a_group_writable_unit_directory_component() {
+    for rel in ["usr/local/lib", "usr/local/lib/systemd/system"] {
+        let b = bed();
+        mode(&b.dir.join(rel), 0o775);
+        put(&b, &start(&b));
+        denied(&b, &format!("{rel} is not a root-owned"));
+    }
+}

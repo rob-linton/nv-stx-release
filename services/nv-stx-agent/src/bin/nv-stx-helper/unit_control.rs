@@ -731,24 +731,57 @@ pub(crate) fn socket_dropin(user: &str) -> String {
     format!("[Socket]\nSocketUser={user}\nSocketGroup={INTERIM_CP023_SOCKET_GROUP}\n")
 }
 
-/// Writes `<unit>.d/50-nv-stx.conf` beside the units: the unit directory and the `.d/` directory must be root-owned
-/// and not group- or other-writable; the file is root 0644, written through a temporary name and renamed.
-fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
-    let trusted = |fd: &OwnedFd, what: &str| -> Result<(), Refusal> {
-        let m = fsview::meta(fd).map_err(|e| errno(what, e))?;
-        if m.kind != Kind::Directory
-            || m.uid != h.root_uid
-            || m.group_writable()
-            || m.other_writable()
-        {
-            return Err(Refusal::refused(format!(
-                "{what} is not a root-owned, non-writable directory"
-            )));
+/// A directory the drop-ins may go beneath: root-owned and not group- or other-writable.
+fn trusted_dir(h: &Host, fd: &OwnedFd, what: &str) -> Result<(), Refusal> {
+    let m = fsview::meta(fd).map_err(|e| errno(what, e))?;
+    if m.kind != Kind::Directory || m.uid != h.root_uid || m.group_writable() || m.other_writable()
+    {
+        return Err(Refusal::refused(format!(
+            "{what} is not a root-owned, non-writable directory"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens [`UNIT_DIR_REL`] beneath the root one component at a time, creating each missing component (`mkdirat`
+/// beneath its parent's descriptor, then `fchmod` 0755; the helper runs as root, so it is root-owned): a card whose
+/// image has no `/usr/local/lib/systemd` still takes its drop-ins (fsp01, 10 November 2026). Every component, existing
+/// or created, passes [`trusted_dir`]; a symlink or a non-directory in its place is refused, never followed
+/// (`fsview::open_dir`: `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW`).
+fn unit_dir(h: &Host) -> Result<OwnedFd, Refusal> {
+    let mut dir: Option<OwnedFd> = None;
+    for (path, name) in fsview::prefixes(UNIT_DIR_REL).zip(UNIT_DIR_REL.split('/')) {
+        let parent = dir.as_ref().unwrap_or(&h.root);
+        let created = match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(errno(path, e)),
+        };
+        // INV-DEP-34 helper: an existing symlink or non-directory component is refused, never followed
+        let fd = match fsview::open_dir(parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR | Errno::LOOP) => {
+                return Err(Refusal::refused(format!(
+                    "{path} is not a root-owned, non-writable directory"
+                )));
+            }
+            Err(e) => return Err(errno(path, e)),
+        };
+        if created {
+            rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(path, e))?;
         }
-        Ok(())
-    };
-    let units = fsview::open_dir(&h.root, UNIT_DIR_REL).map_err(|e| errno(UNIT_DIR_REL, e))?;
-    trusted(&units, UNIT_DIR_REL)?;
+        trusted_dir(h, &fd, path)?;
+        dir = Some(fd);
+    }
+    dir.ok_or_else(|| Refusal::refused("the unit directory path is empty"))
+}
+
+/// Writes `<unit>.d/50-nv-stx.conf` beside the units: every component of the unit directory ([`unit_dir`]) and the
+/// `.d/` directory must be root-owned and not group- or other-writable; the file is root 0644, written through a
+/// temporary name and renamed.
+fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
+    let trusted = |fd: &OwnedFd, what: &str| trusted_dir(h, fd, what);
+    let units = unit_dir(h)?;
     let d = format!("{unit}.d");
     match rustix::fs::mkdirat(&units, d.as_str(), Mode::from_raw_mode(0o755)) {
         Ok(()) | Err(Errno::EXIST) => {}
