@@ -765,6 +765,106 @@ fn a_console_http_op_is_served_only_for_a_delegable_route_in_its_delegated_group
     assert!(matches!(check(&mut a, &read), Ok(ConsoleOp::Http(_))));
 }
 
+/// The channel glue of `console_channel`: the §3.12 checks, then the admitted node route's dispatcher (step 10, no
+/// packages store), else the refusal.
+fn serve(
+    a: &mut SessionAuth,
+    r: &ChannelRequest,
+) -> nv_stx_console_proto::envelope::ChannelResponse {
+    match check(a, r) {
+        Ok(ConsoleOp::Http(call)) => rt().block_on(crate::mgmt::console::dispatch::http(
+            call,
+            r.request_id,
+            DelegationCard::binding_id(),
+            None,
+        )),
+        Ok(other) => panic!("not a node route: {other:?}"),
+        Err(code) => crate::mgmt::console::delegation::refusal(r.request_id, code),
+    }
+}
+
+/// CT-MGT-69 (off-card half; SEAM-23 §3.12 checks 6-7 and step 10, INV-CON-14; nv-stx3's SEAM-17/23 ruling C1-C4): a
+/// node route is served over the channel only when its compiled registry row is node authority, `channel_delegable`
+/// and tagged with the request's group, and that group is in the effective set.
+/// - ALLOW: `GET /v1/system/trust` in `observe` runs the trust handler: 200, `content-type`, the trust view (`source`
+///   `none` without a packages store, so no ETag).
+/// - DENY, each `CON_ACTION_NOT_DELEGATED` (403, no body, no handler run): `PUT /v1/system/trust` (never delegable),
+///   the trust `GET` in another delegated group (`dev`), an undelegable row (`GET /v1/capabilities`), a `/local/v1`
+///   row, a path no row serves, and the trust `GET` once `observe` is outside the effective set.
+/// - Nothing is journalled either way. (No cluster-only row exists on main, so the `CON_AUTHORITY_MISMATCH` arm is
+///   untested here.)
+#[test]
+fn ct_mgt_69_a_channel_request_is_served_only_for_a_delegable_row_in_its_group() {
+    use nv_stx_console_proto::envelope::ResponseHeader;
+    use nv_stx_mgmt_api::trust::{TRUST_PATH, TrustSourceWire, TrustView};
+    let card = DelegationCard::new("chan-trust");
+    let mut a = card.auth();
+    let before = card.frames();
+
+    // ALLOW: admitted as the node route, then answered by the trust handler
+    let mut get = http_req(1, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    get.operation_key = None;
+    match check(&mut a, &get) {
+        Ok(ConsoleOp::Http(c)) => {
+            assert_eq!((c.method, c.path.as_str()), ("GET", TRUST_PATH));
+            assert_eq!(c.group, ActionGroup::Observe);
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut get = http_req(2, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    get.operation_key = None;
+    let resp = serve(&mut a, &get);
+    assert_eq!((resp.http_status, resp.error), (200, None));
+    assert_eq!(
+        resp.headers,
+        vec![(ResponseHeader::ContentType, "application/json".to_owned())]
+    );
+    let BodyDescriptor::Inline(body) = &resp.body else {
+        panic!("an inline trust view")
+    };
+    let view: TrustView = serde_json::from_slice(body).unwrap();
+    assert_eq!(view.source, TrustSourceWire::None);
+
+    // DENY
+    let mut put = http_req(3, HttpMethod::Put, TRUST_PATH, ActionGroup::Observe);
+    put.expected_revision = Some("\"7\"".to_owned());
+    put.body = BodyDescriptor::Inline(b"{}".to_vec());
+    let denied = [
+        put,
+        http_req(4, HttpMethod::Get, TRUST_PATH, ActionGroup::Dev),
+        http_req(5, HttpMethod::Get, "/v1/capabilities", ActionGroup::Observe),
+        http_req(
+            6,
+            HttpMethod::Post,
+            "/local/v1/node/claim",
+            ActionGroup::Observe,
+        ),
+        http_req(
+            7,
+            HttpMethod::Get,
+            "/v1/system/no-such-route",
+            ActionGroup::Observe,
+        ),
+    ];
+    for r in &denied {
+        let resp = serve(&mut a, r);
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(con::CON_ACTION_NOT_DELEGATED.get()),
+            "{:?}",
+            r.op
+        );
+        assert_eq!(resp.http_status, 403, "{:?}", r.op);
+        assert!(matches!(resp.body, BodyDescriptor::Empty), "{:?}", r.op);
+    }
+    a.effective = vec![ActionGroup::Dev];
+    let mut outside = http_req(8, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    outside.operation_key = None;
+    assert_eq!(check(&mut a, &outside), Err(con::CON_ACTION_NOT_DELEGATED));
+    // a refused request runs no handler and writes nothing; the read wrote nothing either
+    assert_eq!(card.frames(), before);
+}
+
 /// SEAM-23 §3.12 check 6 for a node route in the `dev` group (deny/allow pair; fail closed). No registry row is in
 /// that group today, so the row is the real upload-reserve row with its group set to `dev`.
 /// - DENY: without `channel.dev` on a `pdk` binding (`dev` false), the dev-group row is refused, under `dev` and

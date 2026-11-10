@@ -22,9 +22,9 @@ mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
-// S1.23 P6 slice 2: the signed metadata catalog and its floor file; P5b's product META host calls it at start
+// S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
+// `product_start`) for the pools' rows and P5b's product META host
 #[cfg(feature = "provider-cp-019")]
-#[allow(dead_code, reason = "called by P5b's product META host")]
 mod catalog_source;
 mod config;
 mod engines;
@@ -44,7 +44,7 @@ mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
-// pool rows are the bed's registration source, the P6 catalog's (a stub that refuses until q88) the product's
+// pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
