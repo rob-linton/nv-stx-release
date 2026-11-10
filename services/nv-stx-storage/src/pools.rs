@@ -829,13 +829,26 @@ impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, 
     }
 }
 
+/// D36 lane fan-out (`[metadata] small_record_lanes`): a configured count for every pool; `None` leaves each pool
+/// its media-class default (CP-014 `default_small_record_lanes`).
+#[cfg(feature = "provider-cp-014")]
+fn with_lanes(
+    lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    n: Option<u8>,
+) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    match n {
+        Some(n) => lc.with_small_record_lanes(n),
+        None => lc,
+    }
+}
+
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
 /// `TikvAuthority`. Called after `READY=1`: the first pass is spawned on `read` here.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
-    small_record_lanes: u8,
+    small_record_lanes: Option<u8>,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
@@ -869,8 +882,7 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
-    // D36 lane fan-out (`[metadata] bed_small_record_lanes`; 1 keeps one lane per key)
-    let lc = lc.with_small_record_lanes(small_record_lanes);
+    let lc = with_lanes(lc, small_record_lanes);
     Opening {
         opener: Opener::start(
             lc,
@@ -916,6 +928,7 @@ pub(crate) fn product_opening(
     rt: Handle,
     rows: CatalogPoolRows,
     own_node: Option<[u8; 16]>,
+    small_record_lanes: Option<u8>,
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, Unhosted> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
@@ -934,7 +947,7 @@ pub(crate) fn product_opening(
     };
     Opening {
         opener: Opener::start(
-            XfsLifecycle::new(lcc),
+            with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
             HostDiscovery { cluster },
             mounts.to_vec(),
             rows,

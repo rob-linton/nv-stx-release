@@ -116,8 +116,24 @@ pub const MAX_SMALL_RECORD_LANES: u8 = 8;
 
 /// D36 (XO ruling, 7 Nov 2026; booking #46: +7 % obj/s and −33 % p99 over 2 lanes at 64 KiB PUT c32 on EC2 gp3): the
 /// lanes per key a pool opened by [`crate::lifecycle::XfsLifecycle`] fans small-record batches over, unless configured.
-/// `XfsStore::new` alone keeps 1.
+/// `XfsStore::new` alone keeps 1. Re-measured 10 Nov 2026 (x86 bench, ext4 on EBS, 64 KiB one-sync PUT c32): 1 lane
+/// 2,041 obj/s, 4 lanes 3,309 (p99 24 ms), 8 lanes 3,236 (p99 56 ms), 16 lanes 3,255 (p99 90 ms): 4 stays.
 pub const DEFAULT_SMALL_RECORD_LANES: u8 = 4;
+
+/// The lane count a pool opened by [`crate::lifecycle::XfsLifecycle`] takes when none is configured, from the pool's
+/// `POOL.desc` `media_class` (§3.10; discovery's class for the device):
+/// - NVMe and SSD: [`DEFAULT_SMALL_RECORD_LANES`], the measured default (parallel device queues).
+/// - HDD and eMMC: 1 lane, group commit as the only batching. A design choice, not a measurement (no bed has these
+///   media): parallel appends on a single-queue device turn sequential writes into seeks.
+///
+/// Every lane keeps SEAM-04 INV-PF-11: a receipt only after its own lane's covering `fdatasync`.
+#[must_use]
+pub fn default_small_record_lanes(media: MediaClass) -> u8 {
+    match media {
+        MediaClass::Nvme | MediaClass::Ssd => DEFAULT_SMALL_RECORD_LANES,
+        MediaClass::Hdd | MediaClass::Emmc => 1,
+    }
+}
 
 /// (0.14) A segment this store opened for a stream: the only segments `release_stream` may reclaim.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,6 +295,12 @@ impl XfsStore {
 
     pub fn config(&self) -> &XfsStoreConfig {
         &self.cfg
+    }
+
+    /// The small-record lanes per key this store fans over ([`XfsStore::with_small_record_lanes`]).
+    #[must_use]
+    pub fn small_record_lanes(&self) -> u8 {
+        self.small_record_lanes
     }
 
     fn owner(&self, scope: &StoreScope, security_domain: [u8; 16]) -> SegmentOwner {

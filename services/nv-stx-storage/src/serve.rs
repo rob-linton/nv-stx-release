@@ -793,6 +793,7 @@ async fn start_and_serve(
             tokio::runtime::Handle::current(),
             rows,
             _product.as_ref().map(|p| p.identity.node_id()),
+            cfg.small_record_lanes,
         ))
     };
     #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]

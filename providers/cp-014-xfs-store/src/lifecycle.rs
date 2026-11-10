@@ -129,8 +129,9 @@ pub struct XfsLifecycle {
     /// PILOT (bed only): the pool is a plain directory; only [`XfsLifecycle::bed_plain_dir`] (feature `bed-plain-dir`)
     /// sets it, so a build without the feature always runs the full open.
     plain_dir: bool,
-    /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none).
-    small_record_lanes: u8,
+    /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none);
+    /// `None` takes the opened pool's media-class default ([`crate::store::default_small_record_lanes`]).
+    small_record_lanes: Option<u8>,
 }
 
 impl XfsLifecycle {
@@ -139,15 +140,24 @@ impl XfsLifecycle {
             cfg,
             facts: Box::new(RealMountFacts),
             plain_dir: false,
-            small_record_lanes: crate::store::DEFAULT_SMALL_RECORD_LANES,
+            small_record_lanes: None,
         }
     }
 
     /// D36 lane fan-out: every store this lifecycle opens spreads small-record batches over `n` lanes per key
-    /// ([`XfsStore::with_small_record_lanes`]).
+    /// ([`XfsStore::with_small_record_lanes`]), whatever the pool's media class. Without it each pool takes its
+    /// media-class default ([`crate::store::default_small_record_lanes`]).
     #[must_use]
     pub fn with_small_record_lanes(mut self, n: u8) -> Self {
-        self.small_record_lanes = n;
+        self.small_record_lanes = Some(n);
+        self
+    }
+
+    /// Test hook: back to the media-class default (the test lifecycle starts at one lane).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_media_default_lanes(mut self) -> Self {
+        self.small_record_lanes = None;
         self
     }
 
@@ -174,7 +184,7 @@ impl XfsLifecycle {
             cfg,
             facts,
             plain_dir: false,
-            small_record_lanes: 1,
+            small_record_lanes: Some(1),
         }
     }
 
@@ -278,7 +288,10 @@ impl XfsLifecycle {
             Arc::clone(&self.cfg.ids),
             Arc::clone(&self.cfg.repr),
         )
-        .with_small_record_lanes(self.small_record_lanes);
+        .with_small_record_lanes(
+            self.small_record_lanes
+                .unwrap_or_else(|| crate::store::default_small_record_lanes(d.media_class)),
+        );
         Ok(OpenPool { store, _lock: lock })
     }
 }
