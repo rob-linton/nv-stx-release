@@ -5859,6 +5859,7 @@ fn the_put_admit_gate_runs_before_the_dispatch_and_a_veto_or_failure_never_reach
             [
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("dataset ds-1 is closed"),
+                    code: None,
                 }),
                 Err(ExtError::WorkerCrashed),
                 Ok(GateOutcome::Restrict {
