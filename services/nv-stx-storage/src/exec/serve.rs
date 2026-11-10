@@ -3494,7 +3494,10 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
-        // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below
+        // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
+        // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
+        // is data-path because main's product crash replay reads carriers on every build)
+        #[cfg(feature = "bed-config-source")]
         if self.host.bench.as_ref().is_some_and(|b| b.object_meta()) {
             let tmpl = CompleteRequest {
                 ctx: &a.ctx,
@@ -3602,6 +3605,7 @@ impl<S: ExecSource> SessionExec<S> {
     }
 }
 
+#[cfg(feature = "bed-config-source")]
 impl<S: ExecSource> SessionExec<S> {
     /// q87 MP2b (BENCH ARM (A) ONLY): the one-sync Complete of `tmpl` (`complete_sync` module doc): its key's next
     /// place, then `T_c` (a TSO), then [`super::complete_sync::complete_early`] off the session thread, then the answer
