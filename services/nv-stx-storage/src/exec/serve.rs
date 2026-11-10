@@ -540,7 +540,7 @@ pub(crate) struct ExecHost<S: ExecSource> {
     pub(crate) test_now: Option<nv_stx_locks::time::QualifiedNow>,
 }
 
-impl ExecHost {
+impl<S: ExecSource> ExecHost<S> {
     /// S4.6 Object Lock slice 2: the time a retention change is decided against: unqualified in every product build
     /// (OD-LK-25, never the system clock); a test may inject a qualified one through `test_now`.
     fn retention_now(
