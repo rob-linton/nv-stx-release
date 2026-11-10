@@ -53,6 +53,11 @@ pub struct NodeWindow {
     /// The writer's process epoch, ≥ 1: a restart writes a higher one.
     #[prost(uint64, tag = "5")]
     pub epoch: u64,
+    /// q90 Q4: the snapshot TSO of the newest read of every row of the namespace that this node's reader cache took
+    /// before this row was written (0: never). A writer listing a bucket at `L′` knows this node's cache holds the
+    /// listing once `seen >= L′`. Never above `s`, because the reader reads the rows before the writer takes `S`.
+    #[prost(uint64, tag = "6")]
+    pub seen: u64,
 }
 
 impl Body for NodeWindow {
@@ -68,6 +73,9 @@ impl Body for NodeWindow {
         }
         if self.epoch == 0 {
             return Err(bad("epoch is 0"));
+        }
+        if self.seen > self.s {
+            return Err(bad("seen above s"));
         }
         if self.buckets.len() > MAX_WINDOW_BUCKETS {
             return Err(bad("more than 256 pending buckets"));
@@ -120,6 +128,7 @@ mod tests {
             mark: 90,
             buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
             epoch: 1,
+            seen: 80,
         }
     }
 
@@ -141,7 +150,14 @@ mod tests {
         // mark == s is the bound itself
         let mut at_s = ok.clone();
         at_s.mark = at_s.s;
+        at_s.seen = at_s.s;
         assert!(encode_body(&at_s).is_ok());
+        // q90 Q4: a row from before field 6 (seen 0, never) still decodes
+        let mut never = ok.clone();
+        never.seen = 0;
+        assert!(encode_body(&never).is_ok());
+        let mut seen_ahead = ok.clone();
+        seen_ahead.seen = seen_ahead.s + 1;
         // DENY: each rule broken once
         let mut over = max.clone();
         over.buckets.push(vec![0xFF; 16]);
@@ -172,6 +188,7 @@ mod tests {
             epoch0,
             zero_bucket,
             short_bucket,
+            seen_ahead,
             row(&[2, 1]),
             row(&[1, 1]),
         ] {

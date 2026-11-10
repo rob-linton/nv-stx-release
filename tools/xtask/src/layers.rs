@@ -1709,12 +1709,16 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
+/// WP-D1-07 task 2 t2b: the one service that may forward it, and only from a bed feature (`dev-worker`).
+const LOCAL_LAUNCH_BED_HOLDER: &str = "nv-stx-storage";
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. One exception (WP-D1-07
+/// task 2 t2b): nv-stx-storage may forward it from a feature whose closure includes `bed-config-source` (its
+/// `dev-worker`, the supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1745,10 +1749,29 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
+                let bed_only = p.name == LOCAL_LAUNCH_BED_HOLDER
+                    && feat != "default"
+                    && feat != "generic"
+                    && feature_closure(p, feat).contains(DEV_GATE_BED_FEATURE);
+                if !bed_only {
+                    f.err(format!(
+                        "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
+                         {LOCAL_LAUNCH_HOLDER} may, and {LOCAL_LAUNCH_BED_HOLDER} from a {DEV_GATE_BED_FEATURE} \
+                         feature",
+                        p.name
+                    ));
+                }
+            }
+        }
+    }
+    // the bed holder's release sets never reach the forward through another feature
+    if let Some(p) = ws.pkgs.get(LOCAL_LAUNCH_BED_HOLDER) {
+        for root in ["default", "generic"] {
+            if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
+            {
                 f.err(format!(
-                    "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                     {LOCAL_LAUNCH_HOLDER} may",
-                    p.name
+                    "SEAM-16 §3.21: {LOCAL_LAUNCH_BED_HOLDER}'s `{root}` feature set enables \
+                     nv-stx-extension/{LOCAL_LAUNCH}; the local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -5921,6 +5944,9 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
     ("bmc-redfish", &["nv-stx-types"]),
+    // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
+    // name (XO ruling (A) on #1570, 10 November 2026)
+    ("redfish", &["nv-stx-platform"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -6868,6 +6894,53 @@ mod tests {
                 "{fwd}: {f:?}"
             );
         }
+        // WP-D1-07 t2b. PRESERVE: storage forwards it from a bed feature (its closure reaches bed-config-source)
+        let bed_storage = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]);
+            p.features
+                .insert("bed-config-source".into(), vec!["bed-file-identity".into()]);
+            p.features
+                .insert("dev-gate".into(), vec!["bed-config-source".into()]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        let ok = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: the same forward from a storage feature that is not bed only, from `default` or `generic` even when
+        // they name the bed feature, a release set that reaches the bed feature, and the same shape in lb
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            ("default", vec!["dev-gate", "nv-stx-extension/local-launch"]),
+            (
+                "generic",
+                vec!["bed-config-source", "nv-stx-extension?/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_storage(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-storage feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        reach
+            .features
+            .insert("default".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
+            "{f:?}"
+        );
+        let mut lb = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        lb.name = "nv-stx-lb".into();
+        let f = check_local_launch_confined(&ws(vec![lb]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-lb feature `dev-worker` enables"),
+            "{f:?}"
+        );
         // DENY: nv-stx-extension's own `full` chaining to it
         let mut ext = service_from_manifest(
             "nv-stx-extension",
@@ -8133,6 +8206,8 @@ mod tests {
             "ConsoleBindingId",
             // the operation ID (S1.6 task 3, nv-stx ruling (a) of 8 November 2026, code first)
             "OperationId",
+            // the installation ID (S1.7 PR-2, nv-stx ruling of 10 November 2026, code first)
+            "InstallationId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -8167,13 +8242,48 @@ mod tests {
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
                 [
-                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
-                    "0x00D0"
+                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
+                    "0x00A3", "0x00D0"
                 ]
                 .map(String::from)
                 .to_vec()
             )
         );
+    }
+
+    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
+    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
+    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    #[test]
+    fn ct_ws_23_only_the_agent_mints_installation_ids() {
+        let l = layers();
+        let grants = |kinds: &[String]| {
+            kinds.iter().any(|k| match k.split_once('-') {
+                Some((lo, hi)) => {
+                    let n = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                    (n(lo)..=n(hi)).contains(&0x0042)
+                }
+                None => k == "0x0042",
+            })
+        };
+        let rows = l.mint_kinds();
+        assert!(rows.len() >= 3, "{rows:?}");
+        for (pkg, kinds) in &rows {
+            assert_eq!(grants(kinds), pkg == "nv-stx-agent", "{pkg}: {kinds:?}");
+        }
+        for src in [
+            "fn install() { let id = InstallationId::generate(&mut e); }",
+            "fn install() { let id = TypedId::<InstallationKind>::generate(&mut e); }",
+        ] {
+            for pkg in ["nv-stx-console", "nv-stx-verifier"] {
+                let v = mint_call_violations(pkg, src, &l);
+                assert!(
+                    v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                    "{pkg}: {v:?}"
+                );
+            }
+            assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
+        }
     }
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
@@ -11918,6 +12028,15 @@ mod tests {
                 "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
             )],
         );
+        // the SEAM-26 §3.11 api.kind wire value, in its one listed package (a serde rename; the identifier is clean)
+        let platform = src_pkg(
+            "nv-stx-platform",
+            "p-platform",
+            &[(
+                "src/descriptor.rs",
+                "pub enum ApiKind {\n    Rest,\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11938,7 +12057,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format, types,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types, platform,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11951,6 +12070,7 @@ mod tests {
             "nv-stx-kms-proto",
             "nv-stx-verifier",
             "nv-stx-topology",
+            "nv-stx-platform",
         ] {
             assert!(scan.scope.contains(p), "{p}");
         }
@@ -12096,7 +12216,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 6);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -12139,6 +12259,16 @@ mod tests {
                 )],
             )
         };
+        let platform = || {
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform",
+                &[(
+                    "src/descriptor.rs",
+                    "pub enum ApiKind {\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -12152,6 +12282,7 @@ mod tests {
             identity("s-identity", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -12160,6 +12291,7 @@ mod tests {
             identity("s-identity2", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(in_test),
         ]);
         assert!(
@@ -12171,6 +12303,7 @@ mod tests {
             identity("s-agent", "nv-stx-agent"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -12193,6 +12326,7 @@ mod tests {
                     "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
                 )],
             ),
+            platform(),
             verifier(product),
         ]);
         assert!(
@@ -12200,6 +12334,55 @@ mod tests {
             "{f:?}"
         );
         assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
+        // DENY (XO ruling (A) on #1570): "redfish" is allowed in nv-stx-platform only. With nv-stx-platform's own site
+        // present (the entry satisfied), the same literal in another core package is still refused, and so is the
+        // `Redfish` identifier, in nv-stx-platform itself too (the allowance covers the literal, never an identifier)
+        let f = run(vec![
+            identity("s-identity4", "nv-stx-identity"),
+            kms(),
+            types(),
+            platform(),
+            src_pkg(
+                "nv-stx-agent",
+                "s-agent-redfish",
+                &[("src/lib.rs", "pub const KIND: &str = \"redfish\";\n")],
+            ),
+            src_pkg(
+                "nv-stx-net",
+                "s-net-redfish",
+                &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        assert!(
+            !f.has("allowed literal \"redfish\" matches no product site"),
+            "{f:?}"
+        );
+        let f = run(vec![
+            identity("s-identity5", "nv-stx-identity"),
+            kms(),
+            types(),
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform-ident",
+                &[("src/descriptor.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-platform: src/descriptor.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        // and with the literal only outside nv-stx-platform, the entry is stale
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"redfish\" matches no product site of [\"nv-stx-platform\"]"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -12547,7 +12730,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 5, "the committed allowlist");
+        assert_eq!(listed.len(), 6, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(

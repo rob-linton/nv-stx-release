@@ -32,7 +32,8 @@ const OUTBOX_SCAN_ALLOWS: &[(u8, FamilyOp)] = &[(0x70, Get), (0x70, Scan), (0x72
 
 /// FeedDelivery (ruling 2): the scan's reads, the own cursor's compare-and-set, Job 0x82, JobQueueIndex 0x83 (its row
 /// moves with the job's state, so put and delete), JobIdempotencyIndex 0x86, and BucketRecord 0x03 and ObjectVersion
-/// 0x11 read only. PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
+/// 0x11 read only, and PluginBinding 0x80 get and range read only (WP-D1-07 task 3 part 2: the event's bucket's binding
+/// plan). PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
 /// `ScopeGate::marker`'s, tested below).
 const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
@@ -41,6 +42,8 @@ const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x70, Scan),
     (0x72, Get),
     (0x72, Put),
+    (0x80, Get),
+    (0x80, Scan),
     (0x82, Get),
     (0x82, Put),
     (0x83, Get),
@@ -464,6 +467,62 @@ fn s625f_j_feed_delivery_reads_no_other_namespaces_bucket_or_version() {
     scope_violation(gs.get::<ObjectVersion>(&vk), "0x11 under OutboxScan");
 }
 
+/// WP-D1-07 task 3 part 2 (SEAM-14 and SEAM-03 owner rulings, 10 November 2026), PluginBinding 0x80 under the grant
+/// purposes. DENY: under FeedDelivery a put (with or without a revision) or delete of a binding row or of the head row,
+/// a read of another namespace's head or row (keys built under its scope), and a 0x80 key read as BucketRecord 0x03;
+/// under OutboxScan every 0x80 get and range read. PRESERVE: under FeedDelivery the own namespace's head and row get,
+/// and the 0x80 range read.
+#[test]
+fn wp_d1_07_feed_delivery_reads_its_own_bindings_and_writes_none() {
+    use crate::authority::PluginBindingKey;
+    use crate::records::plugin_binding::{BindingSetHead, PluginBinding};
+    use nv_stx_types::id::BindingId;
+    let bucket = BucketId::from_bytes([3; 16]).unwrap();
+    let row = |s: &MetadataScope| {
+        PluginBindingKey::binding(bucket, BindingId::from_bytes([7; 16]).unwrap(), 1)
+            .unwrap()
+            .encode(s)
+            .unwrap()
+    };
+    let head = |s: &MetadataScope| PluginBindingKey::head(bucket).encode(s).unwrap();
+    let s = scope(ScopePurpose::FeedDelivery, 2);
+    let other = scope(ScopePurpose::FeedDelivery, 3);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let (hk, rk) = (head(&s), row(&s));
+    scope_violation(g.put(&rk, &PluginBinding::default(), None), "0x80 row put");
+    scope_violation(
+        g.put(&rk, &PluginBinding::default(), Some(None)),
+        "0x80 row CAS put",
+    );
+    scope_violation(
+        g.put(&hk, &BindingSetHead::default(), None),
+        "0x80 head put",
+    );
+    scope_violation(
+        g.put(&hk, &BindingSetHead::default(), Some(Some(1))),
+        "0x80 head CAS put",
+    );
+    scope_violation(g.delete::<PluginBinding>(&rk), "0x80 row delete");
+    scope_violation(g.delete::<BindingSetHead>(&hk), "0x80 head delete");
+    scope_violation(
+        g.get::<BindingSetHead>(&head(&other)),
+        "another namespace's 0x80 head",
+    );
+    scope_violation(
+        g.get::<PluginBinding>(&row(&other)),
+        "another namespace's 0x80 row",
+    );
+    scope_violation(g.get::<BucketRecord>(&rk), "a 0x80 key read as 0x03");
+    // PRESERVE
+    g.get::<BindingSetHead>(&hk).unwrap();
+    g.get::<PluginBinding>(&rk).unwrap();
+    g.scan(0x80).unwrap();
+    let gs = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
+    scope_violation(gs.get::<BindingSetHead>(&hk), "0x80 head under OutboxScan");
+    scope_violation(gs.get::<PluginBinding>(&rk), "0x80 row under OutboxScan");
+    scope_violation(gs.scan(0x80), "0x80 range read under OutboxScan");
+}
+
 /// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) The ClusterBootstrap gate, against a hand-written oracle: get and put of
 /// the system-scope administrative ClusterBootstrap `0x2B` latch only. DENY: every other family, domain and op; a
 /// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header. ALLOW: get and
@@ -539,26 +598,31 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
 }
 
 /// DENY (k): the typed range read (`GuardedTxn::scan`) asks the gate by the record's own family, as the named range
-/// reads do: under either grant purpose ObjectHead 0x10 and PluginBinding 0x80 (the two `ScanKey` families), and
-/// ObjectVersion 0x11 and Job 0x82 (point reads only), are `MD_SCOPE_VIOLATION`. PRESERVE: OutboxEvent 0x70 under both,
-/// JobQueueIndex 0x83 under FeedDelivery only, and every family under an ungated purpose.
+/// reads do: under either grant purpose ObjectHead 0x10, ObjectVersion 0x11 and Job 0x82 (point reads only) are
+/// `MD_SCOPE_VIOLATION`, and PluginBinding 0x80 under OutboxScan. PRESERVE: OutboxEvent 0x70 under both, JobQueueIndex
+/// 0x83 and PluginBinding 0x80 (WP-D1-07 task 3 part 2) under FeedDelivery only, and every family under an ungated
+/// purpose.
 #[test]
 fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
     use crate::records::plugin_binding::PluginBinding;
     for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
         let g = ScopeGate::new(&scope(purpose, 2)).unwrap();
         scope_violation(g.scan_of::<ObjectHead>(), "0x10 scan");
-        scope_violation(g.scan_of::<PluginBinding>(), "0x80 scan");
         scope_violation(g.scan_of::<ObjectVersion>(), "0x11 scan");
         scope_violation(g.scan_of::<Job>(), "0x82 scan");
         g.scan_of::<OutboxEvent>().unwrap();
     }
     let feed = ScopeGate::new(&scope(ScopePurpose::FeedDelivery, 2)).unwrap();
     feed.scan_of::<JobQueueEntry>().unwrap();
+    feed.scan_of::<PluginBinding>().unwrap();
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
     scope_violation(
         outbox.scan_of::<JobQueueEntry>(),
         "0x83 scan under OutboxScan",
+    );
+    scope_violation(
+        outbox.scan_of::<PluginBinding>(),
+        "0x80 scan under OutboxScan",
     );
     let io = ScopeGate::new(&scope(ScopePurpose::ObjectIo, 2)).unwrap();
     io.scan_of::<ObjectHead>().unwrap();

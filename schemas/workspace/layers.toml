@@ -107,6 +107,7 @@ allowed-literals = [
   { literal = "nv-stx-attest-tpm", packages = ["nv-stx-identity"], reason = "the owner column of SEAM-13's static format table, format 4 (FormatOwner::Provider)" },
   { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
   { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
+  { literal = "redfish", packages = ["nv-stx-platform"], reason = "SEAM-26 §3.11 api.kind wire value; a BMC management API, not an attestation name (ApiKind::BmcRest's serde rename)" },
   { literal = "bmc-redfish", packages = ["nv-stx-types"], reason = "the SEAM-26 §3.6 selector ABNF's `rec/bmc-redfish` recovery-path name (schemas/formats/nvp/resource-id.v1.abnf), matched by the selector grammar: a platform resource ID, not attestation" },
 ]
 
@@ -158,7 +159,8 @@ allowed-literals = [
 # issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
 # WP-D0-09 slice 1 (XO GO of 7 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds ConsoleBindingId 0x001A: the binding ID `POST /v1/system/console-bindings` issues with its pending 0x8021 (SEAM-17 §3.17.2; SEAM-23 §3.3).
 # S1.6 task 3 (XO GO; nv-stx ruling (a) of 8 November 2026, code first; the SEAM-01 row follows in the docs PR) adds OperationId 0x0017: the operation ID the management host journals for an accepted asynchronous request (SEAM-17 operations; SEAM-02 §3.2)
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0"]
+# WP-D0-07 S1.7 PR-2 (nv-stx ruling of 10 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds InstallationId 0x0042: minted once per accepted `POST /v1/system/plugin-installations`, from the OS CSPRNG through the kind's generate path, inside the batch that journals its 0x8032 record; a replay returns the stored ID (SEAM-17 §3.14.3; SEAM-16)
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00D0"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"

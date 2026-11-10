@@ -604,8 +604,8 @@ impl ExecHost {
     ) -> Self {
         tracing::warn!(
             only_listed_buckets = buckets.is_some(),
-            "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
@@ -927,11 +927,10 @@ impl DataSink for ExecHost {
             );
             // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
             // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread
+            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
+            // the others' (`starts_window`)
             if let Some(b) = self.bench.as_ref()
-                && b.object_meta()
-                && !b.two_sync_everywhere()
-                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
+                && super::bench_ack::starts_window(b, self.source.source().holder_count())
             {
                 self.start_window(b);
             }
@@ -2536,13 +2535,29 @@ impl SessionExec {
             commit_id,
             marker_generation,
         };
-        let done = match self
-            .host
-            .rt
-            .block_on(writer_lock(self.host.meta.authority(), &req, &op))
-        {
-            Ok(done) => done,
+        // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
+        let fenced = fenced_lock_txn(
+            self.host.bench.as_ref(),
+            bucket,
+            &admitted.key,
+            admitted.ctx.deadline(),
+            || {
+                self.host
+                    .rt
+                    .block_on(writer_lock(self.host.meta.authority(), &req, &op))
+            },
+        );
+        let done = match fenced {
             Err(e) => {
+                tracing::info!(
+                    op = t.op,
+                    code = %e.code(),
+                    "exec: a writer-lock operation refused: an answered PUT of the key is still being published"
+                );
+                return failure(RpcStatus::AuthorityUnavailable, &e);
+            }
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
                 return failure(status, &e);
@@ -2924,6 +2939,11 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
+        // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
+        // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
+        // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
+        // before taking it, as the normal-path PUT and the Complete do.
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -3187,19 +3207,19 @@ impl SessionExec {
                 checksum: &p.checksum,
             })
             .collect();
-        // E3: the process's monotonic commit clock, as a PUT's (a Complete's head is what a later answered PUT of the
-        // key is ordered against); S6.22 slice A: with option (A) configured, a TSO taken now (no TSO, no Complete)
-        #[cfg(feature = "bed-config-source")]
-        let ordered = self.host.bench.as_ref().is_some_and(|b| b.object_meta());
-        #[cfg(not(feature = "bed-config-source"))]
-        let ordered = false;
-        let Some(committed_at_ns) =
-            super::route_put::commit_time(&self.host.reads, &self.host.rt, a.ctx.scope(), ordered)
-        else {
-            return code(
-                RpcStatus::AuthorityUnavailable,
-                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-            );
+        // E3b-2 HIGH fix: the key writer's fence and commit time ([`complete_commit_time`]); the fence is held until
+        // this function returns (the commit ended)
+        let (_fence, committed_at_ns) = match complete_commit_time(
+            self.host.bench.as_ref(),
+            &self.host.reads,
+            &self.host.rt,
+            a.ctx.scope(),
+            bucket,
+            &key,
+            a.ctx.deadline(),
+        ) {
+            Ok(timed) => timed,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
         };
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
         // (S4.2 (d): an enabled content-type index consumes the same event)
@@ -3271,6 +3291,70 @@ impl SessionExec {
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
     }
+}
+
+/// E3b-2 HIGH fix: the commit time of a CompleteMultipartUpload of `(bucket, key)`, the key writer step of
+/// `SessionExec::complete`. A Complete's dispatch read barrier runs long before this point (the part list is read
+/// since), so an answered one-sync PUT of the key may have arrived meanwhile: the key is fenced here, just before the
+/// commit time ([`super::bench_ack::fence_key_writer`], bounded by `deadline`, the request's), and the time is issued
+/// through the fence ([`super::route_put::commit_time_under`]: E3, the process's monotonic commit clock, as a PUT's;
+/// S6.22 slice A, with option (A) configured a TSO taken now). The caller holds the returned fence until its commit
+/// ended. SEAM-05 INV-IO-45: no answered PUT of the key is superseded by this Complete before its publication.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable, effect none: nothing written) when the key's answered PUTs did not settle
+/// within the bound (the mark is cleared then) or, with option (A) configured, no TSO was read; `ERR_INTERNAL` when the
+/// fence refused a time not later than the key's answered stamp (SEAM-05 owner ruling (b); bug-only).
+pub(crate) fn complete_commit_time<S, G>(
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+    reads: &ExecReads<S, G>,
+    rt: &Handle,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(Option<super::bench_ack::KeyWriterFence>, i64), NvStxError>
+where
+    S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+    G: nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns,
+{
+    let ordered = bench.is_some_and(|b| b.object_meta());
+    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    let at = super::route_put::commit_time_under(reads, rt, scope, ordered, fence.as_ref())
+        .map_err(|refused| refused.into_failure().1)?;
+    Ok((fence, at))
+}
+
+/// S6.25 slice 1 item 2 (notes 2 and 3): one writer-lock transaction of `(bucket, key)`, `txn` (an acquire, heartbeat
+/// or release: every writer of the key's WriterLock `0x12` record, `nv_stx_object_io::pipeline::writer_lock`), run behind
+/// the key writer's fence, modelled on [`complete_commit_time`]: the key is fenced first
+/// ([`super::bench_ack::fence_key_writer`]: no new early place for the key, then every answered PUT of the key settles,
+/// at most `min(READ_BARRIER, deadline)`), then `txn` runs, then the fence is dropped (after its commit or refusal).
+///
+/// Why: a one-sync PUT is answered before its publication, and only that publication's `Guard::NoWriterLock` reads the
+/// lock in its transaction. A lock that committed while an answered PUT of the key was still pending would refuse the
+/// publication of an acknowledged write (H2). With the fence every answered PUT of the key has landed before the lock
+/// transaction begins, so its `order_ts` is below the lock's commit timestamp; every later PUT of the key either is
+/// refused an early place (the mark) and is checked in its own transaction, or reads its permit view after the lock
+/// committed and sees it (item 1, `KeyLock::Refuses`). The publication guard and the answer can never disagree.
+///
+/// `Err` (outer): the fence was refused (`MD_AUTHORITY_UNAVAILABLE`, retryable 503): `txn` never ran and nothing was
+/// written. `Ok(r)`: the transaction's own result.
+///
+/// # Errors
+/// As above.
+pub(crate) fn fenced_lock_txn<T>(
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+    bucket: BucketId,
+    key: &ObjectKey,
+    deadline: nv_stx_errors::Deadline,
+    txn: impl FnOnce() -> Result<T, NvStxError>,
+) -> Result<Result<T, NvStxError>, NvStxError> {
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
+    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    let done = txn();
+    drop(fence);
+    Ok(done)
 }
 
 /// How long [`serving`] serves the session between checks of its operation.
@@ -3658,8 +3742,11 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
-                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. A bucket the
-                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
+                // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
+                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
+                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
+                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -3670,7 +3757,7 @@ impl SessionExec {
                 match super::put_admit::then_put(
                     &*gate,
                     package,
-                    list.as_deref().map(|l| (l, meta.authority())),
+                    package.map(|_| (list.as_deref(), meta.authority())),
                     |f| rt.block_on(f),
                     &ctx,
                     t,

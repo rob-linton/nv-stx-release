@@ -54,6 +54,11 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+# WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
+# (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
+# Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
+# nv-stx-extension/local-launch here only through a bed feature outside every release set.
+dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
 # BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
 # PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
 # unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
@@ -116,7 +121,9 @@ tracing = { workspace = true }
 # Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension). `sync` (D9 EXEC E2a): the
 # readiness bridge's `watch` (`src/engines.rs`), named here rather than relying on feature unification.
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
-rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
+# q90 Q4: rustix `time` for the window read lease's CLOCK_BOOTTIME (`exec::node_window::Boottime`), as nv-stx-lb's
+# `BoottimeClock`.
+rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"] }
 # D9-1b (the bed nvrpc/1 acceptor, SEAM-08 §3.6): prost to decode `proto::Hello` and encode `HelloAck`/RESPONSE bodies
 # (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` for the HELLO_ACK nonce, the per-process `InstanceId` and the per-session
 # `cap_key_id`; zeroize for the frame buffers (SEAM-08 INV-RPC-19). All three [library], already in the graph.
