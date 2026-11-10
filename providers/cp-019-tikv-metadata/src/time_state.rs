@@ -84,7 +84,7 @@ pub(crate) fn decide_frontier_cas(
     let current = stored
         .map(|v| decode_time_record::<TimeFrontier>(key, v))
         .transpose()?;
-    // SEAM-03 condition 2: exact bytes, never a field-wise comparison (no ABA)
+    // ruling (b) condition 2: exact bytes, never a field-wise comparison (no ABA)
     if stored != expected {
         return Ok(CasStep::Answer(FrontierCas::Conflict {
             current: current.map(|(f, _)| f),
@@ -109,7 +109,7 @@ fn production_read(
     allow_test_clock: bool,
 ) -> Result<(), MdError> {
     if !allow_test_clock {
-        // SEAM-03 condition 4: a production read never serves bed-only time state
+        // ruling (b) condition 4: a production read never serves bed-only time state
         if let Some(p) = policy {
             p.check_production()?;
         }
