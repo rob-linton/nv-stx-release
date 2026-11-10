@@ -1,8 +1,10 @@
 //! The host's worker supervisor (WP-D1-07 task 2, first slice; SEAM-16 §3.21, §6.2; INV-EXT-29, -59, -80).
 //!
 //! The supervisor owns the one worker process that serves a binding's hooks in this host, and it starts and replaces
-//! that process. It does not decide how a process is made: a [`WorkerLauncher`] does. The production launcher (the
-//! storage `nvstx-worker@<uid>` unit route of OD-DEP-06, SEAM-19 §3.5) is the next slice. The local-development
+//! that process. It does not decide how a process is made: a [`WorkerLauncher`] does. The production route is the storage
+//! `nvstx-worker@<uid>` unit of OD-DEP-06 (SEAM-19 §3.5): storage's launcher starts the unit through systemd and
+//! [`crate::sandbox::unit_launch::start_in_unit`] serves it, so the worker is a
+//! [`crate::sandbox::unit_launch::UnitWorker`]. The local-development
 //! launcher ([`LocalDevLauncher`], feature `local-launch`) runs the real SDK worker under `SpawnPlan::local_dev`, which
 //! is development, never isolation evidence.
 //!
@@ -18,6 +20,10 @@
 //! - **A failed launch backs off.** It answers `EXT_PROVIDER_UNAVAILABLE`, and no new launch is tried for
 //!   [`RESTART_BACKOFF_MIN`], doubling to [`RESTART_BACKOFF_MAX`]. SEAM-16 sets no restart policy for synchronous
 //!   workers; these are `nv-stx-plugin dev --serve`'s values.
+//! - **A crash loop backs off too.** A worker that fails before it has answered any call counts as a failed launch, so
+//!   a release that dies on every first call is not relaunched for every request. A worker that has answered is
+//!   replaced at once when it fails, and the backoff starts again from [`RESTART_BACKOFF_MIN`] only once a worker has
+//!   answered.
 //!
 //! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
 //! of §3.21 is later).
@@ -80,6 +86,8 @@ struct State {
     worker: Option<Box<dyn LiveWorker>>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Whether the current worker has answered a call (the crash-loop rule).
+    served: bool,
 }
 
 impl State {
@@ -121,6 +129,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 worker: None,
                 retry_at: None,
                 backoff: RESTART_BACKOFF_MIN,
+                served: false,
             }),
         }
     }
@@ -165,7 +174,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 Ok(w) if w.digest() == key.digest => {
                     s.worker = Some(w);
                     s.retry_at = None;
-                    s.backoff = RESTART_BACKOFF_MIN;
+                    s.served = false;
                 }
                 // SEAM-16 INV-EXT-59: other bytes than the pinned release are never asked anything
                 Ok(mut w) => {
@@ -178,10 +187,18 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
         let out = w.gate(hook, input, deadline);
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
-        if let Err(e) = &out
-            && worker_failed(e)
-        {
-            s.end_worker();
+        match &out {
+            Err(e) if worker_failed(e) => {
+                s.end_worker();
+                // a worker that never answered is a crash loop: back off as for a failed launch
+                if !s.served {
+                    let _ = s.launch_failed(Instant::now());
+                }
+            }
+            _ => {
+                s.served = true;
+                s.backoff = RESTART_BACKOFF_MIN;
+            }
         }
         out
     }
@@ -279,20 +296,62 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
 
 /// The local-development launcher: `exe` under `SpawnPlan::local_dev` with `scratch` as its read-write directory,
 /// pinned to the key's digest (development, never isolation evidence; SEAM-16 §3.21 "Local development launch").
-/// The worker's parent-death signal follows the launching thread, so a host using it dispatches from one long-lived
-/// thread.
+///
+/// A worker's parent-death signal follows the thread that launched it, and a host dispatches from any thread (a
+/// storage session thread ends with its connection). So every launch runs on one thread of the launcher's own, which
+/// lives as long as the launcher: a dispatching thread that ends never takes the worker with it.
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
-    /// The worker executable (its directory is the package tree).
-    pub exe: std::path::PathBuf,
-    /// The worker's read-write directory.
-    pub scratch: std::path::PathBuf,
+    launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+}
+
+#[cfg(feature = "local-launch")]
+type LaunchJob = (
+    [u8; 32],
+    std::sync::mpsc::Sender<
+        Result<crate::sandbox::local_dev::LocalDevWorker, crate::sandbox::local_dev::LaunchError>,
+    >,
+);
+
+#[cfg(feature = "local-launch")]
+impl LocalDevLauncher {
+    /// A launcher of `exe` (its directory is the package tree) with `scratch` as the worker's read-write directory,
+    /// and its launching thread.
+    ///
+    /// # Errors
+    /// The launching thread could not be started.
+    pub fn new(exe: std::path::PathBuf, scratch: std::path::PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<LaunchJob>();
+        std::thread::Builder::new()
+            .name("nvstx-worker-launch".into())
+            .spawn(move || {
+                // ends when the launcher is dropped; its workers' parent-death signal then ends them too
+                for (digest, reply) in rx {
+                    let _ = reply.send(crate::sandbox::local_dev::launch_pinned(
+                        &exe,
+                        &scratch,
+                        Some(digest),
+                    ));
+                }
+            })?;
+        Ok(LocalDevLauncher {
+            launches: Mutex::new(tx),
+        })
+    }
 }
 
 #[cfg(feature = "local-launch")]
 impl WorkerLauncher for LocalDevLauncher {
     fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
-        crate::sandbox::local_dev::launch_pinned(&self.exe, &self.scratch, Some(key.digest))
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.launches
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?
+            .send((key.digest, reply))
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        answer
+            .recv()
+            .map_err(|_| ExtError::ProviderUnavailable)?
             .map(|w| Box::new(w) as Box<dyn LiveWorker>)
             .map_err(|_| ExtError::ProviderUnavailable)
     }
@@ -327,6 +386,39 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
 
     fn kill(&mut self) {
         self.stop();
+    }
+}
+
+/// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
+/// started through systemd ([`crate::sandbox::unit_launch::start_in_unit`]). Killing it ends the unit.
+impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
+    fn digest(&self) -> [u8; 32] {
+        crate::sandbox::unit_launch::UnitWorker::digest(self)
+    }
+
+    fn pid(&self) -> i32 {
+        crate::sandbox::unit_launch::UnitWorker::pid(self)
+    }
+
+    fn gate(
+        &mut self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        // as for the local worker: metadata that is not UTF-8 is refused, never passed through altered
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+        let mut md = std::collections::BTreeMap::new();
+        for (k, v) in input.user_metadata {
+            md.insert(text(k)?, text(v)?);
+        }
+        let content_type = text(input.content_type)?;
+        self.invoke(hook, md, &content_type, deadline)
+    }
+
+    fn kill(&mut self) {
+        self.end();
     }
 }
 

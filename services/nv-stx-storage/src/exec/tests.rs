@@ -4424,6 +4424,101 @@ mod put_admit_gate {
         }
     }
 
+    /// WP-D1-07 task 2 t2b: PutObjects through the worker supervisor's gate (the `[dev_worker]` route). On a scripted
+    /// launcher whose workers apply the dataset-id rule: ALLOW a PUT with the key, DENY one without (the worker's veto,
+    /// same worker), DENY a PUT whose worker crashes (refused, never a pass) and ALLOW the next PUT on a fresh worker.
+    /// And the real `[dev_worker]` gate over an executable that does not exist refuses the PUT.
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn a_dev_worker_build_puts_through_the_supervised_worker() {
+        use nv_stx_extension::supervisor::{LiveWorker, SupervisedGate, WorkerKey, WorkerLauncher};
+        use std::sync::atomic::{AtomicI32, Ordering};
+        const DIGEST: [u8; 32] = [0x5A; 32];
+        struct W(i32);
+        impl LiveWorker for W {
+            fn digest(&self) -> [u8; 32] {
+                DIGEST
+            }
+            fn pid(&self) -> i32 {
+                self.0
+            }
+            fn gate(
+                &mut self,
+                _: HookId,
+                input: MetadataView<'_>,
+                _: Duration,
+            ) -> Result<GateOutcome, ExtError> {
+                match input
+                    .user_metadata
+                    .iter()
+                    .find(|(k, _)| *k == b"dataset-id")
+                {
+                    Some((_, v)) if *v == b"crash" => Err(ExtError::WorkerCrashed),
+                    Some(_) => Ok(GateOutcome::Continue),
+                    None => Ok(GateOutcome::Deny {
+                        reason: BoundedReason::new("dataset-id metadata is required"),
+                    }),
+                }
+            }
+            fn kill(&mut self) {}
+        }
+        struct L(AtomicI32);
+        impl WorkerLauncher for L {
+            fn launch(&self, _: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+                Ok(Box::new(W(100 + self.0.fetch_add(1, Ordering::SeqCst))))
+            }
+        }
+        let key = WorkerKey {
+            binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+            generation: 1,
+            digest: DIGEST,
+        };
+        let gate = SupervisedGate::new(L(AtomicI32::new(0)), key);
+        let ctx = put_ctx();
+        let code = |r: Result<(), (RpcStatus, nv_stx_errors::ErrorCode)>| r.map_err(|(_, c)| c);
+        assert_eq!(code(run(&gate, &ctx, &target(true))), Ok(()));
+        assert_eq!(gate.supervisor().worker_pid(), Some(100));
+        assert_eq!(
+            code(run(&gate, &ctx, &target(false))),
+            Err(nv_stx_errors::ext::EXT_HOOK_DENIED)
+        );
+        assert_eq!(
+            gate.supervisor().worker_pid(),
+            Some(100),
+            "a veto kept the worker"
+        );
+        let mut crash = target(true);
+        crash.user_metadata[0].value = b"crash".to_vec();
+        assert_eq!(
+            code(run(&gate, &ctx, &crash)),
+            Err(nv_stx_errors::ext::EXT_WORKER_CRASHED)
+        );
+        assert_eq!(
+            gate.supervisor().worker_pid(),
+            None,
+            "the crashed worker was kept"
+        );
+        assert_eq!(code(run(&gate, &ctx, &target(true))), Ok(()));
+        assert_eq!(gate.supervisor().worker_pid(), Some(101), "no fresh worker");
+        // the real constructor: nothing to execute, so no worker and the PUT is refused
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-storage-devworker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let real = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe: dir.join("absent-worker"),
+            scratch: dir.clone(),
+            release_digest: DIGEST,
+            slot: None,
+        })
+        .unwrap();
+        assert_eq!(
+            code(run(&*real, &ctx, &target(true))),
+            Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
     /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
     /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
