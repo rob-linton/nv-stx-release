@@ -110,7 +110,9 @@ impl LimitValue {
     }
 }
 
-/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range.
+/// A canonical decimal `u64`: `0` or a non-zero digit then digits, no sign, no space, within range. Used by the
+/// `serde` form only (and its tests), so a build without the feature (`-p nv-stx-storage`) does not compile it.
+#[cfg(any(test, feature = "serde"))]
 fn parse_decimal(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let canonical = match b {
