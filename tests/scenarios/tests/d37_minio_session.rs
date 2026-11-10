@@ -1723,11 +1723,14 @@ fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("HARNESS: the driver starts");
+    // A harness bound, not a product check. Under the train's parallel load a whole stub session takes 100-160 s
+    // (backstop of 9 November 2026 at 61d385cfa), so the tier can start after 120 s. The driver ending first is still
+    // caught at once by the check below.
     let t0 = std::time::Instant::now();
     while !b.p("stub/shared/defs/t1-iperf.json").exists() {
         assert!(
-            t0.elapsed().as_secs() < 120,
-            "HARNESS: the tier never started"
+            t0.elapsed().as_secs() < 600,
+            "HARNESS: the tier never started within 600 s"
         );
         assert!(
             child.try_wait().unwrap().is_none(),

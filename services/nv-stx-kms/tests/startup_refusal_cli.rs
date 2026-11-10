@@ -5,8 +5,8 @@
 //!
 //! The no-secret check for a refusal line lives in `backup_export_cli.rs`
 //! (`export_refusal_lines_carry_no_share_bytes`): an export refused after its shares were read. No `serve` startup
-//! refusal here has read a secret: the key file is read only after the state loads and verifies, which these cases
-//! never reach.
+//! refusal here has read a secret: the `--share-fd` descriptors are read only after the AuSK public key, and the key
+//! file only after the state store unseals and verifies, which these cases never reach.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test target; SEAM-01 §3.11
 
 use std::path::PathBuf;
@@ -35,7 +35,8 @@ fn assert_refusal_line(o: &Output, code: i32, prefix: &str) -> String {
     err
 }
 
-/// DENY: `serve` with an unknown flag, and with no flag at all, are usage refusals (exit 64) naming the cause.
+/// DENY: `serve` with an unknown flag, with no flag at all (the first requirement is `--share-fd` or, for a sealed
+/// start, `--agent-uid`), and with only `--share-fd` are usage refusals (exit 64) naming the cause.
 #[test]
 fn serve_usage_refusals_write_one_stderr_line() {
     let err = assert_refusal_line(
@@ -45,6 +46,15 @@ fn serve_usage_refusals_write_one_stderr_line() {
     );
     assert!(err.contains("unknown option --bogus"), "{err}");
     let err = assert_refusal_line(&run(&["serve"]), 64, "nv-stx-kms serve: usage: ");
+    assert!(
+        err.contains("--share-fd (one per officer share, k in all) or --agent-uid (a sealed start) is required"),
+        "{err}"
+    );
+    let err = assert_refusal_line(
+        &run(&["serve", "--share-fd", "3"]),
+        64,
+        "nv-stx-kms serve: usage: ",
+    );
     assert!(err.contains("--client-uid is required"), "{err}");
 }
 
@@ -69,6 +79,8 @@ fn serve_missing_config_is_a_config_refusal_on_stderr() {
         &state,
         "--ausk-public",
         &ausk,
+        "--share-fd",
+        "3",
         "--client-uid",
         "1000",
         "--separation",
@@ -83,6 +95,23 @@ fn serve_missing_config_is_a_config_refusal_on_stderr() {
     let err = assert_refusal_line(&o, 78, "nv-stx-kms serve: config: refused to start: ");
     assert!(err.contains(&ausk), "names the missing input: {err}");
     assert!(!dir.exists(), "nothing was created");
+}
+
+/// DENY: `serve --config` naming a file that does not exist is a configuration refusal (exit 78) naming the file.
+#[test]
+fn serve_config_refusal_writes_one_stderr_line() {
+    let path = std::env::temp_dir().join(format!(
+        "nvstx-kms-startup-config-{}.json",
+        std::process::id()
+    ));
+    let shown = path.to_str().unwrap().to_owned();
+    let err = assert_refusal_line(
+        &run(&["serve", "--config", &shown]),
+        78,
+        "nv-stx-kms serve: config: the configuration is refused: ",
+    );
+    assert!(err.contains(&shown), "names the file: {err}");
+    assert!(!path.exists(), "nothing was created");
 }
 
 /// DENY: an unknown subcommand is a usage refusal (exit 64) on stderr; the word itself is not echoed.

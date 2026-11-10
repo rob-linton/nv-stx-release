@@ -1,25 +1,29 @@
 //! The real `nv-stx-cp-020-rack-telemetry` binary under socket activation (SEAM-16 OD-EXT-36 (a), §3.19.5;
-//! WP-D3-21 slice 1), as CP-023's `tests/main_activation.rs` does for its binary.
+//! WP-D3-21 slices 1 and 3), as CP-023's `tests/main_activation.rs` does for its binary.
 //!
-//! The parent binds and listens, then starts the binary the way systemd does, as CT-EXT-87 does
-//! (`crates/nv-stx-provider-sdk/tests/ct_ext_87_socket_activation.rs`): the listener as fd 3, `LISTEN_PID` = the
-//! provider's own pid (`/bin/sh` sets `$$` and `exec`s, so the pid is kept), `LISTEN_FDS=1`, `LISTEN_FDNAMES=nvpv`,
-//! plus the two variables the agent writes through the unit.
-//! - ALLOW: the binary adopts fd 3 and a host completes the `nvpv/1` HELLO through `HostSession` (the admitted digest,
-//!   the `nv-stx.telemetry.v1` family, this test's account as the expected host), then shuts the session down.
-//! - DENY: without activation the binary serves nothing and exits 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr; with
-//!   activation but a malformed host uid it exits 78 naming the variable, never the value.
+//! The parent binds and listens, then starts the binary the way systemd starts a service with two socket units, as
+//! CT-EXT-87 does (`crates/nv-stx-provider-sdk/tests/ct_ext_87_socket_activation.rs`): the `nvpv` listener as fd 3
+//! and the `mgmt` listener as fd 4, `LISTEN_PID` = the provider's own pid (`/bin/sh` sets `$$` and `exec`s, so the
+//! pid is kept), `LISTEN_FDS=2`, `LISTEN_FDNAMES` naming both, plus the variables the unit writes. fds 3 and 4 come
+//! from the parent's stdin and stdout (std's `Command` passes no other descriptor without `unsafe`).
+//! - ALLOW: the binary adopts both. The agent's account completes the exclusive management handshake on `mgmt`
+//!   (only `nv-stx.mgmt-handler.v1`) and gets `ERR_FEATURE_PLANNED` for a dispatch; the hosting service's account
+//!   completes the `nv-stx.telemetry.v1` HELLO on `nvpv`. The passed order of the names does not matter.
+//! - DENY: the agent's account is refused on `nvpv` (the agent is never the nvpv host, CT-EXT-80); without
+//!   activation, or with only the `nvpv` listener, the binary serves nothing and exits 69 with
+//!   `EXT_PROVIDER_UNAVAILABLE`; a malformed host uid, and an agent uid equal to the host uid, exit 78 naming the
+//!   variable, never the value.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::provider_channel::host::{
-    FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    DispatchIds, FamilyRef, HostSession, ProviderExpectation, ReconcileRef, Timeouts,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_nv-stx-cp-020-rack-telemetry");
@@ -30,6 +34,9 @@ const DIGEST: [u8; 32] = [
 ];
 /// fd 3 from the parent's stdin, then `LISTEN_PID` = this shell's pid and `exec` of the binary (pid kept).
 const SHIM: &str = "exec 3<&0 0</dev/null; LISTEN_PID=$$; export LISTEN_PID; exec \"$0\"";
+/// fds 3 and 4 from the parent's stdin and stdout, then as [`SHIM`].
+const SHIM2: &str =
+    "exec 3<&0 4>&1 0</dev/null 1>/dev/null; LISTEN_PID=$$; export LISTEN_PID; exec \"$0\"";
 const ACTIVATION: [&str; 3] = ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"];
 
 /// A fresh directory under the system temp dir (short, so the socket path fits `sun_path`).
@@ -40,16 +47,43 @@ fn tmp(tag: &str) -> PathBuf {
     d
 }
 
-/// The binary with `listener` as fd 3 and the activation variables, and `host_uid` as the agent's uid.
-fn start_activated(listener: UnixListener, host_uid: &str) -> Child {
-    Command::new("/bin/sh")
-        .args(["-c", SHIM])
+/// The unit's variables: the digest, the hosting service's uid and the agent's uid.
+fn unit_env(c: &mut Command, host_uid: &str, agent_uid: &str) {
+    c.env("NVSTX_PROVIDER_RELEASE_DIGEST", DIGEST_HEX)
+        .env("NVSTX_PROVIDER_HOST_UID", host_uid)
+        .env("NVSTX_PROVIDER_AGENT_UID", agent_uid);
+}
+
+/// The binary with `nvpv` as fd 3, `mgmt` as fd 4, `LISTEN_FDNAMES` = `names`, and the unit's variables.
+fn start_two(
+    nvpv: UnixListener,
+    mgmt: UnixListener,
+    names: &str,
+    host_uid: &str,
+    agent_uid: &str,
+) -> Child {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", SHIM2])
+        .arg(BIN)
+        .env("LISTEN_FDS", "2")
+        .env("LISTEN_FDNAMES", names);
+    unit_env(&mut c, host_uid, agent_uid);
+    c.stdin(Stdio::from(OwnedFd::from(nvpv)))
+        .stdout(Stdio::from(OwnedFd::from(mgmt)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the provider")
+}
+
+/// The binary with only `nvpv` as fd 3 (`LISTEN_FDS=1`): no management socket unit.
+fn start_nvpv_only(nvpv: UnixListener, host_uid: &str, agent_uid: &str) -> Child {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", SHIM])
         .arg(BIN)
         .env("LISTEN_FDS", "1")
-        .env("LISTEN_FDNAMES", "nvpv")
-        .env("NVSTX_PROVIDER_RELEASE_DIGEST", DIGEST_HEX)
-        .env("NVSTX_PROVIDER_HOST_UID", host_uid)
-        .stdin(Stdio::from(OwnedFd::from(listener)))
+        .env("LISTEN_FDNAMES", "nvpv");
+    unit_env(&mut c, host_uid, agent_uid);
+    c.stdin(Stdio::from(OwnedFd::from(nvpv)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -69,40 +103,136 @@ fn exited(mut child: Child) -> Output {
     child.wait_with_output().expect("wait")
 }
 
-#[test]
-fn the_activated_binary_completes_a_hello_with_the_host() {
-    let d = tmp("allow");
-    let uid = std::fs::metadata(&d).unwrap().uid();
-    let path = d.join("nvpv.sock");
-    let child = start_activated(UnixListener::bind(&path).expect("bind"), &uid.to_string());
-    let expect = ProviderExpectation {
+fn expectation(family: &str, peer: u32) -> ProviderExpectation {
+    ProviderExpectation {
         admitted_digest: DIGEST,
         families: vec![FamilyRef {
-            id: "nv-stx.telemetry.v1".to_owned(),
+            id: family.to_owned(),
             major: 1,
         }],
-        peer_uid: Some(uid),
-    };
-    let session = HostSession::connect(&path, &expect, Timeouts::default());
-    let mut child = child;
-    let session = match session {
+        peer_uid: Some(peer),
+    }
+}
+
+/// Kills the child and fails with its stderr.
+fn fail(mut child: Child, what: String) -> ! {
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("wait");
+    panic!(
+        "{what}\nprovider stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The agent's session on `mgmt`: the exclusive handshake, one dispatch answered `ERR_FEATURE_PLANNED`, shutdown.
+fn agent_session(path: &Path, uid: u32, child: Child) -> Child {
+    // SEAM-16 INV-EXT-80: an account check needs a stream dialled with SO_PASSCRED
+    let dialled = HostSession::dial(path).expect("connect mgmt.sock");
+    let mut s = match HostSession::handshake_exclusive_dialled(
+        dialled,
+        &expectation("nv-stx.mgmt-handler.v1", uid),
+        Timeouts::default(),
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            let _ = child.kill();
-            let out = child.wait_with_output().expect("wait");
-            panic!(
-                "handshake: {e:?}\nprovider stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        Err(e) => fail(child, format!("mgmt handshake: {e:?}")),
+    };
+    assert!(s.accepts(0), "the mgmt family is negotiated");
+    let ids = DispatchIds::new(ReconcileRef::Operation { operation_id: 3 }, [0x3C; 32]).unwrap();
+    let reply = s
+        .dispatch(0, 1, b"{}", Duration::from_secs(5), &ids)
+        .expect("dispatch");
+    assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+    s.shutdown(Duration::from_secs(5)).expect("shutdown");
+    child
+}
+
+#[test]
+fn the_activated_binary_serves_the_agent_on_mgmt_and_the_host_on_nvpv() {
+    for (tag, names) in [("allow", "nvpv:mgmt"), ("allow-rev", "mgmt:nvpv")] {
+        let d = tmp(tag);
+        let uid = std::fs::metadata(&d).unwrap().uid();
+        let (nvpv, mgmt) = (d.join("nvpv.sock"), d.join("mgmt.sock"));
+        let (ln, lm) = (
+            UnixListener::bind(&nvpv).unwrap(),
+            UnixListener::bind(&mgmt).unwrap(),
+        );
+        // SHIM2 maps stdin to fd 3 and stdout to fd 4: with the names reversed, fd 3 is passed as `mgmt`
+        let (l3, l4) = if names == "nvpv:mgmt" {
+            (ln, lm)
+        } else {
+            (lm, ln)
+        };
+        // this test's account is the agent; the nvpv host (nv-stx-lb) is another account
+        let child = start_two(
+            l3,
+            l4,
+            names,
+            &uid.wrapping_add(1).to_string(),
+            &uid.to_string(),
+        );
+        let mut child = agent_session(&mgmt, uid, child);
+        // DENY: the agent's account on nvpv.sock is refused (no HELLO)
+        match HostSession::connect(
+            &nvpv,
+            &expectation("nv-stx.telemetry.v1", uid),
+            Timeouts::default(),
+        ) {
+            Err(_) => {}
+            Ok(_) => fail(
+                child,
+                format!("{names}: the agent's account was served on nvpv.sock"),
+            ),
         }
+        // both loops keep serving after a session ends
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "{names}: still serving"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn the_activated_binary_serves_the_hosting_service_on_nvpv() {
+    let d = tmp("host");
+    let uid = std::fs::metadata(&d).unwrap().uid();
+    let (nvpv, mgmt) = (d.join("nvpv.sock"), d.join("mgmt.sock"));
+    // this test's account is the nvpv host; the agent is another account
+    let child = start_two(
+        UnixListener::bind(&nvpv).unwrap(),
+        UnixListener::bind(&mgmt).unwrap(),
+        "nvpv:mgmt",
+        &uid.to_string(),
+        &uid.wrapping_add(1).to_string(),
+    );
+    let session = match HostSession::connect(
+        &nvpv,
+        &expectation("nv-stx.telemetry.v1", uid),
+        Timeouts::default(),
+    ) {
+        Ok(s) => s,
+        Err(e) => fail(child, format!("nvpv handshake: {e:?}")),
     };
     assert!(session.accepts(0), "the telemetry family is negotiated");
     session.shutdown(Duration::from_secs(5)).expect("shutdown");
-    // the loop waits for the next session after SHUTDOWN: still running, so the unit's stop is a signal
-    assert!(
-        child.try_wait().expect("try_wait").is_none(),
-        "the provider must keep serving after a session ends"
-    );
+    // DENY: the host's account on mgmt.sock is refused
+    let dialled = HostSession::dial(&mgmt).unwrap();
+    let mut child = child;
+    if HostSession::handshake_exclusive_dialled(
+        dialled,
+        &expectation("nv-stx.mgmt-handler.v1", uid),
+        Timeouts::default(),
+    )
+    .is_ok()
+    {
+        fail(
+            child,
+            "the host's account was served on mgmt.sock".to_owned(),
+        );
+    }
+    assert!(child.try_wait().expect("try_wait").is_none());
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);
@@ -114,10 +244,9 @@ fn without_activation_the_binary_exits_69_provider_unavailable() {
     for k in ACTIVATION {
         c.env_remove(k);
     }
+    unit_env(&mut c, "1001", "1002");
     let out = exited(
-        c.env("NVSTX_PROVIDER_RELEASE_DIGEST", DIGEST_HEX)
-            .env("NVSTX_PROVIDER_HOST_UID", "1001")
-            .stdin(Stdio::null())
+        c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -128,18 +257,53 @@ fn without_activation_the_binary_exits_69_provider_unavailable() {
     assert!(stderr.contains("EXT_PROVIDER_UNAVAILABLE"), "{stderr}");
 }
 
+/// The `mgmt` listener is required (CP-020 declares `nv-stx.mgmt-handler.v1`): an activation passing only `nvpv`
+/// adopts nothing and exits 69.
+#[test]
+fn without_the_mgmt_listener_the_binary_exits_69_provider_unavailable() {
+    let d = tmp("nomgmt");
+    let out = exited(start_nvpv_only(
+        UnixListener::bind(d.join("nvpv.sock")).unwrap(),
+        "1001",
+        "1002",
+    ));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(69), "{stderr}");
+    assert!(stderr.contains("EXT_PROVIDER_UNAVAILABLE"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn an_activated_binary_with_a_bad_host_uid_exits_78_naming_the_variable() {
     let d = tmp("baduid");
-    let path = d.join("nvpv.sock");
     let bad = "not-a-uid-7f3a";
-    let out = exited(start_activated(
-        UnixListener::bind(&path).expect("bind"),
+    let out = exited(start_two(
+        UnixListener::bind(d.join("nvpv.sock")).unwrap(),
+        UnixListener::bind(d.join("mgmt.sock")).unwrap(),
+        "nvpv:mgmt",
         bad,
+        "1002",
     ));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(78), "{stderr}");
     assert!(stderr.contains("NVSTX_PROVIDER_HOST_UID"), "{stderr}");
     assert!(!stderr.contains(bad), "the value leaked: {stderr}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_activated_binary_whose_agent_is_the_host_exits_78() {
+    let d = tmp("sameuid");
+    let out = exited(start_two(
+        UnixListener::bind(d.join("nvpv.sock")).unwrap(),
+        UnixListener::bind(d.join("mgmt.sock")).unwrap(),
+        "nvpv:mgmt",
+        "4242",
+        "4242",
+    ));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(78), "{stderr}");
+    assert!(stderr.contains("NVSTX_PROVIDER_AGENT_UID"), "{stderr}");
+    assert!(!stderr.contains("4242"), "the value leaked: {stderr}");
     let _ = std::fs::remove_dir_all(&d);
 }
