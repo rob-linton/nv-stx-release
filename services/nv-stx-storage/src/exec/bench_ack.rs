@@ -1406,11 +1406,11 @@ pub(crate) fn seed_commit_clock(
 /// so it never quarantines a record: writes stay at 503 until it clears.
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
-        &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        &super::bench_replay::Quarantine,
     ) -> Result<T, super::bench_replay::ReplayFailure>,
     pause: impl Fn(u32) -> Duration,
 ) -> T {
-    let mut quarantine = std::collections::BTreeSet::new();
+    let mut quarantine = super::bench_replay::Quarantine::new();
     let mut streak: Option<(super::bench_replay::RecordAt, u32)> = None;
     let mut n = 0u32;
     loop {
@@ -1435,7 +1435,7 @@ pub(crate) fn replay_until_done<T>(
                 if let Some((at, k)) = streak
                     && k >= POISON_ATTEMPTS
                 {
-                    quarantine.insert(at);
+                    quarantine.insert(at, f.error.code());
                     streak = None;
                     tracing::error!(
                         code = %f.error.code(),

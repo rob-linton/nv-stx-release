@@ -972,12 +972,9 @@ mod tests {
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
             } else if matches!(r.class, RouteClass::LocalOnly) {
-                // served on agent.mgmt.local only: the network document has no path for it
-                assert!(
-                    doc["paths"].get(r.path_template).is_none(),
-                    "{} is LocalOnly",
-                    r.operation.0
-                );
+                // served on agent.mgmt.local only: the network document has no operation for it (its path may still
+                // carry a network row of another method, as the console-binding item's GET beside its local DELETE)
+                assert!(op.is_null(), "{} is LocalOnly", r.operation.0);
             } else {
                 assert_eq!(op["operationId"], r.operation.0);
             }
