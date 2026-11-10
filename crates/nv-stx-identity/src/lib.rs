@@ -15,6 +15,9 @@ pub mod attest;
 pub mod cert;
 pub mod claims;
 pub mod decision;
+/// P4 of the product data path: the interim `EndpointIdentity`, one namespace endpoint's certificate for `lb.s3`.
+#[cfg(feature = "endpoint")]
+pub mod endpoint;
 pub mod evidence;
 pub mod floors;
 pub mod keystore;
