@@ -925,7 +925,7 @@ fn every_d_route_answers_only_the_sessions_creator() {
             (format!("{base}/builds/1/cancel"), serde_json::json!({}), 200),
             (
                 format!("{base}/runs"),
-                serde_json::json!({"scenario": "s3/put-get", "seed": 7, "heartbeat": {"source": "driver"}}),
+                serde_json::json!({"scenario": "s3/put-get", "seed": "7", "heartbeat": {"source": "driver"}}),
                 201,
             ),
             (format!("{base}/runs/1/cancel"), serde_json::json!({}), 200),
