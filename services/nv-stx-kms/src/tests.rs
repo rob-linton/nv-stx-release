@@ -36,7 +36,7 @@ use nv_stx_identity::tls::{TlsProfile, kms_client_config, verify_negotiated};
 use nv_stx_kms_core::hierarchy::KEY_LEN;
 use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::seal::manifest::UnsealManifest;
-use nv_stx_kms_core::seal::shamir::Share;
+use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
 use nv_stx_kms_core::seal::unseal::unseal_sek;
 use nv_stx_kms_core::state::records::RevocationReason;
 use nv_stx_kms_core::state::store::STORE_FILE;
@@ -994,22 +994,95 @@ fn key_file_must_be_private() {
     assert!(e.contains("group or other"), "{e}");
 }
 
+/// A descriptor number for `serve::read_shares`: the descriptor is never closed (kms-core claims a number once per
+/// process, so a closed and reused number would be refused to a later test as already read).
+fn leaked_fd(fd: impl std::os::fd::IntoRawFd) -> u32 {
+    u32::try_from(fd.into_raw_fd()).unwrap()
+}
+
+/// The read end of a pipe holding `bytes`, its write end closed.
+fn piped_share(bytes: &[u8]) -> u32 {
+    let (r, mut w) = std::io::pipe().unwrap();
+    w.write_all(bytes).unwrap();
+    drop(w);
+    leaked_fd(r)
+}
+
+/// The shares `serve` holds, decoded as its start decodes them (the slot's first 33 bytes).
+fn decoded(slots: &[nv_stx_kms_core::secret_memory::SecretSlot]) -> Vec<Share> {
+    slots
+        .iter()
+        .map(|s| {
+            s.expose(|b| Share::decode(&b[..SHARE_LEN]).unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
 /// A share is read from a descriptor: exactly 33 bytes decode; a short one is refused.
 #[test]
 fn share_is_read_from_a_descriptor() {
-    use std::os::fd::AsRawFd;
     let (_s, state_dir, f) = state_only("sharefd", DEV);
     let p = state_dir.join("share");
     write_file(&p, &f.shares[0], 0o600);
-    let file = fs::File::open(&p).unwrap();
-    let fd = u32::try_from(file.as_raw_fd()).unwrap();
-    let share = serve::read_share(fd).unwrap();
-    serve::open_authority(&state_dir, &f.ausk_public, &[share], Separation::Dpu).unwrap();
+    let fd = leaked_fd(fs::File::open(&p).unwrap());
+    let shares = serve::read_shares(&[fd]).unwrap();
+    serve::open_authority(
+        &state_dir,
+        &f.ausk_public,
+        &decoded(&shares),
+        Separation::Dpu,
+    )
+    .unwrap();
     let short = state_dir.join("short");
     write_file(&short, &f.shares[0][..32], 0o600);
-    let file = fs::File::open(&short).unwrap();
-    let e = serve::read_share(u32::try_from(file.as_raw_fd()).unwrap()).unwrap_err();
+    let e = serve::read_shares(&[leaked_fd(fs::File::open(&short).unwrap())]).unwrap_err();
     assert!(e.contains("33 bytes"), "{e}");
+}
+
+/// SEAM-22 INV-KMS-13: `serve` reads an inherited share descriptor as it is, never by reopening `/dev/fd/N`. ALLOW: a
+/// pipe whose write end is closed and a socket, which a reopen of `/dev/fd/N` cannot open (checked here as the oracle),
+/// each read into a locked slot with the share's exact bytes, and k of them unseal the store. DENY: a short share on
+/// a pipe and a long one are refused; descriptors 0-2 and a repeated number are refused before any read.
+#[test]
+fn share_descriptors_are_read_inherited_never_reopened() {
+    let (_s, state_dir, f) = state_only("sharepipe", K2N3);
+    let pipe = piped_share(&f.shares[0]);
+    let (sock, mut w) = std::os::unix::net::UnixStream::pair().unwrap();
+    w.write_all(&f.shares[1]).unwrap();
+    drop(w);
+    let sock = leaked_fd(sock);
+    assert!(
+        fs::File::open(format!("/dev/fd/{sock}")).is_err(),
+        "the oracle: a reopen of the socket fails"
+    );
+    let shares = serve::read_shares(&[pipe, sock]).unwrap();
+    assert_eq!(shares.len(), 2);
+    for (slot, want) in shares.iter().zip([&f.shares[0], &f.shares[1]]) {
+        slot.expose(|b| assert_eq!(&b[..SHARE_LEN], &want[..]))
+            .unwrap();
+    }
+    serve::open_authority(
+        &state_dir,
+        &f.ausk_public,
+        &decoded(&shares),
+        Separation::Dpu,
+    )
+    .unwrap();
+
+    let short = serve::read_shares(&[piped_share(&f.shares[2][..SHARE_LEN - 1])]).unwrap_err();
+    assert!(short.contains("33 bytes"), "{short}");
+    let mut long = f.shares[2].to_vec();
+    long.push(0);
+    let long = serve::read_shares(&[piped_share(&long)]).unwrap_err();
+    assert!(long.contains("33 bytes"), "{long}");
+    for fd in [0u32, 1, 2] {
+        let e = serve::read_shares(&[fd]).unwrap_err();
+        assert!(e.contains("stdin, stdout, stderr"), "{fd}: {e}");
+    }
+    let twice = piped_share(&f.shares[2]);
+    let e = serve::read_shares(&[twice, twice]).unwrap_err();
+    assert!(e.contains("named twice"), "{e}");
 }
 
 /// `serve`'s arguments: every required input, `--client-uid` and `--share-fd` repeatable, root, standard streams,
@@ -1198,6 +1271,7 @@ fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
     let gid = own_gid(&scratch.0);
     let started = serve::start(
         &args,
+        serve::load_inputs(&args).unwrap(),
         ids,
         &|_group: &str| Ok(gid),
         nv_stx_runtime::notify::Notifier::Path(notify_path),

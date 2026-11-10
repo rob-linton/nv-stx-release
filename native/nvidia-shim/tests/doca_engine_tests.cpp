@@ -573,6 +573,62 @@ void test_fence_unproven() {
   CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
+// ---------------------------------------------------------------- the completion ring after a fence (#1453 L3)
+// A STOP fence quarantines tasks the device still holds; they stay allocated in DOCA while new tasks of the other EC
+// type (DOCA keeps a pool per task type) join them. One progress call may deliver all of them, so the ring must hold
+// every configured pool: no completion is lost. Quarantines memory: runs in the late group.
+void test_ring_holds_every_pool() {
+  constexpr uint32_t N = 4;
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_EC, N);
+  static Stripe good[N], held[N];
+  nvstx_handle_t task{};
+  for (uint32_t i = 0; i < N; ++i) {
+    good[i].init(4, 60 + i);
+    held[i].init(4, 70 + i);
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, good[i].blk, 4, good[i].blk + 4, 2, 4, 2);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).size() == N);  // parity for the decodes below
+  // N encodes held in the device, then STOP: FENCE_UNPROVEN, quarantined, still allocated in DOCA.
+  fake_doca::controls().hold = 1;
+  for (uint32_t i = 0; i < N; ++i) {
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, held[i].blk, 4, held[i].blk + 4, 2, 4, 2);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).empty() && fake_doca::live_tasks() == static_cast<int>(N));
+  nvstx_fence_result_t fr;
+  std::memset(&fr, 0, sizeof fr);
+  fr.hdr.struct_size = sizeof fr;
+  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_STOP, &fr, nullptr) == NVSTX_E_FENCE_UNPROVEN && fr.tasks_synthesized == N);
+  CHECK(poll_all(eng).size() == N);  // the synthesized completions
+  // N decodes (the recover pool) join them in the device.
+  for (uint32_t i = 0; i < N; ++i) {
+    const nvstx_range_t in[4] = {good[i].blk[0], good[i].blk[2], good[i].blk[3], good[i].blk[4]};
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_DECODE, in, 4, good[i].blk + 6, 1, 4, 2, 0x1Du, 0x02u);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).empty() && fake_doca::live_tasks() == static_cast<int>(2 * N));
+  // One progress call delivers all 2N: every decode completes exactly once; the late encodes are released silently.
+  fake_doca::controls().batch = 1;
+  fake_doca::controls().hold = 0;
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  fake_doca::controls().batch = 0;
+  uint32_t ok = 0;
+  for (const nvstx_completion_t &x : c) ok += (x.status == NVSTX_OK && is_quiesced(x) && x.bytes_out == B) ? 1 : 0;
+  CHECK(c.size() == N && ok == N);
+  if (c.size() != N || ok != N)
+    for (const nvstx_completion_t &x : c)
+      std::printf("DIAG ring: status=%d flags=0x%x bytes_out=%llu corr=%llu\n", static_cast<int>(x.status), x.flags,
+                  static_cast<unsigned long long>(x.bytes_out), static_cast<unsigned long long>(x.correlation_id));
+  for (uint32_t i = 0; i < N; ++i) CHECK(std::memcmp(good[i].mem + 6 * B, good[i].mem + B, B) == 0);
+  CHECK(fake_doca::live_tasks() == 0);
+  for (uint32_t i = 0; i < N; ++i) {
+    CHECK(T.region_deregister(good[i].r, nullptr) == NVSTX_OK);
+    CHECK(T.region_deregister(held[i].r, nullptr) == NVSTX_E_BUSY);  // quarantined for good
+  }
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
 // ---------------------------------------------------------------- close while the device still holds a task (E2)
 void test_close_with_task_in_device() {
   nvstx_handle_t eng = open_engine();
@@ -633,6 +689,7 @@ int main() {
     test_decompress_error_completion();
     test_mmap_stop_failure();
     test_fence_unproven();
+    test_ring_holds_every_pool();
     test_close_with_task_in_device();
 #ifdef NVSTX_TEST_LSAN
     __lsan_enable();

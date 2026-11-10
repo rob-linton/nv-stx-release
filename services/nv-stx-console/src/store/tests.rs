@@ -5,6 +5,7 @@ use nv_stx_auth::local::{
     CredentialState, LocalCredentialStore, LoginName, PasswordPolicy, PhcString, Recorded,
     SecretBytes,
 };
+use nv_stx_journal::frame::{FLAG_BATCH_END, Frame};
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 
@@ -394,4 +395,158 @@ fn a_v2_frame_that_is_not_a_c1_event_fails_the_open() {
 /// The 16 bytes of a `CredentialId` text form (a session ID in a response).
 pub(crate) fn credential_bytes(text: &str) -> [u8; 16] {
     *CredentialId::parse_text(text).unwrap().as_bytes()
+}
+
+/// The first administrator's role change to `to` through `change_admin`, its C1 `con.admin.role_changed` record built
+/// from the state the batch writes over (as the route builds it).
+fn change_role(
+    s: &ConsoleStore,
+    to: ConsoleRole,
+) -> Result<Option<Admin>, super::TxnError<nv_stx_errors::ErrorCode>> {
+    s.change_admin(|admins, e| {
+        let a = admins[0].clone();
+        let draft = crate::api::admins::role_changed_draft(
+            a.principal_id,
+            a.principal_id,
+            Some(a.role),
+            to,
+        );
+        let r = crate::api::audit::record(e, s.console_id_bytes(), 1_700_000_000_000, &draft)?;
+        Ok(Some((Admin { role: to, ..a }, vec![r])))
+    })
+}
+
+/// How many `con.admin.role_changed` records `s` holds.
+fn role_records(s: &ConsoleStore) -> usize {
+    s.read(c1_view)
+        .unwrap()
+        .iter()
+        .filter(|v| v.kind == "con.admin.role_changed")
+        .count()
+}
+
+/// DENY (nv-stx3's condition 2): a role change and its C1 record are one batch. A journal cut between the
+/// administrator frame and the C1 frame (a batch start with no batch end) is never applied half at open: the open
+/// refuses it, or it ignores the whole batch. A batch whose write failed leaves neither in memory, and one refused
+/// before its first write appends nothing.
+#[test]
+fn a_role_change_and_its_record_are_one_batch_never_half() {
+    let path = |d: &std::path::Path| d.join(JOURNAL_FILE);
+    let len = |d: &std::path::Path| std::fs::metadata(path(d)).unwrap().len();
+    let d = scratch("role-batch");
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    let principal = admin().principal_id;
+    let before = len(&d);
+    change_role(&s, ConsoleRole::ReadOnly).unwrap().unwrap();
+    let after = len(&d);
+    // the C1 frame is the batch's last: its length, rebuilt from the record the batch wrote
+    let last = s.read(|e| e.c1.last().cloned()).unwrap().unwrap();
+    let (record_type, payload_version, payload) = super::Rec::C1(last).encode().unwrap();
+    let c1_len = u64::try_from(
+        Frame {
+            flags: FLAG_BATCH_END,
+            seq: 0,
+            record_type,
+            payload_version,
+            payload,
+        }
+        .encode()
+        .unwrap()
+        .len(),
+    )
+    .unwrap();
+    assert!(
+        after - before > c1_len,
+        "an administrator frame precedes the C1 frame"
+    );
+    drop(s);
+    // cut the journal between the two frames
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path(&d))
+        .unwrap()
+        .set_len(after - c1_len)
+        .unwrap();
+    match ConsoleStore::open(&d) {
+        Err(_) => {}
+        Ok(s) => {
+            assert_eq!(
+                s.admin_role(principal).unwrap(),
+                Some(ConsoleRole::Admin),
+                "half a batch applied: the role change without its record"
+            );
+            assert_eq!(role_records(&s), 0);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    // a batch whose fdatasync failed: neither the change nor its record in memory
+    let d = scratch("role-batch-fail");
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    s.fail_syncs();
+    let r = change_role(&s, ConsoleRole::ReadOnly);
+    assert!(matches!(
+        r,
+        Err(super::TxnError::Store(
+            nv_stx_auth::local::StoreError::OutcomeUnknown
+        ))
+    ));
+    assert_eq!(s.admin_role(principal).unwrap(), Some(ConsoleRole::Admin));
+    assert_eq!(role_records(&s), 0);
+    // the next batch is refused before its first write: nothing is appended
+    let written = len(&d);
+    assert!(matches!(
+        change_role(&s, ConsoleRole::ReadOnly),
+        Err(super::TxnError::Store(
+            nv_stx_auth::local::StoreError::Unavailable
+        ))
+    ));
+    assert_eq!(len(&d), written);
+    drop(s);
+    // after a reopen the possibly-durable batch is all or nothing: the role set exactly when its record is there
+    let s = ConsoleStore::open(&d).unwrap();
+    let changed = s.admin_role(principal).unwrap() == Some(ConsoleRole::ReadOnly);
+    assert_eq!(usize::from(changed), role_records(&s));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Old journals (nv-stx3's condition 3): a v1 JSON `0xC00C` `con.admin.role_changed` record, as T3's interim wrote it,
+/// still opens and is read as legacy; a new role change writes a chained C1 record and never another v1 record.
+#[test]
+fn a_legacy_v1_role_change_record_still_opens_and_new_changes_write_c1_only() {
+    let d = scratch("role-legacy");
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    let legacy = super::enrollment::AuditRecord {
+        kind: "con.admin.role_changed".into(),
+        at_unix_ms: 1,
+        principal: Some(admin().principal_id.to_text()),
+        grant: None,
+        device_authorization: None,
+        node_id: None,
+        outcome: "none->console.read-only".into(),
+        target_principal: Some(id(9, PrincipalId::from_bytes).to_text()),
+        action: Some(25),
+    };
+    s.append_raw(
+        super::REC_AUDIT,
+        super::PAYLOAD_V1,
+        serde_json::to_vec(&legacy).unwrap(),
+    );
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(s.read(|e| e.audit.clone()).unwrap(), vec![legacy.clone()]);
+    assert_eq!(role_records(&s), 0);
+    change_role(&s, ConsoleRole::ReadOnly).unwrap().unwrap();
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    // still exactly the planted v1 record: the change wrote none
+    assert_eq!(s.read(|e| e.audit.clone()).unwrap(), vec![legacy]);
+    let v = s.read(c1_view).unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].index, v[0].kind), (1, "con.admin.role_changed"));
+    assert_eq!(
+        s.admin_role(admin().principal_id).unwrap(),
+        Some(ConsoleRole::ReadOnly)
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

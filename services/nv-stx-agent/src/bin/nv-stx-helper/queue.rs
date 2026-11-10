@@ -50,6 +50,15 @@ impl Refusal {
         }
     }
 
+    /// A refusal under another registered `DEP_*` code (InstallRelease and ActivateGeneration, S1.7).
+    pub(crate) fn coded(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            transient: false,
+            detail: detail.into(),
+        }
+    }
+
     pub(crate) fn transient(detail: impl Into<String>) -> Self {
         Self {
             code: HELPER_REFUSED,
