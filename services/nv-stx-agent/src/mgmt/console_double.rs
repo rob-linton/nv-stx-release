@@ -243,6 +243,25 @@ impl Pki {
         self.keys.public_key_spki(name).unwrap()
     }
 
+    /// Key `name`'s ES256 signature over `msg` in COSE's fixed `r || s` form (64 bytes), as the console's issuer
+    /// converts its key store's DER signature (WP-D1-01 T5 receipts).
+    pub(crate) fn sign_fixed(&self, name: &str, msg: &[u8]) -> Vec<u8> {
+        let der = self.keys.sign(name, msg).unwrap();
+        // SEQUENCE { INTEGER r, INTEGER s }, short-form lengths (at most 72 bytes)
+        let mut out = Vec::with_capacity(64);
+        let mut rest = &der[2..];
+        for _ in 0..2 {
+            assert_eq!(rest[0], 0x02, "a DER INTEGER");
+            let len = usize::from(rest[1]);
+            let v = &rest[2..2 + len];
+            let v = v.strip_prefix(&[0]).unwrap_or(v);
+            out.extend(std::iter::repeat_n(0u8, 32 - v.len()));
+            out.extend_from_slice(v);
+            rest = &rest[2 + len..];
+        }
+        out
+    }
+
     /// A device-management CA certificate over key `ca` (the same key) for another console, so with another subject
     /// (`CN=device-mgmt-ca.<cs_…>`), issued at `at`.
     pub(crate) fn ca_other_subject(&self, ca: &str, at: u64) -> Vec<u8> {
@@ -579,6 +598,11 @@ impl Double {
     /// The issue time of the credentials the double delivers (default: the system clock at start).
     pub(crate) fn set_issue_at(&self, s: u64) {
         self.redeem.lock().unwrap().issue_at = s;
+    }
+
+    /// How many queued answers no redeem has taken yet.
+    pub(crate) fn queued(&self) -> usize {
+        self.redeem.lock().unwrap().queue.len()
     }
 
     /// The redeems received so far.

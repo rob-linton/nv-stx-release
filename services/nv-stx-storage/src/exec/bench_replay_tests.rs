@@ -12,13 +12,25 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::Representation;
 use nv_stx_errors::{Deadline, NvStxError, io, md};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
-use nv_stx_format::object_meta::ObjectMetaV1;
-use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
+use nv_stx_identity::decision::signers::AdmissionSigners;
+use nv_stx_identity::decision::{
+    AdmissionDecision, DecisionCommon, DecisionMode, MemberKey,
+    NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms, sign_decision,
+};
+use nv_stx_identity::revocation::RevocationView;
+use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_types::DomainError;
+
+use crate::acceptor::{OwnAdmission, bed_system_clock};
+use crate::own_admission::{NotAdmitted, OwnInputs, Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -111,6 +123,8 @@ fn local() -> LocalService {
 fn live() -> RecoveryLive {
     RecoveryLive {
         local: local(),
+        // admitted now (the probe's ALLOW), given explicitly
+        admission: Some(local().admission),
         scope: ns(NS),
         namespace: Some(LiveNamespace {
             profile: NamespaceProfileRef {
@@ -149,8 +163,14 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         content_type: b"application/octet-stream".to_vec(),
         principal: principal().to_cbe_vec(),
         user_metadata: Vec::new(),
+        tags: Vec::new(),
         records: Vec::new(),
         carrier_is_object: true,
+        // E3: v2, the T1 event's request and event IDs (the PUT's own, drawn before its answer)
+        audit: Some(MetaAudit {
+            request_id: carried_request(g),
+            audit_event_id: carried_event(g),
+        }),
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -192,6 +212,20 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
     (m, r)
 }
 
+/// The request ID a v2 meta of generation `g` carries.
+fn carried_request(g: u8) -> [u8; 16] {
+    let mut b = [0x52u8; 16];
+    b[15] = g;
+    b
+}
+
+/// The T1 event ID a v2 meta of generation `g` carries.
+fn carried_event(g: u8) -> [u8; 16] {
+    let mut b = [0xA3u8; 16];
+    b[15] = g;
+    b
+}
+
 /// One recorded publication: key, generation, commit and the first half of the verdict digest.
 type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
 
@@ -203,6 +237,8 @@ struct Md {
     /// Commits withdrawn earlier (an `Abandoned` marker).
     abandoned: RefCell<BTreeSet<[u8; 16]>>,
     published: RefCell<Vec<Published>>,
+    /// E3: each publication's T1 event inputs, `(event_id, request_id)`, as the publication's event takes them.
+    audit: RefCell<Vec<([u8; 16], [u8; 16])>>,
     contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
     /// The batched head read: `None` answers an error (the default, as a port without one), `Some(true)` answers from
     /// `heads`, `Some(false)` answers one entry short.
@@ -299,6 +335,10 @@ impl ReplayPort for Md {
             *job.put.generation.as_bytes(),
             *job.commit_id.as_bytes(),
             *job.verdict.digest().first_chunk::<16>().unwrap(),
+        ));
+        self.audit.borrow_mut().push((
+            *job.audit_event_id.as_bytes(),
+            *job.ctx.request_id().as_bytes(),
         ));
         self.contexts
             .borrow_mut()
@@ -523,14 +563,106 @@ fn t2_replay_is_idempotent() {
     let md = Md::default();
     let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
     assert_eq!(run(&md, metas.clone()).unwrap().published, 2);
+    assert_eq!(md.audit.borrow().len(), 2, "one T1 event per publication");
     let again = run(&md, metas.clone()).unwrap();
     assert_eq!((again.published, again.current), (0, 2));
     assert_eq!(md.published.borrow().len(), 2);
-    // k2 deleted since (its head gone, its marker stays): settled by the marker
+    // E3: the publication already landed (Current): no second event
+    assert_eq!(md.audit.borrow().len(), 2);
+    // k2 deleted since (its head gone, its marker stays, as after io.w6.after_commit_before_reply's lost reply):
+    // settled by the marker, no second event
     md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
     let third = run(&md, metas).unwrap();
     assert_eq!((third.published, third.current, third.settled), (0, 1, 1));
     assert_eq!(md.published.borrow().len(), 2);
+    assert_eq!(md.audit.borrow().len(), 2);
+}
+
+/// S6.20 E3 (SEAM-18 INV-TEL-02), the replay half: a v2 meta is published with the T1 event ID and request ID it
+/// carries, never the fresh IDs the start drew (`run`'s `ids` answers event IDs 1, 2, ...), and nothing is counted as
+/// reminted. Red on the pre-E3 replay (a fresh event ID; the request ID made from the CommitId).
+#[test]
+fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)],
+    )
+    .unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 0));
+    assert_eq!(
+        *md.audit.borrow(),
+        vec![
+            (carried_event(1), carried_request(1)),
+            (carried_event(2), carried_request(2)),
+        ]
+    );
+}
+
+/// A writer for [`logged`]: every line a subscriber writes, kept.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// S6.20 E3, a v1 meta (written before E3: no audit IDs; owner addendum, ruling A3 replaced): the start does not fail.
+/// The meta is published as before, with a fresh event ID (the start's) and the CommitId-derived request ID, and is
+/// named: one WARN per such meta (no key, no bucket) and the `v1_audit_ids_reminted` count. SEAM-18's envelope has no
+/// replayed-event marker (`source` is live or an SSH/OS/console reconciliation; origin bit1 is the actor's recovery
+/// role), so the marker is an owed SEAM-18 row. PRESERVE: a v2 meta in the same replay keeps its own IDs and is not
+/// counted; a v1 meta whose publication already landed is not counted again.
+#[test]
+fn e3_a_v1_meta_is_replayed_with_a_reminted_event_named_and_counted() {
+    let md = Md::default();
+    let (mut old, r) = meta(BUCKET, b"OLD-KEY", 1, 100);
+    old.audit = None;
+    let commit = old.commit_id;
+    let (n, log) = logged(|| {
+        run(
+            &md,
+            vec![(old.clone(), r.clone()), meta(BUCKET, b"new", 2, 101)],
+        )
+    });
+    let n = n.unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 1));
+    let audit = md.audit.borrow().clone();
+    // the v1 meta (first in answer order): the start's first fresh ID, the CommitId as its request ID
+    assert_eq!(audit[0], (*tid::<AuditEventKind>(1).as_bytes(), commit));
+    // the v2 meta keeps its own
+    assert_eq!(audit[1], (carried_event(2), carried_request(2)));
+    let warns: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("a v1 OBJECT_META carries no audit IDs"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(warns[0].contains("WARN"), "{log}");
+    assert!(!warns[0].contains("OLD-KEY"), "no key in the line: {log}");
+    // the v1 meta's publication landed: a second start counts and warns nothing
+    let (again, log) = logged(|| run(&md, vec![(old, r)]));
+    assert_eq!(again.unwrap().v1_audit_ids_reminted, 0);
+    assert!(!log.contains("a v1 OBJECT_META"), "{log}");
 }
 
 /// T3 (R2): an older answered PUT never replaces a newer current version, and two pending PUTs of one key end with
@@ -585,6 +717,43 @@ fn t5_a_meta_of_another_namespaces_bucket_is_never_published() {
             .borrow()
             .contains_key(&(tid(OTHER_BUCKET), b"x".to_vec()))
     );
+}
+
+/// SEAM-13 INV-ID-09: DENY, a view built while storage's own admission does not verify now (`AdmittedNow` answered
+/// `None`: expired, revoked or a stale feed) mints no recovery context, so the answered PUT is refused, never published,
+/// and no context reaches the store; ALLOW, the same meta under the same view with the admission verified is published.
+#[test]
+fn a_view_without_a_current_admission_publishes_nothing() {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(101),
+        ))
+    };
+    let md = Md::default();
+    let unadmitted = RecoveryLive {
+        admission: None,
+        ..live()
+    };
+    let n = replay_namespace(
+        &md,
+        &unadmitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 0));
+    assert!(md.published.borrow().is_empty());
+    assert!(md.contexts.borrow().is_empty());
+    // the kernel's own refusal, concealed
+    assert_eq!(mint_under(None), Err(DomainError::ScopeMismatch));
+    // ALLOW: the same meta, the admission verified
+    let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
+    assert_eq!((n.refused, n.published), (0, 1));
 }
 
 /// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
@@ -741,6 +910,7 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
         }
         fn publish(&self, job: &Job) -> Result<(), NvStxError> {
             self.0.set(Some(Job {
+                tso_ordered: false,
                 ctx: job.ctx.clone(),
                 put: job.put.clone(),
                 verdict: job.verdict,
@@ -1211,23 +1381,23 @@ fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it(
 
 /// Residual (a) (XO HIGH, promotion): the host clock steps back across a restart by more than the downtime, and the
 /// key's current head was written on the NORMAL path (an inline PUT: no OBJECT_META, so the pool scan never sees its
-/// time). PD's TSO never goes back, so the start's seed from the TSO it already takes (physical time + the margin)
-/// puts every later commit time past that head: the later answered 1-sync overwrite wins, live (the head-age guard)
-/// and after a crash before its publication (the replay).
+/// time) at its TiKV commit TSO. PD's TSO never goes back, and since A2 an order stamp is the raw TSO (no seed, no
+/// lift), so a later write's stamp is past that head whatever the host clock did: the later answered 1-sync overwrite
+/// wins, live (the head-age guard) and after a crash before its publication (the replay). A head stamped from a wall
+/// clock (no TSO) never meets this guard: its next PUT takes two-sync (the permit view's `head_order`).
 #[test]
 fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head() {
     use super::bench_ack::publish_settled;
-    use super::route_put::{CommitClock, tso_seed_ns};
+    use super::route_put::tso_ns;
     const WALL: i64 = 1_762_646_400_000_000_000;
     // the previous process: an inline PUT of k committed at WALL + 10 s (its TiKV commit TSO then)
     let head_at = WALL + 10_000_000_000;
     let head_ms = u64::try_from(head_at / 1_000_000).unwrap();
     // restarted 1 s later with the host clock stepped back 11 s: wall = WALL; the TSO is past the head's commit
     let tso = ((head_ms + 1_000) << 18) | 7;
-    let clock = CommitClock::new();
-    // no OBJECT_META in the pool: the TSO alone seeds the clock
-    clock.observe(tso_seed_ns(tso));
-    let at = clock.issue(WALL);
+    // the answered overwrite's order stamp: the raw TSO, never the stepped-back host clock
+    let at = tso_ns(tso);
+    assert!(at > head_at);
     // live: the answered overwrite's background publication under the head-age guard
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1501,4 +1671,472 @@ fn a_node_fault_on_a_record_never_quarantines_it_and_writes_wait_for_it() {
     assert_eq!(seen, vec![0; 7], "six failed attempts, nothing quarantined");
     assert_eq!((n.quarantined, n.published), (0, 2));
     assert!(replay_write_gate(Some(&put), true).is_ok());
+}
+
+/// XO check on #1651 (014f65d3e): the ordinary crash after a publication and before the floor advanced. The restart's
+/// replay finds the record's own commit already landed and takes it as done: its head is its own generation
+/// (`current`), or, once a DELETE removed that head, its PublicationMarker under its commit ID is `Committed`
+/// (`settled`); both are read before any publication, so `IO_GENERATION_EXISTS` is never reached for its own commit.
+/// No strike, nothing quarantined, and the floor advances.
+#[test]
+fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and_the_floor_advances()
+ {
+    use super::bench_ack::replay_until_done;
+    use super::bench_replay::floor_may_advance;
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    let start = |md: &Md| {
+        let mut attempts = 0u32;
+        let n = replay_until_done(
+            |q| {
+                attempts += 1;
+                assert!(q.is_empty(), "never a strike");
+                run_quarantining(md, metas.clone(), q)
+            },
+            |_| Duration::from_micros(50),
+        );
+        (n, attempts)
+    };
+    // the crashed process's first start publishes both; the crash comes before its floor advance
+    let (first, _) = start(&md);
+    assert_eq!(first.published, 2);
+    // restart: both commits landed, the heads are their own generations
+    let (again, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (again.published, again.current, again.quarantined),
+        (0, 2, 0)
+    );
+    assert!(floor_may_advance(&again));
+    // k2 deleted since: its marker says its own commit landed
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let (third, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (
+            third.published,
+            third.current,
+            third.settled,
+            third.quarantined
+        ),
+        (0, 1, 1, 0)
+    );
+    assert!(floor_may_advance(&third));
+    assert_eq!(md.published.borrow().len(), 2, "never published twice");
+}
+
+/// Slice A review MED-1: with the skew guard retired, a start whose TSO read fails is a failed attempt naming no
+/// record, retried with writes at 503, never served with an unseeded commit clock. DENY: the first attempt has no TSO,
+/// so nothing is replayed and no write passes. ALLOW: the second reads one, seeds the clock past it (+ the margin) and
+/// the replay runs.
+#[test]
+fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, seed_commit_clock};
+    use super::route_put::{COMMIT_CLOCK, tso_ns};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let ts: u64 = (1_794_182_400_000 << 18) + 7;
+    let mut reads = 0u32;
+    let mut replays = 0u32;
+    let n = replay_until_done(
+        |q| {
+            reads += 1;
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let read = if reads == 1 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok(ts)
+            };
+            let seeded = seed_commit_clock(read).inspect_err(|f| {
+                assert_eq!(f.record, None, "no TSO names no record");
+            })?;
+            assert_eq!(seeded, ts);
+            assert!(
+                COMMIT_CLOCK.latest() >= tso_ns(ts),
+                "seeded before the replay"
+            );
+            replays += 1;
+            run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!((reads, replays), (2, 1));
+    assert_eq!(n.published, 1);
+}
+
+// SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
+// a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
+
+const OWN_TD: &str = "dev-bed";
+const OWN_CLUSTER: [u8; 16] = [0xC1; 16];
+/// The SPKI digest storage's own decision binds and its leaf presents.
+const OWN_SPKI: [u8; 32] = [0x5A; 32];
+const HOUR_MS: u64 = 3_600_000;
+
+/// One admission-signer member and the signers file naming it.
+struct OwnSigner {
+    key: EcdsaKeyPair,
+    member_id: [u8; 16],
+    signers: AdmissionSigners,
+}
+
+fn own_signer() -> OwnSigner {
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref()).unwrap();
+    let mut point = [0u8; 65];
+    point.copy_from_slice(key.public_key().as_ref());
+    let member_id = [0x3E; 16];
+    let signers = AdmissionSigners::new(OWN_TD, OWN_CLUSTER, vec![(member_id, point)]).unwrap();
+    OwnSigner {
+        key,
+        member_id,
+        signers,
+    }
+}
+
+/// Storage's own signed Storage decision naming `local()`'s admission (ID, generation, node), bound to [`OWN_SPKI`],
+/// valid from `issued_at_ms` until `not_after_ms`.
+fn own_decision(s: &OwnSigner, issued_at_ms: u64, not_after_ms: u64) -> Vec<u8> {
+    let a = local().admission;
+    let d = AdmissionDecision {
+        common: DecisionCommon {
+            admission_id: *a.admission.as_bytes(),
+            generation: a.generation.get(),
+            trust_domain: OWN_TD.to_owned(),
+            cluster_id: OWN_CLUSTER,
+            node_id: *a.service.node.as_bytes(),
+            key_epoch: 1,
+            hardware_class: "dev-bed".to_owned(),
+            evidence_digest: [0; 32],
+            challenge_id: [0x21; 16],
+            claims: Vec::new(),
+            policy: ([0x22; 16], 1),
+            reference_set: ([0x23; 16], 1),
+            collateral_generation: 1,
+            verifier: (s.member_id, "bed-fixture".to_owned()),
+            issued_at_ms,
+            not_after_ms,
+            audience: vec!["peers".to_owned()],
+            mode: DecisionMode::Development,
+            extensions: Vec::new(),
+            separation: Separation::Host,
+            trust_root: None,
+        },
+        service: Some(ServiceTerms {
+            device_decision: ([0x24; 16], 1),
+            role: u64::from(ServiceRole::Storage.code()),
+            qualifier: None,
+            service_key_spki_sha256: OWN_SPKI,
+            cert_serial: Vec::new(),
+            software: Vec::new(),
+            scope: ServiceScope {
+                pools: Vec::new(),
+                namespaces: DecisionNamespaces::Pool,
+                scope_generation: 1,
+            },
+            config_generation: 1,
+            development_epoch: 1,
+        }),
+    };
+    let rng = SystemRandom::new();
+    sign_decision(&d, |tbs| {
+        s.key.sign(&rng, tbs).ok().map(|x| x.as_ref().to_vec())
+    })
+    .unwrap()
+}
+
+fn own_inputs<'a>(s: &'a OwnSigner, keys: &'a [MemberKey<'a>]) -> OwnInputs<'a> {
+    OwnInputs {
+        trust_domain: s.signers.trust_domain(),
+        cluster_id: *s.signers.cluster_id(),
+        member_keys: keys,
+        presented_spki_sha256: Some(OWN_SPKI),
+        require_production: false,
+    }
+}
+
+/// The kernel's recovery mint for k1 in BUCKET under `live()` with `admission` as the view's answer.
+fn mint_under(admission: Option<AdmissionRef>) -> Result<(), DomainError> {
+    let view = RecoveryLive {
+        admission,
+        ..live()
+    };
+    mint_recovery_context(
+        &view,
+        &view.local,
+        view.scope,
+        tid(BUCKET),
+        ObjectKey::from_wire_bytes(b"k1").unwrap(),
+        principal(),
+        tid(0x44),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    )
+    .map(|_| ())
+}
+
+/// ALLOW: a valid, unrevoked decision is admitted now (the pure check at a time, and the bed wrapper on the bed
+/// clock), its answer is exactly the instance's admission, and the recovery mint succeeds under it.
+#[test]
+fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let keys = s.signers.member_keys();
+    let pure = admitted_at(
+        &bytes,
+        &own_inputs(&s, &keys),
+        now,
+        Revocation::NotConfigured,
+    );
+    assert_eq!(pure, Ok(local().admission));
+    let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
+    let a = probe.admitted_now();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
+}
+
+/// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
+/// the bed clock), the refusal is logged with the generation and the reason, and the mint refuses (concealed). ALLOW
+/// pair: the same bytes before expiry, asked after the refusals, are admitted (every call re-verifies; nothing cached).
+#[test]
+fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    for t in [now + HOUR_MS, now + 2 * HOUR_MS] {
+        assert_eq!(
+            admitted_at(&bytes, &inputs, t, Revocation::NotConfigured),
+            Err(NotAdmitted::Expired)
+        );
+    }
+    assert_eq!(
+        admitted_at(&bytes, &inputs, now, Revocation::NotConfigured),
+        Ok(local().admission)
+    );
+    // a decision already past its not_after on the bed clock, through the wrapper the replay calls
+    let past = OwnAdmission::unit_probe(
+        own_decision(&s, now - 2 * HOUR_MS, now - 1_000),
+        s.signers.clone(),
+        OWN_SPKI,
+        2,
+    );
+    let (a, log) = logged(|| past.admitted_now());
+    assert_eq!(a, None);
+    assert!(log.contains("expired"), "{log}");
+    assert!(log.contains("generation=2"), "{log}");
+    assert_eq!(mint_under(a), Err(DomainError::ScopeMismatch));
+}
+
+/// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
+/// admission refuses nothing, and the same check answers anew on each call (revoked after an admitted answer).
+#[test]
+fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let own = *local().admission.admission.as_bytes();
+    let revoked = Cell::new(None::<[u8; 16]>);
+    let check = |id: &[u8; 16], generation: u64| revoked.get() == Some(*id) && generation == 2;
+    // ALLOW: nothing revoked, then another admission revoked
+    assert_eq!(
+        admitted_at(&bytes, &inputs, now, Revocation::ById(&check)),
+        Ok(local().admission)
+    );
+    revoked.set(Some([0x77; 16]));
+    let a = admitted_at(&bytes, &inputs, now, Revocation::ById(&check)).ok();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
+    // DENY: this instance's own admission revoked, on the next call
+    revoked.set(Some(own));
+    let r = admitted_at(&bytes, &inputs, now, Revocation::ById(&check));
+    assert_eq!(r, Err(NotAdmitted::Revoked));
+    assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
+}
+
+/// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
+/// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
+/// pair: with no feed configured the same decision is admitted (expiry only).
+#[test]
+fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let view = RevocationView::new(OWN_TD, OWN_CLUSTER);
+    for max_staleness_ms in [0, 60_000, u64::MAX] {
+        let r = admitted_at(
+            &bytes,
+            &inputs,
+            now,
+            Revocation::Feed {
+                view: &view,
+                max_staleness_ms,
+            },
+        );
+        assert_eq!(r, Err(NotAdmitted::FeedStale));
+        assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
+    }
+    let a = admitted_at(&bytes, &inputs, now, Revocation::NotConfigured).ok();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
+}
+
+/// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
+/// replaces only an older stamp, as G3 on the locked head; an unconditional one (the two-sync path) replaces any head.
+/// A key's head in [`Heads`]: its generation, stamp and `tso_ordered`.
+type HeadRow = ([u8; 16], i64, bool);
+
+#[derive(Default)]
+struct Heads {
+    heads: std::sync::Mutex<HashMap<Vec<u8>, HeadRow>>,
+}
+
+impl super::put::Publish for Heads {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        let mut heads = self.heads.lock().unwrap();
+        let key = req.put.key.as_bytes().to_vec();
+        match req.put.conditional {
+            PutCondition::HeadOlderThan(at) => {
+                if heads.get(&key).is_some_and(|h| h.1 >= at) {
+                    return Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build());
+                }
+            }
+            PutCondition::None => {}
+            _ => panic!("no conditional PUT here"),
+        }
+        heads.insert(
+            key,
+            (
+                *req.put.generation.as_bytes(),
+                req.committed_at_ns,
+                req.tso_ordered,
+            ),
+        );
+        Ok(nv_stx_object_io::pipeline::publication::PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id: req.commit_id,
+            commit_ts: 1,
+            superseded: None,
+            audit: None,
+        })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("the arm never reconciles");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// S6.22 slice A2 (XO required test 2): 64 one-sync PUTs run in parallel, half of them on one key and half on keys
+/// of their own, each in the route's order (its key's place first, `BenchPut::start`, then its order stamp from a TSO
+/// taken after it, `ordered_at_ns`), published by the background threads under the head-age guard. Every PUT gets
+/// a stamp of its own (raw TSOs, no process lift); each own-key PUT is its key's head; the shared key's head is its
+/// newest stamp; and a PUT of the shared key answered after all of them (the last acked) is then the head.
+#[test]
+fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head() {
+    use super::bench_ack::{BenchPut, BgPublish, READ_BARRIER, object_meta_gate};
+    use super::route_put::ordered_at_ns;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso;
+    use std::sync::Arc;
+    const N: u8 = 64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let heads = Arc::new(Heads::default());
+    let bench = BenchPut {
+        ack: Arc::clone(&ack),
+        publisher: Arc::clone(&heads) as Arc<dyn BgPublish>,
+        live: None,
+        rt: rt.handle().clone(),
+        #[cfg(feature = "dev-failpoints")]
+        failpoints: Arc::default(),
+    };
+    let b: BucketId = tid(BUCKET);
+    let lease = tid(0x5E);
+    let shared = b"shared".to_vec();
+    let key_of = |g: u8| {
+        if g.is_multiple_of(2) {
+            shared.clone()
+        } else {
+            format!("own-{g}").into_bytes()
+        }
+    };
+    let put = |g: u8, key: &[u8]| -> i64 {
+        let slot = bench.start(&ns(1), b, key, lease).expect("an early place");
+        let at = ordered_at_ns(mem_tso());
+        let mut job = job_of(meta(BUCKET, key, g, at));
+        job.committed_at_ns = at;
+        job.tso_ordered = true;
+        slot.send(Box::new(job)).unwrap();
+        at
+    };
+    let stamps: Vec<(u8, i64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (1..=N)
+            .map(|g| {
+                let (put, key) = (&put, key_of(g));
+                s.spawn(move || (g, put(g, &key)))
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    let distinct: BTreeSet<i64> = stamps.iter().map(|(_, at)| *at).collect();
+    assert_eq!(
+        distinct.len(),
+        usize::from(N),
+        "every PUT has its own stamp"
+    );
+    {
+        let now = heads.heads.lock().unwrap();
+        for (g, at) in stamps.iter().filter(|(g, _)| !g.is_multiple_of(2)) {
+            assert_eq!(now[&key_of(*g)], (gen_id(*g), *at, true), "own key {g}");
+        }
+        let (newest, at) = stamps
+            .iter()
+            .filter(|(g, _)| g.is_multiple_of(2))
+            .max_by_key(|(_, at)| *at)
+            .unwrap();
+        assert_eq!(
+            now[&shared],
+            (gen_id(*newest), *at, true),
+            "the newest stamp is current"
+        );
+    }
+    let last = N + 1;
+    let at = put(last, &shared);
+    assert!(at > *distinct.last().unwrap(), "a later TSO, a later stamp");
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    assert_eq!(
+        heads.heads.lock().unwrap()[&shared],
+        (gen_id(last), at, true),
+        "the last acked PUT is the head"
+    );
 }

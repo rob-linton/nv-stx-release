@@ -12,6 +12,42 @@
       }
     },
     "schemas": {
+      "AccountCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "login": { "type": "string" },
+          "password": { "type": "string", "writeOnly": true },
+          "roles": {
+            "items": { "enum": ["node.operator", "node.read-only"], "type": "string" },
+            "maxItems": 2,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": ["login", "password", "roles"],
+        "type": "object"
+      },
+      "AccountList": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": { "items": { "$ref": "#/components/schemas/AccountView" }, "type": "array" }
+        },
+        "required": ["accounts"],
+        "type": "object"
+      },
+      "AccountView": {
+        "additionalProperties": false,
+        "properties": {
+          "credential_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "login": { "type": "string" },
+          "principal_id": { "type": "string" },
+          "roles": { "items": { "type": "string" }, "type": "array" },
+          "state": { "enum": ["active", "disabled", "revoked"], "type": "string" }
+        },
+        "required": ["principal_id", "login", "roles", "state", "credential_generation"],
+        "type": "object"
+      },
       "ArtifactDigest": {
         "description": "SEAM-19 `artifact_digest`",
         "pattern": "^sha256:[0-9a-f]{64}$",
@@ -1072,6 +1108,112 @@
         ],
         "type": "object"
       },
+      "UpgradePlanRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/upgrades (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradePlanRequest`. Every member is required. expected_config_generation is the generation GET /v1/system/config reports, and \"0\" means no config applied yet, which matches only a node that has applied none (XO ruling on SEAM-17, 9 November 2026); a missing member is refused, never read as 0",
+        "properties": {
+          "artifact_kind": { "enum": ["core"], "type": "string" },
+          "drain": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": { "mode": { "enum": ["not_required"], "type": "string" } },
+                "required": ["mode"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "deadline_s": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+                  "mode": { "enum": ["required"], "type": "string" }
+                },
+                "required": ["mode", "deadline_s"],
+                "type": "object"
+              }
+            ]
+          },
+          "expected_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "expected_core_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "expected_development_epoch": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+        },
+        "required": [
+          "artifact_kind",
+          "staged_artifact_digest",
+          "expected_core_generation",
+          "expected_config_generation",
+          "expected_development_epoch",
+          "drain"
+        ],
+        "type": "object"
+      },
+      "UpgradeView": {
+        "description": "A core upgrade (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradeView`, ResourceMeta flattened in (kind core_upgrade, lifecycle_state = state), the projection of the latest SEAM-19 0x8041 CoreUpgrade record. failure is present exactly in failed_before_boundary, failed_after_boundary and activation_uncertain (an outcome_unknown problem with effect unknown, reconciled by the operation)",
+        "properties": {
+          "checks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "detail": { "maxLength": 1024, "type": "string" },
+                "name": { "type": "string" },
+                "result": { "enum": ["pass", "fail"], "type": "string" }
+              },
+              "required": ["name", "result"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "provenance_status": { "type": "string" },
+          "request": { "$ref": "#/components/schemas/UpgradePlanRequest" },
+          "signature_status": { "type": "string" },
+          "state": {
+            "enum": [
+              "planned",
+              "started",
+              "draining",
+              "installing",
+              "restarting",
+              "committing",
+              "completed",
+              "cancelled",
+              "failed_before_boundary",
+              "activation_uncertain",
+              "failed_after_boundary",
+              "reverted_uncommitted"
+            ],
+            "type": "string"
+          },
+          "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "unsafe_boundary_passed": { "type": "boolean" },
+          "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "id",
+          "kind",
+          "parents",
+          "authority_scope",
+          "authority_id",
+          "revision",
+          "lifecycle_state",
+          "created_at",
+          "updated_at",
+          "links",
+          "permitted_actions",
+          "upgrade_id",
+          "request",
+          "state",
+          "unsafe_boundary_passed",
+          "checks",
+          "from_digest",
+          "to_digest",
+          "signature_status",
+          "provenance_status"
+        ],
+        "type": "object"
+      },
       "UploadFailure": {
         "additionalProperties": false,
         "properties": {
@@ -1230,6 +1372,8 @@
         "x-nv-stx-feature": "API-B03",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1250,6 +1394,7 @@
         "x-nv-stx-feature": "API-B03",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1270,6 +1415,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1295,6 +1441,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1318,6 +1465,7 @@
         "x-nv-stx-feature": "API-B03",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1338,6 +1486,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1364,6 +1513,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1391,6 +1541,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1419,6 +1570,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1454,6 +1606,127 @@
         "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/accounts": {
+      "get": {
+        "operationId": "system.accounts.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/AccountList" } }
+            },
+            "description": "The accounts"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node realm's local accounts (SEAM-14 §3.19 node roles; S0.7 WP-M0-07 task 7): principal, login, roles, state and credential generation, by login; never a verifier. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.accounts.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "post": {
+        "operationId": "system.accounts.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/AccountCreateRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/AccountView" } }
+            },
+            "description": "Created (or the replay of the same key and body, with Idempotent-Replayed: true)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a node-local account holding node.operator and/or node.read-only (S0.7 WP-M0-07 task 7; SEAM-14 §3.19): node.admin and node.kms-officer are never granted here, an unknown role or a repeated one is refused (422 field roles), the password follows the new-password rule (422 field password) and a taken login is 422 field login. The 0x8060 record and its mgt.account.created audit record are one batch. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.accounts.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/accounts/{principal_id}/disable": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "principal_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.accounts.disable",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/AccountView" } }
+            },
+            "description": "Disabled"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Disable a node-local account (S0.7 WP-M0-07 task 7): its next 0x8060 generation in state disabled, with its mgt.account.disabled audit record in one batch; its sessions stop at their next use. An account holding node.admin is refused (403 AUZ_DENIED: no route disables an administrator), an unknown principal is the concealed 404, and an account already disabled answers its view and writes nothing. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.accounts.disable",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1497,6 +1770,7 @@
         "x-nv-stx-feature": "API-B26",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1518,11 +1792,13 @@
         "summary": "This node's configuration state (SEAM-17 §3.22; S5c view v1): generation \"0\" and desired null while no desired document has been applied, the development-mode projection /v1/readiness carries, the verification policy the package verifier runs under and the footprint report GET /v1/system/footprint answers; sections[] and provider_view[] are not sent in v1. Needs an unrestricted node.admin session; a footprint that cannot be built is 503, never a fabricated 0",
         "x-nv-stx-action": "mgmt:system.config.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1570,6 +1846,8 @@
         "x-nv-stx-feature": "API-P14",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1598,6 +1876,7 @@
         "x-nv-stx-feature": "API-P14",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1624,7 +1903,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
+        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted session of an account holding node.admin or node.operator (diagnostics)",
         "x-nv-stx-action": "mgmt:system.footprint.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1632,6 +1911,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1657,6 +1937,7 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1676,7 +1957,7 @@
           "500": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1684,6 +1965,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1712,7 +1994,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
+        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
         "x-nv-stx-action": "mgmt:system.nodes.resource_ownership.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1720,6 +2002,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1748,7 +2031,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
+        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
         "x-nv-stx-action": "mgmt:system.nodes.resource_policy.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1756,6 +2039,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1783,7 +2067,7 @@
           "500": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): lb, storage and kms with assigned and ready, the list readiness reports. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): lb, storage and kms with assigned and ready, the list readiness reports. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.roles.list",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1791,6 +2075,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1818,7 +2103,7 @@
           "500": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.services.list",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1826,6 +2111,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1854,7 +2140,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
+        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
         "x-nv-stx-action": "mgmt:system.nodes.topology.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -1862,6 +2148,7 @@
         "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -1916,6 +2203,8 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -1940,6 +2229,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "get": {
@@ -1967,6 +2257,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -2038,6 +2329,8 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 1048576,
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -2092,6 +2385,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -2124,6 +2418,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "put": {
@@ -2180,6 +2475,8 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -2189,6 +2486,7 @@
         "responses": {
           "200": { "description": "Upgrades" },
           "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
           "501": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" }
         },
@@ -2201,8 +2499,141 @@
         "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Reserved",
         "x-nv-stx-stage": "M1"
+      },
+      "post": {
+        "operationId": "system.upgrades.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/UpgradePlanRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Planned (or the replay of the same key and body)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "x-nv-stx-action": "mgmt:system.upgrades.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/upgrades/{upgrade_id}": {
+      "get": {
+        "operationId": "system.upgrades.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Upgrade"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A core upgrade's state (SEAM-17 §3.15), the latest 0x8041 record after SEAM-19 §3.18.2's reconciliation: a committing upgrade reads completed once management is ready within the gate",
+        "x-nv-stx-action": "mgmt:system.upgrades.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/upgrades/{upgrade_id}/start": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.upgrades.start",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Started (or the replay of the same key)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "x-nv-stx-action": "mgmt:system.upgrades.start",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
       }
     }
   },

@@ -2002,6 +2002,256 @@ fn principal_script(
     sc
 }
 
+/// [`principal_script`] for the destination-grant writes (WP-D2-05 task 2 PR-2), answering a `Bucket` `Dispatch` the
+/// way storage does (`exec/serve.rs` `create_destination_grant` / `revoke_destination_grant`): `Completed` with
+/// `BucketDone` naming the target's bucket and, for a `CREATE_GRANT` only, `minted` as its grant ID.
+fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let bucket_target = match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) => {
+                    match x.target.as_ref().and_then(|t| t.kind.as_ref()) {
+                        Some(px::target_identity::Kind::Bucket(b)) => Some(b.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let answer = match (&e.body, bucket_target) {
+                (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                (Some(proto::envelope::Body::Dispatch(_)), Some(b)) => proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                    error: None,
+                    required: None,
+                    body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                        outcome: Some(px::Outcome {
+                            kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                                bucket: b.bucket.clone(),
+                                commit_id: vec![0x7D; 16],
+                                grant_id: if b.op == px::BUCKET_OP_CREATE_GRANT {
+                                    minted.to_vec()
+                                } else {
+                                    Vec::new()
+                                },
+                            })),
+                        }),
+                        audit: Some(px::AuditEvidence {
+                            required: false,
+                            persisted: Vec::new(),
+                        }),
+                    })),
+                }
+                .encode_to_vec(),
+                _ => proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_UNSUPPORTED)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec(),
+            };
+            seen.lock().unwrap().push(e);
+            answer
+        },
+    ));
+    sc
+}
+
+/// WP-D2-05 task 2 PR-2 (SEAM-14 §3.16, an owner-only bucket-admin op): CreateDestinationGrant and
+/// RevokeDestinationGrant end to end through `Pipeline::answer` with a real EXEC client on a real storage session, whose
+/// acceptor answers as storage does ([`grant_script`]). One session carries, in order, a non-owner's create, the bucket
+/// owner's create, the owner's revoke, a non-owner's revoke and the owner's create with a malformed digest.
+/// ALLOW: the owner's create is 200 with exactly the `CreateDestinationGrantResult` document naming the minted grant's
+/// canonical text; its revoke is 204. Each reached storage as `ReserveCredits` then one `Dispatch` that passes the
+/// receiver's `validate_dispatch` as a `Bucket` target with op 56 / 57 big-endian, the bucket's ID, and the digest /
+/// grant the request named.
+/// DENY: both non-owners are 403 `AccessDenied` at `Stage::Authz` and none of their EXEC requests reached storage; the
+/// malformed digest is 400 `InvalidArgument` at `Stage::Parse`, before any lookup or EXEC request.
+#[test]
+fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    const DIGEST: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+    let minted = nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap();
+    let revoked = nv_stx_types::id::DestinationGrantId::from_bytes([0xD9; 16]).unwrap();
+    let create = |akid: &str, secret: &str, digest: &str| {
+        signed_query_at(
+            "POST",
+            NAME,
+            "/own",
+            &format!("x-nv-stx-destination-grants={digest}"),
+            &[("content-length", "0")],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let revoke = |akid: &str, secret: &str| {
+        signed_query_at(
+            "DELETE",
+            NAME,
+            "/own",
+            &format!("x-nv-stx-destination-grant={}", revoked.to_text()),
+            &[],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let d = Arc::new(world());
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-dgrant-e2e");
+    let sc = grant_script(&storage, &d, *minted.as_bytes(), Arc::clone(&seen));
+    let rids = [mint(), mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (rids[0], create(OTHER_KEY, OTHER_SECRET, DIGEST)),
+        (rids[1], create(OWNER_KEY, SECRET, DIGEST)),
+        (rids[2], revoke(OWNER_KEY, SECRET)),
+        (rids[3], revoke(OTHER_KEY, OTHER_SECRET)),
+        (
+            rids[4],
+            create(OWNER_KEY, SECRET, &DIGEST.to_ascii_uppercase()),
+        ),
+    ];
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            for (rid, head) in reqs {
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    // DENY: the non-owners, at authorization
+    for (x, what) in [
+        (&a[0], "a non-owner's create"),
+        (&a[3], "a non-owner's revoke"),
+    ] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // DENY: a malformed digest, before any lookup
+    assert_refused(&a[4], 400, "InvalidArgument", "an uppercase digest");
+    assert_eq!(a[4].stage, Stage::Parse);
+    // ALLOW: the owner's create renders the minted grant, and its revoke is 204
+    assert_eq!(
+        (a[1].response.status, a[1].stage, a[1].op),
+        (
+            200,
+            Stage::Served,
+            Some(S3OperationId::CreateDestinationGrant)
+        ),
+        "PRESERVE the owner's create: got {:?} {}",
+        a[1].code.name(),
+        s3_code(&a[1])
+    );
+    assert_eq!(
+        core::str::from_utf8(&a[1].response.body).unwrap(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateDestinationGrantResult><GrantId>{}</GrantId></CreateDestinationGrantResult>",
+            minted.to_text()
+        )
+    );
+    assert_eq!(
+        (a[2].response.status, a[2].stage, a[2].op),
+        (
+            204,
+            Stage::Served,
+            Some(S3OperationId::RevokeDestinationGrant)
+        ),
+        "PRESERVE the owner's revoke: got {:?} {}",
+        a[2].code.name(),
+        s3_code(&a[2])
+    );
+    // storage saw exactly the owner's two writes, each its reservation and one Dispatch
+    let seen = seen.lock().unwrap();
+    let of = |rid: &RequestId| {
+        seen.iter()
+            .filter(|e| {
+                e.ids
+                    .as_ref()
+                    .is_some_and(|i| i.request_id == rid.as_bytes())
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        nv_stx_rpc::exec::method::RESERVE_CREDITS,
+        nv_stx_rpc::exec::method::DISPATCH,
+    ];
+    for (rid, op, target_op) in [
+        (&rids[1], 56u16, px::BUCKET_OP_CREATE_GRANT),
+        (&rids[2], 57u16, px::BUCKET_OP_REVOKE_GRANT),
+    ] {
+        let mine = of(rid);
+        assert_eq!(
+            mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+            expected,
+            "op {op}: its reservation and one Dispatch"
+        );
+        let dispatch = mine[1];
+        let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
+            panic!("the last EXEC request is a Dispatch");
+        };
+        assert_eq!(
+            nv_stx_rpc::exec::validate_dispatch(
+                x,
+                dispatch.ids.as_ref().unwrap(),
+                dispatch.scope.as_ref().unwrap()
+            ),
+            Ok(nv_stx_rpc::exec::TargetKind::Bucket),
+            "op {op}: the receiver's structural rules"
+        );
+        assert_eq!(x.op, op.to_be_bytes().to_vec(), "op {op}, big-endian");
+        let Some(px::target_identity::Kind::Bucket(b)) =
+            x.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("op {op}: a Bucket target");
+        };
+        assert_eq!(b.op, target_op);
+        assert_eq!(b.bucket.len(), 16, "op {op}: the decided bucket");
+        if op == 56 {
+            assert_eq!(b.release_digest, vec![0xD1; 32]);
+            assert!(b.grant_id.is_empty());
+        } else {
+            assert!(b.release_digest.is_empty());
+            assert_eq!(b.grant_id, revoked.as_bytes().to_vec());
+        }
+        assert!(!x.capability.is_empty() && x.capability_id.len() == 16);
+    }
+    assert_eq!(seen.len(), 4, "no other EXEC request reached storage");
+}
+
 /// `needle` occurs in `hay` (byte search).
 fn holds(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
@@ -5818,7 +6068,44 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 30] = [
+    // S4.6 writer locks: CP-021 checks only the token's presence and ASCII (its shape is the kernel's and storage's)
+    const LOCK: Headers = &[("x-nv-stx-lock-token", "t")];
+    let cases: [Case; 35] = [
+        (
+            O::CreateDestinationGrant,
+            "POST",
+            "/own",
+            "x-nv-stx-destination-grants=d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+            &[],
+        ),
+        (
+            O::RevokeDestinationGrant,
+            "DELETE",
+            "/own",
+            "x-nv-stx-destination-grant=gt_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
+        (
+            O::WriterLockAcquire,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-acquire",
+            &[],
+        ),
+        (
+            O::WriterLockHeartbeat,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-heartbeat",
+            LOCK,
+        ),
+        (
+            O::WriterLockRelease,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-release",
+            LOCK,
+        ),
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
         (O::PutBucketVersioning, "PUT", "/own", "versioning", POLICY),
         (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
@@ -5936,6 +6223,17 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
+            } else if p.op() == O::CreateDestinationGrant {
+                // WP-D2-05 task 2 PR-2: a Bucket target, never normalized: CP-021's CreateDestinationGrant checks
+                nv_stx_cp_021_s3::bucket::create_destination_grant_args(p).map(|_| ())
+            } else if p.op() == O::RevokeDestinationGrant {
+                nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(p).map(|_| ())
+            } else if matches!(
+                p.op(),
+                O::WriterLockAcquire | O::WriterLockHeartbeat | O::WriterLockRelease
+            ) {
+                // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
+                nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
             } else if p.op() == O::GetObjectTagging {
                 // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
                 nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
@@ -7204,14 +7502,14 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     let (c, storage) = case("p-dobj-1000");
     let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
     let started = Instant::now();
-    let (a, held, _) =
+    let ((a, peak), held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
             let mut p = pipeline(directory(NAME), true, client.clone());
             p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(
+            let a = Box::pin(p.answer(
                 &facts(NAME),
                 &head,
                 Root::unsampled(mint()),
@@ -7219,9 +7517,22 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
                 false,
                 &mut conn,
             ))
-            .await
+            .await;
+            (
+                a,
+                p.probe
+                    .entries_peak
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         });
     let took = started.elapsed();
+    // #1855 (the card's ~30 s DeleteObjects, review L2): through the real request path, more than one entry is in flight
+    // at once and never more than the window; a handler back on a serial loop peaks at 1 (or 0, past `delete_entry`)
+    assert!(
+        peak > 1 && peak <= super::delete_objects::ENTRY_WINDOW,
+        "DeleteObjects entries in flight at once: {peak} (window {})",
+        super::delete_objects::ENTRY_WINDOW
+    );
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
     assert_eq!(
         (a.response.status, a.stage, a.op),
@@ -7281,6 +7592,51 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     assert!(
         took >= DEADLINE * 5 / 2,
         "harness: the batch outlasts the request's deadline, took {took:?}"
+    );
+}
+
+/// The defect (nv-stx2's card run, 10 November 2026): DeleteObjects ran its 1,000 entries one after another, each ~32 ms
+/// of round trips, so every warp cleanup call took ~30 s (lb span p50 29.8 s). DENY of the serial shape: 1,000 entries of
+/// 20 ms through the entries' runner finish in well under the serial 20 s, with more than one and at most
+/// [`super::delete_objects::ENTRY_WINDOW`] in flight. ALLOW: every entry's output lands at its own index (the
+/// `DeleteResult` stays in document order), each entry run once.
+#[test]
+fn delete_objects_entries_run_a_window_at_a_time_in_document_order() {
+    use super::delete_objects::{ENTRY_WINDOW, windowed};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 1000;
+    const DELAY: Duration = Duration::from_millis(20);
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let out = rt.block_on(windowed(N, ENTRY_WINDOW, |i| {
+        let (live, peak, runs) = (Arc::clone(&live), Arc::clone(&peak), Arc::clone(&runs));
+        Box::pin(async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(DELAY).await;
+            live.fetch_sub(1, Ordering::SeqCst);
+            i
+        })
+    }));
+    let took = started.elapsed();
+    assert_eq!(out, (0..N).map(Some).collect::<Vec<_>>(), "document order");
+    assert_eq!(runs.load(Ordering::SeqCst), N, "each entry run once");
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= ENTRY_WINDOW,
+        "in flight at once: {peak} (window {ENTRY_WINDOW})"
+    );
+    let serial = DELAY * u32::try_from(N).unwrap();
+    assert!(
+        took < serial / 4,
+        "{N} entries of {DELAY:?} took {took:?}; one at a time takes {serial:?}"
     );
 }
 

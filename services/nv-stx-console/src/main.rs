@@ -1,11 +1,16 @@
 //! `nv-stx-console`: the nv-stx console service (SEAM-23; WP-D0-10 slice 1, the PDK console role).
 //!
 //! ```text
-//! nv-stx-console init  --state-dir <dir> --admin <login>     # the password is the first line of stdin
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
+//! nv-stx-console init  --state-dir <dir> --admin <login> [--role production|pdk]   # the password is stdin's first line
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--core-upgrade-reconnect-timeout-s <s>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
+//!                                                            # (and `role <production|pdk>` on stderr)
 //! nv-stx-console --version
 //! ```
+//!
+//! `--core-upgrade-reconnect-timeout-s` sets SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (default 600, 60-3 600;
+//! a value outside the range is refused, exit 64, never clamped): how long a core-upgrade job's card may stay away
+//! after its restart before its rollout carries `ERR_OUTCOME_UNKNOWN` (WP-D1-02 task 6).
 //!
 //! `--name` is the host cards reach the console by (their `console_url` host, a DNS name or an IP address; default
 //! `localhost`): a SAN of the certificate, the `console_identity` and the origin of `verification_uri` (SEAM-23 §3.1,
@@ -26,7 +31,11 @@
 //!   anchor's hash; an anchor with less than a leaf lifetime left, or no such record, is replaced at start (a pin
 //!   change). A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
 //!   pinned cards must register again.
-//! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
+//! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`,
+//!   and the console's role as `role <production|pdk>` on stderr (stdout stays the one `ca_sha256` line scripts read).
+//! - The role (WP-D3-29 task 1a, D329a-R1): `init --role` writes it once into the store identity (absent: `pdk`, as
+//!   before); `serve` and `pin` read it from the store, so one store has one role for life. A production console
+//!   serves no `/dev/v1` and delegates no `dev` group ([`api::role`]).
 //!
 //! `init` and `serve` log one `nvstx.log.v1` line per event to stderr ([`log_sink`]); stdout carries only results.
 //!
@@ -60,7 +69,10 @@ use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 
-use crate::store::{Admin, ConsoleRole, ConsoleStore, ConsoleStoreError, Identity, ROLE_PDK};
+use crate::store::{
+    Admin, ConsoleRole, ConsoleStore, ConsoleStoreError, Identity, ROLE_PDK, ROLE_PRODUCTION,
+    role_name,
+};
 
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
@@ -93,8 +105,10 @@ pub(crate) const RENEW_MARGIN_S: u64 = MGMT_LEAF_LIFETIME_S / 3;
 /// How often `serve` checks whether the leaf is due for renewal.
 const RENEW_CHECK_S: u64 = 3_600;
 
-const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login>  (password on stdin)\n       \
-                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
+const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login> [--role production|pdk]  \
+                     (password on stdin)\n       \
+                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] \
+                     [--core-upgrade-reconnect-timeout-s <60-3600>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
                      nv-stx-console --version";
 
@@ -104,11 +118,15 @@ enum Command {
     Init {
         state_dir: PathBuf,
         admin: String,
+        /// The role byte (`--role`; absent: [`ROLE_PDK`]).
+        role: u8,
     },
     Serve {
         state_dir: PathBuf,
         listen: SocketAddr,
         name: Option<String>,
+        /// `core_upgrade.reconnect_timeout_s`, in 60-3 600.
+        reconnect_timeout_s: u64,
     },
     Pin {
         state_dir: PathBuf,
@@ -136,10 +154,18 @@ fn parse(args: &[String]) -> Option<Command> {
         Some((v, [])) if v == "--version" => Some(Command::Version),
         Some((c, rest)) if c == "init" => {
             let f = flags(rest)?;
-            (f.len() == 2).then_some(())?;
+            // D329a-R1: --role once, production or pdk; absent is pdk. Any other value is a usage error
+            let role = match get(&f, "--role").as_deref() {
+                None => ROLE_PDK,
+                Some("production") => ROLE_PRODUCTION,
+                Some("pdk") => ROLE_PDK,
+                Some(_) => return None,
+            };
+            (f.len() == 2 + usize::from(get(&f, "--role").is_some())).then_some(())?;
             Some(Command::Init {
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 admin: get(&f, "--admin")?,
+                role,
             })
         }
         Some((c, rest)) if c == "pin" => {
@@ -152,8 +178,21 @@ fn parse(args: &[String]) -> Option<Command> {
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
             let name = get(&f, "--name");
-            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
+            let timeout = get(&f, "--core-upgrade-reconnect-timeout-s");
+            (f.len() == 2 + usize::from(name.is_some()) + usize::from(timeout.is_some()))
+                .then_some(())?;
+            // core_upgrade.reconnect_timeout_s (SEAM-23 §3.26): refused outside 60-3 600, never clamped; canonical
+            // decimal only
+            let reconnect_timeout_s = match timeout {
+                None => api::rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+                Some(t) => {
+                    let canonical = !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+                    canonical.then_some(())?;
+                    api::rollout::upgrade::reconnect_timeout_s(t.parse().ok()?)?
+                }
+            };
             Some(Command::Serve {
+                reconnect_timeout_s,
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 // the port is the origin's (`verification_uri`), so it is never 0
                 listen: get(&f, "--listen")?
@@ -186,13 +225,30 @@ fn key_failure(e: &KeyStoreError) -> Failure {
     Failure(EX_CONFIG, format!("console key store: {e}"))
 }
 
-/// `init`: the state directory, the key store with the TLS key, and the store with the first administrator.
+/// `init` of a PDK console (no `--role`): [`init_with_role`] with [`ROLE_PDK`]. The tests' fixture; the binary calls
+/// [`init_with_role`] with the parsed role.
+#[cfg(test)]
 pub(crate) fn init(
     state_dir: &Path,
     admin: &str,
     password: &[u8],
     policy: PasswordPolicy,
 ) -> Result<(ConsoleId, PrincipalId), Failure> {
+    init_with_role(state_dir, admin, password, policy, ROLE_PDK)
+}
+
+/// `init`: the state directory, the key store with the TLS key, and the store with the first administrator and the
+/// console role `role` ([`ROLE_PRODUCTION`] or [`ROLE_PDK`]; anything else is a usage error and creates nothing).
+pub(crate) fn init_with_role(
+    state_dir: &Path,
+    admin: &str,
+    password: &[u8],
+    policy: PasswordPolicy,
+    role: u8,
+) -> Result<(ConsoleId, PrincipalId), Failure> {
+    if !matches!(role, ROLE_PRODUCTION | ROLE_PDK) {
+        return Err(Failure(EX_USAGE, "invalid --role".into()));
+    }
     let login = LoginName::new(admin)
         .map_err(|_| Failure(EX_USAGE, "invalid --admin login name".into()))?;
     // the SEAM-14 §3.4 policy's length bounds; the value is never echoed
@@ -227,7 +283,7 @@ pub(crate) fn init(
     ConsoleStore::create(
         state_dir,
         Identity {
-            role: ROLE_PDK,
+            role,
             console_id,
             realm,
         },
@@ -246,6 +302,7 @@ pub(crate) fn init(
     tracing::info!(
         f.console_id = %console_id.to_text(),
         f.principal_id = %principal_id.to_text(),
+        f.console_role = role_name(role),
         "console initialised with its first administrator"
     );
     Ok((console_id, principal_id))
@@ -618,7 +675,18 @@ pub(crate) fn prepare_serving(
     let source: Arc<dyn NodeCertSource> = leaf.clone();
     let cfg = console_server_config(ServerIdentity::Node(source), clients)
         .map_err(|_| tls_err("the tls.console configuration was refused"))?;
-    let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
+    let packages = api::packages::Packages::open(state_dir, &store)
+        .map_err(|e| Failure(EX_CONFIG, format!("console package cache: {e}")))?;
+    let console = api::Console::new(
+        store,
+        policy,
+        now_ms,
+        public,
+        issuer,
+        packages,
+        state_dir.to_path_buf(),
+    )
+    .ok_or_else(|| {
         Failure(
             EX_SOFTWARE,
             "the CSPRNG or the login verifier failed".into(),
@@ -661,9 +729,26 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     Ok((hex_sha256(&der), reused))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+/// The console's role as `pin` shows it (D329a-R7): the store identity's `console_role` name, `production` or `pdk`.
+pub(crate) fn pin_role(state_dir: &Path) -> Result<&'static str, Failure> {
+    let store = ConsoleStore::open(state_dir).map_err(|e| store_failure(&e))?;
+    Ok(role_name(store.identity().role))
+}
+
+fn serve(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    reconnect_timeout_s: u64,
+) -> Result<(), Failure> {
     log_sink::install();
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
+    if !console.set_reconnect_timeout_s(reconnect_timeout_s) {
+        return Err(Failure(
+            EX_USAGE,
+            "core_upgrade.reconnect_timeout_s must be 60-3600".into(),
+        ));
+    }
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -717,7 +802,11 @@ fn main() -> ExitCode {
             let _ = writeln!(stdout, "nv-stx-console {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::Init { state_dir, admin } => {
+        Command::Init {
+            state_dir,
+            admin,
+            role,
+        } => {
             // here rather than in `init`, which the tests call
             log_sink::install();
             let mut line = String::new();
@@ -725,11 +814,12 @@ fn main() -> ExitCode {
                 Ok(_) => {
                     let password = line.strip_suffix('\n').unwrap_or(&line);
                     let password = password.strip_suffix('\r').unwrap_or(password);
-                    init(
+                    init_with_role(
                         &state_dir,
                         &admin,
                         password.as_bytes(),
                         PasswordPolicy::DEFAULT,
+                        role,
                     )
                     .map(|(console, principal)| {
                         let _ = writeln!(stdout, "console_id {}", console.to_text());
@@ -743,9 +833,13 @@ fn main() -> ExitCode {
             state_dir,
             listen,
             name,
-        } => serve(&state_dir, listen, name.as_deref()),
-        Command::Pin { state_dir } => pin(&state_dir).map(|(p, reused)| {
+            reconnect_timeout_s,
+        } => serve(&state_dir, listen, name.as_deref(), reconnect_timeout_s),
+        Command::Pin { state_dir } => pin(&state_dir)
+            .and_then(|(p, reused)| Ok((p, reused, pin_role(&state_dir)?)))
+            .map(|(p, reused, role)| {
             let _ = writeln!(stdout, "ca_sha256 {p}");
+            let _ = writeln!(stderr, "role {role}");
             if !reused {
                 let _ = writeln!(
                     stderr,

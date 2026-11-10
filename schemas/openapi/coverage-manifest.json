@@ -38,14 +38,15 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["auth.sessions.create", "auth.sessions.delete_current", "me.get"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash", "ct_auz_46_another_nodes_token_is_refused_by_audience", "ct_auz_12_an_s3_signature_is_not_a_management_credential", "logout_revokes_only_the_presented_session", "authenticator_for_cluster_is_unavailable_and_never_the_node_realm", "product_realm_login_fails_closed_and_node_login_still_works", "login_refuses_malformed_requests_before_any_hash", "the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in", "the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket"],
+      "operations": ["auth.sessions.create", "auth.sessions.delete_current", "me.get", "system.accounts.list", "system.accounts.create", "system.accounts.disable"],
+      "cli_commands": ["nv-stxctl login", "nv-stxctl logout"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash", "ct_auz_46_another_nodes_token_is_refused_by_audience", "ct_auz_12_an_s3_signature_is_not_a_management_credential", "logout_revokes_only_the_presented_session", "authenticator_for_cluster_is_unavailable_and_never_the_node_realm", "product_realm_login_fails_closed_and_node_login_still_works", "login_refuses_malformed_requests_before_any_hash", "the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in", "the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket", "node_accounts_are_node_admins_and_grant_only_operator_and_read_only", "every_served_row_enforces_the_roles_it_declares", "only_the_grantable_roles_are_granted", "the_accounts_verbs"],
       "owner": {
         "seam": "SEAM-17",
         "provider": null
       },
       "requirement_refs": ["ADMIN §3 L96", "SEAM-17 §3.10.1", "SEAM-14 §3.4", "SEAM-14 §3.7"],
-      "notes": "Node-realm local-account login, logout and GET /v1/me on agent.mgmt (deny tests: wrong password, other node's token, S3 signature, revoked session, cluster authority; allow: the claimed admin's login). The agent.mgmt.cluster listener (SEAM-12 0x0007, 7445) is bound when node.toml sets [management] cluster_bind (off by default); with no product realm on the host every request there fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE and a node token is answered as an unknown one (real-TLS deny and allow tests). Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
+      "notes": "Node-realm local-account login, logout and GET /v1/me on agent.mgmt (deny tests: wrong password, other node's token, S3 signature, revoked session, cluster authority; allow: the claimed admin's login). The agent.mgmt.cluster listener (SEAM-12 0x0007, 7445) is bound when node.toml sets [management] cluster_bind (off by default); with no product realm on the host every request there fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE and a node token is answered as an unknown one (real-TLS deny and allow tests). Node-local accounts (S0.7 WP-M0-07 task 7): node.admin creates (node.operator and/or node.read-only only), lists and disables them through /v1/system/accounts and nv-stxctl accounts; deny tests: the restricted session, read-only and operator accounts creating, node.admin/kms-officer/unknown roles, a disabled account's session; allow: both accounts read their node, the operator its footprint. Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
     },
     {
       "feature_id": "API-B04",
@@ -315,11 +316,15 @@
       "title": "core upgrades and operation state",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": ["system.upgrades.list"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "a_reserved_row_answers_planned_only_to_a_session"],
-      "requirement_refs": ["COV API-B28"],
-      "notes": "GET /v1/system/upgrades (system.upgrades.list) is a Reserved route-registry row, stage M1 (SEAM-17 §3.2); GET /v1/operations (operations.list) left this feature for API-B24 in S1.6 S6e-2, when it became Builtin. Since S1.6 S6b the Reserved row answers 501 ERR_FEATURE_PLANNED to a session (INV-MGT-34; without one, the 401), appear in /v1/capabilities as planned and are left out of the served /v1/openapi.json (§3.25)."
+      "state": "implemented-unqualified",
+      "operations": ["system.upgrades.list", "system.upgrades.create", "system.upgrades.get", "system.upgrades.start"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "a_reserved_row_answers_planned_only_to_a_session", "the_upgrade_routes_need_an_unrestricted_node_admin", "a_plan_needs_a_staged_core_and_an_explicit_config_generation", "a_start_queues_one_request_and_a_replay_queues_nothing", "the_view_is_reconciled_after_a_restart", "a_committing_upgrade_completes_at_the_next_look_after_readiness", "the_upgrade_routes_over_the_channel_need_core_upgrade", "a_restart_reconciles_by_the_loaded_digest_and_never_guesses", "the_hello_core_facts_are_the_measured_core_and_the_journal_generation"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-B28", "SEAM-17 §3.15", "SEAM-19 §3.18"],
+      "notes": "WP-D1-03 T6a: POST /v1/system/upgrades (system.upgrades.create) plans a core upgrade to a staged, verified core artifact, POST /v1/system/upgrades/{upgrade_id}/start (system.upgrades.start) starts a planned one through #1473's start path (one 0x8041 started record, one updater request), GET /v1/system/upgrades/{upgrade_id} (system.upgrades.get) shows the latest record after SEAM-19 §3.18.2's reconciliation. All three need an unrestricted node.admin session on agent.mgmt, or a console channel request in group core_upgrade (SEAM-23 §3.12). expected_config_generation must be present; \"0\" matches only a node with no config applied (XO ruling, 9 November 2026). The product's plan sources are none yet (WP-D1-03 task 1), so on a real card every plan answers its first failing check (DEP_NOT_READY) and journals nothing. GET /v1/system/upgrades (system.upgrades.list) stays a Reserved row, stage M1 (SEAM-17 §3.2): 501 ERR_FEATURE_PLANNED to a session (INV-MGT-34; without one, the 401), planned in /v1/capabilities and left out of the served /v1/openapi.json (§3.25)."
     },
     {
       "feature_id": "API-B29",
@@ -453,10 +458,32 @@
       "title": "Real BlueField PDK and SDK",
       "interface_class": "development-recovery",
       "stage": "M0",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-P06"]
+      "state": "implemented-unqualified",
+      "operations": [
+        "dev.sessions.create", "dev.sessions.list", "dev.sessions.get", "dev.sessions.start", "dev.sessions.stop",
+        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
+        "dev.sessions.os_actions.create", "dev.sessions.os_actions.list", "dev.sessions.builds.create",
+        "dev.sessions.builds.list", "dev.sessions.builds.get", "dev.sessions.builds.cancel",
+        "dev.sessions.artifacts.create", "dev.sessions.artifacts.list", "dev.sessions.artifacts.get",
+        "dev.sessions.deployments.create", "dev.sessions.deployments.list", "dev.sessions.deployments.get",
+        "dev.sessions.runs.create", "dev.sessions.runs.list", "dev.sessions.runs.get", "dev.sessions.runs.cancel",
+        "dev.sessions.requests.explanation.get", "dev.sessions.jobs.explanation.get", "dev.sessions.traces.query",
+        "dev.sessions.logs.query", "dev.sessions.events.query", "dev.sessions.faults.create", "dev.sessions.faults.list",
+        "dev.sessions.faults.get", "dev.sessions.faults.remove", "dev.sessions.checkpoints.create",
+        "dev.sessions.checkpoints.list", "dev.sessions.checkpoints.get", "dev.sessions.checkpoints.restore",
+        "dev.sessions.checkpoints.export", "dev.sessions.bundles.create", "dev.sessions.bundles.list",
+        "dev.sessions.bundles.get", "dev.sessions.bundles.restore", "dev.sessions.bundles.export",
+        "dev.sessions.core_bootstraps.create", "dev.sessions.core_bootstraps.list", "dev.sessions.core_bootstraps.get"
+      ],
+      "tests": [
+        "the_operations_are_seam_17_s_3_18_5_routes",
+        "planned_operations_carry_the_management_marker_and_no_body",
+        "the_card_views_are_the_seam_text_s",
+        "every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not",
+        "the_action_gate_rows_are_the_document_s"
+      ],
+      "requirement_refs": ["COV API-P06", "PDE §4 L78-L89", "SEAM-17 §3.18.5", "SEAM-17 §3.26"],
+      "notes": "The /dev/v1 operations of schemas/openapi/nv-stx-dev.v1.openapi.json, served by nv-stx-console in its pdk role (OD-MGT-16 (a)). 22 are served (sessions create/list/get/start/stop, the two card reads, os-actions, builds, artifacts, bundles create/list/get, core-bootstraps); the 30 carrying x-nv-stx-stage DEV-1 are planned and answer the concealed 404. No nv-stx-agent route serves any of them, so the agent's /v1/capabilities does not list this feature."
     },
     {
       "feature_id": "API-P07",

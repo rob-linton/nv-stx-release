@@ -32,7 +32,8 @@ crc-fast      = { workspace = true }
 # provider (SEAM-01 INV-WS-10; never ring in first-party code).
 [features]
 # Option (A) (small-put-parity.md; XO 8 and 9 November 2026): the OBJECT_META TLV codec and its acceptance by the
-# record reader. In no default set; enabled by nv-stx-storage's data path (`bed-config-source`). Without it the TLV is
+# record reader. In no default set of this crate; enabled by nv-stx-storage's `data-path` feature (in its `default`,
+# `generic` and `bed-config-source` sets; P1 of the product data path). Without it the TLV is
 # an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
 object-meta = []
 

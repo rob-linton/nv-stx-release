@@ -293,6 +293,8 @@ message AuditDetails {
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
     MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
+    MgtAccountChanged mgt_account_created = 458765;                   // 0x0007000D, SEAM-17
+    MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -301,6 +303,7 @@ message AuditDetails {
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
+    ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -350,6 +353,13 @@ message MgtTrustReprovisioned {
   string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
   string policy_class = 5;                      // "production", "pre-release" or "fixture"
   uint32 unreadable_skipped = 6;                // 0x8011 records whose generation could not be read
+}
+
+// mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
+message MgtAccountChanged {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 bytes: the account's PrincipalId
+  uint32 role_set = 3;                          // 1-3: bit 0 node.operator, bit 1 node.read-only (no repeated field)
 }
 
 enum LocalOnlyTransport {
@@ -460,6 +470,14 @@ message ConDeviceGroupChanged {
   uint32 change = 1;                            // 1-3: 1 created, 2 renamed, 3 deleted
 }
 
+// con.source.changed: an administrator created, updated or deleted a package source (SEAM-23 §3.16.1; nv-stx3's
+// ruling as SEAM-18 owner, 9 November 2026). The source is also the envelope's target. Identifiers only: never the
+// base URL, the allowed hosts or the credential reference (write-only, SEAM-17 INV-MGT-13).
+message ConSourceChanged {
+  bytes source_id = 1;                          // 16 B, the PackageSourceId (`po`)
+  uint32 change = 2;                            // 1-3: 1 created, 2 updated, 3 deleted
+}
+
 // --- SEAM-18 members ---
 
 enum ReserveTier {
@@ -538,10 +556,11 @@ enum ExternalStore {
   EXTERNAL_STORE_CONSOLE = 3;
 }
 
-// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition equal to
-// outbox.partition, with outbox; T2 a 2-byte BE partition, with head; S1 spool, J1 journal, K1/V1/C1 external with
-// store kms/verifier/console, each with an empty partition. Only canonical bytes decode: no unknown field, no default
-// written out, fields in number order (so SEAM-05 and SEAM-08 can store and compare them).
+// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition, with outbox (the
+// partition equal to outbox.partition) or carried (S6.20 E3b-1: no commit order yet); T2 a 2-byte BE partition, with
+// head; S1 spool, J1 journal, K1/V1/C1 external with store kms/verifier/console, each with an empty partition. Only
+// canonical bytes decode: no unknown field, no default written out, fields in number order (so SEAM-05 and SEAM-08
+// can store and compare them).
 message AuditRef {
   AuditStreamRef stream = 1;                    // required
   bytes event_id = 2;                           // 16 B, not all zero; required
@@ -551,6 +570,7 @@ message AuditRef {
     SpoolPosition spool = 5;
     JournalPosition journal = 6;
     ExternalPosition external = 7;
+    CarriedPosition carried = 8;                // T1 only
   }
 }
 
@@ -577,4 +597,10 @@ message JournalPosition {
 message ExternalPosition {
   ExternalStore store = 1;                      // required
   uint64 index = 2;
+}
+
+// S6.20 E3b-1: a T1 event durably admitted by the fdatasync of commit `commit_id`'s carrier record, before its outbox
+// commit order is assigned; a reader resolves it through SEAM-03 PublicationMarker(commit_id).
+message CarriedPosition {
+  bytes commit_id = 1;                          // 16 B SEAM-02 CommitId, not all zero; required
 }

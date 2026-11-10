@@ -3,7 +3,7 @@
 //! prefix range (`family ‖ tenant ‖ namespace`).
 //!
 //! Only the families `decide_lease`'s [`StateView`](crate::policy::StateView) reads are implemented (WP-D3-14
-//! task 2). Families `0x18`, `0x19` and `0x23` and the Meta names are this slice's choices where SEAM-22 leaves the
+//! task 2). Families `0x18`, `0x19`, `0x1A` (task 6) and `0x23` and the Meta names are this slice's choices where SEAM-22 leaves the
 //! layout open; they are listed for the docs PR.
 
 use nv_stx_kms_proto::keyref::KeyDomain;
@@ -34,6 +34,9 @@ pub enum Family {
     /// `19 ‖ tenant ‖ namespace ‖ node_id ‖ instance_id`: an instance assigned to the namespace, from the agent
     /// descriptor (0x2219; chosen here).
     Assignment = 0x19,
+    /// `1A ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: the seal nonces of every write of that version's record while
+    /// it held key material (0x221A; chosen here, WP-D3-14 task 6): what a destruction scans the file for.
+    VersionSealLog = 0x1A,
     /// `20 ‖ tenant ‖ namespace ‖ lease_id`: `LeaseRecord` (0x2220).
     Lease = 0x20,
     /// `23 ‖ remove_at (ordered i64) ‖ tenant ‖ namespace ‖ lease_id`: empty index, so removal of expired lease
@@ -50,7 +53,7 @@ pub enum Family {
 
 impl Family {
     /// Every implemented family, in code order.
-    pub const ALL: [Family; 12] = [
+    pub const ALL: [Family; 13] = [
         Family::Authority,
         Family::Domain,
         Family::Policy,
@@ -58,6 +61,7 @@ impl Family {
         Family::Version,
         Family::BucketProfile,
         Family::Assignment,
+        Family::VersionSealLog,
         Family::Lease,
         Family::LeaseExpiry,
         Family::Revocation,
@@ -87,6 +91,7 @@ impl Family {
             Family::Version => "kms.f14",
             Family::BucketProfile => "kms.f18",
             Family::Assignment => "kms.f19",
+            Family::VersionSealLog => "kms.f1a",
             Family::Lease => "kms.f20",
             Family::LeaseExpiry => "kms.f23",
             Family::Revocation => "kms.f30",
@@ -182,6 +187,15 @@ pub fn version_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<
     k
 }
 
+/// `1A ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: the seal-nonce log of a version.
+pub fn seal_log_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<u8> {
+    let mut k = key(Family::VersionSealLog, 57);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(key_id.as_bytes());
+    k.extend_from_slice(&version.to_be_bytes());
+    k
+}
+
 /// `18 ‖ tenant ‖ namespace ‖ bep_id`.
 pub fn bep_key(scope: &NamespaceScope, bep: &BucketEncryptionProfileId) -> Vec<u8> {
     let mut k = key(Family::BucketProfile, 49);
@@ -205,10 +219,16 @@ pub fn assignment_key(scope: &NamespaceScope, node: &NodeId, instance: &Instance
     k
 }
 
-/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
-pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+/// `20 ‖ tenant ‖ namespace`: every lease record of a namespace.
+pub fn lease_prefix(scope: &NamespaceScope) -> Vec<u8> {
     let mut k = key(Family::Lease, 49);
     push_scope(&mut k, scope);
+    k
+}
+
+/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
+pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+    let mut k = lease_prefix(scope);
     k.extend_from_slice(lease_id.as_bytes());
     k
 }
