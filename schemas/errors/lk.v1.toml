@@ -109,3 +109,33 @@ message        = "This key's writer-lock record has a format or state this relea
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-06 §6.2 row 22, §3.7 (unknown state: treated as held) and §3.9 row 13; SEAM-20 §3.6 LK row (unsupported_feature, no); MVP §4 L339"
+
+# S4.6 Object Lock slice 1 (legal hold): at their §6.2 table positions, with SEAM-20 §3.6's LK kind and retry; no
+# per-code `s3` override (the kind defaults render: retention_protected 403 AccessDenied, state_conflict 400
+# InvalidRequest, as §6.2 gives).
+
+[[code]]
+name           = "LK_LEGAL_HOLD_ACTIVE"
+ordinal        = 12
+kind           = "retention_protected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.legal_hold_active"
+message        = "A legal hold protects this object version; nothing was removed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L546; SEAM-06 §6.2 row 12 and §3.14 (legal hold On: deny, bypass irrelevant); SEAM-20 §3.6 LK row (retention_protected, no)"
+
+[[code]]
+name           = "LK_OBJECT_LOCK_NOT_ENABLED"
+ordinal        = 15
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.object_lock_not_enabled"
+message        = "This bucket does not accept Object Lock settings; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 15 (lock settings on a bucket without Object Lock); SEAM-20 §3.6 LK row (state_conflict, no). Interim (S4.6 Object Lock slice 1): the version-lifecycle provider admits a legal hold only in a versioning-Enabled bucket until slice 2's bucket Object Lock configuration"
