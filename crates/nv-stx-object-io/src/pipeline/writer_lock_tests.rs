@@ -329,6 +329,7 @@ fn window_row(
         mark,
         buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
         epoch: 1,
+        seen: 0,
     };
     let mut body = Vec::new();
     row.encode_body(&mut body).unwrap();
