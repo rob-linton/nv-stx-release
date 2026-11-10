@@ -1,27 +1,57 @@
 #!/bin/sh
-# Storage release (SEAM-19 §3.4, OD-DEP-06): the static NSS records of the 1,024 worker slots [1000000, 1001023]. Installed by the
-# storage release at /usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb, root:root 0755, and run only by the
-# root oneshot nv-stx-worker-slots.service at boot, with no argument (the argument is the tests' output directory).
+# Worker slot NSS records (SEAM-19 §3.4, OD-DEP-06; S2.7, SEAM-16 OD-EXT-04 (a)). One source, shipped by each data
+# service release for its own range only (the SEAM-19 owner's ruling, 10 November 2026; the core stays role-agnostic):
+#   storage  the 1,024 worker slots [1000000, 1001023], nvstx-w-<uid>: the storage release installs it at
+#            /usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb, run by nv-stx-worker-slots.service;
+#   lb       the 4,096 lb worker slots [1065536, 1069631], nvstx-lw-<uid>: the lb release installs it at
+#            /usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb, run by nv-stx-lbworker-slots.service.
+# root:root 0755; run only by its release's root oneshot at boot as `nv-stx-worker-slots-userdb <pool>` (a second
+# argument is the tests' output directory). The two pools' file sets are disjoint, so on a combined card neither
+# writer orders against the other.
 #
 # For each slot it writes the userdb drop-ins nss-systemd reads in-process (kit wp-m0-15-tierp2, window r3):
-# nvstx-w-<uid>.user and .group, 0644, and the numeric symlinks <uid>.user and <uid>.group. uid = gid; home /; shell
-# nologin; no group membership and no other field. Nothing else writes /run/userdb: not nv-stx-storage, not a
-# launcher, and releasing a slot removes nothing. The range must equal nv_stx_config::worker_slots and the polkit
-# rule 50-nv-stx-worker.rules (the test worker_slot_records checks all three).
+# <name>.user and .group, 0644, and the numeric symlinks <uid>.user and <uid>.group. uid = gid; home /; shell nologin;
+# no group membership and no other field. Nothing else writes /run/userdb: not nv-stx-storage, not nv-stx-lb, not a
+# launcher, and releasing a slot removes nothing. The ranges must equal nv_stx_config::worker_slots and the polkit
+# rules 50-nv-stx-worker.rules and 51-nv-stx-lbworker.rules (the test worker_slot_records checks them).
 set -eu
 umask 022
-dir=${1:-/run/userdb}
 first=1000000
 last=1001023
+lb_first=1065536
+lb_last=1069631
+case "${1-}" in
+    storage) prefix=nvstx-w- lo=$first hi=$last label="nv-stx worker slot" ;;
+    lb) prefix=nvstx-lw- lo=$lb_first hi=$lb_last label="nv-stx lb worker slot" ;;
+    *)
+        echo "usage: nv-stx-worker-slots-userdb storage|lb [DIR]" >&2
+        exit 64
+        ;;
+esac
+dir=${2:-/run/userdb}
 
 install -d -m 0755 "$dir"
-n=$first
-while [ "$n" -le "$last" ]; do
-    name="nvstx-w-$n"
-    printf '{"userName":"%s","uid":%s,"gid":%s,"realName":"nv-stx worker slot %s","homeDirectory":"/","shell":"/usr/sbin/nologin"}\n' \
-        "$name" "$n" "$n" "$n" > "$dir/$name.user"
+# the record files: printf and the redirections are shell builtins, so this loop forks nothing
+n=$lo
+while [ "$n" -le "$hi" ]; do
+    name="$prefix$n"
+    printf '{"userName":"%s","uid":%s,"gid":%s,"realName":"%s %s","homeDirectory":"/","shell":"/usr/sbin/nologin"}\n' \
+        "$name" "$n" "$n" "$label" "$n" > "$dir/$name.user"
     printf '{"groupName":"%s","gid":%s}\n' "$name" "$n" > "$dir/$name.group"
-    ln -sfn "$name.user" "$dir/$n.user"
-    ln -sfn "$name.group" "$dir/$n.group"
     n=$((n + 1))
 done
+# The numeric symlinks <uid>.user -> <name>.user and <uid>.group -> <name>.group, every slot of the pool in ONE
+# process: the shell has no symlink builtin, and one `ln` per link (two per slot) cost about 20 s per boot for 5,120
+# slots. perl-base is Essential on Debian and Ubuntu. Each link is made under a temporary name and renamed over the
+# old one, so a reader never sees it missing (as `ln -sf` replaces it); any failure exits non-zero and fails the unit.
+perl -e '
+    my ($dir, $prefix, $first, $last) = @ARGV;
+    for my $n ($first .. $last) {
+        for my $kind ("user", "group") {
+            my ($link, $tmp) = ("$dir/$n.$kind", "$dir/.$n.$kind.tmp");
+            unlink $tmp;
+            symlink("$prefix$n.$kind", $tmp) or die "symlink $tmp: $!\n";
+            rename($tmp, $link) or die "rename $link: $!\n";
+        }
+    }
+' "$dir" "$prefix" "$lo" "$hi"
