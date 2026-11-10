@@ -542,6 +542,7 @@ fn bucket_row(mem: &Mem) {
         bucket_policy_generation: 1,
         state: BucketState::Active as i32,
         context: ctx_bytes,
+        provider_attachment: Vec::new(),
     };
     put_row(mem, &BucketRecordKey { bucket: bucket() }, &b);
 }

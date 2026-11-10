@@ -49,6 +49,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
         bucket_policy_generation: 1,
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&object_io(ctx))

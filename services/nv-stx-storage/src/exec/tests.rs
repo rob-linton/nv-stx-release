@@ -3247,6 +3247,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: state as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         }
     }
 
@@ -3408,6 +3409,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: BucketState::Active as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         };
         let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
         m.insert(key_of(A), b_value);
@@ -4046,6 +4048,7 @@ mod put_admit_gate {
                 bucket_policy_generation: 1,
                 state: BucketState::Active as i32,
                 context: bucket_ctx(BUCKET).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             };
             let mut body = Vec::new();
             record.encode_body(&mut body).unwrap();

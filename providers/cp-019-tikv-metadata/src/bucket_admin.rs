@@ -150,6 +150,7 @@ pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, 
             bucket_policy_generation: 1,
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
         document: PolicyDocument {
             document: OWNER_ONLY_POLICY.to_vec(),
@@ -375,6 +376,19 @@ fn integrity(what: &'static str) -> MdError {
     MdCodecError::ValueMalformed(what).into()
 }
 
+/// S4.6 Object Lock slice 2 (owner ruling D3 (ii), 10 November 2026): a rewrite of a BucketRecord never drops its
+/// field 64. Object Lock is never turned off; the provider refuses that first (`LK_OBJECT_LOCK_IRREVERSIBLE`), and this
+/// is the store's backstop, read against the record this transaction already holds. Presence only, never the bytes.
+fn keeps_lock(current: &BucketRecord, next: &BucketRecord) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-38: a lock-enabled bucket stays lock-enabled (MVP §7 L548)
+    if current.lock_enabled() && !next.lock_enabled() {
+        return Err(integrity(
+            "a bucket record rewrite drops its Object Lock attachment",
+        ));
+    }
+    Ok(())
+}
+
 /// CreateBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
 /// with.
 pub(crate) async fn stage_create<T: BucketAdminTxn>(
@@ -503,6 +517,7 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     }
     let mut deleting = current.record.clone();
     deleting.state = BucketState::Deleting as i32;
+    keeps_lock(&current.record, &deleting)?;
     // SEAM-03 INV-MD-38: §3.6.1, the Active -> Deleting commit releases the name in the same transaction
     txn.put_if_revision(&record_key, &deleting, Some(current.revision))?;
     txn.delete::<BucketNameEntry>(&name_key)?;
@@ -533,6 +548,7 @@ pub(crate) async fn stage_put_policy<T: BucketAdminTxn>(
         .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
     let mut record = current.record.clone();
     record.bucket_policy_generation = next;
+    keeps_lock(&current.record, &record)?;
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
     // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
     for stripe in 0..STRIPES {
@@ -638,6 +654,7 @@ async fn stage_put_versioning<T: BucketAdminTxn>(
     let mut record = current.record.clone();
     record.versioning = req.to as i32;
     record.bucket_policy_generation = next;
+    keeps_lock(&current.record, &record)?;
     // BucketContext carries no versioning input, so the record and its stripes change (R16 holds: 0x03 is the write)
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
     // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation

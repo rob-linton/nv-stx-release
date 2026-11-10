@@ -32,6 +32,10 @@ message BucketRecord {
   uint32 state = 9;                   // 1 Active, 2 Deleting, 3 Tombstoned; 0 and others refused
   bytes context = 10;                 // SEAM-02 §3.13 BucketContext, DM-CBE, consumed whole; its bucket and
                                       // pipeline_generation equal the fields above
+  bytes provider_attachment = 64;     // S4.6 OL slice 2 (owner rulings, 10 Nov 2026): absent, or exactly one SEAM-02
+                                      // ProviderAttachment (<= 1,096 B, canonical), the version-lifecycle provider's
+                                      // Object Lock configuration, never interpreted by MD. Present means the bucket
+                                      // is lock-enabled, and then versioning is 2 (Enabled). Not a BucketContext input
 }
 
 // PolicyDocument `0x06` with `scope_kind` 0x02 (Bucket) and `doc_kind` 0x01 (SEAM-14 `bucket-policy.v1`) (R15).
