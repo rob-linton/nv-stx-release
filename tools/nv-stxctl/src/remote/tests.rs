@@ -3774,13 +3774,18 @@ fn the_api_matrix_verb() {
     let mut got: Vec<Vec<String>> = lines
         .map(|l| l.split_whitespace().map(str::to_owned).collect())
         .collect();
-    // the published document covers `/v1`; the local-socket row (`/local/v1/node/claim`) is not in it, nor is a
-    // `LocalOnly` `/v1` row (WP-D1-01 S2.1's console unregister), which xtask's coverage rule 3 keeps out of it
+    // the published document covers `/v1`; the local-socket rows (`/local/v1/...`, and the Recovery rows of
+    // agent.recovery.local under `/v1/recovery`) are not in it, nor is a `LocalOnly` `/v1` row (WP-D1-01 S2.1's
+    // console unregister), which xtask's coverage rule 3 keeps out of it
     let mut want: Vec<Vec<String>> = ROUTES
         .iter()
         .filter(|r| {
             r.path_template.starts_with("/v1/")
-                && r.class != nv_stx_mgmt_api::route::RouteClass::LocalOnly
+                && !matches!(
+                    r.class,
+                    nv_stx_mgmt_api::route::RouteClass::Recovery { .. }
+                        | nv_stx_mgmt_api::route::RouteClass::LocalOnly
+                )
         })
         .map(|r| {
             let ActionSelector::Fixed(a) = r.action;
