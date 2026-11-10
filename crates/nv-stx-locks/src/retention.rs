@@ -84,7 +84,11 @@ pub fn evaluate_retention_change(
         return Err(RetentionRefusal::NotAuthorized);
     }
     if cur.is_some_and(|c| is_extension(c, req)) {
-        // no "now" needed: protection only grows
+        // no "now" needed: protection only grows. With qualified time a date already possibly reached is still
+        // refused, as S3 and MinIO refuse it (review M1, XO ruling of 11 November 2026)
+        if req.is_some_and(|r| now.is_ok_and(|n| n.possibly_reached(r.retain_until))) {
+            return Err(RetentionRefusal::DateNotInFuture);
+        }
         return Ok(req.copied());
     }
     let now = now.map_err(|_| RetentionRefusal::TimeUnqualified)?;
@@ -98,7 +102,7 @@ pub fn evaluate_retention_change(
             },
         }
     }
-    if req.is_some_and(|r| r.retain_until <= now.upper()) {
+    if req.is_some_and(|r| now.possibly_reached(r.retain_until)) {
         return Err(RetentionRefusal::DateNotInFuture);
     }
     Ok(req.copied())
@@ -279,6 +283,28 @@ mod tests {
         assert_eq!(
             set(Some(ret(G, 5_000_000)), Some(ret(G, UPPER)), BYPASS, true),
             Err(RetentionRefusal::DateNotInFuture)
+        );
+    }
+
+    /// DENY (review M1): an "extension" of an expired retention to a date at or before now is refused with time
+    /// qualified, as S3 and MinIO refuse it. PRESERVE: the same extension with time unqualified needs no "now" and is
+    /// allowed, and an extension to a future date still is.
+    #[test]
+    fn deny_extending_to_a_date_already_reached() {
+        let expired = ret(G, LOWER - 10);
+        for until in [LOWER - 5, LOWER, UPPER] {
+            assert_eq!(
+                set(Some(expired), Some(ret(G, until)), PUT, true),
+                Err(RetentionRefusal::DateNotInFuture),
+                "{until}"
+            );
+        }
+        let past = ret(C, LOWER);
+        assert_eq!(set(Some(expired), Some(past), PUT, false), Ok(Some(past)));
+        let future = ret(G, UPPER + 1);
+        assert_eq!(
+            set(Some(expired), Some(future), PUT, true),
+            Ok(Some(future))
         );
     }
 }
