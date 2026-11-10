@@ -1300,6 +1300,32 @@ pub(crate) trait BgPublish: Send + Sync {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
+
+    /// Option (A): [`Publish::publish_until`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The publication's.
+    #[cfg(feature = "bed-config-source")]
+    fn publish_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError>;
+
+    /// Option (A): [`Publish::marker_until`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The marker read's.
+    #[cfg(feature = "bed-config-source")]
+    fn marker_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
@@ -1330,6 +1356,28 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         rt.block_on(self.marker(ctx, put, commit_id))
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn publish_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        rt.block_on(self.publish_until(req, deadline))
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn marker_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        rt.block_on(self.marker_until(ctx, put, commit_id, deadline))
     }
 }
 
@@ -1489,6 +1537,8 @@ pub(crate) fn transient(e: &NvStxError) -> bool {
 /// loss stalls the publication and the process stays up; any other failure ends it once the budget has passed. S6.25
 /// note 1: a writer lock's refusal is never retried; over an absent marker it is an ERROR alarm and the job is dropped
 /// for this process (`Ok`, the marker still absent; the next start's replay retries it).
+/// Each attempt runs within a fresh deadline under the PUT's kernel-minted scope (`Publish::publish_until`): the
+/// PUT's own deadline is spent once a stall outlasts it, and the store refuses a transaction past it.
 ///
 /// # Errors
 /// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent and that
@@ -1580,8 +1630,11 @@ fn settle_with(
             std::thread::sleep(pause(attempt));
         }
         attempt = attempt.saturating_add(1);
+        // the PUT's own deadline is spent once a stall outlasts it (it has answered): each attempt gets a fresh one (a
+        // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
+        let deadline = super::bench_replay::deadline();
         let req = publish_request(job, &guarded);
-        match publisher.publish_on(rt, &req) {
+        match publisher.publish_until_on(rt, &req, deadline) {
             Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
                 settled(stalled, attempt);
                 return Ok(Settled::Committed);
@@ -1656,7 +1709,7 @@ fn settle_with(
             Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
-        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+        match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
             Ok(MarkerState::Committed) => {
                 settled(stalled, attempt);
                 return Ok(Settled::Committed);

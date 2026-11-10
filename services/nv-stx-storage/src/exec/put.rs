@@ -109,6 +109,29 @@ pub(crate) trait Publish {
         let _ = (ctx, put, commit_id);
         Err(code(err::ERR_UNSUPPORTED))
     }
+    /// Option (A): [`Publish::publish`] within `deadline` instead of `req.ctx`'s (spent once the PUT has answered); the
+    /// background publication gives each attempt a fresh one. A port without it publishes within `req.ctx`'s.
+    #[cfg(feature = "bed-config-source")]
+    async fn publish_until(
+        &self,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        let _ = deadline;
+        self.publish(req).await
+    }
+    /// Option (A): [`Publish::marker`] within `deadline` (as [`Publish::publish_until`]).
+    #[cfg(feature = "bed-config-source")]
+    async fn marker_until(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let _ = deadline;
+        self.marker(ctx, put, commit_id).await
+    }
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -342,6 +365,13 @@ fn rerun_refusal(r: Refusal) -> PutRefused {
     refusal(PutCheck::Publication, status, code(error), r.security_event)
 }
 
+#[cfg(all(test, feature = "bed-config-source"))]
+thread_local! {
+    /// Test only: the early path's `worker.committed` fails, a fault after the marked flush (it is unreachable after
+    /// the evidence check, so nothing else can make it fail).
+    pub(crate) static FAIL_EARLY_COMMITTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// The unresolved outcome of a publication, with the reference that resolves it.
 fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
     // SEAM-20 INV-ERR-13: an unknown outcome is never answered as a definite failure
@@ -351,6 +381,35 @@ fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
             commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
         })
         .build()
+}
+
+/// An answered-early PUT whose publication ran inline (its background thread was gone) and failed with `e`. A `marked`
+/// PUT's OBJECT_META mark is durable and the next start replays it, so its outcome is open (SEAM-20 INV-ERR-13): the
+/// unresolved `IO_COMMIT_AMBIGUOUS` with its `CommitId`, never `e`'s definite failure. An unmarked one fails with `e`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn inline_publication_failed(
+    marked: bool,
+    commit_id: CommitId,
+    e: NvStxError,
+) -> super::route_put::PutFailure {
+    if marked {
+        tracing::warn!(
+            code = %e.code(),
+            "exec put: an answered-early PUT's inline publication failed after its mark was durable; answered \
+             outcome-unknown"
+        );
+        return refusal(
+            PutCheck::Reconcile,
+            RpcStatus::OutcomeUnknown,
+            commit_ambiguous(commit_id),
+            false,
+        )
+        .into();
+    }
+    super::route_put::PutFailure {
+        status: engine_status(&e),
+        error: e,
+    }
 }
 
 /// The ETag (D10): `"` + lower-case hex of the MAC-verified `content_md5` + `"`.
@@ -437,6 +496,13 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "bed-config-source")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
+    /// Option (A) 1-sync: the held record's OBJECT_META mark is durable and the PUT was refused after it
+    /// ([`Self::mark_durable_refused`]); the route withdraws the mark ([`Self::withdraw_durable_mark`]).
+    #[cfg(feature = "bed-config-source")]
+    mark_durable: bool,
+    /// Option (A) 1-sync: the held record was written with its OBJECT_META mark (the next start replays it).
+    #[cfg(feature = "bed-config-source")]
+    mark_written: bool,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -594,12 +660,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             entropy,
             outcome: Outcome::Pending,
             #[cfg(feature = "bed-config-source")]
-            #[cfg(feature = "bed-config-source")]
             object_meta: None,
             #[cfg(feature = "bed-config-source")]
             deferring: false,
             #[cfg(feature = "bed-config-source")]
             deferred: None,
+            #[cfg(feature = "bed-config-source")]
+            mark_durable: false,
+            #[cfg(feature = "bed-config-source")]
+            mark_written: false,
         })
     }
 
@@ -1760,20 +1829,104 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             },
             written.is_ok(),
         );
-        let receipt =
-            written.map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
-        let Some(ready) = self.ready.as_mut() else {
-            return Err(internal(PutCheck::Order));
+        let receipt = match written {
+            Ok(r) => r,
+            // the store answered the marked write as done but its receipts do not name the record: the mark may be
+            // durable (SEAM-20 INV-ERR-13), as below
+            Err(f) if f.written && marked => return Err(self.mark_durable_refused()),
+            Err(f) => {
+                return Err(refusal(
+                    PutCheck::Engine,
+                    engine_status(&f.error),
+                    f.error,
+                    false,
+                ));
+            }
         };
-        if !inline {
-            ready
-                .push_deferred_receipt(receipt)
-                .map_err(|_| internal(PutCheck::Order))?;
+        self.mark_written = marked;
+        // S6.21 (q79): an inline body's record is only the commit mark, never a receipt of the body
+        let staged = match self.ready.as_mut() {
+            Some(ready) => {
+                (inline || ready.push_deferred_receipt(receipt).is_ok()) && {
+                    // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
+                    self.worker.manifest_staged().is_ok()
+                }
+            }
+            None => false,
+        };
+        match (staged, marked) {
+            (true, _) => Ok(()),
+            // SEAM-20 INV-ERR-13: (nv-stx3's E3b-2 residual) the carrier and its mark are durable, so the next start
+            // replays this PUT. A step after the write failed: the outcome is open, never the step's own refusal
+            (false, true) => Err(self.mark_durable_refused()),
+            // a plain record (the synchronous fallback) carries no mark: nothing replays it, the refusal is definite
+            (false, false) => Err(internal(PutCheck::Order)),
         }
-        // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
-        self.worker
-            .manifest_staged()
-            .map_err(|_| internal(PutCheck::Order))
+    }
+
+    /// Option (A) 1-sync: the held record was written with its OBJECT_META mark.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn mark_written(&self) -> bool {
+        self.mark_written
+    }
+
+    /// [`Self::permit_early`] after its flush: `r`, unless a held record was written with its OBJECT_META mark (the
+    /// next start replays it), when the outcome is open ([`Self::mark_durable_refused`]).
+    fn after_the_mark(&mut self, r: PutRefused) -> PutRefused {
+        #[cfg(feature = "bed-config-source")]
+        if self.mark_written {
+            return self.mark_durable_refused();
+        }
+        r
+    }
+
+    /// Option (A) 1-sync: the answer when a held record and its OBJECT_META mark are durable but a later step fails.
+    /// The next start replays the mark, so the outcome is open: the unresolved `IO_COMMIT_AMBIGUOUS` with this PUT's
+    /// `CommitId` (reconciled through the marker), and the stream's segments are kept (`publish_began`), as for a
+    /// publication whose outcome is open. The route then withdraws the mark ([`Self::withdraw_durable_mark`]).
+    #[cfg(feature = "bed-config-source")]
+    fn mark_durable_refused(&mut self) -> PutRefused {
+        // SEAM-05 INV-IO-23: metadata may come to reference the carrier, so nothing it shares is reclaimed
+        self.publish_began = true;
+        self.mark_durable = true;
+        self.unresolved()
+    }
+
+    /// Option (A) 1-sync: [`Self::mark_durable_refused`] ran, so the next start would replay this PUT's mark.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn mark_durable(&self) -> bool {
+        self.mark_durable
+    }
+
+    /// Option (A) 1-sync, a PUT refused after its mark became durable: settles its `CommitId` through the marker
+    /// before the answer, while the PUT still holds its key's place (so a DELETE of the key waits for it, its read
+    /// barrier). The reconcile writes `Abandoned` over the absent marker, the replay never publishes an `Abandoned`
+    /// commit, and the refusal is then definite; a marker the reconcile cannot settle keeps the outcome open.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) async fn withdraw_durable_mark(&mut self, publisher: &impl Publish) -> PutRefused {
+        let settled = publisher
+            .reconcile(&self.ctx, &self.req, self.commit_id)
+            .await;
+        // the CommitId pairs this answer (SEAM-18 fields) with the replay's line for the same mark
+        let commit = u128::from_be_bytes(*self.commit_id.as_bytes());
+        match settled {
+            // SEAM-05 INV-IO-21: the commit can never land (the replay skips an Abandoned marker): a definite refusal
+            Ok(Reconciled::Withdrawn | Reconciled::Abandoned) => {
+                tracing::warn!(
+                    commit_id = %format_args!("{commit:032x}"),
+                    "exec put: a one-sync PUT refused after its mark was durable; its commit is withdrawn"
+                );
+                internal(PutCheck::Order)
+            }
+            // nothing published it, and a marker that is not withdrawn may still be replayed: the outcome stays open
+            Ok(Reconciled::Committed { .. } | Reconciled::Absent) | Err(_) => {
+                tracing::error!(
+                    commit_id = %format_args!("{commit:032x}"),
+                    "exec put: a one-sync PUT's durable mark could not be withdrawn; answered outcome-unknown"
+                );
+                self.unresolved()
+            }
+        }
     }
 
     /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no
@@ -2000,7 +2153,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         }
         // option (A): the OBJECT_META record (object metadata + commit mark), durable before the answer, after
-        // every check above that can still refuse; a failure refuses the PUT, which then has no mark
+        // every check above that can still refuse; a failed write refuses the PUT, which then has no mark, and a step
+        // failing after the write answers the outcome open (the mark is durable: `mark_durable_refused`)
         // (1-sync: the held data record itself carries it, under the data's one fdatasync)
         let marked = if self.deferred.is_some() {
             match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
@@ -2017,7 +2171,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // event's MetaAudit (object_meta_value, the same audit_event_id), is durable before the answer names it
         let audit = evidence;
         let Some(ready) = self.ready.take() else {
-            let r = internal(PutCheck::Order);
+            let r = self.after_the_mark(internal(PutCheck::Order));
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
@@ -2027,7 +2181,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // two-sync before it commits), so this bucket was never versioned and the answer names no version
         let outcome = self.committed_outcome(self.req.generation, &prepared.etag, true);
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
-        match self.worker.committed(outcome, audit) {
+        let committed = self.worker.committed(outcome, audit).map_err(|_| ());
+        #[cfg(test)]
+        let committed = if FAIL_EARLY_COMMITTED.with(core::cell::Cell::get) {
+            Err(())
+        } else {
+            committed
+        };
+        match committed {
             Ok(c) => {
                 self.outcome = Outcome::Resolved;
                 Early::Acked(
@@ -2050,9 +2211,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     }),
                 )
             }
-            // unreachable after the evidence check; nothing was answered and nothing is published
-            Err(_) => {
-                let r = internal(PutCheck::Audit);
+            // unreachable after the evidence check; nothing was answered and nothing is published (a marked record's
+            // mark is durable all the same: the outcome stays open)
+            Err(()) => {
+                let r = self.after_the_mark(internal(PutCheck::Audit));
                 Early::Answer(PutAnswer::Refused(self.abandon(r)))
             }
         }
