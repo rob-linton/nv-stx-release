@@ -996,7 +996,11 @@ fn ct_dep_76_installation_record_preserve_v4_revoked_round_trips() {
     // PRESERVE (robustness only; no writer emits it): a version-1 revoked record, without a reason, still decodes
     let legacy = decode(&vector("revoked-floor").bytes, PAYLOAD_VERSION).unwrap();
     assert_eq!(
-        (legacy.state, legacy.reason.as_deref(), legacy.payload_version()),
+        (
+            legacy.state,
+            legacy.reason.as_deref(),
+            legacy.payload_version()
+        ),
         (InstallationState::Revoked, None, PAYLOAD_VERSION)
     );
 }

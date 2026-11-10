@@ -571,7 +571,7 @@ mod tests {
             (&*cf_body(0x200b), "reason"),
             (r#"{"reason":"nvx1a_0123456789abcdef"}"#, "reason"),
             (r#"{"reason":"leaked nvx1r_abcdefghijklmnop"}"#, "reason"),
-            (r#"{"reason":"-----BEGIN PRIVATE KEY-----"}"#, "reason"),
+            (r#"{"reason":"-----BEGIN CERTIFICATE-----"}"#, "reason"),
             (
                 r#"{"reason":"key AKIAabcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"}"#,
                 "reason",

@@ -720,7 +720,7 @@ fn the_revoke_body_is_checked_and_its_reason_and_mode_recorded() {
             Some("reason"),
         ),
         (
-            j(serde_json::json!({ "reason": "-----BEGIN PRIVATE KEY----- MIIEvQ" })),
+            j(serde_json::json!({ "reason": "-----BEGIN CERTIFICATE----- MIIEvQ" })),
             Some("reason"),
         ),
         (
