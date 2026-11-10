@@ -206,6 +206,9 @@ impl World {
             service_cert_chain: self.dir.join(format!("chain-{tag}.pem")),
             key_store,
             admission_result: self.dir.join(format!("decision-{tag}")),
+            secret_rings: None,
+            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
+            bootstrap_statement: None,
             meta: Some(MetaStore {
                 ca: self.dir.join(format!("meta-ca-{tag}.pem")),
                 cert_chain: self.dir.join(format!("meta-chain-{tag}.pem")),
