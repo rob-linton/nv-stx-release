@@ -151,7 +151,7 @@ impl SoftwareSession {
                 nrk.expose(|n| {
                     let n =
                         <&[u8; KEY_LEN]>::try_from(n).map_err(|_| CustodyError::BadSecretLength)?;
-                    // SEAM-22 §3.4: a software KEK is persisted only wrapped under its NRK
+                    // SEAM-22 INV-KMS-03: a software KEK is persisted only wrapped under its NRK (§3.4)
                     with_kek(kek, |k| {
                         kwp_ctx_v1_wrap(n, ctx, k).map_err(|_| CustodyError::Crypto)
                     })

@@ -271,7 +271,7 @@ impl Store {
             .expose(|k| Some((kwp_ctx_v1_wrap(arr, &ectx, k).ok()?, commitment(k, &ectx))))
             .flatten()
             .ok_or(StoreError::Crypto)?;
-        // SEAM-22 §3.4: the NRK is sealed under the NSK, never under ARR or the SEK
+        // SEAM-22 INV-KMS-36: the NRK is sealed under the NSK, never under ARR or the SEK (§3.4)
         let (sealed, nrk_commitment) = nsk
             .expose(|n| {
                 let n: &[u8; KEY_LEN] = n.try_into().ok()?;
