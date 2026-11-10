@@ -821,7 +821,11 @@ fn served_host_on(
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
-            .with_console(Some(Arc::new(console))),
+            .with_console(Some(Arc::new(console)))
+            // the metrics route answers its documented 200 from a wired source, not the 503 of a host without one
+            .with_metrics(Some(Arc::new(
+                super::super::metrics_read::HostMetrics::new(SmapsText(SMAPS_BOTH)),
+            ))),
     );
     (poll_rt, h, journal)
 }
@@ -916,13 +920,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 39 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (37 + 2) beside local.node.claim
-    // 37 = S0.7 WP-M0-07 task 7's three account routes (34 + 3)
-    // 34 = S1.7 PR-2's POST /v1/system/plugin-installations (33 + 1; without a key it answers its documented 400)
-    // beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3), S4.2 c's POST /v1/search (30), S5c's GET
+    // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
+    // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
+    // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
+    // /v1/system/metrics (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 39, "the routes this host serves: {ops:?}");
+    // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
+    assert_eq!(ops.len(), 41, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 3, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -1695,6 +1700,7 @@ fn the_ownership_view_words_and_order_are_pinned() {
         state,
         owner,
         delegations,
+        qualification_eligible: true,
     };
     let snap = RegistrySnapshot {
         registry_generation: 18_446_744_073_709_551_615,
@@ -1786,6 +1792,7 @@ fn the_ownership_view_emits_exactly_its_members() {
                     rights: R::Observe,
                     active: true,
                 }],
+                qualification_eligible: true,
             },
             ResourceOwnershipRecord {
                 kind: K::WritableDisk,
@@ -1794,6 +1801,7 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Unassigned,
                 owner: OwnerId::NONE,
                 delegations: vec![],
+                qualification_eligible: false,
             },
         ],
     };
@@ -4325,6 +4333,1200 @@ fn search_without_a_reachable_broker_is_503() {
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
+}
+
+/// S4.22 step 2: an `smaps_rollup` with both readings.
+const SMAPS_BOTH: &str = "Rss:   1234 kB\nPss:   1000 kB\nShared_Clean: 8 kB\n";
+
+/// Footprint sources whose `smaps_rollup` is `.0`; everything else reads nothing.
+struct SmapsText(&'static str);
+
+impl crate::footprint::FootprintSources for SmapsText {
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        if path == Path::new(crate::footprint::SMAPS_ROLLUP) {
+            Ok(self.0.to_owned())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+    fn systemctl_show(&self, _: &str, _: &[&str]) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+        Err("missing")
+    }
+    fn monotonic_ms(&self) -> Option<u64> {
+        Some(5_000)
+    }
+    fn wall_unix_millis(&self) -> Option<u64> {
+        Some(1_762_300_000_000)
+    }
+    fn path_exists(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// A metric source that answers fixed families (any scope), as a role's series would arrive.
+struct FixedFamilies(Vec<nv_stx_telemetry::export::prometheus::Family>);
+
+impl super::super::metrics_read::SystemMetricSource for FixedFamilies {
+    fn families(&self) -> Vec<nv_stx_telemetry::export::prometheus::Family> {
+        self.0.clone()
+    }
+}
+
+/// The agent's own readings over `text`, as the serving host wires them.
+fn agent_metrics(text: &'static str) -> Arc<dyn super::super::metrics_read::SystemMetricSource> {
+    Arc::new(super::super::metrics_read::HostMetrics::new(SmapsText(
+        text,
+    )))
+}
+
+/// A host for node `n` with `metrics` wired, over a journal the test keeps.
+fn metrics_host(
+    j: &Arc<Mutex<Store>>,
+    n: u8,
+    metrics: Option<Arc<dyn super::super::metrics_read::SystemMetricSource>>,
+) -> Arc<ClaimHost> {
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    Arc::new(
+        ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_metrics(metrics),
+    )
+}
+
+/// `GET /v1/system/metrics<query>` as `nv-stxctl system metrics` sends it (`get_request`, the CLI's builder).
+fn metrics_get(h: &Arc<ClaimHost>, query: &str, t: Option<&str>) -> (u16, String, String) {
+    let target = format!("{}{query}", nv_stx_mgmt_api::metrics::METRICS_PATH);
+    let rq =
+        nv_stx_mgmt_api::health::get_request(&target, "node:7443", t, "nv-stxctl/test").unwrap();
+    ask(h, rq.as_bytes())
+}
+
+/// The exposition of `nvstx_core_memory_bytes` for rss 1234 kB and pss 1000 kB, byte for byte. The HELP text is
+/// written out here (the registry row's basis), not taken from the descriptor the renderer reads.
+const AGENT_MEMORY_GOLDEN: &str = "\
+# HELP nvstx_core_memory_bytes CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52)
+# TYPE nvstx_core_memory_bytes gauge
+nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616
+nvstx_core_memory_bytes{service=\"agent\",kind=\"pss\"} 1024000
+";
+
+/// The media type of the 200, written out (not the mgmt-api const the agent uses).
+const TEXT_0_0_4: &str = "content-type: text/plain; version=0.0.4; charset=utf-8";
+
+/// A harness-only oracle of the text exposition 0.0.4 grammar, independent of the renderer: every line is
+/// `# HELP <name> <text>`, `# TYPE <name> counter|gauge|histogram` or `<name>[{k="v",..}] <value>`; each family's TYPE
+/// precedes its samples and no family repeats; a non-empty body ends in "\n"; every sample's family is a registered
+/// row exported at system scope, and every label key is declared on that row. Returns the sample lines.
+fn system_exposition_lines(body: &str) -> Vec<String> {
+    use nv_stx_telemetry::metric::{ScopeClass, metrics};
+    let row = |name: &str| {
+        let d = metrics::ALL
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is not a registered metric"));
+        assert!(d.allows(ScopeClass::System), "{name} is not a system row");
+        *d
+    };
+    if body.is_empty() {
+        return Vec::new();
+    }
+    assert!(body.ends_with('\n'), "ends in a newline: {body:?}");
+    let mut typed: Vec<String> = Vec::new();
+    let mut helped: Vec<String> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    let mut samples = Vec::new();
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, text) = rest.split_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(!text.is_empty(), "{line}");
+            row(name);
+            assert!(!helped.contains(&name.to_owned()), "HELP repeats: {line}");
+            helped.push(name.to_owned());
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, ty) = rest.split_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                ["counter", "gauge", "histogram"].contains(&ty),
+                "type: {line}"
+            );
+            row(name);
+            assert!(!typed.contains(&name.to_owned()), "family repeats: {line}");
+            typed.push(name.to_owned());
+            current = Some((name.to_owned(), ty.to_owned()));
+        } else {
+            assert!(!line.starts_with('#'), "unknown comment: {line}");
+            let (series, value) = line.rsplit_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                value == "+Inf"
+                    || value == "-Inf"
+                    || value == "NaN"
+                    || value.parse::<f64>().is_ok(),
+                "value: {line}"
+            );
+            let (name, labels) = match series.split_once('{') {
+                Some((n, l)) => (n, l.strip_suffix('}').unwrap_or_else(|| panic!("{line}"))),
+                None => (series, ""),
+            };
+            let (family, ty) = current
+                .clone()
+                .unwrap_or_else(|| panic!("no TYPE before {line}"));
+            let base = if ty == "histogram" {
+                ["_bucket", "_sum", "_count"]
+                    .iter()
+                    .find_map(|s| name.strip_suffix(s))
+                    .unwrap_or_else(|| panic!("histogram series: {line}"))
+            } else {
+                name
+            };
+            assert_eq!(base, family, "a sample of its TYPE's family: {line}");
+            let d = row(base);
+            // k="v" pairs, comma-separated; a value may hold an escaped quote
+            let mut rest = labels;
+            while !rest.is_empty() {
+                let (k, after) = rest.split_once("=\"").unwrap_or_else(|| panic!("{line}"));
+                assert!(
+                    (k == "le" && ty == "histogram") || d.label(k).is_some(),
+                    "label {k} is not declared on {base}: {line}"
+                );
+                let bytes = after.as_bytes();
+                let mut i = 0;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                rest = after[i + 1..].strip_prefix(',').unwrap_or(&after[i + 1..]);
+            }
+            samples.push(line.to_owned());
+        }
+    }
+    assert_eq!(helped, typed, "one HELP per TYPE, in order");
+    samples
+}
+
+/// S4.22 step 2, `GET /v1/system/metrics` through the agent.mgmt route (`session::respond`), as `nv-stxctl system
+/// metrics` sends it.
+/// - DENY (1): no session is the §3.8 401 `AUZ_TOKEN_INVALID`.
+/// - DENY (2): an authenticated node principal without node.admin (an unrestricted session of an account with no
+///   role), and the claim's restricted session, are 403 `AUZ_DENIED`, a query included (the guard runs first).
+/// - DENY (3): agent.mgmt holds no tenant-scoped principal; the closest real cases are the `Cluster` listener: the
+///   node.admin token there, and a product-realm login that verifies there, are 503 `AUZ_DEPENDENCY_UNAVAILABLE` and
+///   issue no session.
+/// - No deny body is an exposition.
+/// - ALLOW: node.admin gets 200 `text/plain; version=0.0.4`, the agent's rss and pss exactly (golden), in the
+///   exposition grammar, with only system rows.
+#[test]
+fn system_metrics_needs_node_admin_and_serves_only_system_scope() {
+    use nv_stx_auth::node::journal::{ACCOUNT_RECORD_TYPE, decode_account, encode_account};
+    let (d, d2) = (tmp("metrics-auz"), tmp("metrics-cluster"));
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(60).as_bytes()).unwrap(),
+    ));
+    let h = metrics_host(&j, 60, Some(agent_metrics(SMAPS_BOTH)));
+    let restricted = claim(&h, "admin");
+    let no_exposition = |body: &str| {
+        assert!(
+            !body.contains("nvstx_") && !body.contains("# TYPE"),
+            "no exposition: {body}"
+        );
+    };
+
+    // DENY (1): no session
+    let (status, head, body) = metrics_get(&h, "", None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_exposition(&body);
+
+    // DENY (2): the claim's restricted session, with and without a query
+    for q in ["", "?x=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&restricted));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        no_exposition(&body);
+    }
+
+    // DENY (2): a second node account with no role, seeded as the admin's record under another login, principal and
+    // credential (the same verifier, so PW logs it in), then the host reopened over the journal
+    let admin = j
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == ACCOUNT_RECORD_TYPE)
+        .map(|f| decode_account(&f.payload, f.payload_version).unwrap())
+        .unwrap();
+    assert!(admin.roles.iter().any(|r| r == "node.admin"), "harness");
+    let mut viewer = admin.clone();
+    viewer.login = LoginName::new("viewer").unwrap();
+    viewer.record.principal_id = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    viewer.record.credential_id = CredentialId::from_bytes([0x62; 16]).unwrap();
+    viewer.roles = Vec::new();
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            ACCOUNT_RECORD_TYPE,
+            nv_stx_auth::node::journal::PAYLOAD_VERSION,
+            encode_account(&viewer).unwrap(),
+        )])
+        .unwrap();
+    drop(h);
+    let h = metrics_host(&j, 60, Some(agent_metrics(SMAPS_BOTH)));
+    let viewer_token = login(&h, "viewer");
+    let me = with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer_token}")));
+    let (status, _, body) = ask(&h, &me);
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    assert_eq!(json(&body)["roles"], serde_json::json!([]), "{body}");
+    for q in ["", "?x=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&viewer_token));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        no_exposition(&body);
+    }
+
+    // ALLOW: node.admin, on the same host
+    let token = login(&h, "admin");
+    let (status, head, body) = metrics_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    assert_eq!(body, AGENT_MEMORY_GOLDEN);
+    assert_eq!(system_exposition_lines(&body).len(), 2);
+
+    // DENY (3): the Cluster listener; the node.admin token is no cluster credential
+    let (status, _, body) = {
+        let rq = nv_stx_mgmt_api::health::get_request(
+            nv_stx_mgmt_api::metrics::METRICS_PATH,
+            "node:7443",
+            Some(&token),
+            "nv-stxctl/test",
+        )
+        .unwrap();
+        ask_on(&h, Authority::Cluster, rq.as_bytes())
+    };
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_exposition(&body);
+    // DENY (3): a product-realm (tenant) login that verifies gets no session, so no metrics request can follow
+    let verifies: fn() -> Result<LocalVerified, AuthError> = || {
+        Ok(LocalVerified {
+            principal_id: PrincipalId::from_bytes(*node(0x11).as_bytes()).unwrap(),
+            credential_id: CredentialId::from_bytes(*node(0x22).as_bytes()).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+            must_change: false,
+        })
+    };
+    let product = Arc::new(ProductRealm {
+        answer: verifies,
+        calls: AtomicU32::new(0),
+    });
+    let jp = Arc::new(Mutex::new(
+        Store::open_settled(&d2.0, *node(61).as_bytes()).unwrap(),
+    ));
+    let hp = {
+        let dj: Arc<Mutex<dyn Journal>> = jp.clone();
+        let mut hp = ClaimHost::open(dj, node(61), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_metrics(Some(agent_metrics(SMAPS_BOTH)));
+        hp.product_login = Some(product.clone() as Arc<dyn LocalLogin>);
+        Arc::new(hp)
+    };
+    claim(&hp, "admin");
+    let sessions = hp.sessions.count().unwrap();
+    let (status, _, body) = ask_on(
+        &hp,
+        Authority::Cluster,
+        &login_request("local", "tenant-user", PW),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    assert!(!body.contains("access_token"), "{body}");
+    assert_eq!(
+        product.calls.load(Ordering::Relaxed),
+        1,
+        "the product realm verified"
+    );
+    assert_eq!(hp.sessions.count().unwrap(), sessions, "no session issued");
+    no_exposition(&body);
+    // PRESERVE on that host: node.admin on agent.mgmt still gets the exposition
+    let t = login(&hp, "admin");
+    let (status, _, body) = metrics_get(&hp, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, AGENT_MEMORY_GOLDEN));
+}
+
+/// S4.22 step 2, M4 and M7 through the route. PRESERVE: with no `Pss:` line only the rss series is served (no 0, the
+/// family's HELP once); with nothing readable the answer is 200 with an empty body, a valid exposition. DENY: a host
+/// with no metric source is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never an empty exposition; node.admin with a query is
+/// 422 `MGT_FIELD_INVALID` on `query`.
+#[test]
+fn system_metrics_omits_unknown_readings_and_refuses_a_query() {
+    let (d, d2, d3, d4) = (
+        tmp("metrics-rss"),
+        tmp("metrics-none"),
+        tmp("metrics-unwired"),
+        tmp("metrics-query"),
+    );
+    let serve = |dir: &Path, n: u8, m| {
+        let j = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        let h = metrics_host(&j, n, m);
+        claim(&h, "admin");
+        let t = login(&h, "admin");
+        (h, t)
+    };
+
+    let (h, t) = serve(&d.0, 62, Some(agent_metrics("Rss:   1234 kB\n")));
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    let lines = system_exposition_lines(&body);
+    assert_eq!(
+        lines,
+        vec!["nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616".to_owned()]
+    );
+    assert!(!body.contains("pss") && !body.contains(" 0\n"), "{body}");
+    assert_eq!(body.matches("# HELP").count(), 1, "{body}");
+
+    let (h, t) = serve(&d2.0, 63, Some(agent_metrics("Shared_Clean: 8 kB\n")));
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, ""), "an empty exposition");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+
+    let (h, t) = serve(&d3.0, 64, None);
+    let (status, _, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("nvstx_"), "{body}");
+
+    let (h, t) = serve(&d4.0, 65, Some(agent_metrics(SMAPS_BOTH)));
+    for q in ["?x=1", "?", "?page_size=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&t));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{q}: {body}"
+        );
+        assert_eq!(
+            json(&body)["field_errors"][0]["field_id"],
+            "query",
+            "{body}"
+        );
+    }
+    // PRESERVE: the same caller without a query
+    let (status, _, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, AGENT_MEMORY_GOLDEN));
+}
+
+/// S4.22 step 2, TENANCY through the route (SEAM-18 INV-TEL-09, INV-TEL-10): the source holds a namespace-only family
+/// (`nvstx_s3_request_duration_seconds`), an opaque one (`nvstx_lb_frontend_bytes_total`), a family exported at both
+/// scopes with one `Namespace("ns_1")` and one `System` sample (`nvstx_storage_logical_bytes`), and a system family
+/// with a mis-scoped `Namespace` sample beside its `System` one (`nvstx_core_memory_bytes`). DENY: the 200 body holds
+/// no ns or opq name, no `ns_1`, no namespace sample's value and no `bucket=`, `binding=`, `hook=`, `tenant` or
+/// `namespace`. PRESERVE: both system samples are served, in the exposition grammar.
+#[test]
+fn system_metrics_serves_no_namespace_or_opaque_series() {
+    use nv_stx_telemetry::export::prometheus::{ExportScope, Family, Number, Sample, Value};
+    use nv_stx_telemetry::metric::metrics;
+    let d = tmp("metrics-tenancy");
+    let s = |scope: ExportScope, labels: &[(&'static str, &str)], value: Value| Sample {
+        scope,
+        labels: labels.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
+        value,
+    };
+    let ns = || ExportScope::Namespace("ns_1".to_owned());
+    let gauge = |n| Value::Gauge(Number::U64(n));
+    let families = vec![
+        Family {
+            desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+            samples: vec![s(
+                ns(),
+                &[("op", "GetObject"), ("outcome", "ok")],
+                Value::Histogram {
+                    buckets: vec![1; metrics::S3_REQUEST_DURATION_SECONDS.buckets.len()],
+                    sum: 1.5,
+                },
+            )],
+        },
+        Family {
+            desc: &metrics::LB_FRONTEND_BYTES_TOTAL,
+            samples: vec![s(
+                ExportScope::Opaque,
+                &[("frontend", "fe-1")],
+                Value::Counter(Number::U64(31_337)),
+            )],
+        },
+        Family {
+            desc: &metrics::STORAGE_LOGICAL_BYTES,
+            samples: vec![
+                s(ns(), &[("state", "staging")], gauge(55_501)),
+                s(ExportScope::System, &[("state", "committed")], gauge(4096)),
+            ],
+        },
+        Family {
+            desc: &metrics::CORE_MEMORY_BYTES,
+            samples: vec![
+                s(
+                    ns(),
+                    &[("service", "storage"), ("kind", "rss")],
+                    gauge(77_701),
+                ),
+                s(
+                    ExportScope::System,
+                    &[("service", "agent"), ("kind", "rss")],
+                    gauge(1_263_616),
+                ),
+            ],
+        },
+    ];
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(66).as_bytes()).unwrap(),
+    ));
+    let h = metrics_host(&j, 66, Some(Arc::new(FixedFamilies(families))));
+    claim(&h, "admin");
+    let t = login(&h, "admin");
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    // PRESERVE: exactly the two system samples
+    assert_eq!(
+        system_exposition_lines(&body),
+        vec![
+            "nvstx_storage_logical_bytes{state=\"committed\"} 4096".to_owned(),
+            "nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616".to_owned(),
+        ]
+    );
+    // DENY: nothing of another scope
+    for absent in [
+        "nvstx_s3_request_duration_seconds",
+        "nvstx_lb_frontend_bytes_total",
+        "ns_1",
+        "fe-1",
+        "staging",
+        "55501",
+        "77701",
+        "31337",
+        "service=\"storage\"",
+        "bucket=",
+        "binding=",
+        "hook=",
+        "tenant",
+        "namespace",
+    ] {
+        assert!(!body.contains(absent), "{absent}: {body}");
+    }
+}
+
+/// WP-D3-22 task 3: `POST /v1/system/observability/config/validate` as `nv-stxctl system observability validate`
+/// sends it (`UploadClient::observability_validate_head`, the CLI's builder), the document after the head. A target
+/// with a query is built by hand (the CLI never sends one).
+fn validate_rq(
+    h: &Arc<ClaimHost>,
+    query: &str,
+    body: &str,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let client = nv_stx_mgmt_api::package::UploadClient {
+        host_header: "node:7443",
+        bearer: t,
+        user_agent: "nv-stxctl/test",
+    };
+    let mut rq = client.observability_validate_head(body.len()).unwrap();
+    if !query.is_empty() {
+        let path = nv_stx_mgmt_api::observability::VALIDATE_PATH;
+        rq = rq.replacen(path, &format!("{path}{query}"), 1);
+    }
+    rq.push_str(body);
+    ask(h, rq.as_bytes())
+}
+
+/// A sink document with these sinks (each a JSON object text).
+fn sinks_doc(sinks: &[String]) -> String {
+    format!(
+        r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{}]}}"#,
+        sinks.join(",")
+    )
+}
+
+/// One sink object.
+fn sink_json(name: &str, kind: &str, endpoint: &str, planes: &[&str], ack: &str) -> String {
+    let planes: Vec<String> = planes.iter().map(|p| format!("\"{p}\"")).collect();
+    format!(
+        r#"{{"name":"{name}","kind":"{kind}","endpoint":"{endpoint}","planes":[{}],"audit_ack":"{ack}"}}"#,
+        planes.join(",")
+    )
+}
+
+/// The endpoint every case uses: no answer or refusal may echo it (SEAM-18 §3.2, class S3).
+const SINK_URL: &str = "https://secret-sink.example:8443/tenant-path";
+
+/// A claimed host for node `n` with its admin's unrestricted token, the claim's restricted token and the journal.
+fn validate_host(d: &Path, n: u8) -> (Arc<ClaimHost>, String, String, Arc<Mutex<Store>>) {
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(n).as_bytes()).unwrap(),
+    ));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let h = Arc::new(ClaimHost::open(dj, node(n), 1_762_400_000_000).unwrap().0);
+    let restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    (h, admin, restricted, j)
+}
+
+/// No body of a refusal names a sink's endpoint, nor echoes the document.
+fn no_sink_echo(body: &str) {
+    assert!(
+        !body.contains("secret-sink") && !body.contains("tenant-path") && !body.contains("worm-a"),
+        "no echo: {body}"
+    );
+}
+
+/// WP-D3-22 task 3 authz, through `session::respond` on agent.mgmt.
+/// - DENY: no session is the §3.8 401 `AUZ_TOKEN_INVALID`; the claim's restricted session and an authenticated node
+///   principal without node.admin are 403 `AUZ_DENIED`, with an unqualified document too (the guard runs before the
+///   body is read, so the 403 is not the sink refusal); the node.admin token on the `Cluster` listener is 503
+///   `AUZ_DEPENDENCY_UNAVAILABLE`. No deny body says anything about the sinks.
+/// - ALLOW: node.admin gets 200 with the golden view: names, kinds and planes in document order, `audit_copy`
+///   `unavailable` for the audit sink and `null` otherwise, and never an endpoint.
+#[test]
+fn system_observability_validate_needs_node_admin() {
+    use nv_stx_auth::node::journal::{ACCOUNT_RECORD_TYPE, decode_account, encode_account};
+    let d = tmp("obs-auz");
+    let (h, _, restricted, j) = validate_host(&d.0, 70);
+    let valid = sinks_doc(&[
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+        sink_json("otel", "otlp", SINK_URL, &["traces", "metrics"], "none"),
+    ]);
+    let unqualified = sinks_doc(&[sink_json(
+        "otel",
+        "otlp",
+        SINK_URL,
+        &["metrics", "audit"],
+        "none",
+    )]);
+
+    // DENY: no session
+    let (status, head, body) = validate_rq(&h, "", &valid, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_sink_echo(&body);
+
+    // DENY: the claim's restricted session
+    for doc in [&valid, &unqualified] {
+        let (status, _, body) = validate_rq(&h, "", doc, Some(&restricted));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+
+    // DENY: a second node account with no role (the admin's record under another login, principal and credential)
+    let admin = j
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == ACCOUNT_RECORD_TYPE)
+        .map(|f| decode_account(&f.payload, f.payload_version).unwrap())
+        .unwrap();
+    assert!(admin.roles.iter().any(|r| r == "node.admin"), "harness");
+    let mut viewer = admin.clone();
+    viewer.login = LoginName::new("viewer").unwrap();
+    viewer.record.principal_id = PrincipalId::from_bytes([0x71; 16]).unwrap();
+    viewer.record.credential_id = CredentialId::from_bytes([0x72; 16]).unwrap();
+    viewer.roles = Vec::new();
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            ACCOUNT_RECORD_TYPE,
+            nv_stx_auth::node::journal::PAYLOAD_VERSION,
+            encode_account(&viewer).unwrap(),
+        )])
+        .unwrap();
+    drop(h);
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let h = Arc::new(ClaimHost::open(dj, node(70), 1_762_400_000_000).unwrap().0);
+    let viewer_token = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer_token}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    for doc in [&valid, &unqualified] {
+        let (status, _, body) = validate_rq(&h, "", doc, Some(&viewer_token));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+
+    // ALLOW: node.admin
+    let token = login(&h, "admin");
+    let (status, head, body) = validate_rq(&h, "", &valid, Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert_eq!(
+        body,
+        r#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_copy":null}]}"#
+    );
+    assert!(!body.contains("secret-sink"), "{body}");
+
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let rq = {
+        let client = nv_stx_mgmt_api::package::UploadClient {
+            host_header: "node:7443",
+            bearer: Some(&token),
+            user_agent: "nv-stxctl/test",
+        };
+        let mut rq = client.observability_validate_head(valid.len()).unwrap();
+        rq.push_str(&valid);
+        rq
+    };
+    let (status, _, body) = ask_on(&h, Authority::Cluster, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_sink_echo(&body);
+}
+
+/// The problem's single field error: (code, field_id, pointer, constraint).
+fn field_error(body: &str) -> (String, String, String, String) {
+    let v = json(body);
+    let errs = v["field_errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "{body}");
+    let s = |k: &str| errs[0][k].as_str().unwrap().to_owned();
+    (s("code"), s("field_id"), s("pointer"), s("constraint"))
+}
+
+/// WP-D3-22 task 3, the sink rules through the route (CT-TEL-11 management half; SEAM-18 INV-TEL-06).
+/// - DENY `TEL_AUDIT_SINK_UNQUALIFIED` (422, code `validation_failed`, the sink named in `field_errors[]`): an OTLP
+///   sink with audit (with and without metrics), a vendor export with audit, an audit plane mixed with metrics on a
+///   qualified kind, `audit_ack` none on a qualified kind, and a valid OTLP sink followed by an unqualified one
+///   (index 1).
+/// - ALLOW on the same host: worm_s3, siem and nvstx_cluster audit sinks with durable acknowledgment, an OTLP
+///   metrics-only sink, and the empty list.
+#[test]
+fn system_observability_validate_refuses_unqualified_audit_sinks() {
+    let d = tmp("obs-s2");
+    let (h, token, _, _) = validate_host(&d.0, 71);
+    let ok_metrics = sink_json("otel", "otlp", SINK_URL, &["metrics"], "none");
+    for (case, doc, field) in [
+        (
+            "otlp metrics+audit",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                SINK_URL,
+                &["metrics", "audit"],
+                "none",
+            )]),
+            "sinks[0]",
+        ),
+        (
+            "otlp audit",
+            sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["audit"], "none")]),
+            "sinks[0]",
+        ),
+        (
+            "vendor export audit",
+            sinks_doc(&[sink_json(
+                "vend",
+                "vendor_export",
+                SINK_URL,
+                &["audit"],
+                "none",
+            )]),
+            "sinks[0]",
+        ),
+        (
+            "audit mixed with metrics",
+            sinks_doc(&[sink_json(
+                "worm-a",
+                "worm_s3",
+                SINK_URL,
+                &["audit", "metrics"],
+                "durable",
+            )]),
+            "sinks[0]",
+        ),
+        (
+            "audit_ack not durable",
+            sinks_doc(&[sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "none")]),
+            "sinks[0]",
+        ),
+        (
+            "siem audit and logs",
+            sinks_doc(&[sink_json(
+                "siem",
+                "siem",
+                SINK_URL,
+                &["audit", "logs"],
+                "durable",
+            )]),
+            "sinks[0]",
+        ),
+        (
+            "a valid sink, then otlp audit",
+            sinks_doc(&[
+                ok_metrics.clone(),
+                sink_json("otel-b", "otlp", SINK_URL, &["metrics", "audit"], "none"),
+            ]),
+            "sinks[1]",
+        ),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "TEL_AUDIT_SINK_UNQUALIFIED".to_owned()),
+            "{case}: {body}"
+        );
+        let v = json(&body);
+        assert_eq!(v["code"], "validation_failed", "{case}");
+        assert_eq!(v["effect"], "none", "{case}");
+        assert_eq!(v["retry"]["class"], "no", "{case}");
+        let (code, id, pointer, _) = field_error(&body);
+        assert_eq!(
+            (code.as_str(), id.as_str()),
+            ("TEL_AUDIT_SINK_UNQUALIFIED", field),
+            "{case}"
+        );
+        assert_eq!(
+            pointer,
+            format!("/{}", field.replace('[', "/").replace(']', ""))
+        );
+        no_sink_echo(&body);
+        assert!(
+            !body.contains("otel"),
+            "{case}: no sink name either: {body}"
+        );
+    }
+
+    // ALLOW
+    for (case, doc, want) in [
+        (
+            "worm_s3 audit durable",
+            sinks_doc(&[sink_json(
+                "worm-a",
+                "worm_s3",
+                SINK_URL,
+                &["audit"],
+                "durable",
+            )]),
+            vec![("worm-a", "worm_s3", "unavailable")],
+        ),
+        (
+            "siem audit durable",
+            sinks_doc(&[sink_json("siem", "siem", SINK_URL, &["audit"], "durable")]),
+            vec![("siem", "siem", "unavailable")],
+        ),
+        (
+            "nvstx_cluster audit durable, beside otlp telemetry",
+            sinks_doc(&[
+                sink_json(
+                    "otel",
+                    "otlp",
+                    SINK_URL,
+                    &["logs", "metrics", "traces"],
+                    "none",
+                ),
+                sink_json("peer", "nvstx_cluster", SINK_URL, &["audit"], "durable"),
+            ]),
+            vec![
+                ("otel", "otlp", ""),
+                ("peer", "nvstx_cluster", "unavailable"),
+            ],
+        ),
+        (
+            "otlp metrics only",
+            sinks_doc(std::slice::from_ref(&ok_metrics)),
+            vec![("otel", "otlp", "")],
+        ),
+        ("the empty list", sinks_doc(&[]), vec![]),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(status, 200, "{case}: {body}");
+        assert!(!body.contains("secret-sink"), "{case}: {body}");
+        let v = json(&body);
+        assert_eq!(v["schema"], "nv-stx.telemetry-sinks.v1");
+        let got: Vec<(String, String, String)> = v["sinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["name"].as_str().unwrap().to_owned(),
+                    s["kind"].as_str().unwrap().to_owned(),
+                    s["audit_copy"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let want: Vec<(String, String, String)> = want
+            .iter()
+            .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
+            .collect();
+        assert_eq!(got, want, "{case}");
+    }
+}
+
+/// WP-D3-22 task 3, ill-formed documents through the route: each is 422 `MGT_FIELD_INVALID` with one field error
+/// naming the exact path, its RFC 6901 pointer and the owner crate's rule, never the value. A sink both ill-formed
+/// and unqualified gets `MGT_FIELD_INVALID` (well-formedness first). A query is 422 on `query`; a body over 65536
+/// bytes is 413 before it is read. PRESERVE: the 16-sink document with 2048-byte endpoints (just under the body bound)
+/// is valid.
+#[test]
+fn system_observability_validate_refuses_ill_formed_documents() {
+    let d = tmp("obs-s3");
+    let (h, token, _, _) = validate_host(&d.0, 72);
+    let ok = |name: &str| sink_json(name, "otlp", SINK_URL, &["metrics"], "none");
+    let seventeen: Vec<String> = (0..17).map(|i| ok(&format!("s{i}"))).collect();
+    for (case, doc, path) in [
+        (
+            "http scheme",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                "http://secret-sink.example/x",
+                &["metrics"],
+                "none",
+            )]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "grpc scheme",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                "grpc://secret-sink.example",
+                &["metrics"],
+                "none",
+            )]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "credentials in the URL",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                "https://user:pw@secret-sink.example/x",
+                &["metrics"],
+                "none",
+            )]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "a query in the URL",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                "https://secret-sink.example/x?k=v",
+                &["metrics"],
+                "none",
+            )]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "unknown kind",
+            sinks_doc(&[sink_json(
+                "otel",
+                "prometheus",
+                SINK_URL,
+                &["metrics"],
+                "none",
+            )]),
+            "sinks[0].kind",
+        ),
+        (
+            "duplicate name",
+            sinks_doc(&[ok("otel"), ok("otel")]),
+            "sinks[1].name",
+        ),
+        ("uppercase name", sinks_doc(&[ok("Otel")]), "sinks[0].name"),
+        (
+            "unknown plane",
+            sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["profiles"], "none")]),
+            "sinks[0].planes",
+        ),
+        (
+            "no plane",
+            sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &[], "none")]),
+            "sinks[0].planes",
+        ),
+        (
+            "durable on a non-R2 kind",
+            sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "durable")]),
+            "sinks[0].audit_ack",
+        ),
+        ("17 sinks", sinks_doc(&seventeen), "sinks"),
+        (
+            "wrong schema",
+            r#"{"schema":"nv-stx.telemetry-sinks.v2","sinks":[]}"#.to_owned(),
+            "schema",
+        ),
+        ("not JSON", "not json".to_owned(), "schema"),
+        ("an empty body", String::new(), "schema"),
+        (
+            "an unknown top-level member",
+            r#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":[],"x":1}"#.to_owned(),
+            "schema",
+        ),
+        (
+            "sinks not an array",
+            r#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":{}}"#.to_owned(),
+            "sinks",
+        ),
+        (
+            "a sink with an unknown member",
+            sinks_doc(&[ok("otel").replacen('{', r#"{"credential":"x","#, 1)]),
+            "sinks[0]",
+        ),
+        (
+            "a sink with no endpoint",
+            sinks_doc(&[
+                r#"{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none"}"#
+                    .to_owned(),
+            ]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "ill-formed and unqualified: an otlp audit sink with an http endpoint",
+            sinks_doc(&[sink_json(
+                "otel",
+                "otlp",
+                "http://secret-sink.example",
+                &["audit"],
+                "none",
+            )]),
+            "sinks[0].endpoint",
+        ),
+        (
+            "an unqualified sink before an ill-formed one",
+            sinks_doc(&[
+                sink_json("otel", "otlp", SINK_URL, &["audit"], "none"),
+                sink_json("b", "otlp", SINK_URL, &["metrics"], "maybe"),
+            ]),
+            "sinks[1].audit_ack",
+        ),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{case}: {body}"
+        );
+        let (code, id, pointer, constraint) = field_error(&body);
+        assert_eq!(
+            (code.as_str(), id.as_str()),
+            ("MGT_FIELD_INVALID", path),
+            "{case}"
+        );
+        let want_pointer = format!(
+            "/{}",
+            path.replace('[', "/").replace("].", "/").replace(']', "")
+        );
+        assert_eq!(pointer, want_pointer, "{case}");
+        assert_eq!(
+            Some(constraint.as_str()),
+            nv_stx_telemetry::export::sink::field_constraint(path),
+            "{case}"
+        );
+        no_sink_echo(&body);
+        assert!(
+            !body.contains("prometheus") && !body.contains("user:pw"),
+            "{case}: {body}"
+        );
+    }
+    // the pointer form, written out
+    let (_, _, body) = validate_rq(
+        &h,
+        "",
+        &sinks_doc(&[
+            ok("a"),
+            ok("b"),
+            ok("c"),
+            sink_json("d", "otlp", "http://x", &["metrics"], "none"),
+        ]),
+        Some(&token),
+    );
+    assert_eq!(field_error(&body).2, "/sinks/3/endpoint");
+
+    // a query is refused, never ignored
+    let valid = sinks_doc(&[ok("otel")]);
+    let (status, _, body) = validate_rq(&h, "?dry=1", &valid, Some(&token));
+    assert_eq!(
+        (status, field_error(&body).1),
+        (422, "query".to_owned()),
+        "{body}"
+    );
+
+    // PRESERVE: 16 sinks with 2048-byte endpoints fit the body bound and are valid
+    let long = format!("https://h/{}", "a".repeat(2048 - "https://h/".len()));
+    assert_eq!(long.len(), 2048);
+    let sixteen: Vec<String> = (0..16)
+        .map(|i| sink_json(&format!("s{i}"), "otlp", &long, &["metrics"], "none"))
+        .collect();
+    let max_doc = sinks_doc(&sixteen);
+    assert!(max_doc.len() <= nv_stx_mgmt_api::observability::MAX_BODY_BYTES);
+    let (status, _, body) = validate_rq(&h, "", &max_doc, Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["sinks"].as_array().unwrap().len(), 16);
+    // DENY: one byte more on one endpoint
+    let over = max_doc.replacen(&long, &format!("{long}a"), 1);
+    let (status, _, body) = validate_rq(&h, "", &over, Some(&token));
+    assert_eq!(
+        (status, field_error(&body).1),
+        (422, "sinks[0].endpoint".to_owned())
+    );
+
+    // DENY: a body over the bound is 413 before it is read
+    let huge = format!(
+        "{}{}",
+        valid,
+        " ".repeat(nv_stx_mgmt_api::observability::MAX_BODY_BYTES + 1 - valid.len())
+    );
+    let (status, _, body) = validate_rq(&h, "", &huge, Some(&token));
+    assert_eq!(
+        (status, detail(&body)),
+        (413, "ERR_LIMIT_EXCEEDED".to_owned()),
+        "{body}"
+    );
+    // PRESERVE: the same document within the bound is valid
+    let (status, _, body) = validate_rq(&h, "", &valid, Some(&token));
+    assert_eq!(status, 200, "{body}");
+}
+
+/// WP-D3-22 task 3 review HIGH, through `session::respond` as node.admin (SEAM-18 INV-TEL-06): a repeated object
+/// member is refused before any value is checked, because `serde_json::Value` keeps the last and another reader may
+/// keep the first, so a document naming an unqualified audit sink could otherwise answer 200.
+/// - DENY 422 `MGT_FIELD_INVALID`, one field error naming the repeated member's path and pointer, never a value: a
+///   repeated `planes` whose first value is audit on an OTLP sink (`sinks[0].planes`), whose last is (the same path),
+///   a repeated top-level `sinks` with that sink first or last (`sinks`), a repeated `schema` (`schema`), and a
+///   repeated `audit_ack` on a worm_s3 sink in the second position (`sinks[1].audit_ack`).
+/// - PRESERVE: the same documents without the repeat answer as before (the unqualified sink stays
+///   `TEL_AUDIT_SINK_UNQUALIFIED`, the metrics sink 200), and the existing valid documents are still 200.
+#[test]
+fn system_observability_validate_refuses_duplicate_members() {
+    let d = tmp("obs-dup");
+    let (h, token, _, _) = validate_host(&d.0, 73);
+    let audit_otlp = sink_json("otel", "otlp", SINK_URL, &["audit"], "none");
+    let metrics_otlp = sink_json("otel", "otlp", SINK_URL, &["metrics"], "none");
+    let worm = sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable");
+    let dup_planes = |first: &str, last: &str| {
+        format!(
+            r#"{{"name":"otel","kind":"otlp","endpoint":"{SINK_URL}","planes":["{first}"],"audit_ack":"none","planes":["{last}"]}}"#
+        )
+    };
+    for (case, doc, path) in [
+        (
+            "planes audit then metrics in an otlp sink",
+            sinks_doc(&[dup_planes("audit", "metrics")]),
+            "sinks[0].planes",
+        ),
+        (
+            "planes metrics then audit in an otlp sink",
+            sinks_doc(&[dup_planes("metrics", "audit")]),
+            "sinks[0].planes",
+        ),
+        (
+            "sinks with the otlp audit sink, then sinks empty",
+            format!(r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{audit_otlp}],"sinks":[]}}"#),
+            "sinks",
+        ),
+        (
+            "sinks empty, then sinks with the otlp audit sink",
+            format!(r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[],"sinks":[{audit_otlp}]}}"#),
+            "sinks",
+        ),
+        (
+            "schema twice",
+            r#"{"schema":"nv-stx.telemetry-sinks.v1","schema":"nv-stx.telemetry-sinks.v1","sinks":[]}"#
+                .to_owned(),
+            "schema",
+        ),
+        (
+            "audit_ack none then durable in the second sink",
+            sinks_doc(&[
+                metrics_otlp.clone(),
+                worm.replacen(r#""audit_ack""#, r#""audit_ack":"none","audit_ack""#, 1),
+            ]),
+            "sinks[1].audit_ack",
+        ),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{case}: {body}"
+        );
+        let v = json(&body);
+        assert_eq!(v["code"], "validation_failed", "{case}");
+        let (code, id, pointer, _) = field_error(&body);
+        assert_eq!(
+            (code.as_str(), id.as_str()),
+            ("MGT_FIELD_INVALID", path),
+            "{case}"
+        );
+        let want_pointer = format!(
+            "/{}",
+            path.replace('[', "/").replace("].", "/").replace(']', "")
+        );
+        assert_eq!(pointer, want_pointer, "{case}");
+        no_sink_echo(&body);
+        assert!(!body.contains("otel"), "{case}: no sink name: {body}");
+    }
+
+    // PRESERVE: without the repeat, the unqualified sink is still the S2 refusal and the metrics sink is valid
+    let (status, _, body) = validate_rq(&h, "", &sinks_doc(&[audit_otlp]), Some(&token));
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "TEL_AUDIT_SINK_UNQUALIFIED".to_owned()),
+        "{body}"
+    );
+    // PRESERVE: the existing valid documents are still 200, two sinks with equal member names included
+    for doc in [
+        sinks_doc(std::slice::from_ref(&metrics_otlp)),
+        sinks_doc(std::slice::from_ref(&worm)),
+        sinks_doc(&[metrics_otlp.clone(), worm.clone()]),
+        sinks_doc(&[
+            sink_json(
+                "otel",
+                "otlp",
+                SINK_URL,
+                &["logs", "metrics", "traces"],
+                "none",
+            ),
+            sink_json("peer", "nvstx_cluster", SINK_URL, &["audit"], "durable"),
+        ]),
+        sinks_doc(&[]),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(status, 200, "{doc}: {body}");
+        assert!(!body.contains("secret-sink"), "{body}");
+    }
 }
 
 /// `POST /v1/system/accounts` as `bearer` with `body` under idempotency key `n`.

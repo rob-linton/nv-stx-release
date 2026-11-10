@@ -98,6 +98,9 @@ pub struct SpawnPlan {
     pub(crate) argv: Vec<CString>,
     /// How long `spawn` waits for exec before killing the child (`spawn::EXEC_DEADLINE` by default).
     pub(crate) exec_deadline: std::time::Duration,
+    /// The trusted launcher's in-unit plan ([`SpawnPlan::in_unit`]): only `spawn::exec_in_place` runs it, because its
+    /// namespaces, mounts, uid and cgroup come from the systemd unit; `spawn` refuses it.
+    pub(crate) in_unit: bool,
     #[cfg(test)]
     pub(crate) probe: Option<fn() -> i32>,
     #[cfg(test)]
@@ -174,6 +177,7 @@ impl SpawnPlan {
             },
             argv: vec![CString::new(entry).map_err(|_| PlanError::Argument)?],
             exec_deadline: super::spawn::EXEC_DEADLINE,
+            in_unit: false,
             #[cfg(test)]
             probe: None,
             #[cfg(test)]
@@ -216,6 +220,33 @@ impl SpawnPlan {
         let mut plan = SpawnPlan::from_policy(policy, paths, entry)?;
         plan.controls = IMPLEMENTED.into_iter().collect();
         plan.clone_flags = libc::CLONE_PIDFD as u64;
+        Ok(plan)
+    }
+}
+
+impl SpawnPlan {
+    /// The trusted launcher's plan inside an `nvstx-worker@<uid>.service` unit (SEAM-16 §12.2 R-16, R-22; SEAM-19
+    /// §3.5): systemd has already applied the unit's identity, namespaces, empty root and cgroup (R-10, R-11, R-12,
+    /// R-14), so the launcher applies the rest, `IMPLEMENTED`, in place, with no `clone3`. Seccomp and the rlimits are
+    /// the production ones of `policy`. Landlock grants read and execute beneath the runtime-library directories only:
+    /// the executable is reached through the fd the broker passed (a file rule `spawn::exec_in_place` adds), never
+    /// a path, and the package-directory fd and scratch are not passed yet, so the worker has no writable directory.
+    pub fn in_unit(
+        policy: &SandboxPolicy,
+        libraries: &[PathBuf],
+        entry: &str,
+    ) -> Result<SpawnPlan, PlanError> {
+        // no package or scratch path exists in the unit: their rules are built empty and dropped
+        let paths = WorkerPaths {
+            package: PathBuf::new(),
+            libraries: libraries.to_vec(),
+            scratch: PathBuf::new(),
+        };
+        let mut plan = SpawnPlan::from_policy(policy, &paths, entry)?;
+        plan.landlock.retain(|r| !r.path.as_os_str().is_empty());
+        plan.controls = IMPLEMENTED.into_iter().collect();
+        plan.clone_flags = libc::CLONE_PIDFD as u64;
+        plan.in_unit = true;
         Ok(plan)
     }
 }
@@ -295,6 +326,34 @@ mod tests {
             LOCAL_DEV_LABEL,
             "local development, never isolation evidence"
         );
+    }
+
+    /// The in-unit plan (SEAM-16 §12.2 R-16): the production seccomp program and rlimits, the implemented controls,
+    /// no namespace flag (the unit made them), and Landlock rules for the runtime libraries only: DENY no package or
+    /// scratch rule (no path crosses into the unit), PRESERVE read and execute beneath each library directory.
+    #[test]
+    fn in_unit_plan_keeps_seccomp_and_grants_only_the_libraries() {
+        use super::super::landlock::{EXECUTE, READ_FILE, WRITE_FILE};
+        let policy = SandboxPolicy::for_worker(DEFAULT_LIMITS);
+        let prod = SpawnPlan::from_policy(&policy, &paths(), "w").unwrap();
+        let libs: Vec<PathBuf> = vec!["/lib".into(), "/usr/lib".into()];
+        let unit = SpawnPlan::in_unit(&policy, &libs, "w").unwrap();
+        assert!(unit.unimplemented().is_empty());
+        assert_eq!(unit.clone_flags(), libc::CLONE_PIDFD as u64);
+        assert!(
+            unit.seccomp
+                .iter()
+                .zip(&prod.seccomp)
+                .all(|(a, b)| (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k))
+                && unit.seccomp.len() == prod.seccomp.len()
+        );
+        assert_eq!(unit.rlimits, prod.rlimits);
+        let got: Vec<&PathBuf> = unit.landlock.iter().map(|r| &r.path).collect();
+        assert_eq!(got, libs.iter().collect::<Vec<_>>());
+        for r in &unit.landlock {
+            assert_eq!(r.access & (EXECUTE | READ_FILE), EXECUTE | READ_FILE);
+            assert_eq!(r.access & WRITE_FILE, 0);
+        }
     }
 
     /// T2-16 (design note §6): each path gets the rights SEAM-16 §3.21 states, "read and execute beneath the package
