@@ -11,7 +11,7 @@ use std::io::Write;
 
 use nv_stx_types::id::PackageSourceId;
 
-use super::{ConsoleRemote, answer, failed, post_head, send};
+use super::{ConsoleRemote, answer, failed, head_for, send};
 use crate::remote::EXIT_USAGE;
 
 /// The collection (SEAM-23 §11 `S/plugin-packages`).
@@ -103,7 +103,7 @@ pub(crate) fn run(
         body["expected_size"] = serde_json::json!(n);
     }
     let body = body.to_string();
-    let Some(h) = post_head(PLUGIN_PACKAGES_PATH, host, token, body.len()) else {
+    let Some(h) = head_for("POST", PLUGIN_PACKAGES_PATH, host, token, Some(body.len())) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
     };

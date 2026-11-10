@@ -484,7 +484,7 @@ fn manifest_digest(f: &mut std::fs::File, size: u64) -> Result<ArtifactDigest, E
 /// The interim audit record of an import that reached the dial step (R9): the actor and `staged:<digest>` or
 /// `failed:<code>`, never the credential, the path or the CA contents.
 fn audit(actor: &str, outcome: String, at_unix_ms: u64) -> Rec {
-    Rec::Audit(AuditRecord {
+    Rec::InterimAudit(AuditRecord {
         kind: AUDIT_PACKAGE_IMPORTED.to_owned(),
         at_unix_ms,
         principal: Some(actor.to_owned()),

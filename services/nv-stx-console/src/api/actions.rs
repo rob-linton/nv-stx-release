@@ -71,7 +71,6 @@ const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
 const SOURCES_ADMIN: &str = "console:sources.admin";
-const PACKAGES_IMPORT: &str = "console:packages.import";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
