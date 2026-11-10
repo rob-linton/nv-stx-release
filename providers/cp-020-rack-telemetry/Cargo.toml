@@ -51,6 +51,11 @@ quic = ["dep:quinn", "dep:web-transport-quinn", "dep:web-transport-proto", "dep:
 # The reliable 1 Hz baseline prototype (WP-M0-14 task 2a): blocking TLS 1.3 over std sockets, no async runtime.
 # Off by default, like `quic`.
 baseline = ["dep:rustls"]
+# SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
+# --deployment-profile generic-host; S1.7 `package-provider` for the x86 beds). CP-020 links no NVIDIA crate in any
+# feature set, so it is the empty set (neither `quic` nor `baseline`); the dist graph audit (INV-WS-55) checks that it
+# pulls in no CP-015/nv-stx-nvidia*.
+generic = []
 
 [dev-dependencies]
 # test-only certificate for the loopback prototype, generated in memory per run (aws-lc-rs backend, no `ring`)
