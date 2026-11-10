@@ -604,7 +604,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         redeemed_unix_ms: None,
     };
     let c = Arc::clone(console);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             // §3.4.2: the console never picks a generation; its own record at or above g is a conflict
             if e.device(&rec.node_id)
@@ -869,7 +869,7 @@ pub(crate) async fn approve(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -959,7 +959,7 @@ pub(crate) async fn deny(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
     let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1024,7 +1024,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
         return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
     };
     let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1376,7 +1376,7 @@ pub(crate) async fn patch_device(
     };
     let sent = delegated.is_some();
     let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1519,7 +1519,7 @@ pub(crate) async fn end_management(
         principal: *session.principal_id.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
