@@ -6678,16 +6678,14 @@ mod bed_rerun {
             /// S6.25 note 1 (nv-stx5 and the XO; S6.22 v5 §8): a background port over the REAL marker path of
             /// `md` whose publication is FORCED to meet a writer lock: every publication answers `code` (what CP-019's
             /// `Guard::NoWriterLock` answers from inside the transaction) and writes nothing; reconcile and marker
-            /// reads are the real ones (`MdPublisher` over `md`'s in-memory store: reconcile's Abandoned CAS lands in
-            /// the store's markers). With `landed`, reconcile answers what the real one answers over a `Committed`
-            /// marker (an earlier attempt of the job committed), forced: this double keeps commit markers apart from
-            /// its rows, so its reconcile cannot read one back.
+            /// reads are the real ones (`MdPublisher` over `md`'s in-memory store), and `reconciles` counts the
+            /// reconcile calls (the CAS path, which the lock arm must never take). A marker the read should find is
+            /// seeded as a row ([`Self::seed_marker`]).
             struct LockRefusing {
                 md: Outbox,
                 code: ErrorCode,
                 entered: Mutex<Vec<Entered>>,
                 reconciles: std::sync::atomic::AtomicUsize,
-                landed: bool,
             }
 
             impl LockRefusing {
@@ -6697,8 +6695,67 @@ mod bed_rerun {
                         code,
                         entered: Mutex::new(Vec::new()),
                         reconciles: std::sync::atomic::AtomicUsize::new(0),
-                        landed: false,
                     }
+                }
+
+                /// Writes `job`'s own marker row (`0x16` under its bucket, key and CommitId) with `outcome`, as an
+                /// earlier commit or abandonment would have, then zeroes the store's transaction counters, so a later
+                /// [`Self::store_commits`] counts only what the settle wrote.
+                fn seed_marker(
+                    &self,
+                    job: &crate::exec::bench_ack::Job,
+                    outcome: nv_stx_metadata::records::publication::MarkerOutcome,
+                    rt: &tokio::runtime::Runtime,
+                ) {
+                    use nv_stx_metadata::authority::{
+                        GuardedTxn as _, MarkerPut, MetadataAuthority as _, MetadataScope,
+                        PublicationMarkerKey, ScopePurpose, TxnOptions,
+                    };
+                    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                    let scope =
+                        MetadataScope::from_verified(&job.ctx, ScopePurpose::ObjectIo).unwrap();
+                    rt.block_on(async {
+                        let mut txn = self
+                            .md
+                            .mem
+                            .begin(&scope, TxnOptions::publication(job.ctx.deadline()))
+                            .await
+                            .unwrap();
+                        txn.put(
+                            &PublicationMarkerKey::Object {
+                                bucket: job.put.bucket,
+                                key: job.put.key.clone(),
+                                commit: job.commit_id,
+                            },
+                            &PublicationMarker {
+                                commit_id: job.commit_id.as_bytes().to_vec(),
+                                outcome: outcome as i32,
+                                bucket_id: job.put.bucket.as_bytes().to_vec(),
+                                key: job.put.key.as_bytes().to_vec(),
+                                generation: job.put.generation.as_bytes().to_vec(),
+                                expires_after_ns: 0,
+                            },
+                        )
+                        .unwrap();
+                        // the double's commit carries a marker of its own (another CommitId)
+                        let own = MarkerPut::standalone(PublicationMarker {
+                            commit_id: vec![0x5D; 16],
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: job.put.bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: vec![0x5C; 16],
+                            expires_after_ns: 0,
+                        })
+                        .unwrap();
+                        txn.commit(Some(own)).await.unwrap();
+                    });
+                    let _ = self.md.mem.counts();
+                }
+
+                /// The transactions the store committed since the last count (each marker write or CAS commits one;
+                /// a marker read rolls back), zeroing the counters.
+                fn store_commits(&self) -> usize {
+                    self.md.mem.counts().1
                 }
 
                 /// The `outcome` codes of the markers the store holds for `commit_id`.
@@ -6741,14 +6798,6 @@ mod bed_rerun {
                     commit_id: CommitId,
                 ) -> Result<Reconciled, NvStxError> {
                     self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
-                    if self.landed {
-                        return Ok(Reconciled::Committed {
-                            version_commit: commit_id,
-                            generation: put.generation,
-                            version_seq: 1,
-                            commit_ts: 0,
-                        });
-                    }
                     crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
                         .reconcile(ctx, put, commit_id)
                         .await
@@ -6767,29 +6816,17 @@ mod bed_rerun {
                 }
             }
 
-            /// S6.25 note 1 (nv-stx5 and the XO, required): a post-ack `Guard::NoWriterLock` refusal is "superseded"
-            /// (S6.22 v5 §8), FORCED here (the port answers the guard's code; items 1 and 2 make it unreachable in the
-            /// product). A one-sync PUT is answered early; its background publication meets the lock. Then, on its
-            /// thread and again on this one (whose log is captured):
-            /// - it is published exactly once per settle: never retried (before note 1 `LK_LOCK_HELD`, a `backoff`
-            ///   code, was retried without end);
-            /// - its marker is written `Abandoned` by the REAL reconcile CAS (one marker, under its CommitId), so the next
-            ///   start's replay never publishes it either;
-            /// - the head is untouched: no version, head or E11 row in the store;
-            /// - one ERROR naming the code and `INTEGRITY ALARM`, and the counter; the thread still ends `Ok` (the
-            ///   client has its answer; the process does not stop).
-            ///
-            /// Each of the four guard codes settles the same way, and the crash replay's entry (`publish_settled`)
-            /// settles it once too. DENY of a false settle: when an earlier attempt of the job did commit (its marker
-            /// `Committed`), the lock refusal settles it Committed, with no alarm and no count.
-            #[test]
-            fn s625_a_post_ack_lock_refusal_is_settled_as_superseded_never_retried() {
-                use crate::exec::bench_ack::{publish_answered, publish_settled};
-                use nv_stx_errors::lk;
-                use nv_stx_metadata::records::publication::MarkerOutcome;
-                let abandoned = MarkerOutcome::Abandoned as i32;
+            /// S6.25 note 1: a one-sync PUT answered early over a [`LockRefusing`] port whose background publication
+            /// meets the lock (FORCED: items 1 and 2 make it unreachable in the product). Answers the port, the gate
+            /// and the answered job, once that publication settled and released its place (and the runtime it ran on).
+            fn s625_lock_refused_answer() -> (
+                Arc<LockRefusing>,
+                Arc<crate::exec::bench_ack::BenchAck>,
+                crate::exec::bench_ack::Job,
+                tokio::runtime::Runtime,
+            ) {
                 let rt = runtime();
-                let port = Arc::new(LockRefusing::new(lk::LK_LOCK_HELD));
+                let port = Arc::new(LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD));
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 let sync = Pub::new(Then::Commit);
                 let mut s = Script::default();
@@ -6807,44 +6844,78 @@ mod bed_rerun {
                     ack.wait_bucket(tid(BUCKET), READ_BARRIER),
                     "settled, its place released"
                 );
+                let job = port.entered.lock().unwrap()[0].own_job();
+                (port, ack, job, rt)
+            }
+
+            /// DENY (S6.25 note 1; SEAM-05 owner ruling (c), C1: an answered PUT's marker is never written): a
+            /// post-ack `Guard::NoWriterLock` refusal reads the marker and never writes it. On the publication's own
+            /// thread and again on this one (whose log is captured), each settle:
+            /// - publishes exactly once: never retried, never re-queued (before note 1 `LK_LOCK_HELD`, a `backoff`
+            ///   code, was retried without end);
+            /// - leaves the marker Absent with ZERO marker writes or CAS calls: no committed transaction in the store,
+            ///   no marker under its CommitId, and no reconcile call (the CAS path);
+            /// - leaves the head untouched: no version, head or E11 row in the store;
+            /// - logs one ERROR `INTEGRITY ALARM` with the commit_id, the code and `audit_kind` `0x00020003`, and adds
+            ///   one to the counter; it still ends `Ok` (the client has its answer; the process does not stop).
+            ///
+            /// Each of the four guard codes settles the same way, on the live arm and the crash replay's entry
+            /// (`publish_settled`, which does not count).
+            #[test]
+            fn s625_a_post_ack_lock_refusal_alarms_and_never_writes_the_marker() {
+                use crate::exec::bench_ack::{publish_answered, publish_settled};
+                use nv_stx_errors::lk;
+                let (port, ack, job, _rt) = s625_lock_refused_answer();
                 assert_eq!(
                     port.entered.lock().unwrap().len(),
                     1,
                     "published once, never retried"
                 );
-                assert_eq!(port.reconciles.load(AtomicOrdering::SeqCst), 1);
-                assert_eq!(ack.answered_publications_lock_refused(), 1, "counted");
-                assert_eq!(ack.counts(), (1, 0), "Ok on its thread: not lost, no stop");
-                let a = port.entered.lock().unwrap()[0].clone();
                 assert_eq!(
-                    port.markers_of(a.commit_id),
-                    vec![abandoned],
-                    "one Abandoned marker"
+                    port.reconciles.load(AtomicOrdering::SeqCst),
+                    0,
+                    "no reconcile CAS"
+                );
+                assert_eq!(port.store_commits(), 0, "no marker write or CAS committed");
+                assert_eq!(ack.answered_publications_lock_refused(), 1, "counted once");
+                assert_eq!(ack.counts(), (1, 0), "Ok on its thread: not lost, no stop");
+                assert!(
+                    port.markers_of(job.commit_id).is_empty(),
+                    "the marker Absent"
                 );
                 assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
-                // the same job settled again on this thread: the alarm's line, still no retry. (This double keeps commit
-                // markers apart from its rows, so a second reconcile reads no marker and CASes again; CP-019 queues the
-                // CAS expected absent (SEAM-03 INV-MD-60), where it conflicts and reads the first one: not shown here.)
+                // the same job settled again on this thread: the alarm's line, once, still no retry or write
                 let mrt = timed_runtime();
-                let job = a.own_job();
                 let (out, log) =
                     captured_log(|| publish_answered(&*port, mrt.handle(), &job, &ack));
                 out.expect("Ok: the client already has its answer");
                 assert!(
                     log.contains("ERROR")
                         && log.contains("LK_LOCK_HELD")
-                        && log.contains("INTEGRITY ALARM"),
+                        && log.contains("commit_id")
+                        && log.contains("0x00020003"),
                     "the alarm: {log}"
                 );
-                assert_eq!(ack.answered_publications_lock_refused(), 2);
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert_eq!(
+                    ack.answered_publications_lock_refused(),
+                    2,
+                    "one more count"
+                );
                 assert_eq!(
                     port.entered.lock().unwrap().len(),
                     2,
                     "one more publication, not a loop"
                 );
+                assert_eq!(port.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(port.store_commits(), 0, "no marker write or CAS committed");
                 assert!(
-                    port.markers_of(a.commit_id).iter().all(|o| *o == abandoned),
-                    "only Abandoned, never Committed"
+                    port.markers_of(job.commit_id).is_empty(),
+                    "the marker Absent"
                 );
                 assert_eq!(port.published_rows(), (0, 0, 0), "the head untouched");
                 // every guard code settles the same way, on the live arm and the replay's entry
@@ -6863,11 +6934,9 @@ mod bed_rerun {
                             publish_answered(&p, mrt.handle(), &job, &ack).expect("settled");
                         }
                         assert_eq!(p.entered.lock().unwrap().len(), 1, "{code}: never retried");
-                        assert_eq!(
-                            p.markers_of(a.commit_id),
-                            vec![abandoned],
-                            "{code}: Abandoned"
-                        );
+                        assert_eq!(p.reconciles.load(AtomicOrdering::SeqCst), 0, "{code}");
+                        assert_eq!(p.store_commits(), 0, "{code}: no marker write or CAS");
+                        assert!(p.markers_of(job.commit_id).is_empty(), "{code}: Absent");
                         assert_eq!(p.published_rows(), (0, 0, 0), "{code}: the head untouched");
                         assert_eq!(
                             ack.answered_publications_lock_refused(),
@@ -6876,11 +6945,19 @@ mod bed_rerun {
                         );
                     }
                 }
-                // DENY of a false settle: an earlier attempt of the job committed (its marker Committed), then a lock
-                let landed = LockRefusing {
-                    landed: true,
-                    ..LockRefusing::new(lk::LK_LOCK_HELD)
-                };
+            }
+
+            /// PRESERVE (S6.25 note 1, ruling (c)): when the marker read finds this job's own `Committed` marker (an
+            /// earlier attempt landed), a post-ack lock refusal settles it as done: `Ok`, no alarm, no count, one
+            /// publication, and nothing written (the marker is the seeded one, read back by the REAL marker read).
+            #[test]
+            fn s625_a_post_ack_lock_refusal_over_a_committed_marker_settles_with_no_alarm() {
+                use crate::exec::bench_ack::publish_answered;
+                use nv_stx_metadata::records::publication::MarkerOutcome;
+                let (_, ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let landed = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                landed.seed_marker(&job, MarkerOutcome::Committed, &mrt);
                 let before = ack.answered_publications_lock_refused();
                 let (out, log) =
                     captured_log(|| publish_answered(&landed, mrt.handle(), &job, &ack));
@@ -6888,7 +6965,47 @@ mod bed_rerun {
                 assert!(!log.contains("INTEGRITY ALARM"), "{log}");
                 assert_eq!(ack.answered_publications_lock_refused(), before, "no count");
                 assert_eq!(landed.entered.lock().unwrap().len(), 1, "never retried");
-                assert!(landed.markers_of(a.commit_id).is_empty(), "never withdrawn");
+                assert_eq!(landed.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(landed.store_commits(), 0, "nothing written");
+            }
+
+            /// S6.25 note 1, ruling (c): a post-ack lock refusal whose marker read finds this job's marker `Abandoned`
+            /// (withdrawn elsewhere) is an integrity breach: one ERROR `INTEGRITY ALARM` with the commit_id, the code and
+            /// `audit_kind` `0x00020003`, the job ends `IO_INTEGRITY_FAILURE` (as an Abandoned marker always has here),
+            /// and nothing is written: no store commit, no reconcile, no publication rows.
+            #[test]
+            fn s625_a_post_ack_lock_refusal_over_an_abandoned_marker_alarms_and_writes_nothing() {
+                use crate::exec::bench_ack::publish_answered;
+                use nv_stx_metadata::records::publication::MarkerOutcome;
+                let (_, ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let withdrawn = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                withdrawn.seed_marker(&job, MarkerOutcome::Abandoned, &mrt);
+                let before = ack.answered_publications_lock_refused();
+                let (out, log) =
+                    captured_log(|| publish_answered(&withdrawn, mrt.handle(), &job, &ack));
+                assert_eq!(
+                    out.expect_err("an integrity breach").code(),
+                    io::IO_INTEGRITY_FAILURE
+                );
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("LK_LOCK_HELD")
+                        && log.contains("commit_id")
+                        && log.contains("0x00020003"),
+                    "the alarm: {log}"
+                );
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), before, "no count");
+                assert_eq!(withdrawn.entered.lock().unwrap().len(), 1, "never retried");
+                assert_eq!(withdrawn.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(withdrawn.store_commits(), 0, "nothing written");
+                assert!(withdrawn.markers_of(job.commit_id).is_empty());
+                assert_eq!(withdrawn.published_rows(), (0, 0, 0), "the head untouched");
             }
 
             /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is

@@ -1178,11 +1178,13 @@ pub(crate) fn transient(e: &NvStxError) -> bool {
 /// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
 /// was superseded, which is `Ok`). An answered PUT's durable
 /// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
-/// would, by CAS on an absent marker): the marker is read only, a `Committed` one settles it, an absent one is
-/// published again (the marker is written expected absent, so at most one commit lands), with a growing pause between
-/// ([`settle_pause`]); a failed marker read is retried the same way. A [`transient`] failure is retried without end
-/// (one WARN once [`SETTLE_BUDGET`] has passed, one INFO when it then settles), so a long quorum loss stalls the
-/// publication and the process stays up; any other failure ends it once the budget has passed.
+/// would, by CAS on an absent marker): the marker is only read, never CASed or withdrawn; a `Committed` one settles it,
+/// an absent one is published again (the marker is written expected absent, so at most one commit lands), with a
+/// growing pause between ([`settle_pause`]); a failed marker read is retried the same way. A [`transient`] failure is
+/// retried without end (one WARN once [`SETTLE_BUDGET`] has passed, one INFO when it then settles), so a long quorum
+/// loss stalls the publication and the process stays up; any other failure ends it once the budget has passed. S6.25
+/// note 1: a writer lock's refusal is never retried; over an absent marker it is an ERROR alarm and the job is dropped
+/// for this process (`Ok`, the marker still absent; the next start's replay retries it).
 ///
 /// # Errors
 /// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent and that
@@ -1220,9 +1222,9 @@ enum Settled {
     Committed,
     /// A newer version of the key was current: nothing was written.
     Superseded,
-    /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code). Retrying can
-    /// never land it, so it is settled as superseded: its marker is `Abandoned` (written by this settle's reconcile, or
-    /// found), nothing else was written and the head is untouched.
+    /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code) and the
+    /// marker, read only, is absent. The job is dropped for this process: nothing was written (the marker stays absent,
+    /// never CASed), the head is untouched, and the next start's replay retries it.
     LockRefused(nv_stx_errors::ErrorCode),
 }
 
@@ -1290,37 +1292,47 @@ fn settle_with(
                 return Ok(Settled::Superseded);
             }
             // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
-            // transaction; every retry would meet the same lock, so it is settled as superseded, never retried without
-            // end. SEAM-05 INV-IO-44: the candidate's marker is written Abandoned by CAS (the exclusion key the commit
-            // also writes), so an earlier attempt that did land is found Committed instead, and neither this arm nor
-            // the next start's replay ever publishes it. This is the one place an answered PUT's marker is CASed:
-            // the lock makes the commit impossible, so nothing that could still land is withdrawn (C1's reason).
+            // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
+            // INV-IO-21: settled by the marker under this CommitId, read only (one transaction that writes nothing).
+            // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
+            // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
             Err(e) if writer_lock_refusal(&e) => {
-                match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
-                    Ok(Reconciled::Committed {
-                        version_commit,
-                        generation,
-                        ..
-                    }) if version_commit == job.commit_id && generation == job.put.generation => {
+                match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+                    // an earlier attempt of this job landed (the read checks its bucket, key and generation)
+                    Ok(MarkerState::Committed) => {
                         settled(stalled, attempt);
                         return Ok(Settled::Committed);
                     }
-                    Ok(Reconciled::Committed { .. }) => {
-                        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
-                    }
-                    Ok(Reconciled::Abandoned | Reconciled::Withdrawn) => {
+                    Ok(MarkerState::Absent) => {
                         tracing::error!(
-                            code = %e.code(),
+                            commit_id = ?job.commit_id,
                             bucket = ?job.put.bucket,
                             generation = ?job.put.generation,
+                            code = %e.code(),
+                            audit_kind = "0x00020003",
                             committed_at_ns = job.committed_at_ns,
                             "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
-                             answer; settled as superseded (marker Abandoned, head untouched, never retried)"
+                             answer; dropped for this process (marker absent and unwritten, head untouched, never \
+                             retried here; the next start's replay retries it)"
                         );
                         return Ok(Settled::LockRefused(e.code()));
                     }
-                    // the marker write did not settle (the store): published again after the pause, as below
-                    Ok(Reconciled::Absent) => last = e,
+                    Ok(MarkerState::Abandoned) => {
+                        tracing::error!(
+                            commit_id = ?job.commit_id,
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            code = %e.code(),
+                            audit_kind = "0x00020003",
+                            committed_at_ns = job.committed_at_ns,
+                            "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
+                             was withdrawn) and a writer lock refused its publication; nothing written"
+                        );
+                        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+                    }
+                    // a marker naming another candidate (the read's own check)
+                    Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
+                    // the read failed: retried after the pause, as below
                     Err(r) => last = r,
                 }
             }
@@ -1361,7 +1373,8 @@ fn settle_with(
 
 /// S6.20 E3b-2 (SEAM-05 owner condition C1): proof that the background publication of an early-answered PUT is
 /// [`publish_settled`]. Built only by [`BenchAck::settles`] (its field is private to this module); `put::carried_evidence`
-/// takes one, so only the never-withdrawing arm can reach the carried-ref builder.
+/// takes one, so only the never-withdrawing arm (its marker only read, never CASed or withdrawn, a writer lock's
+/// refusal included) can reach the carried-ref builder.
 #[cfg(feature = "bed-config-source")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Settles(());
@@ -1369,7 +1382,7 @@ pub(crate) struct Settles(());
 /// The one arm an early-answered PUT's publication runs on, for every caller (the background thread and the request's
 /// own fallback when that thread is gone): [`publish_settled`] when `ack` [`BenchAck::settles`], else [`publish_job`]
 /// (the ceiling, whose reconcile may withdraw its commit). A PUT answered with a T1 carried `AuditRef` held a
-/// [`Settles`] token, so its commit is never withdrawn here (C1).
+/// [`Settles`] token, so its commit is never withdrawn here (C1): its marker is only read, never CASed or withdrawn.
 ///
 /// # Errors
 /// The arm's.
@@ -1388,8 +1401,9 @@ pub(crate) fn publish_answered(
                 superseded_alarm(ack, job);
                 Ok(())
             }
-            // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Terminal, and `Ok` for the same reason
-            // as a superseded one (the client has its answer; an `Err` would stop the process)
+            // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Dropped: terminal for this process (no
+            // retry, no re-queue; the marker stays absent, so the next start's replay retries it), and `Ok` for the
+            // same reason as a superseded one (the client has its answer; an `Err` would stop the process)
             Settled::LockRefused(_) => {
                 ack.answered_publications_lock_refused
                     .fetch_add(1, Ordering::Relaxed);
