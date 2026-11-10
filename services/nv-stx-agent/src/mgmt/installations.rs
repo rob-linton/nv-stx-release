@@ -832,6 +832,35 @@ pub(crate) fn current_installation<'r>(
     current
 }
 
+/// Whether `instance` is revoked for the supervisors' boot start set (the XO's security ruling: a revoked installation
+/// never starts at boot): the instance's current installation ([`current_installation`]) has a latest `0x8032` record
+/// of its own that is `revoked` (version 4, or version 1, which still decodes). The check reads that installation's
+/// record, never the instance's newest record. A revoked installation stays current because its earlier `active`
+/// record holds the instance's generation, so a later failed or removed installation of the instance does not make
+/// the instance startable. It stops being current only when a newer installation activates at a higher generation.
+/// When no installation of the instance was ever active, any of its installations whose latest record is `revoked`
+/// counts (fail closed; the revoke writer revokes only an active one). A pure function of the records, in journal
+/// order.
+pub(crate) fn instance_revoked(records: &[&InstallationRecord], instance: &str) -> bool {
+    let revoked = |id: InstallationId| {
+        records
+            .iter()
+            .rev()
+            .find(|r| r.installation_id == id)
+            .is_some_and(|r| r.state == InstallationState::Revoked)
+    };
+    let mine = || {
+        records
+            .iter()
+            .copied()
+            .filter(|r| r.instance.as_str() == instance)
+    };
+    match current_installation(mine(), instance) {
+        Some((current, _)) => revoked(current),
+        None => mine().any(|r| revoked(r.installation_id)),
+    }
+}
+
 /// The revision of installation `id` over `records` before frame `end`: the number of its `0x8032` records.
 fn revision_before(
     records: &[(usize, InstallationRecord)],

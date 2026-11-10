@@ -13,6 +13,9 @@
 //!   `ext.installation.revoked` (action 77, the floor); the same key replays the same body, after a restart too, and
 //!   writes nothing; a second revoke in the scope never lowers the floor; a release at the floor installs; a different
 //!   package on another instance installs.
+//! - The boot start set (the XO's security ruling): an instance whose current installation is revoked is left out
+//!   after a restart, even when its newest record belongs to a later failed installation; its hosted sibling, an
+//!   instance with no record, and the instance once a newer installation activates are in it.
 
 use nv_stx_config::installation_record::{self as irec, DesiredState};
 use nv_stx_mgmt_api::installation::InstallationRevoked;
@@ -21,6 +24,8 @@ use nv_stx_types::id::InstallationId;
 
 use super::updates::{desired, patch, registry_action, view};
 use super::*;
+use crate::mgmt::installations::instance_revoked;
+use crate::mgmt::providers::{CP020, CP023, SupervisorConfig, start_hosted, start_set};
 
 const RV_KEY: &str = "ik_install_revoke_0001";
 
@@ -844,4 +849,139 @@ fn the_reason_rule_and_v12_share_one_format_character_table() {
         cf += usize::from(irec::is_format_char(c));
     }
     assert_eq!(cf, 170, "Unicode 16.0.0 has 170 Cf code points");
+}
+
+/// The supervisors' boot start set over cp-023 and cp-020, built from `p`'s journal as serve.rs builds it.
+fn boot_start(p: &PackageHost, instance: &str) -> bool {
+    let hosted = |i: &str| i == CP023.instance || i == CP020.instance;
+    start_set(hosted, |i| p.instance_removed(i), |i| p.instance_revoked(i))(instance)
+}
+
+/// The XO's security ruling: a revoked installation never starts at boot. The start set is rebuilt from the journal
+/// frames after a restart. DENY: cp-023's current installation (A, generation 1) is revoked through the route, then a
+/// create of another release on cp-023 fails, so the instance's newest `0x8032` record is that failed installation's,
+/// not A's `revoked` one. After the restart cp-023 is not in the start set (A is still the current installation), and
+/// `start_hosted` starts no supervisor for it. ALLOW: the hosted sibling cp-020, with an active installation of another
+/// package, stays in the set; a node.toml-hosted instance with no record starts; and once a newer release activates on
+/// cp-023 at generation 2, cp-023 is in the set again.
+#[test]
+fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
+    let d = tmp("install-revoke-start-set");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    // ALLOW: node.toml hosts both instances and neither has a record: both start
+    assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    install(&h, &admin, "ik_install_start_0001", &other, "cp-020", "0");
+    drop(helper);
+    assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    // a failed create on cp-023 after the revoke: the instance's newest record is no longer A's
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_start_0002",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    drop(helper);
+    // "restart": a new host over the same journal, so both predicates are rebuilt from its frames
+    drop(p);
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let newest = installs(&h)
+        .into_iter()
+        .rev()
+        .find(|r| r.instance.as_str() == CP023.instance)
+        .unwrap();
+    assert_ne!(newest.installation_id.to_text(), id);
+    assert_eq!(newest.state, InstallationState::Failed);
+    // DENY: the current installation, A, is revoked; it is not removed
+    assert!(p.instance_revoked(CP023.instance));
+    assert!(!p.instance_removed(CP023.instance));
+    assert!(!boot_start(&p, CP023.instance));
+    // ALLOW: the sibling instance is neither, and starts
+    assert!(!p.instance_revoked(CP020.instance));
+    assert!(boot_start(&p, CP020.instance));
+    // DENY: start_hosted starts no supervisor for the revoked instance and reports it not installed
+    let only_cp023 = |i: &str| i == CP023.instance;
+    let start = start_set(
+        only_cp023,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i),
+    );
+    let ([s23, _], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
+    assert!(sups.is_empty());
+    assert_eq!(
+        s23.get(),
+        crate::mgmt::providers::ProviderState::NotInstalled
+    );
+    // ALLOW: a newer release activates on cp-023 at generation 2 and becomes the current installation
+    let helper = FakeHelper::start(&d.0, executes);
+    install(&h, &admin, "ik_install_start_0003", &next, "cp-023", "1");
+    drop(helper);
+    assert!(!p.instance_revoked(CP023.instance));
+    assert!(boot_start(&p, CP023.instance));
+}
+
+/// [`instance_revoked`] over hand-built records, a pure function with no journal. It reads the current installation's
+/// own latest record, never the instance's newest. DENY: A's latest record is a version-1-shaped `revoked` (no reason),
+/// with a newer installation's `failed` record after it; an instance whose only installation was never active but
+/// whose latest record is `revoked` (fail closed). ALLOW: no record at all; another instance; A revoked once C activated
+/// at generation 2 (A was superseded); and C active after A's revoke.
+#[test]
+fn instance_revoked_reads_the_current_installations_own_latest_record() {
+    let d = tmp("install-revoke-pure");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    install(&h, &admin, KEY, &a, "cp-023", "0");
+    drop(helper);
+    let template = installs(&h).last().cloned().unwrap();
+    assert_eq!(template.state, InstallationState::Active);
+    let rec = |byte: u8, generation: u64, state: InstallationState| InstallationRecord {
+        installation_id: InstallationId::from_bytes([byte; 16]).unwrap(),
+        generation,
+        state,
+        desired: DesiredState::Enabled,
+        dep_code: None,
+        floor: (state == InstallationState::Revoked).then_some(6),
+        removal: None,
+        reason: None,
+        ..template.clone()
+    };
+    let a_active = rec(0xa1, 1, InstallationState::Active);
+    let a_revoked = rec(0xa1, 1, InstallationState::Revoked);
+    let b_failed = rec(0xb1, 2, InstallationState::Failed);
+    let c_active = rec(0xc1, 2, InstallationState::Active);
+    let d_revoked = rec(0xd1, 1, InstallationState::Revoked);
+    let on = |records: &[&InstallationRecord], instance: &str| instance_revoked(records, instance);
+    // DENY
+    assert!(on(&[&a_active, &a_revoked, &b_failed], CP023.instance));
+    assert!(on(&[&d_revoked], CP023.instance));
+    // ALLOW
+    assert!(!on(&[], CP023.instance));
+    assert!(!on(&[&a_active, &a_revoked, &b_failed], CP020.instance));
+    assert!(!on(&[&a_active, &c_active, &a_revoked], CP023.instance));
+    assert!(!on(
+        &[&a_active, &a_revoked, &b_failed, &c_active],
+        CP023.instance
+    ));
 }

@@ -1945,6 +1945,22 @@ impl PackageHost {
         }
     }
 
+    /// Whether `instance` is revoked (the XO's security ruling: a revoked installation never starts at boot, so the
+    /// supervisor start set leaves it out): [`super::installations::instance_revoked`] over the journal's `0x8032`
+    /// records, read once at start like [`Self::instance_removed`]. A journal that cannot be read, or a record that does
+    /// not decode, counts as revoked (fail closed: nothing starts what may be revoked); an instance with no record is
+    /// not revoked.
+    pub(crate) fn instance_revoked(&self, instance: &str) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let all: Vec<_> = records.iter().map(|(_, r)| r).collect();
+        super::installations::instance_revoked(&all, instance)
+    }
+
     /// See [`Self::set_channel_config`].
     pub(crate) fn channel_config(&self) -> Option<&ChannelConfig> {
         self.channel_config.get()

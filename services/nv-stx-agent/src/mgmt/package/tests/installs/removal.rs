@@ -865,13 +865,17 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     let hosted = |i: &str| i == CP023.instance;
     // ALLOW: disabled, not removed: hosted and started
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
     assert_eq!(s, 200, "{r}");
     // DENY: removed
     assert!(p.instance_removed(CP023.instance));
     assert!(!p.instance_removed(CP020.instance));
-    let start = start_set(hosted, |i| p.instance_removed(i));
+    let start = start_set(hosted, |i| p.instance_removed(i), |i| p.instance_revoked(i));
     assert!(!start(CP023.instance));
     let ([s23, s20], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
     assert!(sups.is_empty());
@@ -932,7 +936,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &failed);
     assert_eq!(s, 200, "{r}");
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     // replaced at generation 2; the first, disabled and removed, leaves the second running
     let second = replaced_by_generation_2(&h);
     let (s, _, r) = patch(
@@ -947,7 +955,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0002"), &first);
     assert_eq!(s, 200, "{r}");
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     // DENY: the current installation removed
     let (s, _, r) = patch(
         &h,
@@ -961,9 +973,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0003"), &second);
     assert_eq!(s, 200, "{r}");
     assert!(p.instance_removed(CP023.instance));
-    assert!(!start_set(hosted, |i| p.instance_removed(i))(
-        CP023.instance
-    ));
+    assert!(!start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
 }
 
 /// Two installations on one instance (pilot review HIGH 2): a desired-state change of a replaced installation never
