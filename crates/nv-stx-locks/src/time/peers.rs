@@ -18,6 +18,8 @@
 //!
 //! With no peers the check passes. The caller lists every peer except itself.
 
+use nv_stx_types::id::NodeId;
+
 use super::{BlockReason, QualifiedNow, TimeState, UnixMillis};
 
 /// One peer as this node sees its published status.
@@ -111,6 +113,47 @@ pub fn check_peers(own: &QualifiedNow, peers: &[PeerView], bounds: &PeerBounds) 
         PeerVerdict::NoPeerStatus
     } else {
         PeerVerdict::Agree
+    }
+}
+
+/// The observer-local age of each peer's status: the reader's own `CLOCK_BOOTTIME` since it first saw the record's
+/// current `record_revision` change. A peer counts only once its revision has been seen to change since this reader
+/// started (nv-stx's restart rule, 11 November 2026, option (a)): a stuck record, with the same revision across any
+/// number of reader restarts, never gets a fresh age window and stays no peer status. The cost is one publication
+/// interval (about 32 s) at a reader's cold start. Held in memory only, by design: a restart forgets every peer.
+#[derive(Debug, Default)]
+pub struct PeerAges {
+    seen: std::collections::HashMap<NodeId, Seen>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    revision: u64,
+    /// When the current revision was first seen, once a change has been seen; `None` until then.
+    since_ns: Option<u64>,
+}
+
+impl PeerAges {
+    /// A reader that has seen nothing (a cold start).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records that peer `node`'s status is at `revision` at this node's boottime `now_ns`, and answers its age in ms,
+    /// or `None` while it is no peer status (its revision has not changed since this reader started).
+    pub fn observe(&mut self, node: NodeId, revision: u64, now_ns: u64) -> Option<u64> {
+        let s = self.seen.entry(node).or_insert(Seen {
+            revision,
+            since_ns: None,
+        });
+        if s.revision != revision {
+            *s = Seen {
+                revision,
+                since_ns: Some(now_ns),
+            };
+        }
+        s.since_ns.map(|t| now_ns.saturating_sub(t) / 1_000_000)
     }
 }
 
@@ -272,5 +315,46 @@ mod tests {
             PeerVerdict::NoPeerStatus.forced_state(),
             Some(TimeState::Unqualified)
         );
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    /// DENY (nv-stx's restart rule): a stuck revision is no peer status, before and across any number of reader
+    /// restarts, so a restarting reader never gives a dead peer a fresh age window. ALLOW: once the revision changes
+    /// the status counts, its age running from that change on this node's clock; another peer is tracked apart.
+    #[test]
+    fn a_stuck_revision_across_a_reader_restart_is_no_peer_status() {
+        let (b, c) = (
+            NodeId::from_bytes([8; 16]).unwrap(),
+            NodeId::from_bytes([9; 16]).unwrap(),
+        );
+        let mut r = PeerAges::new();
+        assert_eq!(r.observe(b, 41, 100 * S), None, "cold start");
+        assert_eq!(r.observe(b, 41, 500 * S), None, "stuck since start");
+        for restart in 0..3u64 {
+            let mut fresh = PeerAges::new();
+            for t in [0, 10, 400] {
+                assert_eq!(
+                    fresh.observe(b, 41, (1_000 + restart * 1_000 + t) * S),
+                    None,
+                    "restart {restart} at +{t} s"
+                );
+            }
+        }
+        // the revision advances: it counts, aged from the change
+        assert_eq!(r.observe(b, 42, 600 * S), Some(0));
+        assert_eq!(r.observe(b, 42, 632 * S), Some(32_000));
+        assert_eq!(r.observe(c, 7, 632 * S), None, "c is tracked on its own");
+        // a peer that then stops publishing ages out through check_peers' max_age
+        let age = r.observe(b, 42, 1_000 * S).unwrap();
+        assert!(age > u64::from(BOUNDS.max_age_ms));
+        let me = own(T, T + 40);
+        assert_eq!(
+            check_peers(&me, &[peer(T, T + 40, age)], &BOUNDS),
+            PeerVerdict::NoPeerStatus
+        );
+        // a clock that reads earlier never underflows
+        assert_eq!(r.observe(b, 43, 50 * S), Some(0));
+        assert_eq!(r.observe(b, 43, 10 * S), Some(0));
     }
 }
