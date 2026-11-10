@@ -337,10 +337,12 @@ impl core::fmt::Debug for OwnAdmission {
 
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
-    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
     /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
     /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
-    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+    pub(crate) fn admitted_now(
+        &self,
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         // SEAM-13 INV-ID-57: the identity's clock (the bed's §3.15a stand-in, or a product path's SEAM-06 time)
         let (now_ms, _) = (self.clock)();
         let keys = self.peers.member_keys();
@@ -379,9 +381,9 @@ impl OwnAdmission {
     fn logged(
         &self,
         answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
-    ) -> Option<nv_stx_types::context::AdmissionRef> {
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         match answer {
-            Ok(a) => Some(a),
+            Ok(a) => Ok(a),
             Err(why) => {
                 tracing::warn!(
                     generation = self.generation,
@@ -389,7 +391,7 @@ impl OwnAdmission {
                     clock = self.clock_label,
                     "storage's own admission is not current; no recovery context is minted"
                 );
-                None
+                Err(why)
             }
         }
     }
@@ -1300,10 +1302,15 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // CRCs (exec::put `PutExec::window`)
         .with(Feature::PERMIT_CRC32C)
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
+        .with(Feature::EXEC_DELETE_VERSION);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
-        supported = supported.with(Feature::META_POLICY_STATE);
+        // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        supported = supported
+            .with(Feature::META_POLICY_STATE)
+            .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
@@ -1588,6 +1595,7 @@ struct Conn {
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
@@ -3451,15 +3459,18 @@ mod tests {
         // §3.3: the continued Complete part list is supported, never required
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         assert!(!s.contains(Feature::META_POLICY_STATE));
+        assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
+        // supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
-            s.with(Feature::META_POLICY_STATE),
-            "bit 15 is the only difference"
+            s.with(Feature::META_POLICY_STATE)
+                .with(Feature::META_LIST_VERSIONS),
+            "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
     }

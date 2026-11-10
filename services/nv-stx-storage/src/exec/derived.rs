@@ -493,6 +493,12 @@ impl DerivedSink {
             committed_event_id: Some(committed),
             gate: None,
             job: Some(&job),
+            // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
+            // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
+            versioning: None,
+            // S4.6 slice 3: a derived output presents no writer-lock token, so it publishes under NoWriterLock and a
+            // client's held lock on the destination key refuses it
+            writer: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),

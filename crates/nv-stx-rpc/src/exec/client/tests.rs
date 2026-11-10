@@ -134,6 +134,7 @@ fn committed(commit: &[u8]) -> CommittedOutcome {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: commit.to_vec(),
+        delete_marker: false,
     }
 }
 
@@ -652,12 +653,59 @@ fn aborts_cancel_before_the_permit_and_change_nothing_after() {
 }
 
 fn delete_committed(generation: &[u8], public: &[u8]) -> Completed {
+    delete_outcome(generation, public, false)
+}
+
+fn delete_outcome(generation: &[u8], public: &[u8], delete_marker: bool) -> Completed {
     completed(outcome::Kind::Committed(CommittedOutcome {
         internal_generation: generation.to_vec(),
         public_version_id: public.to_vec(),
         etag: Vec::new(),
         commit_id: COMMIT.to_vec(),
+        delete_marker,
     }))
+}
+
+/// S4.6 slice 2 (nv-stx's SEAM-08 ack). PRESERVE: a DELETE that wrote a delete marker names its version in SEAM-02
+/// text, `null` or `1` plus 26 digits. DENY: a marker with no version or an unparseable one (never rendered raw), and a
+/// marker on a PUT's Completed.
+#[test]
+fn a_delete_marker_names_its_version_in_seam_02_text() {
+    let versioned = format!("1{}", "0".repeat(25) + "1");
+    for v in [b"null".as_slice(), versioned.as_bytes()] {
+        assert!(
+            matches!(
+                dispatched_delete().on_completed(&delete_outcome(&GEN, v, true)),
+                Ok(Step::Done(outcome::Kind::Committed(_)))
+            ),
+            "{}",
+            String::from_utf8_lossy(v)
+        );
+    }
+    for v in [b"".as_slice(), b"NULL", b"1short", b"<script>"] {
+        assert!(
+            dispatched_delete()
+                .on_completed(&delete_outcome(&GEN, v, true))
+                .is_err(),
+            "{}",
+            String::from_utf8_lossy(v)
+        );
+    }
+    // a Complete's otherwise valid Completed (its PRESERVE twin passes) refused only for the marker flag
+    let complete = || dispatched(Operation::complete(scope(), GEN.to_vec()));
+    let mut c = committed(&[0xC1; 16]);
+    c.public_version_id = Vec::new();
+    assert!(
+        complete()
+            .on_completed(&completed(outcome::Kind::Committed(c.clone())))
+            .is_ok()
+    );
+    c.delete_marker = true;
+    assert!(
+        complete()
+            .on_completed(&completed(outcome::Kind::Committed(c)))
+            .is_err()
+    );
 }
 
 fn dispatched_delete() -> Operation {

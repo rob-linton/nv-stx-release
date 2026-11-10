@@ -13,11 +13,17 @@
 //! The answer is SEAM-17 §3.14.3's 202 operation: [`InstallationAccepted`] carries the installation ID, the
 //! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
 //! §3.9 plugin-change warning, byte-identical to MVP §20 L1456 (INV-MGT-21). Pure: no I/O.
+//!
+//! `PATCH …/{installation_id}` (S2.2 task 5b) takes [`InstallationPatch`] and answers the same 202 shape, with the
+//! installation's new [`Revision`]; `GET …/{installation_id}` answers [`InstallationView`] with that revision as its
+//! `ETag`. The PATCH records the desired state only: the effective `state` follows the provider unit (SEAM-16 owner
+//! ruling; ADMIN §3 L103).
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::WarningView;
 use crate::config::DesiredGeneration;
+use crate::meta::Revision;
 use crate::operation::Operation;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::InstallationId;
@@ -122,6 +128,73 @@ impl InstallationCreate {
 /// `expected_generation` must be below this: SEAM-19's helper caps a generation at 2^53 - 1, so `n + 1` must fit.
 pub const MAX_EXPECTED_GENERATION_EXCLUSIVE: u64 = (1 << 53) - 1;
 
+/// [`InstallationPatch::desired_state`] that enables an installation (SEAM-17 §3.14.3 `DesiredState::Enabled`).
+pub const DESIRED_ENABLED: &str = "enabled";
+/// [`InstallationPatch::desired_state`] that disables an installation (`DesiredState::Disabled`).
+pub const DESIRED_DISABLED: &str = "disabled";
+/// SEAM-16's `DesiredInstallState::Removed`: the DELETE's, never this PATCH's (`unsupported_feature`); a removed
+/// installation's view shows it (S2.2 task 5d-a).
+pub const DESIRED_REMOVED: &str = "removed";
+
+/// The path of installation `id` (`PATCH` target, and the `plugin_installation` operation's `target`).
+#[must_use]
+pub fn installation_path(id: &InstallationId) -> String {
+    format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+}
+
+/// `PATCH /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.update`, SEAM-17 §3.14.3;
+/// S2.2 task 5b, code first): v1 changes the desired state only. `If-Match` is required (the installation's revision,
+/// `"<n>"`).
+/// - `desired_state` is required: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] is
+///   `unsupported_feature` (removal is the DELETE, not served); any other value is `validation_failed`.
+/// - `release` and `config` may be present and are then `unsupported_feature`: a release change goes through a new
+///   `POST` at the next generation, and PCFG configuration is not served.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationPatch {
+    /// [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state: Option<String>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<serde_json::Value>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+/// What a checked [`InstallationPatch`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredChange {
+    /// `enabled`: the desired state becomes enabled, for the current pinned release at its current generation.
+    Enable,
+    /// `disabled`: the desired state becomes disabled, keeping the release and its generation.
+    Disable,
+}
+
+impl InstallationPatch {
+    /// The v1 checks, in order: the members v1 does not serve, then `desired_state`.
+    ///
+    /// # Errors
+    /// The first [`CreateRefusal`].
+    pub fn check(&self) -> Result<DesiredChange, CreateRefusal> {
+        for (present, field) in [
+            (self.release.is_some(), "release"),
+            (self.config.is_some(), "config"),
+        ] {
+            if present {
+                return Err(CreateRefusal::Unsupported(field));
+            }
+        }
+        match self.desired_state.as_deref() {
+            Some(DESIRED_ENABLED) => Ok(DesiredChange::Enable),
+            Some(DESIRED_DISABLED) => Ok(DesiredChange::Disable),
+            Some(DESIRED_REMOVED) => Err(CreateRefusal::Unsupported("desired_state")),
+            _ => Err(CreateRefusal::Field("desired_state")),
+        }
+    }
+}
+
 /// The 202 body: the installation, its operation and the §3.9 warning.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +205,79 @@ pub struct InstallationAccepted {
     pub operation: Operation,
     /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
     pub warnings: Vec<WarningView>,
+    /// The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded, the
+    /// next `If-Match` ([`Revision::etag`]). Absent on a create's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// [`InstallationView::state_reason`] while the desired state is recorded and the effective state has not followed
+/// it: the provider unit edge is not served yet (S2.2 task 5b records the desired state only; SEAM-16 owner ruling).
+pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
+
+/// [`InstallationView::state_reason`] and [`InstallationRemoved::state_reason`] of a removed installation (S2.2 task
+/// 5d-a): its release directory and active link are kept, their reclaim pending (a later slice reclaims them); the
+/// `0x8032` removal record says the same (key 22).
+pub const STATE_REASON_RELEASE_KEPT: &str = "release_kept_reclaim_pending";
+
+/// The `?teardown=` query word of `DELETE …/{installation_id}` (SEAM-17 §3.14.3).
+pub const TEARDOWN_PARAM: &str = "teardown";
+/// `?teardown=drain`, the default.
+pub const TEARDOWN_DRAIN: &str = "drain";
+/// `?teardown=cancel`.
+pub const TEARDOWN_CANCEL: &str = "cancel";
+
+/// The 200 of `DELETE /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.delete`,
+/// SEAM-17 §3.14.3; S2.2 task 5d-a, code first): an installation that was not running, removed. No operation: nothing
+/// in the runtime changed (the release files are kept, [`STATE_REASON_RELEASE_KEPT`]).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRemoved {
+    /// The installation removed.
+    pub installation_id: InstallationId,
+    /// `removed`.
+    pub state: String,
+    /// The effective state read in the removing transaction (`failed`, or `active` for a disabled installation with
+    /// no provider running from its release).
+    pub prior_state: String,
+    /// [`TEARDOWN_DRAIN`] or [`TEARDOWN_CANCEL`], as asked for (default drain).
+    pub teardown: String,
+    /// [`STATE_REASON_RELEASE_KEPT`].
+    pub state_reason: String,
+    /// The installation's revision after the removal (the number of its journal records).
+    pub revision: Revision,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
+/// `GET /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.get`; S2.2 task 5b, code
+/// first): one installation. `ETag` is its revision ([`Revision::etag`]), the `If-Match` of its `PATCH`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationView {
+    /// The installation.
+    pub installation_id: InstallationId,
+    /// The hosted provider instance, e.g. `cp-023`.
+    pub target_instance: String,
+    /// The installed release (`sha256:<64 lowercase hex>`).
+    pub artifact_digest: ArtifactDigest,
+    /// The installation generation, a canonical decimal string.
+    pub generation: DesiredGeneration,
+    /// The effective state: `activating`, `active`, `failed`, `removed` or `revoked` (SEAM-19 §3.17's record state;
+    /// it follows the provider unit, never the desired state alone).
+    pub state: String,
+    /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] once
+    /// the installation is removed (S2.2 task 5d-a).
+    pub desired_state: String,
+    /// The revision: the number of the installation's journal records, at least 1.
+    pub revision: Revision,
+    /// `failed` only: the registered SEAM-20 code name that failed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_code: Option<String>,
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), or, for a removed
+    /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
 }
 
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
@@ -226,5 +372,52 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
         v["extra"] = serde_json::json!(1);
         assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
+    }
+
+    /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check. DENY: `removed`, `release` and `config` are
+    /// unsupported; a missing or unknown desired state names the field; an unknown member does not read.
+    #[test]
+    fn the_v1_patch_and_its_refusals() {
+        let p = |s: &str| serde_json::from_str::<InstallationPatch>(s);
+        assert_eq!(
+            p(r#"{"desired_state":"enabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Enable)
+        );
+        assert_eq!(
+            p(r#"{"desired_state":"disabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Disable)
+        );
+        for (body, want) in [
+            (
+                r#"{"desired_state":"removed"}"#,
+                CreateRefusal::Unsupported("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"enabled","release":{}}"#,
+                CreateRefusal::Unsupported("release"),
+            ),
+            (
+                r#"{"desired_state":"disabled","config":{}}"#,
+                CreateRefusal::Unsupported("config"),
+            ),
+            (r"{}", CreateRefusal::Field("desired_state")),
+            (
+                r#"{"desired_state":"active"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"Enabled"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+        ] {
+            assert_eq!(p(body).unwrap().check(), Err(want), "{body}");
+        }
+        assert!(p(r#"{"desired_state":"enabled","extra":1}"#).is_err());
+        assert!(p(r#"{"desired_state":1}"#).is_err());
+        let id = InstallationId::from_bytes([0x17; 16]).unwrap();
+        assert_eq!(
+            installation_path(&id),
+            format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+        );
     }
 }

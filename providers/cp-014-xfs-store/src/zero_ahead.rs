@@ -217,6 +217,17 @@ impl ZeroAhead {
         }
     }
 
+    /// Segment recycling: the bytes below `zeroed` (a recycled file's old length) are already written, so the zeroer
+    /// starts there, never below the records' start and never past the segment's limit. A record's `fdatasync` below
+    /// it is an overwrite of written extents, as over zeros.
+    #[must_use]
+    pub fn already_zeroed_to(self, zeroed: u64) -> Self {
+        if let Ok(mut st) = self.shared.st.lock() {
+            st.zeroed_to = st.zeroed_to.max(zeroed.min(self.shared.limit));
+        }
+        self
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State>, NvStxError> {
         self.shared.st.lock().map_err(|_| lock_failed())
     }

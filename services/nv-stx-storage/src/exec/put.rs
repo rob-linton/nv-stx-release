@@ -134,6 +134,33 @@ pub(crate) trait Publish {
     }
 }
 
+/// A version's S3 `versionId` in SEAM-02 text form (`CommittedOutcome.public_version_id`): `null`, or for a version
+/// with an ID of its own, `1` plus the generation's 26 canonical digits.
+pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: bool) -> Vec<u8> {
+    let id = if versioned {
+        nv_stx_types::version::PublicVersionId::Versioned(nv_stx_types::version::VersionToken::of(
+            generation,
+        ))
+    } else {
+        nv_stx_types::version::PublicVersionId::Null
+    };
+    id.to_string().into_bytes()
+}
+
+/// The version-lifecycle provider a PUT publishes under (S4.6 slice 2): the installed one, in a build that has the
+/// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
+pub(super) fn version_policy()
+-> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
+    #[cfg(any(test, feature = "bed-config-source"))]
+    {
+        super::versioning::object_policy()
+    }
+    #[cfg(not(any(test, feature = "bed-config-source")))]
+    {
+        None
+    }
+}
+
 /// What a marker reconcile read (§7.2 step 5a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reconciled {
@@ -147,6 +174,8 @@ pub(crate) enum Reconciled {
         version_seq: u64,
         /// Its commit timestamp.
         commit_ts: u64,
+        /// S4.6 slice 2: the version has a version ID of its own, so the answer names it (never `null`).
+        versioned: bool,
     },
     /// The marker says abandoned: nothing was published.
     Abandoned,
@@ -486,6 +515,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// S4.6 slice 3: the writer lock the holder's PUT publishes under (`Guard::WriterLockHeld`), from the admission
+    /// whose fingerprint-matched token the handler opened; `None` for an unlocked PUT (`Guard::NoWriterLock`).
+    writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]); its token says the
     /// early answer's publication is `publish_settled` (C1), so the answer may carry a T1 carried ref.
     #[cfg(feature = "data-path")]
@@ -655,6 +687,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             written: Vec::new(),
             publish_began: false,
             lease,
+            writer: admitted.writer,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -1309,10 +1342,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let (kind, probe) = match &self.part {
             None => (
                 TargetKind::Put,
-                // the evidence probe: both version answers pass the same Completed check
+                // the evidence probe: every version answer passes the same Completed check
                 px::outcome::Kind::Committed(self.committed_outcome(
                     self.req.generation,
                     &prepared.etag,
+                    false,
                     false,
                 )),
             ),
@@ -1389,6 +1423,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
                 job: None,
+                // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
+                versioning: None,
+                // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
+                writer: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1454,6 +1492,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             committed_event_id: None,
             gate: gate.as_ref().map(|g| g as &dyn PublishGate),
             job: None,
+            // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
+            // only)
+            versioning: version_policy(),
+            // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
+            writer: self.writer,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -1474,7 +1517,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     .audit
                     .and_then(|at| t1_evidence(&self.ctx, audit_event_id, at))
                     .unwrap_or(audit);
-                self.complete(o.generation, &prepared.etag, audit, o.unversioned)
+                self.complete(
+                    o.generation,
+                    &prepared.etag,
+                    audit,
+                    o.versioned,
+                    o.unversioned,
+                )
             }
             // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
             Ok(_) => PutAnswer::Refused(refusal(
@@ -1509,10 +1558,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok(Reconciled::Committed {
                 version_commit,
                 generation,
+                versioned,
                 ..
             }) if version_commit == self.commit_id && generation == self.req.generation => {
-                // the reconcile reads no bucket record, so the answer keeps naming the null version
-                self.complete(generation, etag, audit, false)
+                // the reconcile reads no bucket record, so it never answers "no version" (`unversioned` false): the
+                // answer names the null version, or the version's own ID when the settled version is `Versioned`
+                self.complete(generation, etag, audit, versioned, false)
             }
             // §21.3 F5: a committed version that is not this stream's is never this stream's success
             Ok(Reconciled::Committed { .. }) => PutAnswer::Refused(refusal(
@@ -1549,17 +1600,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         &self,
         generation: InternalGenerationId,
         etag: &[u8],
+        versioned: bool,
         unversioned: bool,
     ) -> px::CommittedOutcome {
         px::CommittedOutcome {
             internal_generation: generation.as_bytes().to_vec(),
+            // in the SEAM-02 text form: `null`, or (S4.6 slice 2, an Enabled bucket's PUT) the version's own ID, the
+            // generation's canonical digits; empty for a never-versioned bucket (`unversioned`)
             public_version_id: if unversioned {
                 Vec::new()
             } else {
-                b"null".to_vec()
+                public_version_text(generation, versioned)
             },
             etag: etag.to_vec(),
             commit_id: self.commit_id.as_bytes().to_vec(),
+            delete_marker: false,
         }
     }
 
@@ -1621,9 +1676,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         generation: InternalGenerationId,
         etag: &[u8],
         audit: px::AuditEvidence,
+        versioned: bool,
         unversioned: bool,
     ) -> PutAnswer {
-        let outcome = self.committed_outcome(generation, etag, unversioned);
+        let outcome = self.committed_outcome(generation, etag, versioned, unversioned);
         // SEAM-05 INV-IO-01: success only after Committed, through WorkerPut's gate
         match self.worker.committed(outcome, audit) {
             Ok(c) => {
@@ -1714,6 +1770,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = true;
         self.outcome == Outcome::Pending
             && self.part.is_none()
+            // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
+            && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             && (ready.inline().is_none() || self.holds_deferred())
             && chunk_count(ready.receipts().len()) == 0
@@ -2142,11 +2200,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // D9: evidence that could never make a valid Completed is refused before anything is answered or published
         let probe = px::Completed {
             outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::Committed(self.committed_outcome(
-                    self.req.generation,
-                    &prepared.etag,
-                    true,
-                ))),
+                kind: Some(px::outcome::Kind::Committed(
+                    // one-sync PUTs take only Unversioned buckets (bench_ack.rs, option (A)'s versioning rule), which
+                    // name no version
+                    self.committed_outcome(self.req.generation, &prepared.etag, false, true),
+                )),
             }),
             audit: Some(evidence.clone()),
         };
@@ -2181,7 +2239,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // a PUT is answered before its publication only in a bucket that is not two-sync, and every bucket that is not
         // Unversioned is two-sync (S6.19: `BenchAck::admit` refuses its ticket; a versioning change must make it
         // two-sync before it commits), so this bucket was never versioned and the answer names no version
-        let outcome = self.committed_outcome(self.req.generation, &prepared.etag, true);
+        let outcome = self.committed_outcome(self.req.generation, &prepared.etag, false, true);
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
         let committed = self.worker.committed(outcome, audit).map_err(|_| ());
         #[cfg(test)]
