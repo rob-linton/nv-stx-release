@@ -120,3 +120,31 @@ node-activation-claim-v1 = {
 }
 
 claim-state = 1 / 2               ; 1 open, 2 consumed
+
+; record_type 0x8012 RecoveryPolicy, payload_version 1 (SEAM-17 §3.19, SEAM-19 §3.20 0x8012 row: payload MGT/AUZ;
+; WP-D1-18 slice 1a rulings D118a-R1 and nv-stx7's SEAM-14 amendment, 8 November 2026). The node's recovery public
+; keys, written by POST /local/v1/recovery/policy in one batch with its mgt.recovery.policy_set audit record. Codec:
+; nv_stx_mgmt_api::recovery. Golden vectors: crates/nv-stx-mgmt-api/tests/vectors/host-journal-mgt-recovery-policy-v1.txt,
+; from tools/fixture-ref/recovery_policy_ref.py. Map key 3 is reserved (allowed_operations, v2) and refused in v1; any
+; unknown key, at either level, is refused. Rules beyond the CDDL:
+; - keys are sorted bytewise by public_key, with no public_key twice; key_generation is at most policy_generation;
+; - principal_id is a non-zero SEAM-02 PrincipalId (0x000F); the 1a writer omits it;
+; - the fold keeps every frame: generations run 1, 2, 3, ...; a carried key keeps its key_generation and, when it has
+;   one, its principal_id; a new key's key_generation is the record's generation; a principal_id never moves to another
+;   key. Any other history is damaged (the policy route answers 503; INV-DEP-44 keeps the rest of the agent serving).
+; key_id ("sha256:" + hex SHA-256 of public_key) is derived and never stored.
+recovery-policy-v1 = {
+  1 => uint .ge 1,                ; policy_generation
+  2 => [1*8 recovery-key-v1],     ; keys
+  4 => uint,                      ; set_unix_ms: the wall clock at the write, display only (no trusted time)
+}
+
+recovery-key-v1 = {
+  1 => recovery-key-alg,          ; alg
+  2 => bstr .size 32,             ; public_key: the raw Ed25519 public key
+  ? 3 => bstr .size 16,           ; principal_id: SEAM-02 PrincipalId raw bytes, never all-zero
+  4 => uint .ge 1,                ; key_generation: the policy_generation that added the key
+}
+
+; 1 ed25519. 0 is invalid; 2 (ML-DSA-65) is reserved and refused in v1; any other code is refused.
+recovery-key-alg = 1
