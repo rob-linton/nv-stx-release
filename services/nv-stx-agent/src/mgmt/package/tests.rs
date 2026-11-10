@@ -635,6 +635,9 @@ mod channel;
 /// WP-D1-03 T6a: the core-upgrade plan, start and view, on agent.mgmt and over the console channel.
 mod upgrades;
 
+/// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
+mod installs;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
@@ -4439,7 +4442,7 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
 /// never between them).
 #[test]
 fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
-    use crate::upgrade::start::{Check, PlanSources};
+    use crate::upgrade::start::{Check, PlanInputs, PlanSources};
     use nv_stx_config::upgrade_record::Drain;
     use std::cell::Cell;
     struct Probe<'a> {
@@ -4447,16 +4450,16 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         blocked: Cell<bool>,
     }
     impl PlanSources for Probe<'_> {
-        fn cpu_bsp_abi(&self) -> Check {
+        fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn generations(&self) -> Result<(u64, u64), Check> {
+        fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
             Ok((0, 1))
         }
-        fn resources(&self) -> Check {
+        fn resources(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn drain(&self) -> Result<Drain, Check> {
+        fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
             self.blocked.set(self.dev.transition_blocked());
             Ok(Drain::NotRequired)
         }
@@ -4500,3 +4503,6 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
     );
     assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
 }
+
+/// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
+mod supplied;

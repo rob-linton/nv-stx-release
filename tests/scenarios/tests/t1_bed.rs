@@ -3827,7 +3827,10 @@ print(json.dumps(res))
 /// Record-only attribution (XO-approved plan, 7 November 2026: T1-37 r4's GET windows were excluded on background CPU
 /// that no record could name). The oracle is the real `/proc`: a planted busy process with its own command name.
 /// - **Named:** sampled with `top`, a window over the burner lists it in `other_top` (by comm, CPU-s/s), with the
-///   host's irq/softirq/system/user split; listing the burner's PID (as the arm's) takes it out of `other_top`.
+///   host's irq/softirq/system/user split; listing the burner's PID (as the arm's) takes it out of `other_top`, while
+///   a second, unlisted burner stays named. `other_top` is host-wide by design, so the names are this run's own and
+///   `TOP_N` is lifted: a concurrent run of this test on a shared builder plants its own burner (10 November 2026,
+///   b38r and the backstop on b2: two `t1burner`s summed to 1.998 CPU-s/s and the foreign one stayed listed).
 /// - **ENA:** `parse_ena` reads `ethtool -S`'s allowance counters, and a window's row carries their increments; every
 ///   L run is recorded with both hosts' increments, and L(pre) gets two record-only repeats.
 /// - **page-dir:** precheck refuses a `page_dir` without perf-data.json (r4's analysis exited 1 there) or without
@@ -3838,11 +3841,19 @@ fn a_background_window_names_its_processes_and_the_ena_counters() {
 import bg_sampler, t1_bed, t1_bed_run, os, shutil, subprocess, time, tempfile
 out = {}
 d = tempfile.mkdtemp()
-burner = os.path.join(d, 't1burner')
+# other_top is host-wide by design, so a concurrent run of this test on a shared builder (another train's nextest)
+# plants a burner of its own: each run's names are its own (comm is at most 15 bytes), a second, unlisted burner
+# stands for that sibling in every run, and TOP_N cannot truncate either away on a busy host
+t1_bed.TOP_N = 10 ** 6
+tag = str(os.getpid())[-6:]
+out['names'] = ['t1b' + tag, 't1s' + tag]
+burner, sibling = (os.path.join(d, n) for n in out['names'])
 shutil.copy('/bin/sh', burner)
+shutil.copy('/bin/sh', sibling)
 pidf = os.path.join(d, 'pids')
 open(pidf, 'w').close()
 p = subprocess.Popen([burner, '-c', 'while :; do :; done'], start_new_session=True)
+q = subprocess.Popen([sibling, '-c', 'while :; do :; done'], start_new_session=True)
 def window(listed):
     with open(pidf, 'w') as f:
         f.write(listed)
@@ -3855,6 +3866,7 @@ def window(listed):
 out['unlisted'] = window('')
 out['listed'] = window(f'{p.pid}\n')
 os.killpg(p.pid, 9); p.wait()
+os.killpg(q.pid, 9); q.wait()
 out['ena'] = bg_sampler.parse_ena('NIC statistics:\n     bw_in_allowance_exceeded: 12\n     pps_allowance_exceeded: 0\n'
                                   '     queue_0_tx_cnt: 99\n     bw_out_allowance_exceeded: x\n')
 pre = lambda c: [ok for i, ok, _ in t1_bed.precheck('rehearsal', c) if i == 'page-dir']
@@ -3902,20 +3914,30 @@ out['sum_err'] = t1_bed_run.iperf_sum(''.join(doc(1e9) for _ in ports[:7]) + jso
 out['sum_junk'] = t1_bed_run.iperf_sum('iperf3: error - unable to connect to server\n', ports)[0]
 print(json.dumps(out))
 "#);
+    let (burner, sibling) = (&r["names"][0], &r["names"][1]);
+    // named at all is at least TOP_MIN_CPU (0.05 CPU-s/s): a busy loop's fair share on a saturated builder can be well
+    // under one CPU, so no larger floor
+    let busy = |top: &[Value], name: &Value| {
+        top.iter()
+            .any(|e| &e["comm"] == name && e["host"] == "st" && e["cpu"].as_f64().unwrap() > 0.0)
+    };
     let top = r["unlisted"]["other_top"].as_array().unwrap();
-    let burn = top.iter().find(|e| e["comm"] == "t1burner");
-    assert!(
-        burn.is_some_and(|e| e["host"] == "st" && e["cpu"].as_f64().unwrap() > 0.3),
-        "the planted burner is named: {r}"
-    );
+    assert!(busy(top, burner), "the planted burner is named: {r}");
+    assert!(busy(top, sibling), "so is the unlisted sibling: {r}");
     assert!(
         r["unlisted"]["cpu_split"]["st"]["user"].as_f64().unwrap() > 0.3,
         "{r}"
     );
+    // DENY: listing the burner's PID takes it, and only it, out of other_top; the sibling (another process on the
+    // host, as a concurrent run's burner would be) stays named, so a check by a shared name would go red here
     let listed = r["listed"]["other_top"].as_array().unwrap();
     assert!(
-        !listed.iter().any(|e| e["comm"] == "t1burner"),
+        !listed.iter().any(|e| &e["comm"] == burner),
         "a listed (arm) process is never in other_top: {r}"
+    );
+    assert!(
+        busy(listed, sibling),
+        "an unlisted process stays in other_top: {r}"
     );
     assert_eq!(
         r["unlisted"]["ena_delta"],

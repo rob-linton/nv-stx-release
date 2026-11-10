@@ -3,9 +3,10 @@
   "x-nv-stx-seam-version": "1.0",
   "schema": "nv-stx.route-registry.v1",
   "registry_version": 1,
-  "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 17 nv-stx-agent serves today (16 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
+  "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 20 nv-stx-agent serves today (19 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
   "path_params": {
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
+    "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -192,7 +193,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.footprint.get" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -205,7 +206,7 @@
       "audit_code": null,
       "response_schema": "FootprintReport",
       "openapi": {
-        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
+        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted session of an account holding node.admin or node.operator (diagnostics)",
         "success": { "status": 200, "description": "footprint-report.v1" },
         "problems": [401, 403, 503]
       }
@@ -242,7 +243,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.get" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -255,7 +256,7 @@
       "audit_code": null,
       "response_schema": "NodeView",
       "openapi": {
-        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "success": { "status": 200, "description": "The node" },
         "problems": [401, 403, 404, 500]
       }
@@ -267,7 +268,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.roles.list" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -280,7 +281,7 @@
       "audit_code": null,
       "response_schema": "NodeRoles",
       "openapi": {
-        "summary": "This node's roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): lb, storage and kms with assigned and ready, the list readiness reports. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): lb, storage and kms with assigned and ready, the list readiness reports. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "success": { "status": 200, "description": "The node's roles" },
         "problems": [401, 403, 404, 500]
       }
@@ -292,7 +293,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.services.list" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -305,7 +306,7 @@
       "audit_code": null,
       "response_schema": "NodeServices",
       "openapi": {
-        "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "success": { "status": 200, "description": "The node's services" },
         "problems": [401, 403, 404, 500]
       }
@@ -317,7 +318,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.resource_ownership.get" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -330,7 +331,7 @@
       "audit_code": null,
       "response_schema": "NodeResourceOwnership",
       "openapi": {
-        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
+        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
         "success": { "status": 200, "description": "The node's resource-ownership records" },
         "problems": [401, 403, 404, 500, 503]
       }
@@ -342,7 +343,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.topology.get" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -355,7 +356,7 @@
       "audit_code": null,
       "response_schema": "NodeTopology",
       "openapi": {
-        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
+        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
         "success": { "status": 200, "description": "The node's topology tags" },
         "problems": [401, 403, 404, 500, 503]
       }
@@ -367,7 +368,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.nodes.resource_policy.get" },
-      "roles": ["node.admin"],
+      "roles": ["node.admin", "node.operator", "node.read-only"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
@@ -380,7 +381,7 @@
       "audit_code": null,
       "response_schema": "NodeResourcePolicy",
       "openapi": {
-        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
+        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
         "success": { "status": 200, "description": "The node's effective resource policy" },
         "problems": [401, 403, 404, 500, 503]
       }
@@ -408,6 +409,57 @@
         "summary": "This node's SEAM-18 audit events from its host journal (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1), oldest first: the compacted audit- files and the live log, each record once, position = the journal sequence number as a decimal string. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version or is bound to another principal, node or filter is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. A record that does not decode is an item {position, unreadable: true}, never skipped. sealed and verified are false, independent_copy none. Needs an unrestricted node.admin session; an unreadable journal is 503, never an empty list",
         "success": { "status": 200, "description": "One page of the node's audit events" },
         "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.metrics.get",
+      "method": "GET",
+      "path_template": "/v1/system/metrics",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.metrics.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": null,
+      "openapi": {
+        "summary": "This node's system-scope metrics (SEAM-17 §3.12 M1 row; SEAM-18 §3.11, §3.12, §3.29 Prometheus mapping) in the Prometheus text exposition format 0.0.4, the system scope only: no namespace (ns) or opaque (opq) series, no sample of another scope, no tenant, namespace or bucket identifier. v1 serves what the agent measures at request time: nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"|\"pss\"} from its own smaps_rollup; a reading that cannot be taken omits its series (never 0), and every reading missing is 200 with an empty body. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); no metric source wired is 503 ERR_DEPENDENCY_UNAVAILABLE, a render refused is 500 ERR_INTERNAL, never a partial body",
+        "success": { "status": 200, "description": "The system-scope exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON)" },
+        "problems": [401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.observability.config.validate",
+      "method": "POST",
+      "path_template": "/v1/system/observability/config/validate",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.validate" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 65536 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "TelemetrySinksDocument",
+      "response_schema": "TelemetrySinksValidation",
+      "openapi": {
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "success": { "status": 200, "description": "The document is valid for this node's system scope" },
+        "problems": [401, 403, 413, 422, 500, 503]
       }
     },
     {
@@ -448,8 +500,8 @@
       "revision": "none",
       "async_kind": null,
       "feature": "API-B29",
-      "channel_delegable": false,
-      "channel_group": null,
+      "channel_delegable": true,
+      "channel_group": "observe",
       "page_bounds": null,
       "dev_only": false,
       "audit_code": null,
@@ -531,6 +583,84 @@
       }
     },
     {
+      "operation": "system.accounts.list",
+      "method": "GET",
+      "path_template": "/v1/system/accounts",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.accounts.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": null,
+      "response_schema": "AccountList",
+      "openapi": {
+        "summary": "The node realm's local accounts (SEAM-14 §3.19 node roles; S0.7 WP-M0-07 task 7): principal, login, roles, state and credential generation, by login; never a verifier. Needs an unrestricted node.admin session",
+        "success": { "status": 200, "description": "The accounts" },
+        "problems": [401, 403, 500, 503]
+      }
+    },
+    {
+      "operation": "system.accounts.create",
+      "method": "POST",
+      "path_template": "/v1/system/accounts",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.accounts.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 39,
+      "request_schema": "AccountCreateRequest",
+      "response_schema": "AccountView",
+      "openapi": {
+        "summary": "Create a node-local account holding node.operator and/or node.read-only (S0.7 WP-M0-07 task 7; SEAM-14 §3.19): node.admin and node.kms-officer are never granted here, an unknown role or a repeated one is refused (422 field roles), the password follows the new-password rule (422 field password) and a taken login is 422 field login. The 0x8060 record and its mgt.account.created audit record are one batch. Needs an unrestricted node.admin session",
+        "success": { "status": 201, "description": "Created (or the replay of the same key and body, with Idempotent-Replayed: true)" },
+        "problems": [400, 401, 403, 409, 413, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.accounts.disable",
+      "method": "POST",
+      "path_template": "/v1/system/accounts/{principal_id}/disable",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.accounts.disable" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 40,
+      "request_schema": null,
+      "response_schema": "AccountView",
+      "openapi": {
+        "summary": "Disable a node-local account (S0.7 WP-M0-07 task 7): its next 0x8060 generation in state disabled, with its mgt.account.disabled audit record in one batch; its sessions stop at their next use. An account holding node.admin is refused (403 AUZ_DENIED: no route disables an administrator), an unknown principal is the concealed 404, and an account already disabled answers its view and writes nothing. Needs an unrestricted node.admin session",
+        "success": { "status": 200, "description": "Disabled" },
+        "problems": [400, 401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.console_bindings.create",
       "method": "POST",
       "path_template": "/v1/system/console-bindings",
@@ -579,6 +709,30 @@
         "summary": "One console binding and its enrollment claim, folded from the host journal (SEAM-17 §3.17.2 ConsoleBindingView, flat interim form; slice 3b). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
         "success": { "status": 200, "description": "The binding" },
         "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.console_bindings.delete",
+      "method": "DELETE",
+      "path_template": "/v1/system/console-bindings/{binding_id}",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.delete" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 14,
+      "openapi": {
+        "summary": "Unregister (SEAM-17 §3.17.2, SEAM-23 §3.7.3): node-root on agent.mgmt.local moves an active or revoked binding to removed in one batch with its J1 con.binding.removed record (action 14) and ends its channel, so a new register is accepted. Removes the management relationship only; never erases data. An unknown or malformed binding ID is the concealed 404; an already removed binding is 204 with nothing journalled; a pending or transferring binding is 409",
+        "success": { "status": 204, "description": "Removed, or already removed" },
+        "problems": [400, 403, 404, 409, 500, 503]
       }
     },
     {
@@ -814,6 +968,41 @@
         "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
         "success": { "status": 202, "description": "Started (or the replay of the same key)" },
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.create",
+      "method": "POST",
+      "path_template": "/v1/system/plugin-installations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 25,
+      "request_schema": "InstallationCreate",
+      "response_schema": "InstallationAccepted",
+      "openapi": {
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "success": {
+          "status": 202,
+          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 422, 500, 501, 503]
       }
     },
     {

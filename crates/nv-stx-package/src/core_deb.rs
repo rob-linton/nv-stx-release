@@ -38,11 +38,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::digest::{ArtifactDigest, artifact_digest, hex, sha256};
+use crate::digest::{ArtifactDigest, hex, sha256};
 use crate::error::{DepCode, Rejection};
-use crate::json::{jcs, parse_strict};
 use crate::manifest::{ArtifactKind, ArtifactManifest, FileEntry};
-use crate::verify::{MAX_MANIFEST_BYTES, Verified};
+use crate::pinned::PinnedManifest;
+use crate::verify::Verified;
 
 /// Where the core package installs its executables (SEAM-19 §3.9; `tools/xtask` `package_core::BIN_DIR`).
 pub const CORE_BIN_DIR: &str = "/usr/lib/nv-stx/core/bin";
@@ -94,8 +94,12 @@ const CONTROL_FIELDS: [&str; 8] = [
     "Description",
 ];
 
-/// The unit types the core installs (`package_core`'s `is_unit`); a timer is forbidden (INV-DEP-49).
-const UNIT_SUFFIXES: [&str; 3] = [".service", ".path", ".slice"];
+/// The unit types the core installs (`package_core`'s `is_unit`: `.socket` for `nv-stx-provider@.socket`, which
+/// `packaging/core` ships since #1383; the SEAM-19 §3.9 core list and §3.5 sketch path still describe it as a
+/// helper-installed `/usr/local` unit, text owed by the SEAM-19 owner); a timer is forbidden (INV-DEP-49). The xtask test
+/// `the_packaged_core_passes_the_installers_check` builds the real packaging tree and runs this check on it, so the
+/// two lists cannot drift apart unseen.
+const UNIT_SUFFIXES: [&str; 4] = [".service", ".path", ".slice", ".socket"];
 
 /// `n` is `<stem><suffix>` with a non-empty stem.
 fn unit_named(n: &str, suffix: &str) -> bool {
@@ -237,26 +241,10 @@ impl PinnedCoreManifest {
     /// `DEP_ARTIFACT_DIGEST_MISMATCH` when the bytes are not the pinned manifest; `DEP_ARTIFACT_LAYOUT_INVALID` or
     /// `DEP_MANIFEST_UNKNOWN_REQUIRED` when they do not parse as one.
     pub fn open(manifest: &[u8], pinned: &ArtifactDigest) -> Result<Self, Rejection> {
-        if u64::try_from(manifest.len()).map_or(true, |n| n > MAX_MANIFEST_BYTES) {
-            return Err(layout("the manifest is larger than the container allows"));
-        }
-        if artifact_digest(manifest) != *pinned {
-            return Err(mismatch(
-                "the manifest bytes are not the artifact the agent verified",
-            ));
-        }
-        let v = parse_strict(manifest, false)
-            .map_err(|e| layout(format!("manifest is not I-JSON: {e}")))?;
-        if jcs(&v).map_err(layout)? != manifest {
-            return Err(layout("manifest bytes are not JCS-canonical"));
-        }
-        let m: ArtifactManifest = serde_json::from_value(v)
-            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e.to_string()))?;
-        m.validate_schema()
-            .and_then(|()| m.validate_references())
-            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
+        // the checks live in `PinnedManifest::open` (S1.7), shared with the helper's InstallRelease; no change here
+        let m = PinnedManifest::open(manifest, pinned)?;
         Ok(Self {
-            manifest: m,
+            manifest: m.into_manifest(),
             digest: pinned.to_string(),
         })
     }

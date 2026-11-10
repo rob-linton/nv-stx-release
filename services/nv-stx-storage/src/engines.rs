@@ -194,10 +194,10 @@ impl<T: OpenDriver> OpenDriver for Option<T> {
 
 /// The driver of a build with no registration source (never constructed: such a build holds `None::<NoOpen>`).
 #[cfg_attr(
-    feature = "bed-config-source",
+    feature = "provider-cp-014",
     allow(
         dead_code,
-        reason = "a bed-config-source build drives crate::pools::Opening"
+        reason = "a build that links CP-014 drives crate::pools::Opening (P7: the bed's rows or the product stub)"
     )
 )]
 pub(crate) enum NoOpen {}

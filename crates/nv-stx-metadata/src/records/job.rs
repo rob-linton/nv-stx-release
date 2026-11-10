@@ -12,8 +12,9 @@ use crate::error::MdCodecError;
 pub const JOB_SCHEMA_ID: u16 = 0x031E;
 /// `schema_id` of the JobQueueIndex entry body.
 pub const JOB_QUEUE_ENTRY_SCHEMA_ID: u16 = 0x031F;
-/// (Slice 5) `schema_id` of the JobIdempotencyIndex entry body.
-pub const JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID: u16 = 0x0321;
+/// (Slice 5) `schema_id` of the JobIdempotencyIndex entry body. 0x0323, not 0x0321: #1655 took DestinationGrant's
+/// 0x0321 (#1669) and `tests/md_schema_id_unique.rs` now refuses any shared ID.
+pub const JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID: u16 = 0x0323;
 /// `schema_version` of the job bodies.
 pub const JOB_SCHEMA_VERSION: u16 = 1;
 /// `job.v1.proto`: a checkpoint is at most 4 KiB (SEAM-16 §3.18.1 `progress`).
