@@ -305,6 +305,7 @@ message AuditDetails {
     ExtInstallationDesired ext_installation_enabled = 524296;         // 0x00080008, SEAM-16 (S2.2 task 5b)
     ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
+    ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -756,6 +757,15 @@ message ExtInstallationRemoved {
   bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
   InstallStateCode prior_state = 3;             // the effective state read in the removing transaction
   ExtTeardownMode teardown = 4;                 // DRAIN or CANCEL, as asked for
+}
+
+// The installation revoke (0x0008000B): the 0x8032 `revoked` record written in the same batch holds key 7 = this floor.
+message ExtInstallationRevoked {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId revoked, never all-zero
+  bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
+  InstallStateCode prior_state = 3;             // the effective state read in the revoking transaction (ACTIVE)
+  uint64 revocation_floor = 4;                  // >= 1: the node-scope floor the record holds, never lowered
+  ExtTeardownMode mode = 5;                     // DRAIN or CANCEL, as asked for (recorded only: no stop path yet)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

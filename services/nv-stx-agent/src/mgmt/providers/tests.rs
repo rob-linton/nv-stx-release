@@ -1010,6 +1010,7 @@ fn install_record(
         floor: (state == InstallationState::Revoked).then_some(generation),
         desired: DesiredState::Enabled,
         removal: None,
+        reason: None,
     }
 }
 

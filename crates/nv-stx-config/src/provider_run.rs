@@ -53,6 +53,7 @@ pub fn runs(rec: &InstallationRecord) -> bool {
         floor: _,
         desired,
         removal: _,
+        reason: _,
     } = rec;
     *state == InstallationState::Active && *desired == DesiredState::Enabled
 }
@@ -88,6 +89,38 @@ pub fn current_installation<'r>(
         }
     }
     current
+}
+
+/// Whether `instance` is revoked (the XO's security ruling: a revoked installation never runs, at boot or after): the
+/// instance's current installation ([`current_installation`]) has a latest `0x8032` record of its own that is
+/// `revoked` (version 4, or version 1, which still decodes). It reads that installation's record, never the
+/// instance's newest record. A revoked installation stays current because its earlier `active` record holds the
+/// instance's generation, so a later failed or removed installation of the instance does not make the instance
+/// runnable; it stops being current only when a newer installation activates at a higher generation. When no
+/// installation of the instance was ever active, any of its installations whose latest record is `revoked` counts
+/// (fail closed; the revoke writer revokes only an active one). A pure function of `records`, in journal order.
+///
+/// [`Fold::run_set`] already leaves such an instance out (its deciding record is not `active`); it also excludes it
+/// through this predicate, as defence in depth.
+#[must_use]
+pub fn instance_revoked(records: &[&InstallationRecord], instance: &str) -> bool {
+    let revoked = |id: InstallationId| {
+        records
+            .iter()
+            .rev()
+            .find(|r| r.installation_id == id)
+            .is_some_and(|r| r.state == InstallationState::Revoked)
+    };
+    let mine = || {
+        records
+            .iter()
+            .copied()
+            .filter(|r| r.instance.as_str() == instance)
+    };
+    match current_installation(mine(), instance) {
+        Some((current, _)) => revoked(current),
+        None => mine().any(|r| revoked(r.installation_id)),
+    }
 }
 
 /// The instance of a provider socket unit name: exactly `nv-stx-provider@<instance>.socket`, `<instance>` in the closed
@@ -242,11 +275,13 @@ impl Fold {
     #[must_use]
     pub fn run_set(&self, hosted: &Providers) -> BTreeMap<&'static str, RunSource> {
         let mut set = BTreeMap::new();
+        let all: Vec<&InstallationRecord> = self.records.iter().map(|(_, r)| r).collect();
         for &instance in HOSTABLE_PROVIDERS {
             match self.deciding(instance) {
                 // SEAM-19 INV-DEP-07: any record overrides node.toml; only an active, enabled deciding record runs
                 Some((seq, rec)) => {
-                    if runs(rec) {
+                    // SEAM-16 INV-EXT-13: a revoked current installation never runs (defence in depth over runs())
+                    if runs(rec) && !instance_revoked(&all, instance) {
                         set.insert(instance, RunSource::Journal { seq });
                     }
                 }
@@ -332,6 +367,7 @@ mod tests {
             floor: (state == InstallationState::Revoked).then_some(1),
             desired: DesiredState::Enabled,
             removal: None,
+            reason: None,
         }
     }
 

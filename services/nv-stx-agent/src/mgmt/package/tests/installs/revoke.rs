@@ -1,0 +1,1101 @@
+//! The revoke writer: `POST /v1/system/plugin-installations/{installation_id}/revoke`
+//! (`system.plugin_installations.revoke`) on `agent.mgmt`, and the create's floor check (SEAM-16 §3.3
+//! `RevocationFloor`), over a real packages store and host journal with the fake helper.
+//!
+//! - DENY, each journalling nothing: no session (401), the claim's restricted session (403), the cluster listener
+//!   (503), no key (400), an unknown or malformed ID (the concealed 404), a removed installation (the concealed 404),
+//!   an activating, failed or already revoked one (409 `EXT_INSTALLATION_ACTIVE`), a key this principal used for
+//!   another installation or route (`ERR_IDEMPOTENCY_KEY_REUSED`); a create of a release whose `security_version` is
+//!   below the floor in its scope (403 `DEP_ROLLBACK_REFUSED`), by instance or by package name, before and after the
+//!   revoked installation is removed, and by instance once the revoked release is no longer staged.
+//! - ALLOW: an active installation (enabled or disabled) is revoked: 202 `InstallationRevoked`, one batch of the
+//!   `0x8032` `revoked` record with key 7 = `security_version` + 1, the operation (`succeeded`) and
+//!   `ext.installation.revoked` (action 77, the floor); the same key replays the same body, after a restart too, and
+//!   writes nothing; a second revoke in the scope never lowers the floor; a release at the floor installs; a different
+//!   package on another instance installs.
+//! - The boot start set (the XO's security ruling): an instance whose current installation is revoked is left out
+//!   after a restart, even when its newest record belongs to a later failed installation; its hosted sibling, an
+//!   instance with no record, and the instance once a newer installation activates are in it.
+
+use nv_stx_config::installation_record::{self as irec, DesiredState};
+use nv_stx_mgmt_api::installation::InstallationRevoked;
+use nv_stx_telemetry::audit::proto::{ExtInstallationRevoked, ExtTeardownMode, InstallStateCode};
+use nv_stx_types::id::InstallationId;
+
+use super::updates::{desired, patch, registry_action, view};
+use super::*;
+use crate::mgmt::installations::instance_revoked;
+use crate::mgmt::providers::{
+    CP020, CP023, ProviderSet, SupervisorConfig, desired as desired_sets, run_set,
+};
+use nv_stx_config::bootstrap::Providers;
+
+const RV_KEY: &str = "ik_install_revoke_0001";
+
+/// A provider release of `nv-stx-cp-023-admin` tagged `tag` (so each has its own digest) at `security_version` `sv`.
+fn manifest(tag: &str, sv: u32) -> Vec<u8> {
+    format!(
+        r#"{{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","release":"{tag}","security_version":{sv}}}"#
+    )
+    .into_bytes()
+}
+
+/// The reason every revoke here gives unless a test names another.
+const REASON: &str = "credential leak in release 0.5.0";
+
+/// `{"reason": REASON}`, the default body (mode absent: drain).
+pub(super) fn reason_body() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "reason": REASON })).unwrap()
+}
+
+/// `POST …/{id}/revoke` with `token` and `key` and the default body ([`reason_body`]).
+fn revoke(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: Option<&str>,
+    id: &str,
+) -> (u16, String, String) {
+    revoke_with(h, token, key, id, &reason_body())
+}
+
+/// `POST …/{id}/revoke` with `token`, `key` and `body`.
+fn revoke_with(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: Option<&str>,
+    id: &str,
+    body: &[u8],
+) -> (u16, String, String) {
+    let extra = key.map_or_else(String::new, |k| format!("idempotency-key: {k}\r\n"));
+    ask(
+        h,
+        request(
+            "POST",
+            &format!("{INSTALLATIONS_PATH}/{id}/revoke"),
+            token,
+            &extra,
+            body,
+        ),
+    )
+}
+
+/// Creates `digest` on `instance` from `expected` under `key` and waits for it to settle `succeeded`; its ID text.
+fn install(
+    h: &Arc<ClaimHost>,
+    admin: &str,
+    key: &str,
+    digest: &ArtifactDigest,
+    instance: &str,
+    expected: &str,
+) -> String {
+    let (s, _, r) = create(h, admin, key, &body(digest, instance, expected));
+    assert_eq!(s, 202, "{instance} from {expected}: {r}");
+    let v = json(&r);
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(h, &op).state, OperationState::Succeeded);
+    v["installation_id"].as_str().unwrap().to_owned()
+}
+
+/// A create that must be refused `code` (403) with nothing journalled.
+fn refused(h: &Arc<ClaimHost>, admin: &str, key: &str, b: &[u8], code: &str) {
+    let before = journal_frames(h).len();
+    let (s, _, r) = create(h, admin, key, b);
+    assert_eq!((s, detail(&r)), (403, code.to_owned()), "{r}");
+    assert_eq!(journal_frames(h).len(), before, "nothing journalled: {r}");
+}
+
+/// A revoke that must be refused `(status, code)` with nothing journalled.
+fn revoke_refused(h: &Arc<ClaimHost>, admin: &str, key: &str, id: &str, want: (u16, &str)) {
+    let before = journal_frames(h).len();
+    let (s, _, r) = revoke(h, Some(admin), Some(key), id);
+    assert_eq!((s, detail(&r)), (want.0, want.1.to_owned()), "{id}: {r}");
+    assert_eq!(journal_frames(h).len(), before, "nothing journalled: {r}");
+}
+
+/// The `ext.installation.revoked` events' (action, details), in order.
+fn revoked_audits(h: &Arc<ClaimHost>) -> Vec<(u32, ExtInstallationRevoked)> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .filter_map(|f| {
+            let ev = nv_stx_telemetry::audit::decode(&f.payload).unwrap();
+            let e = ev.event();
+            match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+                Some(Details::ExtInstallationRevoked(r)) => {
+                    assert_eq!(e.kind_code, kinds::EXT_INSTALLATION_REVOKED);
+                    Some((e.action, r.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The revoke under the session and idempotency rules (SEAM-14 INV-AUZ-13; SEAM-17 INV-MGT-07, -09, -10). DENY, each journalling nothing: no session, the
+/// restricted session, the cluster listener, no key, the create's key (another route's use), unknown and malformed
+/// IDs. ALLOW: the administrator revokes the active installation: 202 with the floor `security_version` (5) + 1, one
+/// batch (record, operation, audit with action 77), the view shows `revoked` and the floor; the same key replays the
+/// same body without writing, after a restart too; a second revoke under a new key is 409.
+#[test]
+fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_plus_one() {
+    let d = tmp("install-revoke-authz");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (restricted, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    drop(helper);
+    let before = journal_frames(&h).len();
+    // DENY: authority
+    let (s, _, r) = revoke(&h, None, Some(RV_KEY), &id);
+    assert_eq!((s, detail(&r)), (401, "AUZ_TOKEN_INVALID".to_owned()));
+    let (s, _, r) = revoke(&h, Some(&restricted), Some(RV_KEY), &id);
+    assert_eq!((s, detail(&r)), (403, "AUZ_DENIED".to_owned()));
+    let (s, r) = ask_cluster(
+        &h,
+        request(
+            "POST",
+            &format!("{INSTALLATIONS_PATH}/{id}/revoke"),
+            Some(&admin),
+            &format!("idempotency-key: {RV_KEY}\r\n"),
+            b"",
+        ),
+    );
+    assert_eq!(s, 503, "{r}");
+    // DENY: no key, the create's key, unknown and malformed IDs
+    let (s, _, r) = revoke(&h, Some(&admin), None, &id);
+    assert_eq!(
+        (s, detail(&r)),
+        (400, "ERR_IDEMPOTENCY_KEY_REQUIRED".to_owned())
+    );
+    revoke_refused(&h, &admin, KEY, &id, (409, "ERR_IDEMPOTENCY_KEY_REUSED"));
+    let unknown = InstallationId::from_bytes([0x5e; 16]).unwrap().to_text();
+    for target in [unknown.as_str(), "in_not-an-id"] {
+        let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), target);
+        assert_eq!(s, 404, "{target}: {r}");
+        assert!(json(&r).get("detail_code").is_none(), "concealed: {r}");
+    }
+    assert_eq!(journal_frames(&h).len(), before, "no refusal journalled");
+    assert!(revoked_audits(&h).is_empty());
+    // ALLOW: the administrator
+    let (s, head, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{head}{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("location: /v1/operations/"),
+        "{head}"
+    );
+    let answer: InstallationRevoked = serde_json::from_str(&r).unwrap();
+    assert_eq!(answer.installation_id.to_text(), id);
+    assert_eq!(
+        (answer.state.as_str(), answer.prior_state.as_str()),
+        ("revoked", "active")
+    );
+    assert_eq!(json(&r)["revocation_floor"], "6", "{r}");
+    assert_eq!(json(&r)["revision"], "3", "{r}");
+    assert_eq!(json(&r)["operation"]["state"], "succeeded", "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        before + 3,
+        "record, operation, audit"
+    );
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (
+            last.state,
+            last.floor,
+            last.desired,
+            last.artifact,
+            last.generation
+        ),
+        (
+            InstallationState::Revoked,
+            Some(6),
+            DesiredState::Enabled,
+            a.0,
+            1
+        )
+    );
+    // the SEAM-19 owner's ruling: the revoked record is version 4 with the reason as received
+    assert_eq!(
+        (last.reason.as_deref(), last.payload_version()),
+        (Some(REASON), irec::PAYLOAD_VERSION_REVOKED)
+    );
+    let frame = journal_frames(&h)
+        .into_iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap();
+    assert_eq!(frame.payload_version, irec::PAYLOAD_VERSION_REVOKED);
+    let audits = revoked_audits(&h);
+    assert_eq!(audits.len(), 1);
+    // the default mode, and never the reason, in the audit details
+    assert_eq!(audits[0].1.mode, ExtTeardownMode::Drain as i32);
+    assert!(
+        !journal_frames(&h)
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .any(|f| f
+                .payload
+                .windows(REASON.len())
+                .any(|w| w == REASON.as_bytes())),
+        "the reason never reaches the audit stream"
+    );
+    assert_eq!(
+        audits[0].0,
+        registry_action("system.plugin_installations.revoke")
+    );
+    assert_eq!(audits[0].0, 77);
+    assert_eq!(
+        (
+            audits[0].1.revocation_floor,
+            audits[0].1.prior_state,
+            audits[0].1.artifact_digest.clone()
+        ),
+        (6, InstallStateCode::Active as i32, a.0.to_vec())
+    );
+    let (s, _, v) = view(&h, &admin, &id);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        (
+            json(&v)["state"].as_str(),
+            json(&v)["revocation_floor"].as_str(),
+            json(&v)["reason"].as_str()
+        ),
+        (Some("revoked"), Some("6"), Some(REASON))
+    );
+    // the replay: the same body, nothing written
+    let written = journal_frames(&h).len();
+    let (s, head, again) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!((s, again.as_str()), (202, r.as_str()), "{head}");
+    assert!(head.contains("idempotent-replayed"), "{head}");
+    assert_eq!(journal_frames(&h).len(), written);
+    // DENY: already revoked, under a new key
+    revoke_refused(
+        &h,
+        &admin,
+        "ik_install_revoke_0002",
+        &id,
+        (409, "EXT_INSTALLATION_ACTIVE"),
+    );
+    // after a restart the replay still answers the first revoke, from the journal
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    // the login after the restart journals its own session record; the replay adds nothing to that
+    let rebooted = journal_frames(&h).len();
+    let (s, _, again) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!((s, again.as_str()), (202, r.as_str()));
+    assert_eq!(journal_frames(&h).len(), rebooted);
+    assert_eq!(revoked_audits(&h).len(), 1);
+}
+
+/// The floor is the max over the scope and never lowered: A (`security_version` 5) on cp-023 and B (same package,
+/// `security_version` 3) on cp-020 are both active; revoking A writes 6; revoking B, whose own floor would be 4, writes
+/// 6 too (the package-name half of the scope). DENY: A's revoke key on B is `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn a_second_revoke_in_the_scope_never_lowers_the_floor() {
+    let d = tmp("install-revoke-max");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let b = stage_provider(&d.0, &manifest("b", 3), "nv-stx-fixture", "0.3.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ia = install(&h, &admin, "ik_install_a_0001", &a, "cp-023", "0");
+    let ib = install(&h, &admin, "ik_install_b_0001", &b, "cp-020", "0");
+    drop(helper);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &ia);
+    assert_eq!(
+        (s, json(&r)["revocation_floor"].as_str()),
+        (202, Some("6")),
+        "{r}"
+    );
+    revoke_refused(&h, &admin, RV_KEY, &ib, (409, "ERR_IDEMPOTENCY_KEY_REUSED"));
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_b_01"), &ib);
+    assert_eq!(
+        (s, json(&r)["revocation_floor"].as_str()),
+        (202, Some("6")),
+        "{r}"
+    );
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.floor, last.artifact),
+        (InstallationState::Revoked, Some(6), b.0)
+    );
+    let floors: Vec<u64> = revoked_audits(&h)
+        .iter()
+        .map(|a| a.1.revocation_floor)
+        .collect();
+    assert_eq!(floors, [6, 6]);
+}
+
+/// The floor's edges at create, with S = 5 the revoked release's `security_version` (floor 6). DENY, each 403 with
+/// nothing journalled: the revoked digest itself (`DEP_ARTIFACT_REVOKED`, 5d-a's exact match kept); another release of
+/// the same package at S on the same instance and on the other instance (`DEP_ROLLBACK_REFUSED`: by instance, and by
+/// package name). ALLOW: a different package on the other instance; the same package at S + 1 on the instance.
+#[test]
+fn a_release_below_the_floor_is_refused_and_one_at_the_floor_installs() {
+    let d = tmp("install-revoke-edges");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let same = stage_provider(&d.0, &manifest("same", 5), "nv-stx-fixture", "0.5.1");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    refused(
+        &h,
+        &admin,
+        "ik_install_edge_0001",
+        &body(&a, "cp-023", "1"),
+        "DEP_ARTIFACT_REVOKED",
+    );
+    refused(
+        &h,
+        &admin,
+        "ik_install_edge_0002",
+        &body(&same, "cp-023", "1"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+    refused(
+        &h,
+        &admin,
+        "ik_install_edge_0003",
+        &body(&same, "cp-020", "0"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+    install(&h, &admin, "ik_install_edge_0004", &other, "cp-020", "0");
+    install(&h, &admin, "ik_install_edge_0005", &next, "cp-023", "1");
+    drop(helper);
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.artifact, last.generation),
+        (InstallationState::Active, next.0, 2)
+    );
+}
+
+/// The floor survives the removal: revoke (floor 6), then `DELETE` (the version-3 record keeps key 7). DENY: S = 5 on
+/// the instance is still `DEP_ROLLBACK_REFUSED`. ALLOW: S + 1 installs.
+#[test]
+fn the_floor_survives_the_removal_of_the_revoked_installation() {
+    let d = tmp("install-revoke-removed");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let same = stage_provider(&d.0, &manifest("same", 5), "nv-stx-fixture", "0.5.1");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let (s, _, r) = ask(
+        &h,
+        request(
+            "DELETE",
+            &format!("{INSTALLATIONS_PATH}/{id}"),
+            Some(&admin),
+            "idempotency-key: ik_install_remove_0001\r\n",
+            b"",
+        ),
+    );
+    assert_eq!(s, 200, "{r}");
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.floor),
+        (InstallationState::Removed, Some(6))
+    );
+    refused(
+        &h,
+        &admin,
+        "ik_install_removed_0001",
+        &body(&same, "cp-023", "1"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+    install(&h, &admin, "ik_install_removed_0002", &next, "cp-023", "1");
+    drop(helper);
+}
+
+/// The scope is the fail-closed union. DENY: the floor under cp-023 refuses the same package on cp-020 (by name);
+/// once the revoked installation is removed and its release is no longer staged, the floor still refuses another
+/// package on cp-023 (by instance). ALLOW: that package on cp-020, where neither half of the scope reaches.
+#[test]
+fn the_floor_counts_by_instance_once_the_revoked_release_is_no_longer_staged() {
+    let d = tmp("install-revoke-union");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let same = stage_provider(&d.0, &manifest("same", 5), "nv-stx-fixture", "0.5.1");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":2}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    refused(
+        &h,
+        &admin,
+        "ik_install_union_0001",
+        &body(&same, "cp-020", "0"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+    let (s, _, r) = ask(
+        &h,
+        request(
+            "DELETE",
+            &format!("{INSTALLATIONS_PATH}/{id}"),
+            Some(&admin),
+            "idempotency-key: ik_install_remove_0001\r\n",
+            b"",
+        ),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (s, _, r) = ask(
+        &h,
+        request(
+            "DELETE",
+            &format!("{}/{a}", nv_stx_mgmt_api::package::STAGED_PATH),
+            Some(&admin),
+            "idempotency-key: ik_staged_remove_0001\r\n",
+            b"",
+        ),
+    );
+    assert_eq!(s, 204, "{r}");
+    assert!(h.packages.as_ref().unwrap().staged_record(&a).is_err());
+    refused(
+        &h,
+        &admin,
+        "ik_install_union_0002",
+        &body(&other, "cp-023", "1"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+    install(&h, &admin, "ik_install_union_0003", &other, "cp-020", "0");
+    drop(helper);
+}
+
+/// The prior-state rules. DENY, each journalling nothing: an installation still activating (no helper answer, its
+/// operation not terminal) and a failed one are 409 `EXT_INSTALLATION_ACTIVE`; a removed one is the concealed 404.
+/// ALLOW: an active installation whose desired state is `disabled` is revoked, its desired state kept.
+#[test]
+fn only_an_active_installation_is_revoked() {
+    // activating: no helper answers
+    let d = tmp("install-revoke-pending");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&a, "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let pending = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    revoke_refused(
+        &h,
+        &admin,
+        RV_KEY,
+        &pending,
+        (409, "EXT_INSTALLATION_ACTIVE"),
+    );
+
+    // failed: the helper refuses the release
+    let d = tmp("install-revoke-failed");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&a, "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let v = json(&r);
+    let failed = v["installation_id"].as_str().unwrap().to_owned();
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    drop(helper);
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Failed
+    );
+    revoke_refused(
+        &h,
+        &admin,
+        RV_KEY,
+        &failed,
+        (409, "EXT_INSTALLATION_ACTIVE"),
+    );
+
+    // disabled, then revoked; and removed
+    let d = tmp("install-revoke-disabled");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let b = stage_provider(&d.0, &manifest("b", 5), "nv-stx-fixture", "0.5.1");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    // installed before the revoke: afterwards the floor (by package name) would refuse it
+    let other = install(&h, &admin, "ik_install_b_0001", &b, "cp-020", "0");
+    drop(helper);
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_01"),
+        &id,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    // the SEAM-19 owner's ruling: the revoked record is version 4 and keeps no desired state (no key 8)
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (
+            last.state,
+            last.desired,
+            last.floor,
+            last.reason.as_deref(),
+            last.payload_version()
+        ),
+        (
+            InstallationState::Revoked,
+            DesiredState::Enabled,
+            Some(6),
+            Some(REASON),
+            irec::PAYLOAD_VERSION_REVOKED
+        )
+    );
+    // DENY: a revoked installation takes no desired-state change, a disable included: 403, nothing journalled
+    let before = journal_frames(&h).len();
+    for (key, want) in [
+        ("ik_install_disable_03", "disabled"),
+        ("ik_install_enable_03", "enabled"),
+    ] {
+        let (s, _, r) = patch(&h, &admin, Some(key), &id, Some("\"r4\""), &desired(want));
+        assert_eq!(
+            (s, detail(&r)),
+            (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+            "{want}: {r}"
+        );
+    }
+    assert_eq!(journal_frames(&h).len(), before);
+    // removed: another installation, disabled and removed, is the concealed 404 to a revoke
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_02"),
+        &other,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let (s, _, r) = ask(
+        &h,
+        request(
+            "DELETE",
+            &format!("{INSTALLATIONS_PATH}/{other}"),
+            Some(&admin),
+            "idempotency-key: ik_install_remove_0001\r\n",
+            b"",
+        ),
+    );
+    assert_eq!(s, 200, "{r}");
+    let before = journal_frames(&h).len();
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0003"), &other);
+    assert_eq!((s, json(&r).get("detail_code")), (404, None), "{r}");
+    assert_eq!(journal_frames(&h).len(), before);
+}
+
+/// Deletes the kept manifest of staged release `digest` under `d` (the file `release_security_version` reads).
+fn drop_kept_manifest(d: &Path, digest: &ArtifactDigest) {
+    let path = staged_manifest::path(&d.join("packages/staged"), digest);
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+}
+
+/// The XO's ruling (2): an unreadable kept manifest refuses the revoke itself. DENY: an active installation whose
+/// release's kept manifest is gone is refused 422 `DEP_MANIFEST_UNKNOWN_REQUIRED` (non-retryable `validation_failed`:
+/// "the artifact manifest is invalid"), with nothing journalled (no record, no operation, no audit), the installation
+/// still `active` with no floor anywhere; the create-time check is unchanged: a release of a floored scope whose
+/// manifest is unreadable is still refused `DEP_ROLLBACK_REFUSED` (fail closed). PRESERVE: the same revoke on a
+/// release whose manifest reads writes its floor.
+#[test]
+fn a_revoke_whose_kept_manifest_is_unreadable_is_refused_and_writes_nothing() {
+    let d = tmp("install-revoke-unreadable");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let gone = stage_provider(&d.0, &manifest("gone", 7), "nv-stx-fixture", "0.7.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":3}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ia = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let io = install(&h, &admin, "ik_install_other_01", &other, "cp-020", "0");
+    drop(helper);
+    // DENY: the other release's kept manifest is gone
+    drop_kept_manifest(&d.0, &other);
+    let before = journal_frames(&h).len();
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &io);
+    assert_eq!(
+        (s, detail(&r)),
+        (422, "DEP_MANIFEST_UNKNOWN_REQUIRED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "no record, operation or audit"
+    );
+    assert!(revoked_audits(&h).is_empty());
+    assert!(
+        installs(&h)
+            .iter()
+            .all(|r| r.floor.is_none() && r.reason.is_none())
+    );
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.installation_id.to_text(), last.state),
+        (io.clone(), InstallationState::Active)
+    );
+    // PRESERVE: a release whose manifest reads is revoked under a new key, its floor written
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0004"), &ia);
+    assert_eq!(
+        (s, json(&r)["revocation_floor"].as_str()),
+        (202, Some("6")),
+        "{r}"
+    );
+    // the create-time check is unchanged: a release of the floored scope whose manifest is unreadable is refused
+    drop_kept_manifest(&d.0, &gone);
+    refused(
+        &h,
+        &admin,
+        "ik_install_gone_0001",
+        &body(&gone, "cp-023", "1"),
+        "DEP_ROLLBACK_REFUSED",
+    );
+}
+
+/// The revoke body (SEAM-17 §3.14.3 `RevokeRequest`, the XO's ruling (1)). DENY, each 422 with nothing journalled:
+/// `reason` missing, empty, 257 bytes, with a control character, with U+202E (a Cf character), shaped like a token or
+/// a key (field `reason`); `mode` `bogus` (field `mode`); a `deadline_s` member, a non-string mode and an empty body
+/// (`MGT_FIELD_INVALID`, the strict parse). ALLOW: `mode` `cancel` on one installation and the default `drain` on
+/// another, each a version-4 record holding the reason exactly and an audit event holding the mode (never the
+/// reason); the view shows both reason and floor. Replay: the same key and body answers the first revoke and writes
+/// nothing; the same key with another reason or another mode is `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn the_revoke_body_is_checked_and_its_reason_and_mode_recorded() {
+    let d = tmp("install-revoke-body");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":2}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ia = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let io = install(&h, &admin, "ik_install_other_01", &other, "cp-020", "0");
+    drop(helper);
+    let before = journal_frames(&h).len();
+    let j = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+    let long = "r".repeat(257);
+    for (b, field) in [
+        (j(serde_json::json!({})), Some("reason")),
+        (j(serde_json::json!({ "mode": "drain" })), Some("reason")),
+        (j(serde_json::json!({ "reason": "" })), Some("reason")),
+        (j(serde_json::json!({ "reason": long })), Some("reason")),
+        (
+            j(serde_json::json!({ "reason": "leak\r\nX-Injected: 1" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "leak \u{202E}kael" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "nvx1a_0123456789abcdefghijklmnopqrstuv" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "-----BEGIN CERTIFICATE----- MIIEvQ" })),
+            Some("reason"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "mode": "bogus" })),
+            Some("mode"),
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "deadline_s": 30 })),
+            None,
+        ),
+        (
+            j(serde_json::json!({ "reason": "x", "mode": { "drain": { "deadline_s": 30 } } })),
+            None,
+        ),
+        (b"".to_vec(), None),
+    ] {
+        let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &b);
+        assert_eq!(
+            (s, detail(&r)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{r}"
+        );
+        assert_eq!(
+            json(&r)["field_errors"][0]["field_id"].as_str(),
+            field,
+            "{r}"
+        );
+        assert_eq!(journal_frames(&h).len(), before, "nothing journalled: {r}");
+    }
+    assert!(revoked_audits(&h).is_empty());
+    // ALLOW: cancel, with a multi-byte reason kept exactly
+    let reason = "clé divulguée — release 0.5.0 withdrawn";
+    let cancel = j(serde_json::json!({ "reason": reason, "mode": "cancel" }));
+    let (s, _, first) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &cancel);
+    assert_eq!(s, 202, "{first}");
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref(), last.payload_version()),
+        (
+            InstallationState::Revoked,
+            Some(reason),
+            irec::PAYLOAD_VERSION_REVOKED
+        )
+    );
+    // the replay: the same key and body
+    let written = journal_frames(&h).len();
+    let (s, head, again) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &cancel);
+    assert_eq!((s, again.as_str()), (202, first.as_str()), "{head}");
+    assert!(head.contains("idempotent-replayed"), "{head}");
+    // DENY: the same key with another reason, or another mode
+    for b in [
+        j(serde_json::json!({ "reason": "another reason", "mode": "cancel" })),
+        j(serde_json::json!({ "reason": reason })),
+        j(serde_json::json!({ "reason": reason, "mode": "drain" })),
+    ] {
+        let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &ia, &b);
+        assert_eq!(
+            (s, detail(&r)),
+            (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned()),
+            "{r}"
+        );
+    }
+    assert_eq!(
+        journal_frames(&h).len(),
+        written,
+        "no replay or reuse writes"
+    );
+    // ALLOW: the default mode, drain
+    let (s, _, r) = revoke(&h, Some(&admin), Some("ik_install_revoke_0005"), &io);
+    assert_eq!(s, 202, "{r}");
+    let modes: Vec<i32> = revoked_audits(&h).iter().map(|a| a.1.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            ExtTeardownMode::Cancel as i32,
+            ExtTeardownMode::Drain as i32
+        ]
+    );
+    for text in [reason, REASON] {
+        assert!(
+            !journal_frames(&h)
+                .iter()
+                .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+                .any(|f| f.payload.windows(text.len()).any(|w| w == text.as_bytes())),
+            "the reason never reaches the audit stream"
+        );
+    }
+    // the view: reason and floor
+    let (s, _, v) = view(&h, &admin, &ia);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        (
+            json(&v)["state"].as_str(),
+            json(&v)["reason"].as_str(),
+            json(&v)["revocation_floor"].as_str()
+        ),
+        (Some("revoked"), Some(reason), Some("6"))
+    );
+    let (_, _, v) = view(&h, &admin, &io);
+    assert_eq!(
+        (
+            json(&v)["reason"].as_str(),
+            json(&v)["revocation_floor"].as_str()
+        ),
+        (Some(REASON), Some("3"))
+    );
+}
+
+/// The `0x8032` key 25 rule's Cf table (`nv_stx_config::installation_record::is_format_char`, an L1 copy) equals
+/// SEAM-16 V12's (`nv_stx_package::extension::is_format_char`) over every `char`, so the reason's rule and the plugin
+/// message's rule are one rule.
+#[test]
+fn the_reason_rule_and_v12_share_one_format_character_table() {
+    let mut cf = 0;
+    for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        assert_eq!(
+            irec::is_format_char(c),
+            nv_stx_package::extension::is_format_char(c),
+            "{c:?}"
+        );
+        cf += usize::from(irec::is_format_char(c));
+    }
+    assert_eq!(cf, 170, "Unicode 16.0.0 has 170 Cf code points");
+}
+
+/// node.toml's interim `[providers]`, hosting cp-023 and cp-020.
+fn both_hosted() -> Providers {
+    Providers {
+        hosted: vec![CP023.instance.to_owned(), CP020.instance.to_owned()],
+    }
+}
+
+/// Whether `instance` is in the run set of `p`'s journal over cp-023 and cp-020 (S2.2 task 5d-b-1: the supervisors'
+/// boot start set is the run set, built from the journal at start and after every `0x8032` append).
+fn boot_start(p: &PackageHost, instance: &str) -> bool {
+    run_set(&*p.journal.lock().unwrap(), &both_hosted())
+        .unwrap()
+        .contains_key(instance)
+}
+
+/// The seq of `instance`'s entry in the stop set of `p`'s journal (S2.2 task 5d-b), if any.
+fn stop_seq(p: &PackageHost, instance: &str) -> Option<u64> {
+    desired_sets(&*p.journal.lock().unwrap(), &both_hosted())
+        .unwrap()
+        .1
+        .get(instance)
+        .copied()
+}
+
+/// [`instance_revoked`] over `h`'s journal records.
+fn revoked_now(h: &Arc<ClaimHost>, instance: &str) -> bool {
+    let records = installs(h);
+    let all: Vec<&InstallationRecord> = records.iter().collect();
+    instance_revoked(&all, instance)
+}
+
+/// The seq of installation `id`'s latest `0x8032` frame in `h`'s journal.
+fn latest_seq_of(h: &Arc<ClaimHost>, id: &str) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version)
+                    .unwrap()
+                    .installation_id
+                    .to_text()
+                    == id
+        })
+        .unwrap()
+        .seq
+}
+
+/// The XO's security ruling: a revoked installation never starts at boot. The start set (the run set since S2.2 task
+/// 5d-b-1) is rebuilt from the journal frames after a restart. DENY: cp-023's current installation (A, generation 1) is
+/// revoked through the route, then a create of another release on cp-023 fails, so the instance's newest `0x8032`
+/// record is that failed installation's, not A's `revoked` one. After the restart cp-023 is not in the run set (A is
+/// still the current installation), the stop set binds it to A's revoked record, and the provider set starts no
+/// supervisor for it. ALLOW: the hosted sibling cp-020, with an active installation of another
+/// package, stays in the set; a node.toml-hosted instance with no record starts; and once a newer release activates on
+/// cp-023 at generation 2, cp-023 is in the set again.
+#[test]
+fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
+    let d = tmp("install-revoke-start-set");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    // ALLOW: node.toml hosts both instances and neither has a record: both start
+    assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    install(&h, &admin, "ik_install_start_0001", &other, "cp-020", "0");
+    drop(helper);
+    assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    // a failed create on cp-023 after the revoke: the instance's newest record is no longer A's
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_start_0002",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    drop(helper);
+    // "restart": a new host over the same journal, so both predicates are rebuilt from its frames
+    drop(p);
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let newest = installs(&h)
+        .into_iter()
+        .rev()
+        .find(|r| r.instance.as_str() == CP023.instance)
+        .unwrap();
+    assert_ne!(newest.installation_id.to_text(), id);
+    assert_eq!(newest.state, InstallationState::Failed);
+    // DENY: the current installation, A, is revoked; it is not removed: the stop set binds cp-023 to A's own revoked
+    // record, not to the later failed installation's
+    assert!(revoked_now(&h, CP023.instance));
+    assert_eq!(stop_seq(&p, CP023.instance), Some(latest_seq_of(&h, &id)));
+    assert!(!boot_start(&p, CP023.instance));
+    // ALLOW: the sibling instance is neither, and starts
+    assert!(!revoked_now(&h, CP020.instance));
+    assert_eq!(stop_seq(&p, CP020.instance), None);
+    assert!(boot_start(&p, CP020.instance));
+    // DENY: the provider set starts no supervisor for the revoked instance and reports it not installed
+    let dir = d.0.clone();
+    let set = ProviderSet::new(
+        Providers {
+            hosted: vec![CP023.instance.to_owned()],
+        },
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    );
+    set.reconcile(&p.journal);
+    let [s23, _] = set.statuses();
+    assert_eq!(
+        s23.get(),
+        crate::mgmt::providers::ProviderState::NotInstalled
+    );
+    // ALLOW: a newer release activates on cp-023 at generation 2 and becomes the current installation
+    let helper = FakeHelper::start(&d.0, executes);
+    install(&h, &admin, "ik_install_start_0003", &next, "cp-023", "1");
+    drop(helper);
+    assert!(!revoked_now(&h, CP023.instance));
+    assert_eq!(stop_seq(&p, CP023.instance), None);
+    assert!(boot_start(&p, CP023.instance));
+}
+
+/// The XO's ruling: revoking a replaced installation that is still `active` is allowed. A (generation 1) on cp-023 is
+/// replaced by B at generation 2, and B becomes current while A's latest record stays `active`. ALLOW: A's revoke is
+/// 202. DENY: A's re-enable is 403 `DEP_ARTIFACT_REVOKED`, with nothing journalled. ALLOW: after a restart, cp-023 (B
+/// current) is in the boot start set, and `instance_revoked` is false.
+#[test]
+fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
+    let d = tmp("install-revoke-replaced");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let b = stage_provider(&d.0, &manifest("b", 6), "nv-stx-fixture", "0.6.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let b_id = install(&h, &admin, "ik_install_replace_0001", &b, "cp-023", "1");
+    drop(helper);
+    let latest = |h: &Arc<ClaimHost>, id: &str| {
+        installs(h)
+            .into_iter()
+            .rev()
+            .find(|r| r.installation_id.to_text() == id)
+            .unwrap()
+    };
+    // A is replaced but still active; B is current at generation 2
+    assert_eq!(latest(&h, &a_id).state, InstallationState::Active);
+    let current = |h: &Arc<ClaimHost>| {
+        crate::mgmt::installations::current_installation(&installs(h), CP023.instance)
+            .map(|(id, g)| (id.to_text(), g))
+    };
+    assert_eq!(current(&h), Some((b_id.clone(), 2)));
+    // ALLOW: the revoke of A
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(latest(&h, &a_id).state, InstallationState::Revoked);
+    // DENY: A's re-enable, nothing journalled
+    let revision = installs(&h)
+        .iter()
+        .filter(|r| r.installation_id.to_text() == a_id)
+        .count();
+    let if_match = format!("\"r{revision}\"");
+    let before = journal_frames(&h).len();
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_enable_0001"),
+        &a_id,
+        Some(if_match.as_str()),
+        &desired("enabled"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled: {r}");
+    // ALLOW: after a restart B is current, cp-023 is not revoked, and it starts
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    assert_eq!(current(&h), Some((b_id, 2)));
+    assert!(!revoked_now(&h, CP023.instance));
+    assert_eq!(stop_seq(&p, CP023.instance), None);
+    assert!(boot_start(&p, CP023.instance));
+}
+
+/// [`instance_revoked`] over hand-built records, a pure function with no journal. It reads the current installation's
+/// own latest record, never the instance's newest. DENY: A's latest record is a version-1-shaped `revoked` (no reason),
+/// with a newer installation's `failed` record after it; an instance whose only installation was never active but
+/// whose latest record is `revoked` (fail closed). ALLOW: no record at all; another instance; A revoked once C activated
+/// at generation 2 (A was superseded); and C active after A's revoke.
+#[test]
+fn instance_revoked_reads_the_current_installations_own_latest_record() {
+    let d = tmp("install-revoke-pure");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    install(&h, &admin, KEY, &a, "cp-023", "0");
+    drop(helper);
+    let template = installs(&h).last().cloned().unwrap();
+    assert_eq!(template.state, InstallationState::Active);
+    let rec = |byte: u8, generation: u64, state: InstallationState| InstallationRecord {
+        installation_id: InstallationId::from_bytes([byte; 16]).unwrap(),
+        generation,
+        state,
+        desired: DesiredState::Enabled,
+        dep_code: None,
+        floor: (state == InstallationState::Revoked).then_some(6),
+        removal: None,
+        reason: None,
+        ..template.clone()
+    };
+    let a_active = rec(0xa1, 1, InstallationState::Active);
+    let a_revoked = rec(0xa1, 1, InstallationState::Revoked);
+    let b_failed = rec(0xb1, 2, InstallationState::Failed);
+    let c_active = rec(0xc1, 2, InstallationState::Active);
+    let d_revoked = rec(0xd1, 1, InstallationState::Revoked);
+    let on = |records: &[&InstallationRecord], instance: &str| instance_revoked(records, instance);
+    // DENY
+    assert!(on(&[&a_active, &a_revoked, &b_failed], CP023.instance));
+    assert!(on(&[&d_revoked], CP023.instance));
+    // ALLOW
+    assert!(!on(&[], CP023.instance));
+    assert!(!on(&[&a_active, &a_revoked, &b_failed], CP020.instance));
+    assert!(!on(&[&a_active, &c_active, &a_revoked], CP023.instance));
+    assert!(!on(
+        &[&a_active, &a_revoked, &b_failed, &c_active],
+        CP023.instance
+    ));
+}
