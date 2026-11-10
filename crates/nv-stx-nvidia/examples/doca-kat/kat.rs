@@ -12,6 +12,9 @@
 //!   frame-checked; liblz4 1.10.0 `reference` and CP-010 `software`), plus one negative: each frame vector with its
 //!   end mark cut short. One `Codec::Lz4` task each; the outcome is recorded per vector (SEAM-10 OD-FFI-15: which forms
 //!   the DOCA decompression path accepts is the question, so a refusal is a fact, not a failure).
+//! - DEFLATE: every `vector` of `deflate-vectors.v1.txt` beside this file (raw RFC 1951 from Python zlib at levels
+//!   0, 1, 6 and 9 over the CP-010 plaintexts; `tools/fixture-ref/deflate_kat_ref.py`), plus one negative each: the
+//!   stream cut 2 bytes short, which must never decode to the plaintext. One `Codec::Deflate` task each.
 //!
 //! SEAM-26 / WP-M0-09 task 2 (F44): an engine is opened only on a device a recorded delegation names
 //! ([`Delegation::admits`]); the gate runs before the shim is loaded.
@@ -357,7 +360,50 @@ pub(crate) fn lz4_vectors(text: &str) -> Result<Vec<Lz4Vector>, String> {
     Ok(out)
 }
 
-/// One KAT outcome line (`kind` ec-encode, ec-recover or lz4).
+/// Parses the DEFLATE file into one vector per `level-N/case` (`reference`), plus each with its stream cut 2 bytes
+/// short (the negative: an inflater must report the stream incomplete, never the plaintext).
+pub(crate) fn deflate_vectors(text: &str) -> Result<Vec<Lz4Vector>, String> {
+    let bs = blocks(text);
+    let mut plain = BTreeMap::new();
+    for b in &bs {
+        if let (Some(c), Some(p)) = (b.get("case"), b.get("plaintext")) {
+            plain.insert(c.clone(), unhex(p)?);
+        }
+    }
+    let mut out = Vec::new();
+    for b in &bs {
+        let Some(v) = b.get("vector") else { continue };
+        let (form, case) = v
+            .split_once('/')
+            .ok_or_else(|| format!("vector {v:?} is not form/case"))?;
+        let p = plain
+            .get(case)
+            .ok_or_else(|| format!("vector {v}: no plaintext for {case}"))?;
+        let blob = unhex(
+            b.get("reference")
+                .ok_or_else(|| format!("vector {v}: no reference"))?,
+        )?;
+        if blob.len() > 2 {
+            out.push(Lz4Vector {
+                name: format!("{form}/{case}/truncated-stream"),
+                form: form.to_owned(),
+                blob: blob[..blob.len() - 2].to_vec(),
+                plaintext: p.clone(),
+                negative: true,
+            });
+        }
+        out.push(Lz4Vector {
+            name: format!("{form}/{case}/reference"),
+            form: form.to_owned(),
+            blob,
+            plaintext: p.clone(),
+            negative: false,
+        });
+    }
+    Ok(out)
+}
+
+/// One KAT outcome line (`kind` ec-encode, ec-recover, lz4 or deflate).
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct Outcome {
     pub(crate) kind: &'static str,
@@ -604,6 +650,27 @@ pub(crate) fn run_lz4(
     rounds: u32,
     late: &mut u32,
 ) -> Result<Vec<Outcome>, String> {
+    run_decompress(dev, vectors, Codec::Lz4, "lz4", rounds, late)
+}
+
+/// One raw DEFLATE decompress task per vector.
+pub(crate) fn run_deflate(
+    dev: &Arc<Device>,
+    vectors: &[Lz4Vector],
+    rounds: u32,
+    late: &mut u32,
+) -> Result<Vec<Outcome>, String> {
+    run_decompress(dev, vectors, Codec::Deflate, "deflate", rounds, late)
+}
+
+fn run_decompress(
+    dev: &Arc<Device>,
+    vectors: &[Lz4Vector],
+    codec: Codec,
+    kind: &'static str,
+    rounds: u32,
+    late: &mut u32,
+) -> Result<Vec<Outcome>, String> {
     let mut eng = Engine::open(dev, EngineKind::Decompress, EngineConfig::default())
         .map_err(e("engine_open decompress"))?;
     let mut res = Vec::new();
@@ -618,17 +685,17 @@ pub(crate) fn run_lz4(
             OWNER,
             n as u64,
             Op::Decompress {
-                codec: Codec::Lz4,
+                codec,
                 src,
                 dst,
                 expected_out: pl as u64,
             },
         );
         res.push(match sub {
-            Err(x) => refused("lz4", &v.name, x),
+            Err(x) => refused(kind, &v.name, x),
             Ok(_) => {
                 let done = wait(&mut eng, n as u64, rounds, late)?;
-                outcome("lz4", &v.name, done, pl as u64, || {
+                outcome(kind, &v.name, done, pl as u64, || {
                     let mut got = vec![0u8; pl];
                     r.read(sl as u64, &mut got).map_err(e("read"))?;
                     Ok(got == v.plaintext)
@@ -646,6 +713,8 @@ pub(crate) struct Score {
     pub(crate) ec_failed: usize,
     /// Accepted LZ4 tasks whose output is wrong: a positive that does not match, or a negative that decodes.
     pub(crate) lz4_wrong_output: usize,
+    /// The same for DEFLATE.
+    pub(crate) deflate_wrong_output: usize,
     /// Tasks with no completion within the poll bound.
     pub(crate) no_data: usize,
     /// 0 pass, 1 a failure or quarantined memory, 2 NO DATA (no failure, but a task never completed).
@@ -653,20 +722,31 @@ pub(crate) struct Score {
 }
 
 pub(crate) fn is_negative(o: &Outcome) -> bool {
-    o.case.ends_with("/truncated-end-mark")
+    o.case.ends_with("/truncated-end-mark") || o.case.ends_with("/truncated-stream")
+}
+
+/// A decompress outcome (LZ4 or DEFLATE), as opposed to an EC one.
+pub(crate) fn is_decompress(o: &Outcome) -> bool {
+    o.kind == "lz4" || o.kind == "deflate"
 }
 
 pub(crate) fn score(all: &[Outcome], quarantined_bytes: u64) -> Score {
     let ec_failed = all
         .iter()
-        .filter(|o| o.kind != "lz4" && !o.no_data && !(o.accepted && o.matches))
+        .filter(|o| !is_decompress(o) && !o.no_data && !(o.accepted && o.matches))
         .count();
-    let lz4_wrong_output = all
-        .iter()
-        .filter(|o| o.kind == "lz4" && o.accepted && (o.matches == is_negative(o)))
-        .count();
+    let wrong = |kind: &str| {
+        all.iter()
+            .filter(|o| o.kind == kind && o.accepted && (o.matches == is_negative(o)))
+            .count()
+    };
+    let (lz4_wrong_output, deflate_wrong_output) = (wrong("lz4"), wrong("deflate"));
     let no_data = all.iter().filter(|o| o.no_data).count();
-    let exit = if ec_failed > 0 || lz4_wrong_output > 0 || quarantined_bytes > 0 {
+    let exit = if ec_failed > 0
+        || lz4_wrong_output > 0
+        || deflate_wrong_output > 0
+        || quarantined_bytes > 0
+    {
         1
     } else if no_data > 0 {
         2
@@ -676,6 +756,7 @@ pub(crate) fn score(all: &[Outcome], quarantined_bytes: u64) -> Score {
     Score {
         ec_failed,
         lz4_wrong_output,
+        deflate_wrong_output,
         no_data,
         exit,
     }

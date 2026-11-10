@@ -1,0 +1,8 @@
+{
+  "description": "Hand-written golden values for the TEL domain, partial (SEAM-20 §3.4 layout: domain 0x12 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0). Each value is \"<u32 hex> <kind> <default retry> <default effect>\". TEL_AUDIT_RESERVE_FULL is the first SEAM-18 §6 code, copied from SEAM-20 §3.6's TEL row (resource_exhausted, after_change) and SEAM-18 §3.7 (the tier is checked before any side effect, effect none). TEL_AUDIT_SINK_UNQUALIFIED is the third §6 code; until the SEAM-18 docs PR lands, its oracle is the SEAM-18 owner's ruling S1 of 9 November 2026 (§6 retry no and 422; 422 is validation_failed under SEAM-20 OD-ERR-04; refused before any side effect, effect none), not seam text. Ordinal 2 is not registered. Independent of the generator and of schemas/errors/tel.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x12",
+  "codes": {
+    "TEL_AUDIT_RESERVE_FULL": "0x12000001 resource_exhausted after_change none",
+    "TEL_AUDIT_SINK_UNQUALIFIED": "0x12000003 validation_failed no none"
+  }
+}
