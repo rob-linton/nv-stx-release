@@ -238,6 +238,8 @@ struct Card {
     sessions: Mutex<HashMap<String, CardSession>>,
     calls: Mutex<Vec<(String, String)>>,
     core: Mutex<core_upgrade::CoreCard>,
+    /// WP-D1-02 task 5: the `S/plugin-installations` and `/v1/operations` half ([`install::InstallCard`]).
+    inst: Mutex<install::InstallCard>,
 }
 
 impl Card {
@@ -317,6 +319,9 @@ impl CardLink for Card {
             .lock()
             .unwrap()
             .push((op.method.name().to_owned(), op.path.clone()));
+        if install::is_route(&op.path) {
+            return Ok(self.install_route(&op));
+        }
         if !op.path.starts_with(UPLOADS_PATH) {
             return Ok(self.core_route(node, &op));
         }
@@ -406,7 +411,7 @@ impl CardLink for Card {
 }
 
 fn create(c: &Console, who: &str, key: &str, b: &[u8]) -> Answer {
-    create_blocking(c, who, key, b)
+    create_blocking(c, who, None, key, b)
 }
 
 /// DENY: a read-only administrator is refused before anything (no job, no call); a role taken away after create fails
@@ -943,8 +948,12 @@ fn a_replay_answers_the_same_job_and_the_job_survives_a_reopen() {
     for (b, want) in [
         (body(&e.artifact, &[&nd, &other]), err::ERR_UNSUPPORTED),
         (
-            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "uninstall"})).unwrap(),
             err::ERR_UNSUPPORTED,
+        ),
+        (
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            mgt::MGT_FIELD_INVALID,
         ),
         (body("sha256:XYZ", &[&nd]), err::ERR_MALFORMED_MESSAGE),
         (body(&e.artifact, &["nd_not-an-id"]), err::ERR_MALFORMED_MESSAGE),
@@ -999,3 +1008,4 @@ fn job_paths_parse() {
 }
 
 mod core_upgrade;
+mod install;

@@ -20,12 +20,14 @@
 //! the first and then replays it. The `202` never carries the device code.
 //!
 //! Interim (nv-stx3's rulings R2 and R4 of 7 November 2026; seam rows in the docs PR):
-//! - `Idempotency-Key` is required and checked before the body is read. Replays are matched in process memory, keyed by
-//!   (principal, key), at most [`MAX_REPLAYS`] (the oldest is forgotten first): the same request gets the first answer
-//!   again (a `202` with `Idempotent-Replayed: true`, or the same refusal), a different one
-//!   `ERR_IDEMPOTENCY_KEY_REUSED`. "The same" is SEAM-20 §3.16's binding digest (CT-ERR-14): node authority, the
-//!   actor, the route's operationId and template, and the RFC 8785 canonical body, so whitespace and member order do
-//!   not matter and a body with no canonical form is malformed. A restart forgets them.
+//! - `Idempotency-Key` is required and checked before the body is read. A `202` is recorded durably: batch 2 carries
+//!   its `0x0042` IdempotencyRecord ([`super::idempotency`], SEAM-17 §3.6), so the same binding gets the first `202`
+//!   again with `Idempotent-Replayed: true` across restarts, and a different one `ERR_IDEMPOTENCY_KEY_REUSED`. "The
+//!   same" is SEAM-20 §3.16's binding digest (CT-ERR-14): node authority, the actor, the route's operationId and
+//!   template, and the RFC 8785 canonical body, so whitespace and member order do not matter and a body with no
+//!   canonical form is malformed. A refusal after batch 1 is not a committed outcome and is never recorded (SEAM-20
+//!   §3.16); it is remembered in process memory only, keyed by (principal, key), at most [`MAX_REPLAYS`] (the oldest
+//!   is forgotten first), and a restart forgets it.
 //! - Trust is the pinned anchor only (ruling G2): a register without `expected_trust.ca_sha256` is refused before the
 //!   batch (nv-stx-mgmt-api).
 //! - Served only on `agent.mgmt` to an unrestricted `node.admin` session; the cluster listener refuses every
@@ -80,7 +82,6 @@ use nv_stx_console_proto::binding::{
     ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
 use nv_stx_console_proto::envelope::ReleaseReason;
-use nv_stx_errors::idempotency::{ActorScope, AuthorityScope, BindingTuple};
 use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
 use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, enroll_request_digest, enrollment_csr};
 use nv_stx_identity::floors::FloorStore;
@@ -117,19 +118,22 @@ use super::package::idempotency_key;
 use super::session::{Answer, Head, read_body};
 use renew::RenewStore;
 
-/// The most remembered replays (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
+/// The most remembered refusals (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
 pub(crate) const MAX_REPLAYS: usize = 1024;
+
+/// The register's operation name (route registry `system.console_bindings.create`), the idempotency binding's.
+const REGISTER_OPERATION: &str = "system.console_bindings.create";
 
 /// How long an unregister waits for a connected session to send `con.binding.released` and close (a bound of this
 /// host's, not a contract value: the notice is best effort and the channel ends either way).
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What a remembered register answered.
+/// What a register answered.
 #[derive(Clone)]
 enum Remembered {
-    /// The `202` body.
+    /// The `202` body (recorded in the journal by batch 2, never in memory).
     Accepted(Vec<u8>),
-    /// A refusal after batch 1 (the reservation stays counted).
+    /// A refusal after batch 1 (the reservation stays counted), remembered in memory only.
     Refused(Refusal),
 }
 
@@ -142,17 +146,13 @@ pub(crate) enum Unregistered {
     Already,
 }
 
-/// One remembered register: who, under which key, with which body, and what it answered.
-/// The register route's operationId and template, the binding digest's `operation_id` and `target` (no path IDs).
-const REGISTER_OPERATION: &str = "system.console_bindings.create";
-const REGISTER_TARGET: &str = "/v1/system/console-bindings";
-
+/// One remembered refusal: who, under which key, with which binding digest, and what it answered.
 struct Replay {
     principal: PrincipalId,
     key: String,
-    /// The SEAM-20 §3.16 binding digest ([`ConsoleHost::binding_digest`]), not a hash of the raw body.
-    body_digest: [u8; 32],
-    answer: Remembered,
+    /// The SEAM-20 §3.16 binding digest (`idempotency::Binding`), not a hash of the raw body.
+    digest: [u8; 32],
+    answer: Refusal,
 }
 
 struct Inner {
@@ -374,6 +374,11 @@ pub(crate) struct ConsoleHost {
     devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The packages store the channel's delegable upload routes are served from (WP-D1-02 E1).
     packages: Option<Arc<super::package::PackageHost>>,
+    /// The boot clock and node the register's `0x0042` records are stamped with and expire by
+    /// ([`ConsoleHost::with_retention`]; unwired: never stamped, never expired).
+    retention: super::idempotency::Retention,
+    /// The journal's `0x0042` frames, each decoded once ([`super::idempotency::Decoded`]).
+    idem_decoded: super::idempotency::Decoded,
 }
 
 /// The running channel task of one active binding.
@@ -410,6 +415,10 @@ struct Reserved {
     requested_actions: Vec<&'static str>,
     /// Key 12.
     ceiling: Vec<ActionGroup>,
+    /// The request's idempotency binding, recorded with the `202` in batch 2.
+    binding: super::idempotency::Binding,
+    /// The register's audit event (batch 1's `con.binding.requested`; batch 2 has no audit record, ruling G5).
+    audit_ref: nv_stx_types::id::AuditEventId,
 }
 
 /// Why the store did not open: a console record that does not decode, or a journal lock poisoned by a panic.
@@ -455,7 +464,16 @@ impl ConsoleHost {
             channel_timing: ChannelTiming::PRODUCTION,
             devmode: None,
             packages: None,
+            retention: super::idempotency::Retention::unwired(),
+            idem_decoded: super::idempotency::Decoded::default(),
         })
+    }
+
+    /// The boot clock and node the register's `0x0042` records are stamped with and expire by (SEAM-20 §3.16; XO
+    /// ruling, 10 November 2026).
+    pub(crate) fn with_retention(mut self, retention: super::idempotency::Retention) -> Self {
+        self.retention = retention;
+        self
     }
 
     /// The node's development-mode state, for the channel's HELLO keys 12 and 13 (WP-D1-01 T6a).
@@ -674,9 +692,12 @@ impl ConsoleHost {
                 groups
             }
         };
-        let body_digest = match self.binding_digest(principal, body) {
-            Ok(d) => d,
-            Err(r) => return refuse(r),
+        // SEAM-20 INV-ERR-24: (CT-ERR-14) the binding's body digest is SHA-256 of the RFC 8785 canonical body, so
+        // whitespace and member order do not matter; a body with no canonical form (not I-JSON: a duplicate member,
+        // say) is malformed, never hashed raw. The register body holds no secret input (SEAM-17 §3.10.5).
+        let body_digest = match jcs::body_digest_input(body, true, &[]) {
+            Ok(canonical) => sha256(&canonical),
+            Err(_) => return refuse(Refusal::problem(err::ERR_MALFORMED_MESSAGE)),
         };
         // one register at a time: a duplicate key waits for the first, then replays its answer
         let gate = Arc::clone(&self.gate).lock_owned().await;
@@ -684,15 +705,10 @@ impl ConsoleHost {
             Ok(r) => r,
             Err(a) => return a,
         };
-        // SEAM-17 INV-MGT-10: batch 1 is durable, so the rest runs to its remembered answer even if this request is
+        // SEAM-17 INV-MGT-10: batch 1 is durable, so the rest runs to its recorded answer even if this request is
         // cancelled (the listener's deadline is shorter than the console exchange's); a retry waits on the gate
-        let finish = tokio::spawn(Arc::clone(self).finish(
-            gate,
-            principal,
-            key.to_owned(),
-            body_digest,
-            reserved,
-        ));
+        let finish =
+            tokio::spawn(Arc::clone(self).finish(gate, principal, key.to_owned(), reserved));
         let answer = finish.await.unwrap_or_else(|e| {
             // only a panic in remember() or a runtime shutting down: fail closed
             tracing::error!(error = %e, "console bindings: the register's finish did not complete");
@@ -702,47 +718,6 @@ impl ConsoleHost {
             Remembered::Accepted(b) => Answer::Json(202, b),
             Remembered::Refused(r) => refuse(r),
         }
-    }
-
-    /// The record's SEAM-20 §3.16 binding digest: SHA-256 of the DM-CBE tuple (this node's authority, the system-scope
-    /// actor, the route's operationId and template, no `If-Match` or schema pin) over SHA-256 of the RFC 8785 body.
-    ///
-    /// # Errors
-    /// `ERR_MALFORMED_MESSAGE` for a body with no canonical form (not I-JSON: a duplicate member, say), and
-    /// `ERR_INTERNAL` without a node ID.
-    fn binding_digest(&self, principal: PrincipalId, body: &[u8]) -> Result<[u8; 32], Refusal> {
-        let node_id = self
-            .node_id()
-            .ok_or_else(|| Refusal::problem(err::ERR_INTERNAL))?;
-        // the register body holds no secret input (SEAM-17 §3.10.5 names only the claim routes)
-        let canonical = jcs::body_digest_input(body, true, &[])
-            .map_err(|_| Refusal::problem(err::ERR_MALFORMED_MESSAGE))?;
-        let tuple = BindingTuple {
-            authority_scope: AuthorityScope::Node,
-            authority_id: *node_id.as_bytes(),
-            // registration is node.admin only (require_node_admin): a node account, system scope
-            actor_scope: ActorScope::System,
-            actor: *principal.as_bytes(),
-            operation_id: REGISTER_OPERATION,
-            target: REGISTER_TARGET,
-            if_match: None,
-            schema_digest: None,
-            body_digest: sha256(&canonical),
-        };
-        // SEAM-20 INV-ERR-24: the record binds actor scope, target, operation and body
-        let input = tuple
-            .digest_input()
-            .map_err(|_| Refusal::problem(err::ERR_INTERNAL))?;
-        Ok(sha256(&input))
-    }
-
-    /// This card's node ID from the journal, once activated.
-    fn node_id(&self) -> Option<NodeId> {
-        self.journal
-            .lock()
-            .ok()
-            .and_then(|j| j.node_id())
-            .and_then(|n| NodeId::from_bytes(n).ok())
     }
 
     /// The replay check and batch 1: the pending binding, the pending claim and the audit record.
@@ -758,23 +733,59 @@ impl ConsoleHost {
         valid: nv_stx_mgmt_api::console::ValidRegistration,
         ceiling: Vec<ActionGroup>,
     ) -> Result<Reserved, Answer> {
+        use super::idempotency::{self as idem, Prior};
         let refuse = |r: Refusal| Answer::Refused(r);
         let mut inner = self.lock();
-        // SEAM-17 INV-MGT-10: the same key and body replay; a different body is a conflict and nothing runs
-        if let Some(r) = inner
-            .replays
-            .iter()
-            .find(|r| r.principal == principal && r.key == key)
-        {
-            if r.body_digest != body_digest {
-                return Err(refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)));
+        let (binding, node) = {
+            // Per SEAM-20 §3.16, an idempotency store that cannot be read runs nothing
+            let Ok(journal) = self.journal.lock() else {
+                return Err(refuse(Refusal::problem(
+                    err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE,
+                )));
+            };
+            let Some(node) = journal.node_id() else {
+                return Err(refuse(Refusal::problem(err::ERR_INTERNAL)));
+            };
+            let binding = idem::Binding::new(
+                node,
+                principal,
+                key,
+                REGISTER_OPERATION,
+                nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH,
+                None,
+                body_digest,
+            )
+            .map_err(|c| refuse(Refusal::problem(c)))?;
+            // SEAM-17 INV-MGT-10: a refusal after batch 1 remembered by this process replays; a different body under
+            // the key is a conflict and nothing runs
+            if let Some(r) = inner
+                .replays
+                .iter()
+                .find(|r| r.principal == principal && r.key == key)
+            {
+                if r.digest != binding.digest {
+                    return Err(refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)));
+                }
+                return Err(refuse(r.answer.clone()));
             }
-            return Err(match &r.answer {
-                Remembered::Accepted(b) => Answer::Replayed(202, b.clone()),
-                Remembered::Refused(r) => refuse(r.clone()),
-            });
-        }
-        let Some(node_id) = self.node_id() else {
+            // SEAM-17 INV-MGT-10: the recorded 202 replays across restarts; a different body is a conflict
+            match idem::prior(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &self.retention.at(Some(node)),
+            ) {
+                Ok(Prior::Fresh) => (binding, node),
+                Ok(Prior::Replay(r)) => {
+                    return Err(idem::replay(&r, journal.frames(), &idem::no_render));
+                }
+                Ok(Prior::Conflict) => {
+                    return Err(refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)));
+                }
+                Err(c) => return Err(refuse(Refusal::problem(c))),
+            }
+        };
+        let Ok(node_id) = NodeId::from_bytes(node) else {
             return Err(refuse(Refusal::problem(err::ERR_INTERNAL)));
         };
         // The refusal order of SEAM-23 §3.4.1, the floor first. ID_REVOCATION_FEED_STALE cannot arise (this card has
@@ -845,9 +856,10 @@ impl ConsoleHost {
             channel_enabled: valid.channel_enabled,
             idempotency_digest: sha256(&idem),
         };
-        if let Err(code) = self.persist(&mut inner, g, binding_bytes, claim_bytes, &requested) {
-            return Err(refuse(Refusal::problem(code)));
-        }
+        let audit_ref = match self.persist(&mut inner, g, binding_bytes, claim_bytes, &requested) {
+            Ok(a) => a,
+            Err(code) => return Err(refuse(Refusal::problem(code))),
+        };
         inner.floor = g;
         // Only the binding at the floor can activate (SEAM-13 §3.16 rule 1), so an older poller stops here (its next
         // answer would be CON_OWNER_CONFLICT anyway); an abort never splits a batch (every append is synchronous)
@@ -869,19 +881,22 @@ impl ConsoleHost {
             console_url,
             requested_actions,
             ceiling,
+            binding,
+            audit_ref,
         })
     }
 
     /// Everything after batch 1, as one task the request cannot cancel: the contact (itself a task, so a panic in it
-    /// is a remembered fail-closed refusal), the answer remembered under (principal, key), then the gate released.
+    /// is a remembered fail-closed refusal), a refusal remembered under (principal, key) (a `202` is recorded by batch
+    /// 2 itself), then the gate released.
     async fn finish(
         self: Arc<Self>,
         gate: tokio::sync::OwnedMutexGuard<()>,
         principal: PrincipalId,
         key: String,
-        body_digest: [u8; 32],
         reserved: Reserved,
     ) -> Remembered {
+        let digest = reserved.binding.digest;
         let this = Arc::clone(&self);
         let contact = tokio::spawn(async move { this.contact(&reserved).await });
         let answer = match contact.await {
@@ -893,19 +908,15 @@ impl ConsoleHost {
                 Remembered::Refused(Refusal::problem(err::ERR_INTERNAL))
             }
         };
-        self.remember(principal, &key, body_digest, answer.clone());
+        if let Remembered::Refused(r) = &answer {
+            self.remember(principal, &key, digest, r.clone());
+        }
         drop(gate);
         answer
     }
 
-    /// Remembers `answer` under (principal, key), forgetting the oldest beyond [`MAX_REPLAYS`].
-    fn remember(
-        &self,
-        principal: PrincipalId,
-        key: &str,
-        body_digest: [u8; 32],
-        answer: Remembered,
-    ) {
+    /// Remembers the refusal `answer` under (principal, key), forgetting the oldest beyond [`MAX_REPLAYS`].
+    fn remember(&self, principal: PrincipalId, key: &str, digest: [u8; 32], answer: Refusal) {
         let mut inner = self.lock();
         if inner.replays.len() >= MAX_REPLAYS {
             inner.replays.pop_front();
@@ -913,7 +924,7 @@ impl ConsoleHost {
         inner.replays.push_back(Replay {
             principal,
             key: key.to_owned(),
-            body_digest,
+            digest,
             answer,
         });
     }
@@ -1006,7 +1017,23 @@ impl ConsoleHost {
             internal()
         })?;
         let received = Instant::now();
-        self.persist_authorized(r.g, bytes)
+        // the 202 is rendered before batch 2, so its idempotency record is in the batch that makes it true
+        let accepted = serde_json::to_vec(&RegisterConsoleAccepted {
+            binding_id: r.binding_id,
+            claim_id: r.claim_id,
+            binding_generation: r.g.to_string(),
+            state: binding::BindingState::Pending.name().to_owned(),
+            user_code: a.user_code,
+            verification_uri: a.verification_uri,
+            verification_uri_complete: a.verification_uri_complete,
+            expires_in: a.expires_in,
+            console_id: a.console_id,
+            console_identity: a.console_identity,
+            console_role: a.console_role,
+            fingerprint,
+        })
+        .map_err(|_| internal())?;
+        self.persist_authorized(r, bytes, &accepted)
             .map_err(Refusal::problem)?;
         self.start_poller(
             PollTarget {
@@ -1026,48 +1053,71 @@ impl ConsoleHost {
             },
             secrets,
         );
-        serde_json::to_vec(&RegisterConsoleAccepted {
-            binding_id: r.binding_id,
-            claim_id: r.claim_id,
-            binding_generation: r.g.to_string(),
-            state: binding::BindingState::Pending.name().to_owned(),
-            user_code: a.user_code,
-            verification_uri: a.verification_uri,
-            verification_uri_complete: a.verification_uri_complete,
-            expires_in: a.expires_in,
-            console_id: a.console_id,
-            console_identity: a.console_identity,
-            console_role: a.console_role,
-            fingerprint,
-        })
-        .map_err(|_| internal())
+        Ok(accepted)
     }
 
-    /// Appends batch 2: the `0x8023` claim at rev 2, state `authorized`, one `fdatasync`.
+    /// Appends batch 2: the `0x8023` claim at rev 2, state `authorized`, and the `0x0042` record of the `202` it
+    /// makes true (`accepted`), one `fdatasync`.
     ///
     /// # Errors
-    /// `MGT_LOCAL_PERSIST_FAILED` (nothing written) or the store's code (`ERR_OUTCOME_UNKNOWN` when it may be durable).
-    fn persist_authorized(&self, g: u64, claim_bytes: Vec<u8>) -> Result<(), ErrorCode> {
+    /// `MGT_LOCAL_PERSIST_FAILED` (nothing written: the journal, or the idempotency capacity, is full),
+    /// `ERR_IDEMPOTENCY_KEY_REUSED` (another request recorded the key meanwhile), `ERR_IDEMPOTENCY_STORE_UNAVAILABLE`,
+    /// `ERR_INTERNAL`, or the store's code (`ERR_OUTCOME_UNKNOWN` when it may be durable).
+    fn persist_authorized(
+        &self,
+        r: &Reserved,
+        claim_bytes: Vec<u8>,
+        accepted: &[u8],
+    ) -> Result<(), ErrorCode> {
+        use super::idempotency as idem;
         let mut journal = self
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
-        // SEAM-19 INV-DEP-09: the sealed claim is acknowledged only after its fdatasync
+        let now = self.now_unix_ms();
+        // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+        let at = self.retention.at(journal.node_id());
+        let link = format!(
+            "{}/{}",
+            nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH,
+            r.binding_id.to_text()
+        );
+        let outcome = idem::Outcome {
+            status: 202,
+            body: accepted,
+            link: &link,
+            etag: None,
+            resource_id: Some(*r.binding_id.as_bytes()),
+        };
+        let record = idem::record(&r.binding, &outcome, r.audit_ref, now, at.boot)?;
+        // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
+        idem::admit(
+            &self.idem_decoded,
+            journal.frames(),
+            &r.binding,
+            &at,
+            record.2.len(),
+        )
+        .map_err(|e| e.code())?;
+        // SEAM-19 INV-DEP-09: the sealed claim is acknowledged only after its fdatasync; SEAM-17 INV-MGT-07: its 202's
+        // idempotency record is in the same batch
         journal
-            .append_batch(&[(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes)])
+            .append_batch(&[(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes), record])
             .map(|_| ())
             .map_err(|e| {
-                tracing::warn!(binding_generation = g, error = %e, "console bindings: the authorized claim was not journalled");
+                tracing::warn!(binding_generation = r.g, error = %e, "console bindings: the authorized claim was not journalled");
                 e.code(PersistPhase::Append)
             })
     }
 
-    /// Appends the register batch: `0x8021` + `0x8023` + the J1 audit record, one `fdatasync`.
+    /// Appends the register batch: `0x8021` + `0x8023` + the J1 audit record, one `fdatasync`; returns the audit
+    /// record's event ID (the `202`'s idempotency record names it).
     ///
     /// # Errors
-    /// `MGT_LOCAL_PERSIST_FAILED` (nothing written), `TEL_AUDIT_RESERVE_FULL`, `ERR_OUTCOME_UNKNOWN` (the batch may be
-    /// durable: the floor is raised to `g` so no later register reuses it), `ERR_INTERNAL` (no audit record; nothing
-    /// written).
+    /// `MGT_LOCAL_PERSIST_FAILED` (nothing written; also when the idempotency capacity has no room for the `202`'s
+    /// record, so a register never starts that batch 2 could not record), `TEL_AUDIT_RESERVE_FULL`,
+    /// `ERR_OUTCOME_UNKNOWN` (the batch may be durable: the floor is raised to `g` so no later register reuses it),
+    /// `ERR_INTERNAL` (no audit record; nothing written).
     fn persist(
         &self,
         inner: &mut Inner,
@@ -1075,7 +1125,8 @@ impl ConsoleHost {
         binding_bytes: Vec<u8>,
         claim_bytes: Vec<u8>,
         requested: &Requested,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<nv_stx_types::id::AuditEventId, ErrorCode> {
+        use super::idempotency::{self as idem, MAX_RECORD_BYTES};
         let mut journal = self
             .journal
             .lock()
@@ -1090,19 +1141,33 @@ impl ConsoleHost {
             );
             return Err(con::CON_OWNER_CONFLICT);
         }
+        // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations before anything is written
+        if !idem::room(
+            &self.idem_decoded,
+            journal.frames(),
+            &self.retention.at(journal.node_id()),
+            MAX_RECORD_BYTES,
+        ) {
+            tracing::warn!(
+                binding_generation = g,
+                "console bindings: the idempotency capacity is full; the register is refused"
+            );
+            return Err(mgt::MGT_LOCAL_PERSIST_FAILED);
+        }
         let node = journal.node_id().ok_or(err::ERR_INTERNAL)?;
         let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or(err::ERR_INTERNAL)?;
         let audit = console_audit::record(node, at, requested).map_err(|e| {
             tracing::warn!(error = %e, "console bindings: no audit record");
             err::ERR_INTERNAL
         })?;
+        let audit_ref = idem::audit_ref(&audit).ok_or(err::ERR_INTERNAL)?;
         // SEAM-19 INV-DEP-09: one change is one batch, acknowledged only after its fdatasync
         let batch = [
             (BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes),
             (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes),
             audit,
         ];
-        journal.append_batch(&batch).map(|_| ()).map_err(|e| {
+        journal.append_batch(&batch).map(|_| audit_ref).map_err(|e| {
             tracing::warn!(binding_generation = g, error = %e, "console bindings: the register batch was not journalled");
             if matches!(e, PersistError::Io(_)) {
                 // the batch may be durable: never hand this g out again

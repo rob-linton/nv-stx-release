@@ -21,6 +21,23 @@
 //!   binding ID under a domain separator. It is never a node account and never another binding's. Upload sessions are
 //!   principal-bound (another principal's session is the concealed 404, SEAM-17 INV-MGT-09): one the console opens is
 //!   visible to that binding's requests only, never to a node administrator or to a later binding, and the reverse.
+//! - **Installations** (S2.2 task 5b): `POST /v1/system/plugin-installations` and `PATCH …/{installation_id}` (group
+//!   `installations`) are served by `installations::serve`, the local routes' own handler, as the delegate, with
+//!   origin `console_channel`; the update's `If-Match` is request key 10 ([`super::delegation`]). S2.2 task 5d-a:
+//!   so is `DELETE …/{installation_id}` (group `installations`; check 6 refuses any query, so its teardown is the
+//!   default `drain`).
+//!   `GET …/{installation_id}` (group `observe`) answers `installations::view`'s body and ETag. The delegate reads
+//!   and updates only an installation its own binding created, checked before the installation is read: another
+//!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09).
+//! - **Staged removal** (S2.2 task 5c): `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` (group
+//!   `installations`, or `core_upgrade` for a `core` artifact: the group its upload chose by kind, nv-stx6's ruling
+//!   5c-2) is served by `package::staged_remove::serve`, the local route's own handler, as the delegate
+//!   (origin `console_channel`, initiator the binding ID): only an artifact its own delegate uploaded, checked before
+//!   the artifact is looked up; any other is the concealed 404. A refusal carries its code only, so the
+//!   `EXT_PACKAGE_REFERENCED` problem's `installations` param does not cross the channel.
+//! - **Operations** (S2.2 task 5b): `GET /v1/operations/{operation_id}` (group `observe`) answers the local route's
+//!   body for the delegate only, never as a node administrator: a binding reads only the operations its own console
+//!   delegate initiated; any other is the concealed 404.
 //! - **Bodies.** The request's inline body (at most `MAX_INLINE_BODY`); the answer's body must fit one inline body
 //!   too, else `ERR_INTERNAL` (an upload session view is far smaller).
 
@@ -33,14 +50,18 @@ use nv_stx_console_proto::envelope::{
 };
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::config::CONFIG_PATH;
-use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
+use nv_stx_mgmt_api::operation::Origin;
+use nv_stx_mgmt_api::package::{STAGED_PATH, UPLOADS_PATH, UploadReservation};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
+use nv_stx_telemetry::audit::proto::ExtRemovalOrigin;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{ConsoleBindingId, OperationId, PrincipalId, RequestId};
 
 use super::delegation::{HttpCall, refusal};
+use crate::mgmt::installations;
 use crate::mgmt::local::{Headers, Refusal};
-use crate::mgmt::package::{self, PackageHost};
+use crate::mgmt::operations::OPERATIONS_PATH;
+use crate::mgmt::package::{self, PackageHost, staged_remove};
 use crate::mgmt::session::{Answer, Head};
 
 /// The domain separator of [`delegate_principal`].
@@ -71,7 +92,26 @@ pub(crate) async fn http(
     let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
     let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
     let config = call.method == "GET" && call.path == CONFIG_PATH;
-    if !uploads && !upgrades && !config {
+    // S2.2 task 5b: the installation create and update (group installations) and one operation's view (observe)
+    let installs = installations::is_route(call.method, &call.path)
+        || installations::is_item_route(call.method, &call.path)
+        // S2.2 task 5d-a: the removal (group installations; check 6 refused any query, so always drain)
+        || installations::is_delete_route(call.method, &call.path);
+    let operation = (call.method == "GET")
+        .then(|| call.path.strip_prefix(&format!("{OPERATIONS_PATH}/")))
+        .flatten()
+        .map(str::to_owned);
+    let install_view = installations::view_id(call.method, &call.path).map(str::to_owned);
+    // S2.2 task 5c: the staged-artifact removal (group installations)
+    let staged = staged_remove::is_route(call.method, &call.path);
+    if !uploads
+        && !upgrades
+        && !config
+        && !installs
+        && !staged
+        && operation.is_none()
+        && install_view.is_none()
+    {
         return refusal(request_id, err::ERR_UNSUPPORTED);
     }
     // SEAM-17 INV-MGT-34: no packages store on this card is an error, never a silent success
@@ -91,6 +131,74 @@ pub(crate) async fn http(
     let Some(owner) = delegate_principal(binding) else {
         return refusal(request_id, err::ERR_INTERNAL);
     };
+    // S2.2 task 5b: one operation, through the binding: only one its own console delegate initiated is visible
+    // (never admin), so another binding's, a node administrator's or an unknown one is the same concealed 404
+    if let Some(id) = operation {
+        if call.group != ActionGroup::Observe {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        // SEAM-17 INV-MGT-09: the local route's own body, for the delegate alone
+        let answer =
+            crate::mgmt::session::operation_answer(Some(p.as_ref()), owner, false, Some(&id));
+        return response(request_id, answer);
+    }
+    // S2.2 task 5b: one installation and its revision as the ETag (group observe), for the delegate alone: only an
+    // installation its own binding created, checked before it is read; any other is the same concealed 404
+    if let Some(id) = install_view {
+        if call.group != ActionGroup::Observe {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        // SEAM-17 INV-MGT-09: the local route's own body, never as a node administrator
+        let answer = installations::view(p.as_ref(), owner, false, Some(&id));
+        return response(request_id, answer);
+    }
+    // S2.2 task 5b: the installation create and update as the console delegate, through the local routes' own serve
+    // (key, If-Match from request key 10, body, one journal batch with its audit record); group installations only
+    if installs {
+        if call.group != ActionGroup::Installations {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        // never admin: the delegate updates only an installation its own binding created
+        let answer =
+            installations::serve(&mut reader, head, owner, Origin::ConsoleChannel, false, p).await;
+        return response(request_id, answer);
+    }
+    // S2.2 task 5c: the staged-artifact removal as the console delegate, through the local route's own serve; group
+    // installations only. Never admin: the delegate removes only an artifact its own delegate uploaded, and its
+    // initiator is the binding
+    if staged {
+        // nv-stx6's ruling 5c-2: the group follows the kind of the delegate's own artifact (core → core_upgrade, any
+        // other → installations); another binding's, an unknown or a malformed digest is left to the route, whose
+        // answer is the same concealed 404 under either group
+        let digest = call
+            .path
+            .strip_prefix(STAGED_PATH)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or_default();
+        let group_ok = match p.staged_kind(owner, digest) {
+            Some(ArtifactKind::Core) => call.group == ActionGroup::CoreUpgrade,
+            Some(_) => call.group == ActionGroup::Installations,
+            None => matches!(
+                call.group,
+                ActionGroup::Installations | ActionGroup::CoreUpgrade
+            ),
+        };
+        if !group_ok {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let caller = staged_remove::Caller {
+            principal: owner,
+            admin: false,
+            origin: ExtRemovalOrigin::ConsoleChannel,
+            initiator: *binding.as_bytes(),
+        };
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        let answer = staged_remove::serve(&mut reader, head, caller, p).await;
+        return response(request_id, answer);
+    }
     // WP-D1-03 T6a: the core-upgrade plan, start and view (group core_upgrade only: check 6 put the request's group
     // on the registry row's; checked again here, fail closed)
     if upgrades {

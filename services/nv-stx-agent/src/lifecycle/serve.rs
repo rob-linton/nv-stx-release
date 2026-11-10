@@ -481,6 +481,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
+    // this node; the boot ID is read once, here, at start
+    let retention = mgmt::idempotency::Retention::new(
+        std::sync::Arc::new(mgmt::idempotency::SystemBoot::read()),
+        *node.node_id.as_bytes(),
+    );
     // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
     let packages = mgmt::package::open_for_node(
         bed_state,
@@ -490,6 +496,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         devmode.clone(),
         &share,
         staging_budget,
+        retention.clone(),
     );
     if let Some(p) = &packages {
         // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
@@ -532,7 +539,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             .map(|h| {
                 std::sync::Arc::new(
                     h.with_devmode(devmode.clone())
-                        .with_packages(packages.clone()),
+                        .with_packages(packages.clone())
+                        .with_retention(retention.clone()),
                 )
             }),
         )
@@ -570,7 +578,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         })
     };
     // S2.2 task 5d-b-1: the run set (journal first, node.toml's hosted only for an instance with no 0x8032 record;
-    // nothing new on an unreadable journal, A1) at start, and after every 0x8032 append through the packages store
+    // nothing new on an unreadable journal, A1) at start, and after every 0x8032 append through the packages store.
+    // S2.2 task 5d-a (condition 2): the journal decides through the instance's current installation, so an instance
+    // whose current installation is removed is not supervised even when [providers] hosts it (its kept release link
+    // would otherwise be dialled), and removing a failed or replaced installation leaves the current one running. The
+    // packages store also reads which provider runs from which release through the set (the removals' checks)
     let provider_set = std::sync::Arc::new(mgmt::providers::ProviderSet::new(
         providers.clone(),
         provider_cfg,

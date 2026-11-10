@@ -1,10 +1,13 @@
 //! The agent's supervisor of hosted provider processes (S1.18 slice 1; WP-D3-21 slice 3), one small table entry per
 //! instance ([`ProviderSpec`], [`HOSTED`]). Which instances are supervised is the run set ([`run_set`], [`ProviderSet`];
-//! S2.2 task 5d-b-1): an instance whose latest `0x8032` installation record is active and enabled, or, with no record
-//! ever, one node.toml's interim `[providers]` names; an unreadable journal starts nothing new (A1). An instance whose
-//! latest record is failed, removed or revoked leaves supervision and, while its socket unit still listens, gets the
-//! helper's `UnitControl Stop` bound to that record (S2.2 task 5d-b; [`ProviderSet::stop_unwanted`]); an unreadable
-//! journal stops nothing, and an instance with no record is never stopped by this path. For each run-set instance, a dedicated
+//! S2.2 task 5d-b-1): an instance whose deciding `0x8032` installation record (its current installation's latest:
+//! `nv_stx_config::provider_run::Fold::deciding`; a replaced installation's newer disable or removal never decides) is
+//! active and enabled, or, with no record ever, one node.toml's interim `[providers]` names; an unreadable journal
+//! starts nothing new (A1). An instance whose current installation's latest record is failed, removed or revoked (or
+//! whose installations, none ever active, are all removed) leaves supervision and, while its socket unit still listens,
+//! gets the helper's `UnitControl Stop` bound to that record (S2.2 task 5d-b; [`ProviderSet::stop_unwanted`]); an
+//! unreadable journal stops nothing, and an instance with no record is never stopped by this path. For each run-set
+//! instance, a dedicated
 //! thread derives the instance's admitted release `<d>` (S1.18 slice 2a, R-D: the name of the `releases/<d>`
 //! directory `installations/<instance>/active` resolves to, by the one rule shared with the helper,
 //! `bin/nv-stx-helper/release.rs`; the executable is never hashed), connects to the instance's socket (SEAM-19 §3.9),
@@ -160,20 +163,36 @@ impl ProviderState {
     }
 }
 
-/// The shared, lock-free view of the supervisor's state that the routes read.
+/// The shared view of the supervisor's state that the routes read: the state (lock-free), and while a session is up
+/// the admitted release digest its handshake was checked against (S2.2 task 5d-a: the one source the agent has for a
+/// provider process running from a release).
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderStatus(Arc<AtomicU8>);
+pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<[u8; 32]>>>);
 
 impl ProviderStatus {
     /// Nothing hosted.
     pub(crate) fn not_installed() -> Self {
-        Self(Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())))
+        Self(
+            Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())),
+            Arc::new(Mutex::new(None)),
+        )
     }
 
     /// A fixed state, for route tests.
     #[cfg(test)]
     pub(crate) fn fixed(state: ProviderState) -> Self {
-        Self(Arc::new(AtomicU8::new(state.code())))
+        Self(
+            Arc::new(AtomicU8::new(state.code())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// A running session from release `digest`, for route tests.
+    #[cfg(test)]
+    pub(crate) fn running_from(digest: [u8; 32]) -> Self {
+        let s = Self::fixed(ProviderState::Running);
+        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        s
     }
 
     /// The current state.
@@ -181,8 +200,28 @@ impl ProviderStatus {
         ProviderState::from_code(self.0.load(Ordering::SeqCst))
     }
 
+    /// The admitted release digest of the session up now; `None` without one.
+    pub(crate) fn running_release(&self) -> Option<[u8; 32]> {
+        if self.get() != ProviderState::Running {
+            return None;
+        }
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn set(&self, state: ProviderState) {
         self.0.store(state.code(), Ordering::SeqCst);
+    }
+
+    /// A session came up from release `digest` (the digest first, so a reader that sees `Running` sees it).
+    fn set_running(&self, digest: [u8; 32]) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        self.set(ProviderState::Running);
+    }
+
+    /// The session is gone.
+    fn set_down(&self) {
+        self.set(ProviderState::Unavailable);
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -375,7 +414,7 @@ impl Supervisor {
 pub(crate) type RunSet = BTreeMap<&'static str, RunSource>;
 
 /// The run set of the agent's host journal and node.toml's interim `hosted` (plan decision 1): an instance runs iff its
-/// latest `0x8032` record is active and enabled; one with no record ever falls back to `hosted`.
+/// deciding `0x8032` record (`Fold::deciding`) is active and enabled; one with no record ever falls back to `hosted`.
 ///
 /// # Errors
 /// A1: a journal that is read-only (damaged at open, or after an I/O failure) or holds a `0x8032` frame that does not
@@ -385,7 +424,7 @@ pub(crate) fn run_set(journal: &dyn Journal, hosted: &Providers) -> Result<RunSe
     desired(journal, hosted).map(|(run, _)| run)
 }
 
-/// The instances the agent stops, each with its latest `0x8032` record's seq (S2.2 task 5d-b;
+/// The instances the agent stops, each with its deciding `0x8032` record's seq (S2.2 task 5d-b;
 /// `nv_stx_config::provider_run::Fold::stop_set`).
 pub(crate) type StopSet = BTreeMap<&'static str, u64>;
 
@@ -457,19 +496,58 @@ struct Stopping {
     done: Arc<Mutex<Option<u64>>>,
 }
 
-/// Whether the socket unit's listening path is a socket: what the agent sees of a provider socket unit that was
-/// started (S2.2 task 5d-b). A path that is not there, or not a socket, is not live.
+/// The kernel's table of unix sockets in the agent's network namespace (the host's: the agent's unit sets no
+/// `PrivateNetwork=` or `ProcSubset=`, so systemd's provider listeners are in it).
+const PROC_NET_UNIX: &str = "/proc/net/unix";
+
+/// Whether the provider socket unit listens at `path` (S2.2 task 5d-b): the path is a socket file, and the kernel's
+/// unix table ([`PROC_NET_UNIX`]) holds a listening stream socket bound to it ([`listening_in`]). A socket file alone
+/// is not enough: it outlives a stopped socket unit (`nv-stx-provider@.socket` sets no `RemoveOnStop=`; card re-run, 10
+/// November 2026), and such a stale path would refuse a connect (`ECONNREFUSED`). The agent never connects to find
+/// out, since a connect to a live listener would socket-activate the provider it means to stop. When the table cannot
+/// be read, the socket file alone decides (the former signal; a Stop of a stopped unit is harmless, rate-limited and
+/// remembered per record).
 fn socket_live(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        return false;
+    }
+    match std::fs::read_to_string(PROC_NET_UNIX) {
+        Ok(table) => listening_in(&table, path),
+        Err(e) => {
+            tracing::debug!(error = %e, "providers: the unix socket table is unreadable; a socket file counts as live");
+            true
+        }
+    }
+}
+
+/// Whether `table` (the text of `/proc/net/unix`: `Num RefCount Protocol Flags Type St Inode Path`, the numbers in
+/// hex) holds a listening stream socket bound to `path`: flags with `__SO_ACCEPTCON` (`0x10000`), type
+/// `SOCK_STREAM` (`1`), state `SS_UNCONNECTED` (`1`, a listener's), and the path exactly. A path with whitespace in it
+/// never matches (the provider socket paths have none).
+fn listening_in(table: &str, path: &Path) -> bool {
+    const SO_ACCEPTCON: u32 = 0x0001_0000;
+    let Some(want) = path.to_str() else {
+        return false;
+    };
+    table.lines().skip(1).any(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let hex = |i: usize| f.get(i).and_then(|v| u32::from_str_radix(v, 16).ok());
+        f.len() == 8
+            && f.get(7) == Some(&want)
+            && hex(3).is_some_and(|flags| flags & SO_ACCEPTCON != 0)
+            && hex(4) == Some(1)
+            && hex(5) == Some(1)
+    })
 }
 
 /// The agent's provider supervisors, matched to the run set (S2.2 task 5d-b-1, plan decision 1): one fixed status per
 /// [`HOSTED`] instance, shared with the routes, and a running [`Supervisor`] for each instance in the run set. The run
 /// set is computed at start and after every `0x8032` append ([`ProviderSet::reconcile`]); supervisors are added and
 /// removed to match it. A journal-started instance whose socket is missing gets its `UnitControl Start` re-issued
-/// ([`ProviderSet::restart_missing`]). An instance whose latest `0x8032` record is failed, removed or revoked, and
-/// whose socket unit still listens, gets a `UnitControl Stop` ([`ProviderSet::stop_unwanted`]; S2.2 task 5d-b).
+/// ([`ProviderSet::restart_missing`]). An instance whose current installation's latest `0x8032` record is failed,
+/// removed or revoked, and whose socket unit still listens, gets a `UnitControl Stop` ([`ProviderSet::stop_unwanted`];
+/// S2.2 task 5d-b).
 pub(crate) struct ProviderSet {
     hosted: Providers,
     statuses: [ProviderStatus; 2],
@@ -617,8 +695,8 @@ impl ProviderSet {
             })
     }
 
-    /// Queues the `UnitControl Stop` of every instance in `stop` (its latest `0x8032` record is failed, removed or
-    /// revoked: `Fold::stop_set`) whose socket unit's path is live, bound to that record's seq, unless one is in
+    /// Queues the `UnitControl Stop` of every instance in `stop` (its current installation's latest `0x8032` record is
+    /// failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's seq, unless one is in
     /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
     /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
     /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
@@ -710,7 +788,7 @@ impl ProviderSet {
     }
 
     /// Re-issues the `UnitControl Start` of every instance that is in `run` from the journal
-    /// (`RunSource::Journal { seq }`: its latest `0x8032` record is active and enabled) and whose supervisor reports
+    /// (`RunSource::Journal { seq }`: its deciding `0x8032` record is active and enabled) and whose supervisor reports
     /// its socket missing, bound to that record's seq, unless one is in flight for it or the last was queued less than
     /// the restart interval ago (none yet: at once). Each runs the [`Starter`] on its own thread, so this never blocks.
     /// Never for a node.toml-fallback instance (no `0x8032` record: the helper would refuse it), and nothing on `Err`
@@ -813,6 +891,30 @@ impl ProviderSet {
             }
         }
     }
+
+    /// The admitted release digest of `instance`'s provider session up now, if any (S2.2 task 5d-a).
+    pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
+        HOSTED
+            .iter()
+            .zip(&self.statuses)
+            .find(|(s, _)| s.instance == instance)
+            .and_then(|(_, st)| st.running_release())
+    }
+
+    /// Whether any instance has a provider session up from release `digest` (S2.2 task 5c-1, "mapped").
+    pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
+        self.statuses
+            .iter()
+            .any(|st| st.running_release().as_ref() == Some(digest))
+    }
+
+    /// The same set with a route test's fixed statuses, in [`HOSTED`] order (no supervisor writes them until a run set
+    /// names the instance).
+    #[cfg(test)]
+    pub(crate) fn with_statuses(mut self, statuses: [ProviderStatus; 2]) -> Self {
+        self.statuses = statuses;
+        self
+    }
 }
 
 impl Drop for Supervisor {
@@ -865,11 +967,11 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                     let _ = session.shutdown(Duration::from_secs(1));
                     break;
                 }
-                status.set(ProviderState::Running);
+                status.set_running(digest);
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 let why = liveness(watch);
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 control.set_live(None);
                 if control.stopped() {
                     // agent shutdown: the provider is told, then the session closes
@@ -879,7 +981,7 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                 tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
             Err(e) => {
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 tracing::warn!(provider = instance, reason = %e.why, "provider unavailable");
             }
         }
