@@ -1670,6 +1670,7 @@ fn the_ownership_view_words_and_order_are_pinned() {
         state,
         owner,
         delegations,
+        qualification_eligible: true,
     };
     let snap = RegistrySnapshot {
         registry_generation: 18_446_744_073_709_551_615,
@@ -1761,6 +1762,7 @@ fn the_ownership_view_emits_exactly_its_members() {
                     rights: R::Observe,
                     active: true,
                 }],
+                qualification_eligible: true,
             },
             ResourceOwnershipRecord {
                 kind: K::WritableDisk,
@@ -1769,6 +1771,7 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Unassigned,
                 owner: OwnerId::NONE,
                 delegations: vec![],
+                qualification_eligible: false,
             },
         ],
     };
