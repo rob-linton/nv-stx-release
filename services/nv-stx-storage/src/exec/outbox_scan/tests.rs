@@ -688,6 +688,7 @@ fn event_at(mem: &Mem, order: u64, class: EventClass, data: Vec<u8>) {
                 policy_generation: 4,
                 trace_id: Vec::new(),
                 data,
+                bytes_through: None,
             },
         ),
     );
