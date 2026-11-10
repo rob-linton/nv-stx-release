@@ -221,6 +221,8 @@ pub(crate) enum ConsoleCommand {
     Sources(sources::SourcesCommand),
     /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
     PackagesImport(import::ImportCommand),
+    /// `console operations show <op>` (WP-D3-29 task 2 slice 3a; [`operations`]).
+    OperationsShow(String),
 }
 
 impl ConsoleCommand {
@@ -391,6 +393,8 @@ pub(crate) fn parse_argv_with(
     // slice 2 (WP-D3-29): `console packages import`'s own options
     let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
         (None, None, None, None);
+    // slice 3a: the import's poll bound
+    let mut timeout_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -445,6 +449,7 @@ pub(crate) fn parse_argv_with(
             "--reference" => &mut reference_flag,
             "--digest" => &mut digest_flag,
             "--size" => &mut size_flag,
+            "--timeout" => &mut timeout_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -562,7 +567,11 @@ pub(crate) fn parse_argv_with(
             reference_flag.take(),
             digest_flag.take(),
             size_flag.take(),
+            timeout_flag.take(),
         )?),
+        ["console", "operations", "show", op] => {
+            ConsoleCommand::OperationsShow(operations::parse(op)?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -700,9 +709,10 @@ pub(crate) fn parse_argv_with(
         || reference_flag.is_some()
         || digest_flag.is_some()
         || size_flag.is_some()
+        || timeout_flag.is_some()
     {
         return Err(
-            "--source, --reference, --digest and --size belong to `console packages import` only"
+            "--source, --reference, --digest, --size and --timeout belong to `console packages import` only"
                 .to_owned(),
         );
     }
@@ -1112,6 +1122,9 @@ pub(crate) fn run(
         ConsoleCommand::PackagesImport(i) => {
             return import::run(c, i, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::OperationsShow(op) => {
+            return operations::show(c, op, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1209,6 +1222,7 @@ mod grant_writes;
 mod groups;
 mod import;
 pub(crate) mod jobs;
+mod operations;
 mod sources;
 mod trust;
 
