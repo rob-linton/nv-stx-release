@@ -17,8 +17,9 @@ use nv_stx_auth::s3cred::date_start_ms;
 use nv_stx_format::manifest::{
     InteriorEntry, LeafEntry, ManifestPageV1, PartEntry, encode_manifest_page,
 };
-use nv_stx_metadata::authority::Record;
+use nv_stx_metadata::authority::{BucketRecordKey, Record};
 use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead};
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{ManifestRootRef, MetadataEntry, Representation};
 use nv_stx_metadata::records::record_directory::{Placement, RecordRepresentation, ReprTag};
 use nv_stx_types::generation::{
@@ -828,13 +829,8 @@ fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
     ] {
         assert_eq!(ask(&ad, peer, &r), Err(nsa), "{what}");
     }
-    // an Id selector, a Folder guard, an administrative kind and a stripe >= 16 are refused before any read
-    let id_sel = req_with(
-        ctx(vec![]),
-        KEY,
-        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
-    );
-    assert_eq!(ask(&ad, &lb(), &id_sel), Err(err::ERR_FEATURE_DISABLED));
+    // a Folder guard, an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves
+    // since S4.6 slice 3a: `version_reads_resolve_under_the_exact_key_only`)
     let folder = req_with(
         ctx(vec![(
             PolicyGuardKey::Folder {
@@ -939,6 +935,160 @@ fn deny_another_namespaces_object_and_an_absent_key_answer_alike() {
     // PRESERVE pair: the same request against A's own object answers
     let ad = adapter(&fx, store_with(&[object(a())]));
     assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+/// S4.6 slice 3a (SEAM-02 INV-DM-06): a named version resolves only under the request's own namespace, bucket and exact
+/// key. ALLOW: the stored generation 0x77, named, at its key answers its plan (that generation, its public version).
+/// DENY, each the concealed miss an absent key answers: the same token at another key, the same token at the same key
+/// in a store where only namespace B holds it, a token naming no stored version, and `null` on a key with no null
+/// version.
+#[test]
+fn version_reads_resolve_under_the_exact_key_only() {
+    let fx = fixture();
+    let named = |key: &[u8], g: u8| {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            key,
+            PublicVersionSelector::Id(VersionToken::of(gen_(g))),
+        )
+    };
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let plan = ask(&ad, &lb(), &named(KEY, 0x77)).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+    assert_eq!(
+        plan.public_version,
+        Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x77))))
+    );
+    let absent = ask(
+        &ad,
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(absent, Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(ask(&ad, &lb(), &named(b"other/key", 0x77)), absent);
+    assert_eq!(ask(&ad, &lb(), &named(KEY, 0x78)), absent);
+    let null = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+        KEY,
+        PublicVersionSelector::Null,
+    );
+    assert_eq!(ask(&ad, &lb(), &null), absent);
+    let foreign = adapter(&fx, store_with(&[object(b())]));
+    assert_eq!(ask(&foreign, &lb(), &named(KEY, 0x77)), absent);
+}
+
+/// S4.6, the XO's fail-closed ruling (9 November 2026): a GET or HEAD naming a version by its token reads it only while a
+/// client can see it.
+/// ALLOW: an older `Versioned` version (0x77, while the head names another current version) still reads by its ID; the
+/// key's null version reads by `null`.
+/// DENY, each the concealed miss an absent key answers (404 NoSuchVersion at the lb): the token of a version after a
+/// DELETE ?versionId removed it (its version and release rows gone, as `delete_named` leaves them), the token of a
+/// superseded null version (its rows still stored, the head naming another null version), and the token of the key's
+/// current null version (its ID is `null`, never a token).
+#[test]
+fn a_named_version_reads_only_while_it_is_live() {
+    let fx = fixture();
+    let req_of = |selector| {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            KEY,
+            selector,
+        )
+    };
+    let named = req_of(PublicVersionSelector::Id(VersionToken::of(gen_(0x77))));
+    let key = || ObjectKey::from_wire_bytes(KEY).unwrap();
+    // the head as later commits left it: another current version (a delete marker a later key DELETE wrote, so R8 needs
+    // no manifest), and `null_version`
+    let rewrite_head = |m: &mut MemPolicyStore, null_version: Vec<u8>| {
+        put(
+            m,
+            &a(),
+            ObjectHeadKey {
+                bucket: bucket(),
+                key: key(),
+            }
+            .encode_in(&a())
+            .unwrap(),
+            &ObjectHead {
+                current: gen_(0x79).as_bytes().to_vec(),
+                current_kind: EntryKind::DeleteMarker as i32,
+                last_version_seq: 5,
+                null_version,
+                summary: Some(nv_stx_metadata::records::publication::HeadSummary {
+                    logical_length: 0,
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                    tso_ordered: false,
+                }),
+                // the value header's record_revision (`encode_owned` writes 1)
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                ..Default::default()
+            },
+        );
+    };
+    let absent = ask(
+        &adapter(&fx, store_with(&[object(a())])),
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(absent, Err(err::ERR_CONCEALED_NOT_FOUND));
+
+    // ALLOW: an older Versioned version reads by its ID
+    let mut m = store_with(&[object(a())]);
+    rewrite_head(&mut m, Vec::new());
+    let plan = ask(&adapter(&fx, m), &lb(), &named).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+
+    // DENY: after DELETE ?versionId removed it
+    let mut m = store_with(&[object(a())]);
+    rewrite_head(&mut m, Vec::new());
+    for k in [
+        ObjectVersionKey {
+            bucket: bucket(),
+            key: key(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+        VersionReleaseRowKey {
+            bucket: bucket(),
+            key: key(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+    ] {
+        m.remove(&k);
+    }
+    assert_eq!(ask(&adapter(&fx, m), &lb(), &named), absent);
+
+    // DENY: a superseded null version's token (the head names null version 0x7A)
+    let mut null_obj = object(a());
+    null_obj.public_kind = PublicVersionKind::Null;
+    let mut m = store_with(&[null_obj]);
+    rewrite_head(&mut m, gen_(0x7A).as_bytes().to_vec());
+    assert_eq!(ask(&adapter(&fx, m), &lb(), &named), absent);
+
+    // DENY: the current null version's token; ALLOW: the same version by `null`
+    let mut null_obj = object(a());
+    null_obj.public_kind = PublicVersionKind::Null;
+    let mut m = store_with(&[null_obj]);
+    rewrite_head(&mut m, gen_(0x77).as_bytes().to_vec());
+    let ad = adapter(&fx, m);
+    assert_eq!(ask(&ad, &lb(), &named), absent);
+    let plan = ask(&ad, &lb(), &req_of(PublicVersionSelector::Null)).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+    assert_eq!(plan.public_version, None, "a null version's ID is `null`");
 }
 
 #[test]
@@ -2118,13 +2268,16 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
     m
 }
 
-/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026): `versionId=null` is the `Null` selector.
+/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026), carried over S4.6 slice 3a (#1620 supersedes
+/// #1705's interim DENY; XO ruling, 10 November 2026). `versionId=null` is the `Null` selector, and this fixture's head
+/// predates `null_version` (a legacy head).
 /// ALLOW: on a never-versioned bucket it resolves the current version, with the same plan `Current` gets.
-/// DENY: on an Enabled or Suspended bucket it is `ERR_FEATURE_DISABLED` (the lb's 501) whether or not the key exists,
-/// so the answer never says whether a null version exists; an `Id` selector stays refused. PRESERVE: `Current` on a
-/// versioned bucket is unchanged, and an absent key on a never-versioned bucket is the concealed miss.
+/// DENY: on an Enabled or Suspended bucket a legacy head names no null version, so the request gets the concealed miss
+/// whether or not the key exists. The version is never served, and the answer never says whether one exists. An `Id`
+/// token naming the null version is concealed by slice 3a's fail-closed rule. PRESERVE: `Current` on a versioned bucket
+/// is unchanged, and an absent key or a bucket with no record is the concealed miss.
 #[test]
-fn a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket() {
+fn a_null_selector_on_a_legacy_head_resolves_only_on_a_never_versioned_bucket() {
     let fx = fixture();
     let mut null = object(a());
     null.public_kind = PublicVersionKind::Null;
@@ -2135,7 +2288,6 @@ fn a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket
     );
     let store = |objs: &[Obj], v| with_bucket_record(store_with(objs), v);
     let obj = core::slice::from_ref(&null);
-    let disabled = Err(err::ERR_FEATURE_DISABLED);
     let concealed = Err(err::ERR_CONCEALED_NOT_FOUND);
 
     // ALLOW
@@ -2147,28 +2299,28 @@ fn a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket
     assert_eq!(by_null.etag, by_current.etag);
     assert_eq!(by_null.public_version, None, "no version header");
 
-    // DENY: a versioned or suspended bucket, with or without the key
+    // DENY: a versioned or suspended bucket, with or without the key: concealed, never served
     for v in [Versioning::Enabled, Versioning::Suspended] {
         let ad = adapter(&fx, store(obj, v));
-        assert_eq!(ask(&ad, &lb(), &null_req), disabled, "{v:?}");
+        assert_eq!(ask(&ad, &lb(), &null_req), concealed, "{v:?}");
         // PRESERVE: the current version of the same bucket still resolves
         let current = ask(&ad, &lb(), &req()).unwrap();
         assert_eq!(current.generation, gen_(0x77), "{v:?}");
         let ad = adapter(&fx, store(&[], v));
         assert_eq!(
             ask(&ad, &lb(), &null_req),
-            Err(err::ERR_FEATURE_DISABLED),
+            concealed,
             "{v:?}: an absent key answers as a present one"
         );
     }
-    // DENY: an Id selector is refused before any read, as before
+    // DENY: an Id token naming the null version is concealed (slice 3a: only a Versioned version has a token)
     let id_req = req_with(
         ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
         KEY,
         PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
     );
     let ad = adapter(&fx, store(obj, Versioning::Unversioned));
-    assert_eq!(ask(&ad, &lb(), &id_req), disabled);
+    assert_eq!(ask(&ad, &lb(), &id_req), concealed);
     // PRESERVE: an absent key on a never-versioned bucket is the concealed miss; so is a bucket with no record
     let ad = adapter(&fx, store(&[], Versioning::Unversioned));
     assert_eq!(ask(&ad, &lb(), &null_req), concealed);

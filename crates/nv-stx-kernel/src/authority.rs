@@ -76,6 +76,12 @@ pub mod op {
     pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
     /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
     pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
+    /// SEAM-07 §3.9 `PutObjectLegalHold` (S4.6 Object Lock slice 1: a kind 14 `ObjectMetadata` token of exactly
+    /// `LEGAL_HOLD`, which may name a version; the SEAM-14 owner's OK of 10 November 2026).
+    pub const PUT_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(44);
+    /// SEAM-07 §3.9 `GetObjectLegalHold` (S4.6 Object Lock slice 1): an `ObjectRead` token, the read authority, never
+    /// a `LEGAL_HOLD` one (the SEAM-14 owner's condition 3).
+    pub const GET_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(45);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -112,6 +118,12 @@ pub mod op {
     pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
     /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
     pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
+    /// (S4.6 slice 3, pilot allocation) `WriterLockReconcile` (61): a kind 15 token binding the fingerprint of the old
+    /// lock token the owner presents.
+    pub const WRITER_LOCK_RECONCILE: OperationCode = OperationCode(61);
+    /// (S4.6 slice 3) `WriterLockBreak` (62): a kind 15 token with no token fingerprint, binding the break's expected
+    /// fencing counter.
+    pub const WRITER_LOCK_BREAK: OperationCode = OperationCode(62);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent reference for the SEAM-19 §3.17 / §3.20 `0x8032 InstallationRecord` host-journal payload
-(payload_version 1; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
+(payload_versions 1, 2 and 3; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
 (`installation_record`). Written from the payload rules with dcbor_ref.py's hand-encoder (RFC 8949 §4.2.1), never from
 the Rust codec.
 
@@ -9,6 +9,32 @@ hostable provider list cp-023, cp-020), 3 artifact (bstr 32), 4 generation (uint
 2 active, 3 failed, 4 removed, 5 revoked), 6 dep_code (tstr, a registered SEAM-20 code name of any domain, present iff
 state 3), 7 floor (uint >= 1, present iff state 5). Every other key is refused.
 
+payload_version 2 (S2.2 task 5b; the CDDL's rule "a new field is payload_version 2") is version 1's map plus key 8
+desired (uint, exactly 2 = disabled, required in version 2). Key 5 state stays the effective state, 1..5 in both
+versions (the PATCH records the desired state only; the effective one follows the provider unit). Desired enabled is
+key 8 absent and always version 1, so every record has one encoding. The SEAM-19 owner pins the two exact-shape rules:
+key 8 in a version-1 body (any value) is UnknownKey, and a version-2 body without key 8, or with key 8 = 1 (enabled),
+is DesiredShape (a second encoding of a version-1 record; its own refusal class, SEAM-19 owner ruling), checked before
+every field rule.
+Key 8 with any other value but 2 is Rule. A version-1-only reader refuses every version-2 body as
+UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
+
+payload_version 3 (S2.2 task 5d-a, the installation DELETE; the shape pinned by the SEAM-19 owner's ruling) is the
+removal record: version 1's keys plus key 20 removed_by (bstr 16, a public PrincipalId, never all-zero), 21 removal_key
+(tstr, the Idempotency-Key as received: 16..128 bytes of [A-Za-z0-9._~-], refused outside the bound, never truncated),
+22 release_files (uint, exactly 1: the release files are kept, their reclaim pending), 23 teardown (uint, 1 drain or
+2 cancel) and 24 prior_state (uint, the state removed from: exactly 2 active, 3 failed or 5 revoked, the removable
+states; never 1 activating or 4 removed), all five required, with key 5 = 4 (removed). Key 7 floor is kept exactly when
+key 24 is 5 (the revoked record's floor, byte for byte). It carries no key 8: removed implies the desired state, which a
+reader derives and never stores. Version 2's discipline: any one of keys 20, 21, 22, 23 or 24 in a version-1 or
+version-2 body is UnknownKey; a version-3 body without one of them, whose key 5 is anything but 4, with key 8 (any
+value), whose key 22 is anything but uint 1, whose key 23 is anything but uint 1 or 2 (0 included), whose key 24 is
+anything but uint 2, 3 or 5, with key 7 while key 24 is not 5, or without key 7 while key 24 is 5, is RemovalShape,
+checked right after the key table and before every field rule; a value rule of keys 7, 20 and 21 is Rule. Versions 1 and 2 are unchanged
+(their state 4 still decodes). Older readers refuse every version-3 body as UnknownPayloadVersion(3): a reader of
+versions 1..2 and a reader of version 1 only alike (the refuse-reader lines), so a journal holding any removal opens
+ReadOnly on an older core.
+
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
 
@@ -16,6 +42,12 @@ Lines:
   accept <label> <state-code> <bytes>
   refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion (SEAM-19 §5)
+  accept-v2 <label> <state-code> <bytes>    decoded as payload_version 2
+  refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: DesiredShape, UnknownKey, Rule)
+  accept-v3 <label> <state-code> <bytes>    decoded as payload_version 3
+  refuse-v3 <label> <class> <bytes>         refused as payload_version 3 (class: RemovalShape, UnknownKey, Rule)
+  refuse-reader <label> <max> <bytes>       a payload_version 3 body refused as UnknownPayloadVersion(3) by a reader of
+                                            versions 1..<max> (an older core)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -59,6 +91,13 @@ ART = hashlib.sha256(b"cp-020-release").digest()
 MAX_GEN = (1 << 53) - 1
 
 ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED = 1, 2, 3, 4, 5
+ENABLED, DISABLED = 1, 2  # key 8, payload_version 2 only, and there only 2 (enabled is version 1, key 8 absent)
+KEPT = 1  # key 22, payload_version 3 only: the release files are kept, their reclaim pending
+DRAIN, CANCEL = 1, 2  # key 23, payload_version 3 only
+BY = bytes(range(0x51, 0x61))  # key 20: a public PrincipalId
+KEY = "ik_remove-install.0001~"  # key 21: an Idempotency-Key as received (23 bytes)
+KEY_MIN = "ik_AZaz09._~-ik_"  # 16 bytes, every byte class of the alphabet
+KEY_MAX = ("ik_AZaz09._~-" * 10)[:128]
 
 
 def rec(state, upd=None):
@@ -82,6 +121,8 @@ ACCEPT = [
 REFUSE_VALUES = [
     ("unknown-key-0", "UnknownKey", {**rec(ACTIVE), 0: 0}),
     ("unknown-key-8", "UnknownKey", {**rec(ACTIVE), 8: 0}),
+    ("desired-disabled-in-v1", "UnknownKey", rec(ACTIVE, {8: DISABLED})),
+    ("desired-enabled-in-v1", "UnknownKey", rec(ACTIVE, {8: ENABLED})),
     ("dep-code-on-activating", "Rule", rec(ACTIVATING, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-active", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
     ("dep-code-on-removed", "Rule", rec(REMOVED, {6: "DEP_HELPER_REFUSED"})),
@@ -110,6 +151,135 @@ REFUSE_VALUES = [
     ("missing-generation", "Rule", rec(ACTIVE, {4: None})),
     ("missing-state", "Rule", rec(ACTIVE, {5: None})),
     ("not-a-map", "Rule", [1, 2, 3]),
+]
+
+# payload_version 2: key 8 desired = 2 (disabled), required; the effective state any of 1..5 with its own key rules
+ACCEPT_V2 = [
+    ("disabled-active", ACTIVE, rec(ACTIVE, {8: DISABLED})),
+    ("disabled-revoked", REVOKED, rec(REVOKED, {7: 2, 8: DISABLED})),
+    ("disabled-failed", FAILED, rec(FAILED, {6: "DEP_HELPER_REFUSED", 8: DISABLED})),
+    ("disabled-cp-023-generation-max", ACTIVE, rec(ACTIVE, {2: "cp-023", 4: MAX_GEN, 8: DISABLED})),
+]
+
+REFUSE_V2 = [
+    # the owner's exact-shape rule: desired enabled is only ever version 1, so these are a second encoding
+    # (DesiredShape), refused before the field rules (the third line also breaks the dep_code rule, which must not win)
+    ("no-desired-in-v2", "DesiredShape", rec(ACTIVE)),
+    ("desired-1-in-v2", "DesiredShape", rec(ACTIVE, {8: ENABLED})),
+    ("no-desired-dep-code-on-active-v2", "DesiredShape", rec(ACTIVE, {6: "DEP_HELPER_REFUSED"})),
+    ("desired-0-in-v2", "Rule", rec(ACTIVE, {8: 0})),
+    ("desired-3-in-v2", "Rule", rec(ACTIVE, {8: 3})),
+    ("desired-as-text", "Rule", rec(ACTIVE, {8: "disabled"})),
+    ("state-6-in-v2", "Rule", rec(6, {8: DISABLED})),
+    ("dep-code-on-active-v2", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED", 8: DISABLED})),
+    ("no-floor-on-revoked-v2", "Rule", rec(REVOKED, {8: DISABLED})),
+    ("unknown-key-9", "UnknownKey", {**rec(ACTIVE, {8: DISABLED}), 9: 0}),
+]
+
+
+FLOOR = 0x01020304  # key 7 of a revoked record, kept by its removal (a 4-byte uint argument, easy to find in the bytes)
+
+
+def removal(upd=None, state=REMOVED):
+    """A version-3 removal record: state 4 with keys 20..24 (teardown drain, removed from active), then `upd` (None
+    removes a key)."""
+    return rec(state, {20: BY, 21: KEY, 22: KEPT, 23: DRAIN, 24: ACTIVE, **(upd or {})})
+
+
+# payload_version 3: the removal record
+ACCEPT_V3 = [
+    ("removed-drain", REMOVED, removal()),
+    ("removed-cancel", REMOVED, removal({23: CANCEL})),
+    ("removed-key-16-bytes", REMOVED, removal({21: KEY_MIN})),
+    ("removed-key-128-bytes", REMOVED, removal({21: KEY_MAX})),
+    ("removed-cp-023-generation-max", REMOVED, removal({2: "cp-023", 4: MAX_GEN})),
+    ("removed-prior-failed", REMOVED, removal({24: FAILED})),
+    ("removed-prior-revoked-floor", REMOVED, removal({7: FLOOR, 24: REVOKED})),
+]
+
+REFUSE_V3 = [
+    # the exact shape: version 3 holds only a removal record, refused before any field rule (the last three lines also
+    # break a field rule, which must not win)
+    ("v1-active-body-in-v3", "RemovalShape", rec(ACTIVE)),
+    ("v1-removed-body-in-v3", "RemovalShape", rec(REMOVED)),
+    ("no-removed-by", "RemovalShape", removal({20: None})),
+    ("no-removal-key", "RemovalShape", removal({21: None})),
+    ("no-release-files", "RemovalShape", removal({22: None})),
+    ("no-teardown", "RemovalShape", removal({23: None})),
+    ("state-active-with-removal", "RemovalShape", removal(state=ACTIVE)),
+    ("state-failed-with-removal", "RemovalShape", removal({6: "DEP_HELPER_REFUSED"}, state=FAILED)),
+    ("state-revoked-with-removal", "RemovalShape", removal({7: 2}, state=REVOKED)),
+    ("no-state-with-removal", "RemovalShape", removal({5: None})),
+    ("state-text-with-removal", "RemovalShape", removal({5: "removed"})),
+    ("no-teardown-removed-by-zero", "RemovalShape", removal({20: bytes(16), 23: None})),
+    ("state-active-removal-key-short", "RemovalShape", removal({21: "short"}, state=ACTIVE)),
+    ("no-release-files-dep-code", "RemovalShape", removal({6: "DEP_HELPER_REFUSED", 22: None})),
+    # rule (a): version 3 carries no key 8 (removed implies the desired state), whatever its value
+    ("desired-1-in-v3", "RemovalShape", removal({8: ENABLED})),
+    ("desired-2-in-v3", "RemovalShape", removal({8: DISABLED})),
+    ("desired-3-in-v3", "RemovalShape", removal({8: 3})),
+    ("desired-2-removal-key-short", "RemovalShape", removal({8: DISABLED, 21: "short"})),
+    # rule (c): key 22 is exactly 1 and key 23 exactly 1 or 2; any other value is the shape refusal
+    ("release-files-0", "RemovalShape", removal({22: 0})),
+    ("release-files-2", "RemovalShape", removal({22: 2})),
+    ("release-files-as-text", "RemovalShape", removal({22: "kept"})),
+    ("teardown-0", "RemovalShape", removal({23: 0})),
+    ("teardown-3", "RemovalShape", removal({23: 3})),
+    ("teardown-as-text", "RemovalShape", removal({23: "drain"})),
+    ("release-files-2-removed-by-zero", "RemovalShape", removal({20: bytes(16), 22: 2})),
+    ("teardown-0-generation-0", "RemovalShape", removal({4: 0, 23: 0})),
+    # key 24 is required and one of the removable states (2, 3, 5); key 7 is there exactly when key 24 is revoked
+    ("no-prior-state", "RemovalShape", removal({24: None})),
+    ("prior-removed", "RemovalShape", removal({24: REMOVED})),
+    ("prior-activating", "RemovalShape", removal({24: ACTIVATING})),
+    ("prior-0", "RemovalShape", removal({24: 0})),
+    ("prior-6", "RemovalShape", removal({24: 6})),
+    ("prior-as-text", "RemovalShape", removal({24: "revoked"})),
+    ("floor-with-prior-active", "RemovalShape", removal({7: FLOOR})),
+    ("floor-with-prior-failed", "RemovalShape", removal({7: FLOOR, 24: FAILED})),
+    ("prior-revoked-no-floor", "RemovalShape", removal({24: REVOKED})),
+    ("prior-removed-generation-0", "RemovalShape", removal({4: 0, 24: REMOVED})),
+    ("floor-0-with-prior-active", "RemovalShape", removal({7: 0})),
+    # value rules of keys 20 and 21 and the other keys' rules
+    ("removed-by-15-bytes", "Rule", removal({20: BY[:15]})),
+    ("removed-by-zero", "Rule", removal({20: bytes(16)})),
+    ("removed-by-as-text", "Rule", removal({20: "principal"})),
+    ("removal-key-15-bytes", "Rule", removal({21: KEY_MIN[:15]})),
+    ("removal-key-129-bytes", "Rule", removal({21: KEY_MAX + "x"})),
+    ("removal-key-space", "Rule", removal({21: "ik_remove install.01"})),
+    ("removal-key-as-bstr", "Rule", removal({21: KEY.encode()})),
+    ("dep-code-on-removed-v3", "Rule", removal({6: "DEP_HELPER_REFUSED"})),
+    ("floor-0-prior-revoked", "Rule", removal({7: 0, 24: REVOKED})),
+    ("floor-as-text-prior-revoked", "Rule", removal({7: "floor", 24: REVOKED})),
+    ("generation-0-v3", "Rule", removal({4: 0})),
+    ("unknown-key-9-in-v3", "UnknownKey", {**removal(), 9: 0}),
+    ("unknown-key-19-in-v3", "UnknownKey", {**removal(), 19: 0}),
+    ("unknown-key-25-in-v3", "UnknownKey", {**removal(), 25: 0}),
+]
+
+# keys 20..23 are version 3's only: an older version refuses each one alone (rule (b)), with a valid version-3 value,
+# and all four together, as an unknown key
+REFUSE_REMOVAL_KEYS_V1 = [
+    ("removed-by-in-v1", "UnknownKey", rec(REMOVED, {20: BY})),
+    ("removal-key-in-v1", "UnknownKey", rec(REMOVED, {21: KEY})),
+    ("release-files-in-v1", "UnknownKey", rec(REMOVED, {22: KEPT})),
+    ("teardown-in-v1", "UnknownKey", rec(REMOVED, {23: DRAIN})),
+    ("prior-state-in-v1", "UnknownKey", rec(REMOVED, {24: ACTIVE})),
+    ("removal-in-v1", "UnknownKey", removal()),
+]
+REFUSE_REMOVAL_KEYS_V2 = [
+    ("removed-by-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 20: BY})),
+    ("removal-key-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 21: KEY})),
+    ("release-files-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 22: KEPT})),
+    ("teardown-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 23: DRAIN})),
+    ("prior-state-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 24: ACTIVE})),
+    ("removal-in-v2", "UnknownKey", removal({8: DISABLED})),
+]
+
+# rule (d): an older core's reader refuses the version-3 removal record by its version, before reading a byte
+REFUSE_READER = [
+    ("removed-drain-on-a-v2-only-reader", 2, removal()),
+    ("removed-drain-on-a-v1-only-reader", 1, removal()),
 ]
 
 
@@ -158,18 +328,28 @@ def packed(raw: bytes) -> str:
 
 def render() -> str:
     lines = [
-        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1: generated by "
+        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2 and v3: generated by "
         "tools/fixture-ref/installation_record_ref.py"
     ]
     for label, code, value in ACCEPT:
         lines.append(f"accept {label} {code} {packed(enc(value))}")
-    for label, cls, value in REFUSE_VALUES:
+    for label, cls, value in REFUSE_VALUES + REFUSE_REMOVAL_KEYS_V1:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any other payload_version is refused by type, before its bytes are read (§5).
-    for version in (0, 2):
+    # A valid v1 body under any payload_version but 1, 2 and 3 is refused by type, before its bytes are read (§5).
+    for version in (0, 4):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec(ACTIVE)))}")
+    for label, code, value in ACCEPT_V2:
+        lines.append(f"accept-v2 {label} {code} {packed(enc(value))}")
+    for label, cls, value in REFUSE_V2 + REFUSE_REMOVAL_KEYS_V2:
+        lines.append(f"refuse-v2 {label} {cls} {packed(enc(value))}")
+    for label, code, value in ACCEPT_V3:
+        lines.append(f"accept-v3 {label} {code} {packed(enc(value))}")
+    for label, cls, value in REFUSE_V3:
+        lines.append(f"refuse-v3 {label} {cls} {packed(enc(value))}")
+    for label, max_version, value in REFUSE_READER:
+        lines.append(f"refuse-reader {label} {max_version} {packed(enc(value))}")
     return "\n".join(lines) + "\n"
 
 

@@ -410,7 +410,9 @@ where
         // none
         let found = match bucket {
             BucketSel::Name(name, name_key) => {
-                read_bucket(snap, scope, name.as_str().as_bytes(), name_key).await?
+                read_bucket(snap, scope, name.as_str().as_bytes(), name_key)
+                    .await?
+                    .map(|(bucket, policy, _versioning)| (bucket, policy))
             }
             BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,
         };
