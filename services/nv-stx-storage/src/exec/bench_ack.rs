@@ -253,6 +253,35 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. The answer
+/// is yes on every node of a bed that names more than one storage node, whatever this node's own write mode. A node
+/// whose PUTs all take two-sync still serves reads, DELETEs, Completes and DeleteBucket that must wait on another
+/// node's answered, unpublished PUTs. That node may have hit the start's automatic fallback (unreadable versioning,
+/// writer-lock acquire) or have one-sync off. Without a window, [`cross_node_barrier`] and [`fence_nodes`] would pass
+/// those requests: a stale read, or a DeleteBucket over a pending PUT. Such a node's row lists nothing ([`BenchAck::admit`]
+/// gives it no place), so it never holds another node.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn starts_window(_ack: &BenchAck, holders: usize) -> bool {
+    holders > 1
+}
+
+/// q90 (pilot review HIGH on the windowless fix): a node with one-sync off has no `BenchAck` ([`object_meta_gate`]
+/// answers `None`), so on a multi-node bed it would still wait on no other node. It gets a reader-only one instead:
+/// every PUT of the process takes two-sync (no place, so its row never lists a bucket, and no early answer), and the
+/// exec start sets its window ([`starts_window`]). One storage node, or a `BenchAck` already present, is left as is.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<Arc<BenchAck>> {
+    if ack.is_some() || holders <= 1 {
+        return ack;
+    }
+    let ack = Arc::new(BenchAck::default());
+    ack.two_sync_process(
+        "one-sync is off on a multi-node bed: this node's PUTs take two-sync and its reads wait on the other nodes' \
+         windows",
+    );
+    Some(ack)
+}
+
 /// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
 /// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
 /// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
@@ -762,6 +791,36 @@ impl Drop for DeleteFence {
     }
 }
 
+/// G2 (SEAM-05 OD-IO-05 option 2) for option (A): a bucket policy change is answered only once every background
+/// publication of `bucket` answered before this call has finished. Such a PUT was answered under the old policy, and
+/// its publication transaction starts after its answer, so CP-019's writer drain (`drain_writers_before`, which waits
+/// only for transactions started before the policy commit) cannot see it. The caller runs this after the policy
+/// commit and that drain, under the same deadline. No background publications (`None`) waits for nothing.
+///
+/// # Errors
+/// `MD_DEADLINE` with effect `committed` when one is still pending at `deadline`: the change is committed and in
+/// effect, but not answered as drained (never a false "drained").
+pub(crate) async fn policy_drain(
+    ack: Option<&BenchAck>,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    let Some(ack) = ack else {
+        return Ok(());
+    };
+    let bound = deadline.remaining(Instant::now()).unwrap_or(Duration::ZERO);
+    if ack.wait_bucket_async(bucket, bound).await {
+        return Ok(());
+    }
+    tracing::warn!(
+        pending = ack.pending(bucket),
+        "exec: a bucket policy change committed, but PUTs answered under the old policy are still publishing at its deadline"
+    );
+    Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
+        .effect(Effect::Committed)
+        .build())
+}
+
 /// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published
 /// heads only, so a bucket whose objects are all answered but not yet published would look empty and become `Deleting`;
 /// their publications would then be refused (the bucket no longer `Active`), the process would stop, and the next
@@ -1220,11 +1279,11 @@ pub(crate) fn seed_commit_clock(
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
-        &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        &super::bench_replay::Quarantine,
     ) -> Result<T, super::bench_replay::ReplayFailure>,
     pause: impl Fn(u32) -> Duration,
 ) -> T {
-    let mut quarantine = std::collections::BTreeSet::new();
+    let mut quarantine = super::bench_replay::Quarantine::new();
     let mut streak: Option<(super::bench_replay::RecordAt, u32)> = None;
     let mut n = 0u32;
     loop {
@@ -1249,7 +1308,7 @@ pub(crate) fn replay_until_done<T>(
                 if let Some((at, k)) = streak
                     && k >= POISON_ATTEMPTS
                 {
-                    quarantine.insert(at);
+                    quarantine.insert(at, f.error.code());
                     streak = None;
                     tracing::error!(
                         code = %f.error.code(),

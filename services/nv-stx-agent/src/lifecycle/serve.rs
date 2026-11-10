@@ -508,6 +508,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_resource_policy(Some(resources))
         .with_packages(packages.clone())
         .with_footprint(footprint)
+        // S4.22 step 2: the agent's own rss/pss, read at request time, served at GET /v1/system/metrics
+        .with_metrics(Some(std::sync::Arc::new(
+            mgmt::metrics_read::HostMetrics::new(crate::footprint::HostSources),
+        )))
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
         // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
@@ -713,6 +717,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     });
+    // agent.recovery.local (SEAM-12 0x0003; SEAM-17 §3.19; WP-D1-18 slice 1b): the recovery login and status, its own
+    // accept thread, its connections on this runtime. A missing nvstx-recovery group or a refused bind leaves the node
+    // serving without it (no recovery login then)
+    let recovery_path = crate::recovery::socket::start(
+        &runtime_dir,
+        std::sync::Arc::clone(&at_stop),
+        tokio::runtime::Handle::current(),
+    );
     let _node = node;
     let _ownership = ownership;
     loop {
@@ -722,6 +734,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
                 if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &recovery_path {
                     let _ = std::fs::remove_file(p);
                 }
                 if let Some(p) = &svcadmit_path {
