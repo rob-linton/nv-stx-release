@@ -5,7 +5,7 @@
 //! names a field whose own type is not specified yet (`AuthorityPolicy`, `KmsBackupPolicy`, `DestroyIntent`,
 //! `ProviderHandleRef`, `RotationSchedule`), this slice's choice is stated at the field and listed for the docs PR.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_kms_proto::keyref::{KEYREF_LEN, KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::AuthorityStamp;
@@ -15,7 +15,7 @@ use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::generation::{KeyPolicyGeneration, RecoveryGeneration};
 use nv_stx_types::id::{
     AdmissionId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId,
-    KmsApprovalId, KmsBackupId, LeaseId, NodeId, RestoreId, SecurityDomainId,
+    KmsApprovalId, KmsBackupId, LeaseId, NodeId, PrincipalId, RestoreId, SecurityDomainId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -926,10 +926,151 @@ pub enum KeyMaterialRef {
     },
 }
 
+/// Most approvers one [`DestroyIntent`] records (`destroy_approvals` is a `u8`).
+pub const MAX_DESTROY_APPROVERS: usize = u8::MAX as usize;
+
+/// Where a destruction stands (SEAM-22 §3.19, §3.20; WP-D3-14 task 6 slice 2, chosen here: SEAM-22 gives
+/// `DestroyIntent` no fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyStage {
+    /// 1: `RequestKeyDestruction` found every guard but guard 5 passing; approvals are being collected for this exact
+    /// request. The version stays `Retired` or `Revoked` (its prior state is the record's own state).
+    AwaitingApprovals,
+    /// 2: the intent committed with every guard passing; the version is `DestroyPending` and the cooling period runs.
+    Cooling {
+        /// The state a cancel returns to: `Retired` or `Revoked`.
+        prior: KeyVersionState,
+        /// The trusted-time upper bound of the committing entry's `QualifiedNow`, so cooling never ends early.
+        requested_at: UnixMillis,
+    },
+}
+
+const STAGE_AWAITING_APPROVALS: u16 = 1;
+const STAGE_COOLING: u16 = 2;
+
+/// `DestroyIntent` (SEAM-22 §3.7 `KeyVersionRecord.destroy`, §3.20): what the guards re-read at every later phase.
+///
+/// DM-CBE/1, embedded after the `Option` tag `0x01`, in this order: `requester` (16), `reason` (u16, a §3.11
+/// [`RevocationReason`] code; billing and licensing have no code, so they can never be stored), `cooling_days` (u32,
+/// 1-90), `approvers` (u32 count ≤ 255, then per approver its `PrincipalId` (16) and `approved_at` (i64
+/// `UnixMillis`), strictly ascending by ID, never the requester), `stage` (u16: 1 `AwaitingApprovals`; 2 `Cooling`,
+/// then `prior` (u16 `KeyVersionState` code, 3 or 4) and `requested_at` (i64 `UnixMillis`)). Unknown codes are refused
+/// at decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyIntent {
+    /// The key admin that requested the destruction.
+    pub requester: PrincipalId,
+    /// The stated reason (§3.11; guard 8).
+    pub reason: RevocationReason,
+    /// The cooling period in days (§3.24: 1-90).
+    pub cooling_days: u32,
+    /// The distinct key admins, other than the requester, that approved this exact request (guard 5), each with the
+    /// trusted-time lower bound of its approving entry. While `AwaitingApprovals` an approval counts only until it
+    /// expires (§3.19); at the commit the approvals that counted are frozen here for the `Cooling` stage.
+    pub approvers: BTreeMap<PrincipalId, UnixMillis>,
+    /// Where the destruction stands.
+    pub stage: DestroyStage,
+}
+
+/// Bytes of one approver entry: the ID and `approved_at`.
+const APPROVER_ENTRY_LEN: usize = 16 + 8;
+
+impl DestroyIntent {
+    fn check(&self) -> Result<(), RecordError> {
+        if !(crate::destroy::COOLING_DAYS_MIN..=crate::destroy::COOLING_DAYS_MAX)
+            .contains(&self.cooling_days)
+        {
+            return Err(RecordError::Invalid("destroy.cooling_days"));
+        }
+        // SEAM-22 INV-KMS-22: the requester is never one of its own approvers.
+        if self.approvers.len() > MAX_DESTROY_APPROVERS
+            || self.approvers.contains_key(&self.requester)
+        {
+            return Err(RecordError::Invalid("destroy.approvers"));
+        }
+        if let DestroyStage::Cooling { prior, .. } = self.stage
+            && !matches!(prior, KeyVersionState::Retired | KeyVersionState::Revoked)
+        {
+            return Err(RecordError::Invalid("destroy.prior"));
+        }
+        Ok(())
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), RecordError> {
+        self.check()?;
+        self.requester.encode(w);
+        self.reason.write(w);
+        w.u32(self.cooling_days);
+        // A BTreeMap iterates in `PrincipalId` order, which is the byte order of the IDs (SEAM-02 §3.2).
+        let count = u32::try_from(self.approvers.len())
+            .map_err(|_| RecordError::Invalid("destroy.approvers"))?;
+        w.u32(count);
+        for (approver, approved_at) in &self.approvers {
+            approver.encode(w);
+            approved_at.encode(w);
+        }
+        match self.stage {
+            DestroyStage::AwaitingApprovals => w.u16(STAGE_AWAITING_APPROVALS),
+            DestroyStage::Cooling {
+                prior,
+                requested_at,
+            } => {
+                w.u16(STAGE_COOLING);
+                prior.write(w);
+                requested_at.encode(w);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, RecordError> {
+        let requester = value(r, "destroy.requester")?;
+        let reason = RevocationReason::read(r)?;
+        let cooling_days = prim(r.u32())?;
+        let max = u32::try_from(MAX_DESTROY_APPROVERS).map_err(|_| RecordError::Malformed)?;
+        let entries = read_seq(r, max, APPROVER_ENTRY_LEN, |r| {
+            Ok((
+                value::<PrincipalId>(r, "destroy.approvers")?,
+                value::<UnixMillis>(r, "destroy.approved_at")?,
+            ))
+        })?;
+        // One encoding per value: strictly ascending IDs, so no duplicate and no reordering.
+        if entries.windows(2).any(|p| match p {
+            [a, b] => a.0 >= b.0,
+            _ => false,
+        }) {
+            return Err(RecordError::Malformed);
+        }
+        let approvers: BTreeMap<PrincipalId, UnixMillis> = entries.into_iter().collect();
+        let stage = match prim(r.u16())? {
+            STAGE_AWAITING_APPROVALS => DestroyStage::AwaitingApprovals,
+            STAGE_COOLING => DestroyStage::Cooling {
+                prior: KeyVersionState::read(r)?,
+                requested_at: value(r, "destroy.requested_at")?,
+            },
+            code => {
+                return Err(RecordError::UnknownVariant {
+                    kind: "DestroyStage",
+                    code,
+                });
+            }
+        };
+        let intent = DestroyIntent {
+            requester,
+            reason,
+            cooling_days,
+            approvers,
+            stage,
+        };
+        intent.check()?;
+        Ok(intent)
+    }
+}
+
 /// `KeyVersionRecord` (struct 0x2214, family 0x14; SEAM-22 §3.7).
 ///
-/// `destroy` (`DestroyIntent`, §3.20) has no defined bytes yet: v1 writes its `Option` tag as `0x00` and refuses
-/// `0x01`, so a version with a destroy intent cannot be stored until WP-D3-14 task 6 fixes its bytes.
+/// `destroy` is the [`DestroyIntent`] (`Option` tag, then its bytes). A record is consistent only when `Cooling` ⇔
+/// `DestroyPending`, `AwaitingApprovals` ⇒ `Retired` or `Revoked`, and `Destroyed` carries no intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyVersionRecord {
     /// SEAM-15 `KeyRef v1`.
@@ -952,6 +1093,8 @@ pub struct KeyVersionRecord {
     pub export_permitted: bool,
     /// First completed KMS backup containing this version (§3.21).
     pub backup_coverage: Option<KmsBackupId>,
+    /// The destruction in progress (§3.20), if any.
+    pub destroy: Option<DestroyIntent>,
 }
 
 const MATERIAL_SOFTWARE: u16 = 1;
@@ -979,6 +1122,21 @@ impl KeyVersionRecord {
         // SEAM-22 INV-KMS-34: an unknown wrap construction is refused, never guessed.
         if self.wrap_alg != WRAP_ALG_KMS_KWP_CTX_V1 {
             return Err(RecordError::Invalid("wrap_alg"));
+        }
+        // SEAM-22 INV-KMS-19: DestroyPending exists only with a committed (Cooling) intent, and an intent only on a
+        // version the §3.7 machine lets it describe.
+        let consistent = match (&self.destroy, self.state) {
+            (None, s) => s != KeyVersionState::DestroyPending,
+            (Some(i), KeyVersionState::DestroyPending) => {
+                matches!(i.stage, DestroyStage::Cooling { .. })
+            }
+            (Some(i), KeyVersionState::Retired | KeyVersionState::Revoked) => {
+                i.stage == DestroyStage::AwaitingApprovals
+            }
+            (Some(_), _) => false,
+        };
+        if !consistent {
+            return Err(RecordError::Invalid("destroy"));
         }
         Ok(())
     }
@@ -1015,8 +1173,13 @@ impl Record for KeyVersionRecord {
         self.state_stamp.encode(&mut w);
         w.bool(self.export_permitted);
         w.option(self.backup_coverage.as_ref());
-        // `destroy`: no DestroyIntent bytes in v1.
-        w.u8(0);
+        match &self.destroy {
+            None => w.u8(0),
+            Some(intent) => {
+                w.u8(1);
+                intent.write(&mut w)?;
+            }
+        }
         Ok(w.into_bytes())
     }
 
@@ -1049,9 +1212,11 @@ impl Record for KeyVersionRecord {
         let state_stamp = value(&mut r, "state_stamp")?;
         let export_permitted = prim(r.bool())?;
         let backup_coverage = read_opt::<KmsBackupId>(&mut r, "backup_coverage")?;
-        if read_tag(&mut r)? {
-            return Err(RecordError::Invalid("destroy"));
-        }
+        let destroy = if read_tag(&mut r)? {
+            Some(DestroyIntent::read(&mut r)?)
+        } else {
+            None
+        };
         finish(&r)?;
         let rec = KeyVersionRecord {
             key,
@@ -1064,9 +1229,88 @@ impl Record for KeyVersionRecord {
             state_stamp,
             export_permitted,
             backup_coverage,
+            destroy,
         };
         rec.check()?;
         Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x221A VersionSealLog (family 0x1A): chosen here
+
+/// Most seal nonces one [`VersionSealLog`] holds; a write beyond it marks the log incomplete.
+pub const MAX_SEAL_NONCES: usize = 1024;
+
+/// The `kms-store-gcm-v1` nonces of every write of one version's record while it held key material (struct 0x221A,
+/// family 0x1A; chosen here, WP-D3-14 task 6). A destruction reports the material erased only when the log is complete
+/// and none of these nonces is left in the store file (SEAM-22 §3.20 `erasure_state`). It holds only nonces: no
+/// ciphertext and nothing derived from a key. Its own value is SEK-sealed, so the nonces never appear in the clear.
+///
+/// DM-CBE/1: `complete` (bool), then a u32 count ≤ [`MAX_SEAL_NONCES`] and the 12-byte nonces in write order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionSealLog {
+    /// Every write of the version's record since it was created is listed. False for a version created before the
+    /// log existed (its log starts at its first later write) and after an overflow.
+    pub complete: bool,
+    /// The nonces, in write order.
+    pub nonces: Vec<[u8; 12]>,
+}
+
+impl VersionSealLog {
+    /// The log of a version created now: complete and empty.
+    pub fn created() -> Self {
+        VersionSealLog {
+            complete: true,
+            nonces: Vec::new(),
+        }
+    }
+
+    /// The log of a version written before the log existed: its earlier writes are unknown, so it is incomplete.
+    pub fn legacy() -> Self {
+        VersionSealLog {
+            complete: false,
+            nonces: Vec::new(),
+        }
+    }
+
+    /// Records the nonce of one write. At [`MAX_SEAL_NONCES`] the log is marked incomplete instead: an entry is never
+    /// dropped silently.
+    pub fn record(&mut self, nonce: [u8; 12]) {
+        if self.nonces.len() >= MAX_SEAL_NONCES {
+            self.complete = false;
+        } else {
+            self.nonces.push(nonce);
+        }
+    }
+}
+
+impl Record for VersionSealLog {
+    const FAMILY: Family = Family::VersionSealLog;
+    const STRUCT_CODE: u16 = 0x221A;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let count = seq_len(
+            self.nonces.len(),
+            u32::try_from(MAX_SEAL_NONCES).unwrap_or(u32::MAX),
+            "nonces",
+        )?;
+        let mut w = writer_for::<Self>();
+        w.bool(self.complete);
+        w.u32(count);
+        for n in &self.nonces {
+            w.raw(n);
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let complete = prim(r.bool())?;
+        let max = u32::try_from(MAX_SEAL_NONCES).map_err(|_| RecordError::Malformed)?;
+        let nonces = read_seq(&mut r, max, 12, |r| prim(r.array::<12>()))?;
+        finish(&r)?;
+        Ok(VersionSealLog { complete, nonces })
     }
 }
 
@@ -1363,6 +1607,71 @@ impl Record for AdmissionFeedRecord {
             feed_generation,
             valid_until,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2241 AdminNonceRecord and 0x2242 AdminReplayMark (family 0x41): chosen here (WP-D3-14 task 6 slice 3b)
+
+/// One `KmsAdminAssertion` nonce that passed verification (struct 0x2241, key `41 ‖ expires_ms ‖ nonce`; SEAM-14 owner
+/// decision, 9 Nov 2026): the KMS refuses it again until `expires_ms`, across a restart. It names no principal, key or
+/// namespace, so the record is the same whatever the admitted op was or how its handler answered.
+///
+/// DM-CBE/1: `nonce` (16 bytes), then `expires_ms` u64; both must equal the key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminNonceRecord {
+    /// The assertion's `nonce` (key 12).
+    pub nonce: [u8; 16],
+    /// The assertion's `issued_at_ms + ttl_ms`, Unix milliseconds.
+    pub expires_ms: u64,
+}
+
+impl Record for AdminNonceRecord {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2241;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.raw(&self.nonce);
+        w.u64(self.expires_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let nonce = prim(r.array::<16>())?;
+        let expires_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminNonceRecord { nonce, expires_ms })
+    }
+}
+
+/// The admin replay set's monotonic high-water time (struct 0x2242, key `41`; chosen here): the latest trusted time a
+/// `KmsAdmin` verification was judged at. It never decreases, so a clock that is behind after a restart cannot reopen
+/// the window of a nonce already pruned as expired.
+///
+/// DM-CBE/1: `high_water_ms` u64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminReplayMark {
+    /// Unix milliseconds.
+    pub high_water_ms: u64,
+}
+
+impl Record for AdminReplayMark {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2242;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.u64(self.high_water_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let high_water_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminReplayMark { high_water_ms })
     }
 }
 

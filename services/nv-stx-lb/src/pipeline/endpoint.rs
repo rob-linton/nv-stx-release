@@ -22,10 +22,26 @@
 //! than [`MAX_ENDPOINTS`] tables, a file over [`MAX_FILE`]) refuses the whole file (exit 78). It holds no secret. It is
 //! a subset of SEAM-12 §3.8.1's `EndpointRecord`: `security_profile`, `exposure`, `tls_identity` and `port` are not
 //! carried, so SEAM-07 §3.5 step 6 is not enforced in the interim.
+//!
+//! A product build has no endpoint directory file (the file reader is bed-only, and never a product fallback). Its
+//! directory comes from the root-signed metadata catalog storage loads too (S1.23 P11): the lb's catalog door
+//! (`super::catalog_door`) verifies it and hands it to [`EndpointDirectory::from_catalog`], which builds one
+//! [`Endpoint`] from each `endpoints[].front` row whose alias this lb's endpoint certificate serves. Without a catalog,
+//! or with a refused one, the directory is [`EndpointDirectory::empty`] and every `lb.s3` request is 421.
+#![cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "the file parser serves the bed's directory only (S1.23 P11)"
+    )
+)]
 
+#[cfg(feature = "bed-file-identity")]
 use std::path::Path;
 
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::names::is_dev_trust_domain;
+use nv_stx_metadata::catalog::{Catalog, DocumentError, FrontEndpoint, FrontState};
 use nv_stx_rpc::proto;
 use nv_stx_s3::adapter::EndpointStateView;
 use nv_stx_s3::sigv4::{EndpointBindingRef, SigningRegion};
@@ -34,6 +50,7 @@ use nv_stx_types::context::EndpointBinding;
 use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{EndpointId, NamespaceId, NamespaceProfileId, TenantId};
 
+#[cfg(feature = "bed-file-identity")]
 use crate::admission::{open_regular, read_bounded};
 use crate::config::{LbConfigError, field};
 
@@ -93,6 +110,7 @@ impl EndpointDirectory {
     /// # Errors
     /// A field refusal of `identity.files.endpoints` (exit 78): a non-dev trust domain, an unreadable file, or any
     /// rule of the module documentation.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load(path: &Path, trust_domain: &str) -> Result<Self, LbConfigError> {
         // SEAM-03 OD-MD-29: the stand-in exists only on a dev trust domain, re-checked here so it never rests on the
         // admission-signers rule alone
@@ -150,6 +168,52 @@ impl EndpointDirectory {
             entries.push(e);
         }
         Ok(Self { entries })
+    }
+
+    /// The directory of a verified catalog's `endpoints[].front` rows (S1.23 P11) for an lb whose endpoint certificate
+    /// serves `covered` (the `load_endpoint` resolver's alias: `EndpointResolver` answers that one SNI only, SEAM-12
+    /// INV-NET-25). Gives the directory and how many rows were not bound.
+    ///
+    /// Every row is checked first, so a malformed row refuses the whole catalog, never only itself. Then only the rows
+    /// whose alias is `covered` are bound: a cluster catalog lists endpoints other lbs hold, and a row whose alias this
+    /// lb's certificate does not serve is counted, never bound (an SNI for it is 421 at the TLS layer and again here).
+    /// A row is bound with its state: only `active` serves; `pending` and `retired` are 421 and `suspended` is 403
+    /// `S3_ENDPOINT_SUSPENDED` in CP-021's `parse_head` (SEAM-07 §3.5 step 5), never a default namespace.
+    ///
+    /// Each [`Endpoint`] is the bed parser's: the binding (endpoint, generation, the row's tenant and namespace), the
+    /// SigV4 region, the state, and the envelope scope with the row's tenant and namespace, its advisory
+    /// `policy_generation` and its namespace's `namespace_authority` values. That scope is advisory and fills only the
+    /// C2 `LookupCredential` and `ReadPolicyState` envelopes; the EXEC envelope takes its generations from the
+    /// `PolicyStateAnswer.namespace_authority` the decision was read with (`relay::envelope_scope`, SEAM-08 §3.4).
+    ///
+    /// # Errors
+    /// A [`DocumentError::Field`] naming the row's key and rule, never a value.
+    #[cfg_attr(
+        all(feature = "bed-file-identity", not(test)),
+        allow(
+            dead_code,
+            reason = "a bed build's directory is its identity.files.endpoints file; its tests run catalogs through here"
+        )
+    )]
+    pub(crate) fn from_catalog(
+        catalog: &Catalog,
+        covered: &str,
+    ) -> Result<(Self, usize), DocumentError> {
+        let mut checked: Vec<Endpoint> = Vec::with_capacity(catalog.front_endpoints().len());
+        for f in catalog.front_endpoints() {
+            checked.push(front_entry(f)?);
+        }
+        let total = checked.len();
+        // SEAM-12 INV-NET-25: only an alias this lb's certificate serves is bound; the others are not this lb's
+        let entries: Vec<Endpoint> = checked.into_iter().filter(|e| e.alias == covered).collect();
+        if entries.len() > MAX_ENDPOINTS {
+            return Err(DocumentError::Field {
+                key: "endpoints[].front",
+                rule: "binds more than 64 endpoints",
+            });
+        }
+        let unbound = total.saturating_sub(entries.len());
+        Ok((Self { entries }, unbound))
     }
 
     /// The binding whose alias is `sni`, or of which `sni` is one label under the alias (virtual-hosted addressing);
@@ -300,6 +364,52 @@ fn entry(t: &[(&str, Value<'_>)]) -> Result<Endpoint, LbConfigError> {
                 generation,
             },
             scope: NamespaceScope { tenant, namespace },
+        },
+        region,
+        state,
+        scope,
+    })
+}
+
+/// One catalog `front` row as the bed parser's [`Endpoint`] (S1.23 P11; [`EndpointDirectory::from_catalog`]). The
+/// catalog parser checked the alias, the region's shape, the state and every generation; the region is checked again
+/// here as the SigV4 type the front end takes, so the two can never disagree silently.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(
+        dead_code,
+        reason = "a bed build's directory is its identity.files.endpoints file"
+    )
+)]
+fn front_entry(f: &FrontEndpoint) -> Result<Endpoint, DocumentError> {
+    let region = SigningRegion::new(f.signing_region.as_bytes()).ok_or(DocumentError::Field {
+        key: "endpoints[].front.signing_region",
+        rule: "is not a SigV4 region",
+    })?;
+    let state = match f.state {
+        FrontState::Pending => EndpointStateView::Pending,
+        FrontState::Active => EndpointStateView::Active,
+        FrontState::Suspended => EndpointStateView::Suspended,
+        FrontState::Retired => EndpointStateView::Retired,
+    };
+    // the advisory envelope of the C2 calls (SEAM-08 §3.4), as the bed parser fills it
+    let scope = proto::EnvelopeScope {
+        tenant: f.scope.tenant.as_bytes().to_vec(),
+        namespace: f.scope.namespace.as_bytes().to_vec(),
+        profile_id: f.profile_id.as_bytes().to_vec(),
+        profile_version: f.profile_version.get(),
+        policy_generation: f.policy_generation.get(),
+        namespace_epoch: f.namespace_epoch.get(),
+        storage_format_version: u32::from(f.storage_format_version.get()),
+    };
+    Ok(Endpoint {
+        alias: f.alias.clone(),
+        binding: EndpointBindingRef {
+            binding: EndpointBinding {
+                endpoint: f.endpoint,
+                generation: f.generation,
+            },
+            scope: f.scope,
         },
         region,
         state,

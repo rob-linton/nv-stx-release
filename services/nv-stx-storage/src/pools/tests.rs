@@ -691,6 +691,90 @@ async fn no_registration_source_never_opens_a_pool() {
     assert!(r.hosted.is_none());
 }
 
+// ---- P7: the registration source ------------------------------------------------------------------------------
+
+/// P7 DENY: the product catalog's pool rows without a catalog ([`CatalogPoolRows::NONE`]) refuse every configured mount with
+/// `no-registration-source` (`DEP_CONFIG_INVALID`) before the host is read: no discovery, no `open`, nothing hosted,
+/// the role stays `pools_not_open` and the refusal is not retried.
+#[tokio::test(start_paused = true)]
+async fn no_product_catalog_refuses_every_mount_before_the_host_is_read() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let (disc, dcalls) = Disc::new(0, pcie(&[A, B]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A, B]),
+            CatalogPoolRows::NONE,
+            OWN,
+            Handle::current(),
+        ),
+        host: TestHost(Arc::clone(&hosted)),
+    };
+    let r = run_until(&mut o, 2, POOL_RETRY_INTERVAL * 3).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    assert_eq!(hosted.load(Ordering::SeqCst), 0);
+    assert_eq!((calls.total(), dcalls.load(Ordering::SeqCst)), (0, 0));
+    let log = o.opener.inputs.log();
+    for m in [A, B] {
+        assert_eq!(
+            log.last.get(Path::new(m)).map(String::as_str),
+            Some("no-registration-source"),
+            "{m}"
+        );
+    }
+}
+
+/// P7 ALLOW: a configured pool with its registration row opens and registers through the product's [`Unhosted`] host
+/// (no metadata before P5): `open` ran once with the row's registration, and the open pool is kept for the process.
+#[tokio::test(start_paused = true)]
+async fn a_configured_pool_registers_and_is_kept_unhosted() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A]));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A]),
+            vec![row(A, 1, AttachmentClass::DpuPcie)],
+            OWN,
+            Handle::current(),
+        ),
+        host: Unhosted,
+    };
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert_eq!(calls.of(A), 1);
+    assert_eq!(calls.0.lock().unwrap()[0].1.pool_id, [1; 16]);
+    let kept = r.hosted.expect("hosted");
+    assert_eq!(kept.downcast_ref::<Vec<TestPool>>().map(Vec::len), Some(1));
+}
+
+/// P7: the product build's opening over the configured mounts with no catalog: the role stays `pools_not_open`.
+#[cfg(not(feature = "bed-config-source"))]
+#[tokio::test(start_paused = true)]
+async fn the_product_opening_opens_nothing_without_a_catalog() {
+    let mut o = product_opening(
+        &mounts(&[A]),
+        Handle::current(),
+        CatalogPoolRows::NONE,
+        Some(OWN),
+    );
+    let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 2).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    assert_eq!(
+        o.opener
+            .inputs
+            .log()
+            .last
+            .get(Path::new(A))
+            .map(String::as_str),
+        Some("no-registration-source")
+    );
+}
+
 // ---- the GET engine's hosting ---------------------------------------------------------------------------------
 
 fn get_opening(
@@ -700,7 +784,7 @@ fn get_opening(
 ) -> Opening<Lc, Disc, GetHost<NoMeta>> {
     let (lc, _, _) = Lc::new(acts);
     let (disc, _) = Disc::new(0, pcie(ms));
-    let rows = ms
+    let rows: Vec<ConfiguredRow> = ms
         .iter()
         .zip(1u8..)
         .map(|(m, i)| row(m, i, AttachmentClass::DpuPcie))

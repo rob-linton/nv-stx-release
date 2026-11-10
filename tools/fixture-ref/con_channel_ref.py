@@ -396,7 +396,7 @@ def ack_expect(m: dict) -> str:
     return ";".join([
         f"proto=1.{m[1][1]}", f"freq={m[2].hex()}", f"cons={m[3].hex()}", f"role={m[4]}", f"sess={m[5].hex()}",
         f"bg={m[6]}", f"cs={m[7]}", "limits=" + ",".join(str(m[8][i]) for i in range(1, 10)), f"hb={m[9]}",
-        f"nonce={m[10].hex()}", f"time={m[11]}", f"crit={crit(m)}",
+        f"nonce={m[10].hex()}", f"time={m[11]}", f"fen={m[12].hex() if 12 in m else '-'}", f"crit={crit(m)}",
     ])
 
 
@@ -559,17 +559,23 @@ ACK_ACCEPT = [
     ("limits-at-hard-caps", ack({8: limits(HARD_LIMITS)})),
     ("largest-values", ack({1: [1, U64_MAX], 6: U64_MAX, 9: U64_MAX, 11: U64_MAX})),
     ("critical-known-keys", ack({0: [2, 10]})),
+    # T6a: HELLO_ACK key 12 features_enabled, channel.dev enabled by a PDK console, and an empty set
+    ("features-enabled-dev", ack({4: 1, 12: fs(0, 4)})),
+    ("features-enabled-empty", ack({12: fs()})),
 ]
 
 ACK_IGNORE = [
-    ("unknown-key-12", ack(), ack({12: 1})),
+    ("unknown-key-13", ack(), ack({13: 1})),
     ("unknown-key-unlisted-with-critical", ack({0: [5]}), ack({0: [5], 99: [b"x"]})),
     # R-C1: the nested limits map ignores an unlisted unknown key like the top level
     ("limits-unknown-key-10", ack(), ack({8: limits(over={10: [1, 2]})})),
 ]
 
 ACK_REFUSE = [
-    ("critical-unknown-12", "UnknownCriticalKey", ack({0: [12], 12: 1})),
+    ("critical-unknown-13", "UnknownCriticalKey", ack({0: [13], 13: 1})),
+    # T6a (nv-stx3's ruling): key 12 features_enabled is a 16-byte bstr like key 2
+    ("features-enabled-15-bytes", "Rule", ack({12: bytes(15)})),
+    ("features-enabled-text", "Rule", ack({12: "0" * 16})),
     ("critical-unsorted", "Rule", ack({0: [10, 2]})),
     ("proto-major-0", "Rule", ack({1: [0, 0]})),
     ("features-required-text", "Rule", ack({2: "0" * 16})),
@@ -621,8 +627,8 @@ def refusal(msg: str, label: str, cls: str, base: dict, m) -> str:
 # channel-request (§3.11.1) keys: 1 request_id (16-byte ID, never all-zero); 2 seq >= 1; 3 target (ID);
 # 4 binding_generation >= 1; 5 credential_generation >= 1; 6 delegation_revision; 7 action_group 1..8 (§3.5.3);
 # 8 op = {1 method, 2 path, ? 3 query} | {4 name}; ? 9 operation_key; ? 10 expected_revision; 11 headers;
-# 12 ttl_ms 1 000..900 000; 16 body. Keys 13, 14, 15 are refused when present (Rule) and when key 0 lists them
-# (UnknownCriticalKey): RN-1. channel-response (§3.11.2): 1 request_id; 2 http_status 100..599; ? 3 error; 4 headers;
+# 12 ttl_ms 1 000..900 000; ? 14 dev (T6a, below); 16 body. Keys 13 and 15 are refused when present (Rule) and when
+# key 0 lists them (UnknownCriticalKey): RN-1. channel-response (§3.11.2): 1 request_id; 2 http_status 100..599; ? 3 error; 4 headers;
 # ? 5 operation_id (ID); 6 body.
 # This file's rules where the seam text gives none (the seam owes these rows):
 # - method codes 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE;
@@ -716,11 +722,29 @@ def headers_expect(h) -> str:
     return ",".join(f"{n}={v}" for n, v in h) or "-"
 
 
+def dev_expect(d) -> str:
+    if d is None:
+        return "-"
+    grant = d[6].hex() if 6 in d else "-"
+    return f"{d[1].hex()}/{d[2]}/{d[3].hex()}/{d[4].hex()}/{d[5]}/{grant}/{d[7]}"
+
+
 def request_expect(m: dict) -> str:
     return ";".join([
         f"rid={m[1].hex()}", f"seq={m[2]}", f"target={m[3].hex()}", f"bg={m[4]}", f"cg={m[5]}", f"dr={m[6]}",
         f"group={m[7]}", f"op={op_expect(m[8])}", f"okey={opt(m.get(9))}", f"rev={opt(m.get(10))}",
-        f"headers={headers_expect(m[11])}", f"ttl={m[12]}", f"body={hx(m[16][1])}", f"crit={crit(m)}"])
+        f"headers={headers_expect(m[11])}", f"ttl={m[12]}", f"dev={dev_expect(m.get(14))}", f"body={hx(m[16][1])}",
+        f"crit={crit(m)}"])
+
+
+# T6a (nv-stx3's ruling, 8 November 2026): request key 14 DevBinding {1 node_id, 2 binding_generation >= 1,
+# 3 principal (PrincipalId), 4 dev_session_id, 5 development_epoch >= 1, ? 6 grant_id (DebugGrantId), 7 ttl_ms
+# 1 000..900 000}; any other key refused (it carries authority); present exactly with a named dev.* operation
+DEV = {1: TARGET, 2: 1, 3: id16(0x30), 4: id16(0x1D), 5: 2, 7: 30000}
+
+
+def dev_req(over=None, dev=None) -> dict:
+    return request(apply({7: 7, 8: {4: "dev.capabilities.get"}, 14: DEV if dev is None else dev}, over))
 
 
 def status_expect(s) -> str:
@@ -762,7 +786,11 @@ REQUEST_ACCEPT = [
     ("method-patch", req_op({1: 5, 2: "/v1/x"})),
     ("method-delete", req_op({1: 6, 2: "/v1/packages/p1"})),
     # the path and query 2048/2049-byte boundaries are built by ct_con_45 from nv-stx-dcbor values, like the size cap
-    ("name-64-bytes", req_op({4: "dev." + "a" * 60})),
+    ("name-64-bytes", req_op({4: "con." + "a" * 60})),
+    ("dev-binding", dev_req()),
+    ("dev-binding-grant", dev_req(dev=apply(DEV, {6: id16(0x1E)}))),
+    ("dev-binding-largest", dev_req(dev=apply(DEV, {2: U64_MAX, 5: U64_MAX, 7: 900000}))),
+    ("critical-lists-14", dev_req({0: [14]})),
     ("group-transfer", request({7: 8})),
     ("okey-16-bytes", request({9: "a" * 16})),
     ("okey-128-bytes", request({9: "A-._~" + "z" * 123})),
@@ -780,10 +808,24 @@ REQUEST_IGNORE = [
 REQUEST_REFUSE = [
     ("critical-unknown-17", "UnknownCriticalKey", request({0: [17], 17: 1})),
     ("critical-lists-13", "UnknownCriticalKey", request({0: [13], 13: {1: REQ_ID, 2: "x"}})),
-    ("critical-lists-14-absent", "UnknownCriticalKey", request({0: [14]})),
     ("critical-lists-15", "UnknownCriticalKey", request({0: [15], 15: {1: b"t"}})),
     ("key-13-present", "Rule", request({13: {1: REQ_ID, 2: "ops"}})),
-    ("key-14-present", "Rule", request({14: {1: 1}})),
+    ("dev-op-without-key-14", "Rule", req_op({4: "dev.capabilities.get"})),
+    ("key-14-on-a-route", "Rule", request({14: DEV})),
+    ("key-14-on-a-con-op", "Rule", dev_req({8: {4: "con.credential.renew"}})),
+    ("dev-not-a-map", "Rule", dev_req(dev=[1])),
+    ("dev-unknown-key-8", "UnknownKey", dev_req(dev=apply(DEV, {8: 1}))),
+    ("dev-key-0", "UnknownKey", dev_req(dev=apply(DEV, {0: 1}))),
+    ("dev-no-node", "Rule", dev_req(dev={k: v for k, v in DEV.items() if k != 1})),
+    ("dev-no-epoch", "Rule", dev_req(dev={k: v for k, v in DEV.items() if k != 5})),
+    ("dev-no-ttl", "Rule", dev_req(dev={k: v for k, v in DEV.items() if k != 7})),
+    ("dev-binding-generation-0", "Rule", dev_req(dev=apply(DEV, {2: 0}))),
+    ("dev-epoch-0", "Rule", dev_req(dev=apply(DEV, {5: 0}))),
+    ("dev-ttl-999", "Rule", dev_req(dev=apply(DEV, {7: 999}))),
+    ("dev-ttl-900001", "Rule", dev_req(dev=apply(DEV, {7: 900001}))),
+    ("dev-node-15-bytes", "Rule", dev_req(dev=apply(DEV, {1: TARGET[:15]}))),
+    ("dev-principal-all-zero", "Rule", dev_req(dev=apply(DEV, {3: bytes(16)}))),
+    ("dev-grant-text", "Rule", dev_req(dev=apply(DEV, {6: "grant"}))),
     ("key-15-present", "Rule", request({15: {1: b"t"}})),
     ("body-streamed", "Rule", request({16: {2: 10}})),
     ("body-streamed-with-sha256", "Rule", request({16: {2: 10, 3: CORE}})),

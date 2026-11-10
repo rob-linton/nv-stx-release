@@ -246,6 +246,104 @@ details.io_object_published.internal_generation=6765000000000000000000000000000b
 details.io_object_published.public_version_id=null
 details.io_object_published.version_seq=1
 
+== kind-io-replay-record-quarantined
+hex: 08011210a03d000000000000000000000000003d18828008222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000728d29a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a420a2608041a10746e000000000000000000000000000222106e73000000000000000000000000000312066275636b65741a10626b000000000000
+hex: 000000000000000950145a020a006210727100000000000000000000000000056a1072710000000000000000000000000005aa01020a00ba0146928040420a10
+hex: 7367000000000000000000000000000c1080601880c00420818080202a10636d000000000000000000000000000a32106765000000000000000000000000000b
+kind=io.replay.record_quarantined
+reencode=identical
+schema_version=1
+event_id=a03d000000000000000000000000003d
+kind_code=131074
+stream={}
+stream.scope={}
+stream.scope.kind=4
+stream.scope.tenant_id=746e0000000000000000000000000002
+stream.scope.namespace_id=6e730000000000000000000000000003
+stream.stream_kind=1
+stream.partition=0007
+occurred_unix_ns=1793000000123456850
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=storage
+source.live.boot_epoch=2
+actor={}
+actor.system={}
+actor.system.service=storage
+target={}
+target.scope={}
+target.scope.kind=4
+target.scope.tenant_id=746e0000000000000000000000000002
+target.scope.namespace_id=6e730000000000000000000000000003
+target.resource_kind=bucket
+target.resource_id=626b0000000000000000000000000009
+action=20
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+trace_id=72710000000000000000000000000005
+mode={}
+mode.production={}
+details={}
+details.io_replay_record_quarantined={}
+details.io_replay_record_quarantined.segment_id=7367000000000000000000000000000c
+details.io_replay_record_quarantined.offset=12288
+details.io_replay_record_quarantined.len=73728
+details.io_replay_record_quarantined.reason_code=67108865
+details.io_replay_record_quarantined.commit_id=636d000000000000000000000000000a
+details.io_replay_record_quarantined.internal_generation=6765000000000000000000000000000b
+
+== kind-io-replay-record-quarantined-scan
+hex: 08011210a03e000000000000000000000000003e18828008222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000028d39a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a280a2608041a10746e000000000000000000000000000222106e73000000000000000000000000000350145a020a00621072710000000000000000
+hex: 0000000000056a1072710000000000000000000000000005aa01020a00ba011e9280401a0a107367000000000000000000000000000c1080202081808020
+kind=io.replay.record_quarantined
+reencode=identical
+schema_version=1
+event_id=a03e000000000000000000000000003e
+kind_code=131074
+stream={}
+stream.scope={}
+stream.scope.kind=4
+stream.scope.tenant_id=746e0000000000000000000000000002
+stream.scope.namespace_id=6e730000000000000000000000000003
+stream.stream_kind=1
+stream.partition=0000
+occurred_unix_ns=1793000000123456851
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=storage
+source.live.boot_epoch=2
+actor={}
+actor.system={}
+actor.system.service=storage
+target={}
+target.scope={}
+target.scope.kind=4
+target.scope.tenant_id=746e0000000000000000000000000002
+target.scope.namespace_id=6e730000000000000000000000000003
+action=20
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+trace_id=72710000000000000000000000000005
+mode={}
+mode.production={}
+details={}
+details.io_replay_record_quarantined={}
+details.io_replay_record_quarantined.segment_id=7367000000000000000000000000000c
+details.io_replay_record_quarantined.offset=4096
+details.io_replay_record_quarantined.reason_code=67108865
+
 == kind-rpc-request-rejected
 hex: 08011210a01400000000000000000000000000141881803c22180a14080212106e640000000000000000000000000001100328a99a89cd818081f11832020801
 hex: 3a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420d220b0a096e762d7374782d6c624a160a14080212106e64000000000000
@@ -717,6 +815,141 @@ claim_class=3
 mode={}
 mode.production={}
 
+== kind-ext-installation-activating
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0131a28080022c0a0663702d3032331220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f1802
+kind=ext.installation.activating
+reencode=identical
+schema_version=1
+event_id=a03e000000000000000000000000003e
+kind_code=524292
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456851
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=plugin_installation
+target.resource_id=696e0000000000000000000000000017
+action=25
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.ext_installation_activating={}
+details.ext_installation_activating.instance=cp-023
+details.ext_installation_activating.artifact=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+details.ext_installation_activating.generation=2
+
+== kind-ext-installation-activated
+hex: 08011210a03f000000000000000000000000003f1885802022180a14080212106e640000000000000000000000000001100428d49a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0131aa8080022c0a0663702d3032331220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f1802
+kind=ext.installation.activated
+reencode=identical
+schema_version=1
+event_id=a03f000000000000000000000000003f
+kind_code=524293
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456852
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=plugin_installation
+target.resource_id=696e0000000000000000000000000017
+action=25
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.ext_installation_activated={}
+details.ext_installation_activated.instance=cp-023
+details.ext_installation_activated.artifact=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+details.ext_installation_activated.generation=2
+
+== kind-ext-installation-failed
+hex: 08011210a04000000000000000000000000000401886802022180a14080212106e640000000000000000000000000001100428d59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a161a140a
+hex: 124445505f48454c5045525f52454655534544980103aa01020a00ba0145b2808002400a0663702d3032331220404142434445464748494a4b4c4d4e4f505152
+hex: 535455565758595a5b5c5d5e5f180222124445505f48454c5045525f52454655534544
+kind=ext.installation.failed
+reencode=identical
+schema_version=1
+event_id=a0400000000000000000000000000040
+kind_code=524294
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456853
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=plugin_installation
+target.resource_id=696e0000000000000000000000000017
+action=25
+outcome={}
+outcome.failed={}
+outcome.failed.error_code=DEP_HELPER_REFUSED
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.ext_installation_failed={}
+details.ext_installation_failed.instance=cp-023
+details.ext_installation_failed.artifact=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+details.ext_installation_failed.generation=2
+details.ext_installation_failed.code=DEP_HELPER_REFUSED
+
 == kind-mgt-session-created
 hex: 08011210a01e000000000000000000000000001e1884801c22180a14080212106e640000000000000000000000000001100428b39a89cd818081f11832020801
 hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74422d0a2b0a107072000000000000000000000000000712056c6f63616c1a1073650000
@@ -791,6 +1024,43 @@ target.scope.node_id=6e640000000000000000000000000001
 target.resource_kind=node_session
 target.resource_id=73650000000000000000000000000008
 action=9
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-mgt-session-expired
+hex: 08011210a0370000000000000000000000000037188a801c22180a14080212106e640000000000000000000000000001100428cc9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a360a14080212106e640000000000000000000000000001
+hex: 120c6e6f64655f73657373696f6e1a107365000000000000000000000000000850135a020a00980103aa01020a00
+kind=mgt.session.expired
+reencode=identical
+schema_version=1
+event_id=a0370000000000000000000000000037
+kind_code=458762
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456844
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_session
+target.resource_id=73650000000000000000000000000008
+action=19
 outcome={}
 outcome.succeeded={}
 claim_class=3
@@ -1297,6 +1567,103 @@ details.con_binding_removed.claim_id=6e630000000000000000000000000011
 details.con_binding_removed.binding_generation=2
 details.con_binding_removed.cause=1
 
+== kind-con-binding-unregistered
+hex: 08011210a03e000000000000000000000000003e1883802c22180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420d120b18922120e8072a03726f624a390a14080212106e6400000000000000000000
+hex: 00000001120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500e5a020a0062107271000000000000000000000000000598
+hex: 0103aa01020a00ba011f9a80e0021a0a10636200000000000000000000000000101802280130034001
+kind=con.binding.removed
+reencode=identical
+schema_version=1
+event_id=a03e000000000000000000000000003e
+kind_code=720899
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456851
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+actor.node_root.loginuid=1000
+actor.node_root.sudo_user=rob
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=14
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_binding_removed={}
+details.con_binding_removed.binding_id=63620000000000000000000000000010
+details.con_binding_removed.binding_generation=2
+details.con_binding_removed.from_state=1
+details.con_binding_removed.credential_generation=3
+details.con_binding_removed.initiator=1
+
+== kind-con-binding-unregister-unchanged
+hex: 08011210a03f000000000000000000000000003f1883802c22180a14080212106e640000000000000000000000000001100428d49a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420d120b18922120e8072a03726f624a390a14080212106e6400000000000000000000
+hex: 00000001120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500e5a020a0062107271000000000000000000000000000598
+hex: 0103aa01020a00ba01219a80e0021c0a106362000000000000000000000000001018022804300338014001
+kind=con.binding.removed
+reencode=identical
+schema_version=1
+event_id=a03f000000000000000000000000003f
+kind_code=720899
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456852
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+actor.node_root.loginuid=1000
+actor.node_root.sudo_user=rob
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=14
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_binding_removed={}
+details.con_binding_removed.binding_id=63620000000000000000000000000010
+details.con_binding_removed.binding_generation=2
+details.con_binding_removed.from_state=4
+details.con_binding_removed.credential_generation=3
+details.con_binding_removed.unchanged=true
+details.con_binding_removed.initiator=1
+
 == kind-mgt-trust-updated
 hex: 08011210a02c000000000000000000000000002c1888801c22180a14080212106e640000000000000000000000000001100428c19a89cd818081f11832020801
 hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
@@ -1395,10 +1762,149 @@ details.mgt_trust_reprovisioned.policy_sha256=0123456789abcdef0123456789abcdef01
 details.mgt_trust_reprovisioned.policy_class=pre-release
 details.mgt_trust_reprovisioned.unreadable_skipped=1
 
+== kind-mgt-recovery-policy-set
+hex: 08011210a0300000000000000000000000000030188c801c22180a14080212106e640000000000000000000000000001100428c59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420212004a270a14080212106e640000000000000000000000000001120f7265636f76
+hex: 6572795f706f6c69637950265a020a00621072710000000000000000000000000005980103aa01020a00ba016fe280e0016a0a220803121c6c6f63616c2e7265
+hex: 636f766572792e706f6c6963792e7570646174651801100118022240 a1*32
+hex: b2*32
+kind=mgt.recovery.policy_set
+reencode=identical
+schema_version=1
+event_id=a0300000000000000000000000000030
+kind_code=458764
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456837
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=recovery_policy
+action=38
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_recovery_policy_set={}
+details.mgt_recovery_policy_set.common={}
+details.mgt_recovery_policy_set.common.origin=3
+details.mgt_recovery_policy_set.common.operation_name=local.recovery.policy.update
+details.mgt_recovery_policy_set.common.route_registry_version=1
+details.mgt_recovery_policy_set.from_generation=1
+details.mgt_recovery_policy_set.to_generation=2
+details.mgt_recovery_policy_set.key_ids=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+
+== kind-mgt-account-created
+hex: 08011210a0300000000000000000000000000030188d801c22180a14080212106e640000000000000000000000000001100428c59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
+hex: 12106e640000000000000000000000000001120c6e6f64655f6163636f756e7450275a020a00980103aa01020a00ba0137ea80e001320a1c0801121673797374
+hex: 656d2e6163636f756e74732e63726561746518011210707200000000000000000000000000171803
+kind=mgt.account.created
+reencode=identical
+schema_version=1
+event_id=a0300000000000000000000000000030
+kind_code=458765
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456837
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_account
+action=39
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_account_created={}
+details.mgt_account_created.common={}
+details.mgt_account_created.common.origin=1
+details.mgt_account_created.common.operation_name=system.accounts.create
+details.mgt_account_created.common.route_registry_version=1
+details.mgt_account_created.principal_id=70720000000000000000000000000017
+details.mgt_account_created.role_set=3
+
+== kind-mgt-account-disabled
+hex: 08011210a0310000000000000000000000000031188e801c22180a14080212106e640000000000000000000000000001100428c69a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
+hex: 12106e640000000000000000000000000001120c6e6f64655f6163636f756e7450285a020a00980103aa01020a00ba0138f280e001330a1d0801121773797374
+hex: 656d2e6163636f756e74732e64697361626c6518011210707200000000000000000000000000171802
+kind=mgt.account.disabled
+reencode=identical
+schema_version=1
+event_id=a0310000000000000000000000000031
+kind_code=458766
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456838
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_account
+action=40
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_account_disabled={}
+details.mgt_account_disabled.common={}
+details.mgt_account_disabled.common.origin=1
+details.mgt_account_disabled.common.operation_name=system.accounts.disable
+details.mgt_account_disabled.common.route_registry_version=1
+details.mgt_account_disabled.principal_id=70720000000000000000000000000017
+details.mgt_account_disabled.role_set=2
+
 == kind-con-delegation-updated
 hex: 08011210a02e000000000000000000000000002e1884802c22180a14080212106e640000000000000000000000000001100428c39a89cd818081f11832020801
 hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
-hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba0124a280e0021f0a106362000000
+hex: 120f636f6e736f6c655f62696e64696e671a106362000000000000000000000000001050125a020a00980103aa01020a00ba0124a280e0021f0a106362000000
 hex: 00000000000000000000101002180120022a020107320101
 kind=con.delegation.updated
 reencode=identical
@@ -1426,7 +1932,7 @@ target.scope.kind=2
 target.scope.node_id=6e640000000000000000000000000001
 target.resource_kind=console_binding
 target.resource_id=63620000000000000000000000000010
-action=10
+action=18
 outcome={}
 outcome.succeeded={}
 claim_class=3
@@ -1474,6 +1980,740 @@ outcome.denied.reason=ID_PROFILE_DOWNGRADE
 claim_class=3
 mode={}
 mode.production={}
+
+== console-mgt-session-created
+hex: 08011210a02f000000000000000000000000002f1884801c22060a020801100728c49a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a27
+hex: 0a020801120f636f6e736f6c655f73657373696f6e1a106372000000000000000000000000001350085a020a00980103aa01020a00
+kind=mgt.session.created
+reencode=identical
+schema_version=1
+event_id=a02f000000000000000000000000002f
+kind_code=458756
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456836
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_session
+target.resource_id=63720000000000000000000000000013
+action=8
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== console-mgt-session-revoked
+hex: 08011210a03500000000000000000000000000351885801c22060a020801100728ca9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a27
+hex: 0a020801120f636f6e736f6c655f73657373696f6e1a106372000000000000000000000000001350095a020a00980103aa01020a00
+kind=mgt.session.revoked
+reencode=identical
+schema_version=1
+event_id=a0350000000000000000000000000035
+kind_code=458757
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456842
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_session
+target.resource_id=63720000000000000000000000000013
+action=9
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== console-mgt-session-expired
+hex: 08011210a0360000000000000000000000000036188a801c22060a020801100728cb9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0420b22090a07636f6e736f6c654a270a020801120f636f6e736f6c655f73657373696f6e1a1063720000000000000000000000
+hex: 00001350135a020a00980103aa01020a00
+kind=mgt.session.expired
+reencode=identical
+schema_version=1
+event_id=a0360000000000000000000000000036
+kind_code=458762
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456843
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.system={}
+actor.system.service=console
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_session
+target.resource_id=63720000000000000000000000000013
+action=19
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-mgt-credential-rotated
+hex: 08011210a0390000000000000000000000000039188b801c22060a020801100728ce9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a2a
+hex: 0a0208011212636f6e736f6c655f63726564656e7469616c1a106372000000000000000000000000001450145a020a00980103aa01020a00
+kind=mgt.credential.rotated
+reencode=identical
+schema_version=1
+event_id=a0390000000000000000000000000039
+kind_code=458763
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456846
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_credential
+target.resource_id=63720000000000000000000000000014
+action=20
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-tel-audit-refusal-ceiling-reached
+hex: 08011210a03800000000000000000000000000381882803022060a020801100728cd9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0420b22090a07636f6e736f6c654a040a02080150085a020a00980103aa01020a00ba0108928080030308904e
+kind=tel.audit.refusal_ceiling_reached
+reencode=identical
+schema_version=1
+event_id=a0380000000000000000000000000038
+kind_code=786434
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456845
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.system={}
+actor.system.service=console
+target={}
+target.scope={}
+target.scope.kind=1
+action=8
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.tel_audit_refusal_ceiling_reached={}
+details.tel_audit_refusal_ceiling_reached.ceiling=10000
+
+== console-mgt-session-login-failed
+hex: 08011210a03000000000000000000000000000301886801c22060a020801100728c59a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c042022a004a040a02080150085a1412120a1041555a5f4c4f47494e5f4641494c4544980103aa01020a00ba012ab280e001250a
+hex: 1a08061214617574682e73657373696f6e732e6372656174651801120504c00002071802
+kind=mgt.session.login_failed
+reencode=identical
+schema_version=1
+event_id=a0300000000000000000000000000030
+kind_code=458758
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456837
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.anonymous={}
+target={}
+target.scope={}
+target.scope.kind=1
+action=8
+outcome={}
+outcome.denied={}
+outcome.denied.reason=AUZ_LOGIN_FAILED
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_session_login_failed={}
+details.mgt_session_login_failed.common={}
+details.mgt_session_login_failed.common.origin=6
+details.mgt_session_login_failed.common.operation_name=auth.sessions.create
+details.mgt_session_login_failed.common.route_registry_version=1
+details.mgt_session_login_failed.source_key=04c0000207
+details.mgt_session_login_failed.suppressed=2
+
+== kind-con-binding-revoked
+hex: 08011210a02f000000000000000000000000002f1885802c22060a020801100728c49a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a3b
+hex: 0a14080212106e6400000000000000000000000000011211726567697374657265645f6465766963651a1063620000000000000000000000000010500d5a020a
+hex: 00980103aa01020a00
+kind=con.binding.revoked
+reencode=identical
+schema_version=1
+event_id=a02f000000000000000000000000002f
+kind_code=720901
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456836
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=registered_device
+target.resource_id=63620000000000000000000000000010
+action=13
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-binding-admin-removed
+hex: 08011210a03000000000000000000000000000301886802c22060a020801100728c59a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a3b
+hex: 0a14080212106e6400000000000000000000000000011211726567697374657265645f6465766963651a1063620000000000000000000000000010500e5a020a
+hex: 00980103aa01020a00
+kind=con.binding.admin_removed
+reencode=identical
+schema_version=1
+event_id=a0300000000000000000000000000030
+kind_code=720902
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456837
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=registered_device
+target.resource_id=63620000000000000000000000000010
+action=14
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-desired-state-updated
+hex: 08011210a03a000000000000000000000000003a188b802c22060a020801100728cf9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a3b
+hex: 0a14080212106e6400000000000000000000000000011211726567697374657265645f6465766963651a106362000000000000000000000000001050155a020a
+hex: 00980103aa01020a00ba0109da80e0020408011002
+kind=con.desired_state.updated
+reencode=identical
+schema_version=1
+event_id=a03a000000000000000000000000003a
+kind_code=720907
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456847
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=registered_device
+target.resource_id=63620000000000000000000000000010
+action=21
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_desired_state_updated={}
+details.con_desired_state_updated.from_revision=1
+details.con_desired_state_updated.to_revision=2
+
+== kind-con-dev-session-started
+hex: 08011210a03b000000000000000000000000003b188c802c22060a020801100728d09a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a2b
+hex: 0a0208011213646576656c6f706d656e745f73657373696f6e1a106473000000000000000000000000001550175a020a00980103aa01020a00
+kind=con.dev_session.started
+reencode=identical
+schema_version=1
+event_id=a03b000000000000000000000000003b
+kind_code=720908
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456848
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=development_session
+target.resource_id=64730000000000000000000000000015
+action=23
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-dev-session-invalidated
+hex: 08011210a03c000000000000000000000000003c188d802c22060a020801100728d19a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0420b22090a07636f6e736f6c654a2b0a0208011213646576656c6f706d656e745f73657373696f6e1a10647300000000000000
+hex: 0000000000001550185a020a00980103aa01020a00ba011dea80e002180a106e640000000000000000000000000001100218032002
+kind=con.dev_session.invalidated
+reencode=identical
+schema_version=1
+event_id=a03c000000000000000000000000003c
+kind_code=720909
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456849
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.system={}
+actor.system.service=console
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=development_session
+target.resource_id=64730000000000000000000000000015
+action=24
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_dev_session_invalidated={}
+details.con_dev_session_invalidated.node_id=6e640000000000000000000000000001
+details.con_dev_session_invalidated.pinned_epoch=2
+details.con_dev_session_invalidated.observed_epoch=3
+details.con_dev_session_invalidated.observed_mode=2
+
+== kind-con-enrollment-grant-created
+hex: 08011210a03100000000000000000000000000311887802c22060a020801100728c69a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a28
+hex: 0a0208011210656e726f6c6c6d656e745f6772616e741a1065670000000000000000000000000012500f5a020a00980103aa01020a00
+kind=con.enrollment.grant_created
+reencode=identical
+schema_version=1
+event_id=a0310000000000000000000000000031
+kind_code=720903
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456838
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=enrollment_grant
+target.resource_id=65670000000000000000000000000012
+action=15
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-enrollment-grant-revoked
+hex: 08011210a03200000000000000000000000000321888802c22060a020801100728c79a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a28
+hex: 0a0208011210656e726f6c6c6d656e745f6772616e741a106567000000000000000000000000001250105a020a00980103aa01020a00
+kind=con.enrollment.grant_revoked
+reencode=identical
+schema_version=1
+event_id=a0320000000000000000000000000032
+kind_code=720904
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456839
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=enrollment_grant
+target.resource_id=65670000000000000000000000000012
+action=16
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-enrollment-grant-consumed
+hex: 08011210a03300000000000000000000000000331889802c22060a020801100728c89a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c042022a004a280a0208011210656e726f6c6c6d656e745f6772616e741a106567000000000000000000000000001250115a020a
+hex: 00980103aa01020a00
+kind=con.enrollment.grant_consumed
+reencode=identical
+schema_version=1
+event_id=a0330000000000000000000000000033
+kind_code=720905
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456840
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.anonymous={}
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=enrollment_grant
+target.resource_id=65670000000000000000000000000012
+action=17
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-enrollment-grant-mismatch
+hex: 08011210a0340000000000000000000000000034188a802c22060a020801100728c99a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c042022a004a280a0208011210656e726f6c6c6d656e745f6772616e741a106567000000000000000000000000001250115a2112
+hex: 1f0a1d434f4e5f454e524f4c4c4d454e545f4752414e545f4d49534d41544348980103aa01020a00
+kind=con.enrollment.grant_mismatch
+reencode=identical
+schema_version=1
+event_id=a0340000000000000000000000000034
+kind_code=720906
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456841
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.anonymous={}
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=enrollment_grant
+target.resource_id=65670000000000000000000000000012
+action=17
+outcome={}
+outcome.denied={}
+outcome.denied.reason=CON_ENROLLMENT_GRANT_MISMATCH
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-con-device-group-changed
+hex: 08011210a03b000000000000000000000000003b1892802c22060a020801100728d09a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a2c
+hex: 0a0208011214636f6e736f6c655f6465766963655f67726f75701a1067700000000000000000000000000015501d5a020a00980103aa01020a00ba01079281e0
+hex: 02020802
+kind=con.device_group.changed
+reencode=identical
+schema_version=1
+event_id=a03b000000000000000000000000003b
+kind_code=720914
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456848
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_device_group
+target.resource_id=67700000000000000000000000000015
+action=29
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_device_group_changed={}
+details.con_device_group_changed.change=2
+
+== kind-con-source-changed
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01199a81e002140a10706f
+hex: 00000000000000000000000000161002
+kind=con.source.changed
+reencode=identical
+schema_version=1
+event_id=a03d000000000000000000000000003d
+kind_code=720915
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456850
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+actor.principal.session_id=63720000000000000000000000000013
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=package_source
+target.resource_id=706f0000000000000000000000000016
+action=34
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_source_changed={}
+details.con_source_changed.source_id=706f0000000000000000000000000016
+details.con_source_changed.change=2
+
+== kind-con-admin-role-changed
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012df280
+hex: e002280a107072000000000000000000000000000712107072000000000000000000000000001618012002
+kind=con.admin.role_changed
+reencode=identical
+schema_version=1
+event_id=a03d000000000000000000000000003d
+kind_code=720910
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456850
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_administrator
+target.resource_id=70720000000000000000000000000016
+action=25
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_admin_role_changed={}
+details.con_admin_role_changed.actor=70720000000000000000000000000007
+details.con_admin_role_changed.target=70720000000000000000000000000016
+details.con_admin_role_changed.from_role=1
+details.con_admin_role_changed.to_role=2
+
+== kind-con-admin-role-changed-create
+hex: 08011210a03e000000000000000000000000003e188e802c22060a020801100728d39a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012bf280
+hex: e002260a10707200000000000000000000000000071210707200000000000000000000000000162002
+kind=con.admin.role_changed
+reencode=identical
+schema_version=1
+event_id=a03e000000000000000000000000003e
+kind_code=720910
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=7
+occurred_unix_ns=1793000000123456851
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.service=console
+source.live.console_id=400000000000000000000000000000c0
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=console
+target={}
+target.scope={}
+target.scope.kind=1
+target.resource_kind=console_administrator
+target.resource_id=70720000000000000000000000000016
+action=25
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_admin_role_changed={}
+details.con_admin_role_changed.actor=70720000000000000000000000000007
+details.con_admin_role_changed.target=70720000000000000000000000000016
+details.con_admin_role_changed.to_role=2
 
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
@@ -2232,6 +3472,14 @@ hex: 00ba01309280e0012b0a150803120f6e6f64652e636c61696d5f696e666f18011210636c000
 reject=SchemaVersion
 pair=kind-claim-renewed
 
+== refuse-account-role-set-4
+hex: 08011210a0300000000000000000000000000030188d801c22180a14080212106e640000000000000000000000000001100428c59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
+hex: 12106e640000000000000000000000000001120c6e6f64655f6163636f756e7450275a020a00980103aa01020a00ba0137ea80e001320a1c0801121673797374
+hex: 656d2e6163636f756e74732e63726561746518011210707200000000000000000000000000171804
+reject=Invalid(details.role_set)
+pair=kind-mgt-account-created
+
 == refuse-missing-event-id
 hex: 08011882801c22180a14080212106e640000000000000000000000000001100428979a89cd818081f118320208013a1d0a1b0a106e6400000000000000000000
 hex: 0000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000000000000001120a6e6f64655f636c61696d
@@ -2302,6 +3550,268 @@ hex: 0001120a6e6f64655f636c61696d1a10636c000000000000000000000000000450025a020a0
 hex: 9280e0012b0a150803120f6e6f64652e636c61696d5f696e666f18011210636c00000000000000000000000000041802
 reject=Missing(kind_code)
 pair=kind-claim-renewed
+
+== refuse-kind-on-stream-outside-its-set
+hex: 08011210a01e000000000000000000000000001e1884801c22180a14080212106e640000000000000000000000000001100528b39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74422d0a2b0a107072000000000000000000000000000712056c6f63616c1a1073650000
+hex: 0000000000000000000000084a360a14080212106e640000000000000000000000000001120c6e6f64655f73657373696f6e1a10736500000000000000000000
+hex: 0000000850085a020a00980103aa01020a00
+reject=Invalid(stream.stream_kind)
+pair=kind-mgt-session-created
+
+== refuse-console-kind-on-j1
+hex: 08011210a02f000000000000000000000000002f1885802c22060a020801100428c49a89cd818081f118320208013a1b0a190a106e6400000000000000000000
+hex: 0000000112056167656e74422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a3b0a14
+hex: 080212106e6400000000000000000000000000011211726567697374657265645f6465766963651a1063620000000000000000000000000010500d5a020a0098
+hex: 0103aa01020a00
+reject=Invalid(stream.stream_kind)
+pair=kind-con-binding-revoked
+
+== refuse-dev-session-invalidated-mode-5
+hex: 08011210a03c000000000000000000000000003c188d802c22060a020801100728d19a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0420b22090a07636f6e736f6c654a2b0a0208011213646576656c6f706d656e745f73657373696f6e1a10647300000000000000
+hex: 0000000000001550185a020a00980103aa01020a00ba011dea80e002180a106e640000000000000000000000000001100218032005
+reject=Invalid(details.observed_mode)
+pair=kind-con-dev-session-invalidated
+
+== refuse-desired-state-revision-not-greater
+hex: 08011210a03a000000000000000000000000003a188b802c22060a020801100728cf9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a3b
+hex: 0a14080212106e6400000000000000000000000000011211726567697374657265645f6465766963651a106362000000000000000000000000001050155a020a
+hex: 00980103aa01020a00ba0109da80e0020408011001
+reject=Invalid(details.to_revision)
+pair=kind-con-desired-state-updated
+
+== refuse-unregister-naming-a-claim
+hex: 08011210a03e000000000000000000000000003e1883802c22180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420d120b18922120e8072a03726f624a390a14080212106e6400000000000000000000
+hex: 00000001120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500e5a020a0062107271000000000000000000000000000598
+hex: 0103aa01020a00ba01319a80e0022c0a106362000000000000000000000000001012106e6300000000000000000000000000111802280130034001
+reject=Invalid(details.claim_id)
+pair=kind-con-binding-unregistered
+
+== refuse-unregister-removal-marked-unchanged
+hex: 08011210a03e000000000000000000000000003e1883802c22180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420d120b18922120e8072a03726f624a390a14080212106e6400000000000000000000
+hex: 00000001120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500e5a020a0062107271000000000000000000000000000598
+hex: 0103aa01020a00ba01219a80e0021c0a106362000000000000000000000000001018022801300338014001
+reject=Invalid(details.unchanged)
+pair=kind-con-binding-unregistered
+
+== refuse-claim-failure-with-a-from-state
+hex: 08011210a02b000000000000000000000000002b1883802c22180a14080212106e640000000000000000000000000001100428c09a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
+hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba012f9a80e0022a0a106362000000
+hex: 000000000000000000001012106e630000000000000000000000000011180220012801
+reject=Invalid(details.from_state)
+pair=kind-con-binding-removed
+
+== refuse-installation-instance-empty
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0129a2808002241220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f1802
+reject=Invalid(details.instance)
+pair=kind-ext-installation-activating
+
+== refuse-installation-instance-uppercase
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0131a28080022c0a0643502d3032331220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f1802
+reject=Invalid(details.instance)
+pair=kind-ext-installation-activating
+
+== refuse-installation-artifact-31
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0130a28080022b0a0663702d303233121f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e1802
+reject=Invalid(details.artifact)
+pair=kind-ext-installation-activating
+
+== refuse-installation-generation-zero
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba012fa28080022a0a0663702d3032331220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+reject=Invalid(details.generation)
+pair=kind-ext-installation-activating
+
+== refuse-installation-code-on-activating
+hex: 08011210a03e000000000000000000000000003e1884802022180a14080212106e640000000000000000000000000001100428d39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a020a0098
+hex: 0103aa01020a00ba0145a2808002400a0663702d3032331220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f18022212444550
+hex: 5f48454c5045525f52454655534544
+reject=Invalid(details.code)
+pair=kind-ext-installation-activating
+
+== refuse-installation-failed-no-code
+hex: 08011210a04000000000000000000000000000401886802022180a14080212106e640000000000000000000000000001100428d59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a161a140a
+hex: 124445505f48454c5045525f52454655534544980103aa01020a00ba0131b28080022c0a0663702d3032331220404142434445464748494a4b4c4d4e4f505152
+hex: 535455565758595a5b5c5d5e5f1802
+reject=Invalid(details.code)
+pair=kind-ext-installation-failed
+
+== refuse-installation-failed-lowercase-code
+hex: 08011210a04000000000000000000000000000401886802022180a14080212106e640000000000000000000000000001100428d59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a3d0a140802
+hex: 12106e6400000000000000000000000000011213706c7567696e5f696e7374616c6c6174696f6e1a10696e000000000000000000000000001750195a161a140a
+hex: 124445505f48454c5045525f52454655534544980103aa01020a00ba0145b2808002400a0663702d3032331220404142434445464748494a4b4c4d4e4f505152
+hex: 535455565758595a5b5c5d5e5f180222126465705f68656c7065725f72656675736564
+reject=Invalid(details.code)
+pair=kind-ext-installation-failed
+
+== refuse-refusal-ceiling-zero
+hex: 08011210a03800000000000000000000000000381882803022060a020801100728cd9a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0420b22090a07636f6e736f6c654a040a02080150085a020a00980103aa01020a00ba01059280800300
+reject=Invalid(details.ceiling)
+pair=kind-tel-audit-refusal-ceiling-reached
+
+== refuse-c1-source-node-id
+hex: 08011210a02f000000000000000000000000002f1884801c22060a020801100728c49a89cd818081f118320208013a1d0a1b0a106e6400000000000000000000
+hex: 000000011207636f6e736f6c65422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a27
+hex: 0a020801120f636f6e736f6c655f73657373696f6e1a106372000000000000000000000000001350085a020a00980103aa01020a00
+reject=Invalid(source)
+pair=console-mgt-session-created
+
+== refuse-c1-source-both-ids
+hex: 08011210a02f000000000000000000000000002f1884801c22060a020801100728c49a89cd818081f118320208013a2f0a2d0a106e6400000000000000000000
+hex: 000000011207636f6e736f6c652210400000000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10
+hex: 637200000000000000000000000000134a270a020801120f636f6e736f6c655f73657373696f6e1a106372000000000000000000000000001350085a020a0098
+hex: 0103aa01020a00
+reject=Invalid(source)
+pair=console-mgt-session-created
+
+== refuse-j1-source-console-id
+hex: 08011210a01e000000000000000000000000001e1884801c22180a14080212106e640000000000000000000000000001100428b39a89cd818081f11832020801
+hex: 3a2d0a2b0a106e64000000000000000000000000000112056167656e742210400000000000000000000000000000c0422d0a2b0a107072000000000000000000
+hex: 000000000712056c6f63616c1a10736500000000000000000000000000084a360a14080212106e640000000000000000000000000001120c6e6f64655f736573
+hex: 73696f6e1a107365000000000000000000000000000850085a020a00980103aa01020a00
+reject=Invalid(source)
+pair=kind-mgt-session-created
+
+== refuse-device-group-change-zero
+hex: 08011210a03b000000000000000000000000003b1892802c22060a020801100728d09a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a2c
+hex: 0a0208011214636f6e736f6c655f6465766963655f67726f75701a1067700000000000000000000000000015501d5a020a00980103aa01020a00ba01059281e0
+hex: 0200
+reject=Invalid(details.change)
+pair=kind-con-device-group-changed
+
+== refuse-device-group-change-four
+hex: 08011210a03b000000000000000000000000003b1892802c22060a020801100728d09a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a2c
+hex: 0a0208011214636f6e736f6c655f6465766963655f67726f75701a1067700000000000000000000000000015501d5a020a00980103aa01020a00ba01079281e0
+hex: 02020804
+reject=Invalid(details.change)
+pair=kind-con-device-group-changed
+
+== refuse-source-change-zero
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01179a81e002120a10706f
+hex: 0000000000000000000000000016
+reject=Invalid(details.change)
+pair=kind-con-source-changed
+
+== refuse-source-change-four
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01199a81e002140a10706f
+hex: 00000000000000000000000000161004
+reject=Invalid(details.change)
+pair=kind-con-source-changed
+
+== refuse-source-id-absent
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01079a81e002021002
+reject=Invalid(details.source_id)
+pair=kind-con-source-changed
+
+== refuse-source-id-zero
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01199a81e002140a100000
+hex: 00000000000000000000000000001002
+reject=Invalid(details.source_id)
+pair=kind-con-source-changed
+
+== refuse-source-id-short
+hex: 08011210a03d000000000000000000000000003d1893802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0422f0a2d0a10707200000000000000000000000000071207636f6e736f6c651a10637200000000000000000000000000134a26
+hex: 0a020801120e7061636b6167655f736f757263651a10706f000000000000000000000000001650225a020a00980103aa01020a00ba01189a81e002130a0f706f
+hex: 000000000000000000000000001002
+reject=Invalid(details.source_id)
+pair=kind-con-source-changed
+
+== refuse-admin-role-to-zero
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012df280
+hex: e002280a107072000000000000000000000000000712107072000000000000000000000000001618012000
+reject=Invalid(details.to_role)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-to-three
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012df280
+hex: e002280a107072000000000000000000000000000712107072000000000000000000000000001618012003
+reject=Invalid(details.to_role)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-unchanged
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012df280
+hex: e002280a107072000000000000000000000000000712107072000000000000000000000000001618012001
+reject=Invalid(details.to_role)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-none
+hex: 08011210a03e000000000000000000000000003e188e802c22060a020801100728d39a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba0129f280
+hex: e002240a1070720000000000000000000000000007121070720000000000000000000000000016
+reject=Invalid(details.to_role)
+pair=kind-con-admin-role-changed-create
+
+== refuse-admin-role-from-zero
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012df280
+hex: e002280a107072000000000000000000000000000712107072000000000000000000000000001618002002
+reject=Invalid(details.from_role)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-from-256
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012ef280
+hex: e002290a10707200000000000000000000000000071210707200000000000000000000000000161880022002
+reject=Invalid(details.from_role)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-actor-short
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012cf280
+hex: e002270a0f01010101010101010101010101010112107072000000000000000000000000001618012002
+reject=Invalid(details.actor)
+pair=kind-con-admin-role-changed
+
+== refuse-admin-role-target-short
+hex: 08011210a03d000000000000000000000000003d188e802c22060a020801100728d29a89cd818081f118320208013a1d0a1b1207636f6e736f6c652210400000
+hex: 000000000000000000000000c0421d0a1b0a10707200000000000000000000000000071207636f6e736f6c654a2d0a0208011215636f6e736f6c655f61646d69
+hex: 6e6973747261746f721a107072000000000000000000000000001650195a020a00621072710000000000000000000000000005980103aa01020a00ba012cf280
+hex: e002270a1070720000000000000000000000000007120f01010101010101010101010101010118012002
+reject=Invalid(details.target)
+pair=kind-con-admin-role-changed
 
 == refuse-action-zero
 hex: 08011210a00200000000000000000000000000021882801c22180a14080212106e640000000000000000000000000001100428979a89cd818081f11832020801
@@ -2838,6 +4348,33 @@ hex: 000312066275636b65741a10626b000000000000000000000000000950145a020a006210727
 hex: 000000000005aa01020a00
 reject=Missing(details)
 pair=kind-io-object-published
+
+== refuse-quarantined-segment-short
+hex: 08011210a03d000000000000000000000000003d18828008222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000728d29a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a420a2608041a10746e000000000000000000000000000222106e73000000000000000000000000000312066275636b65741a10626b000000000000
+hex: 000000000000000950145a020a006210727100000000000000000000000000056a1072710000000000000000000000000005aa01020a00ba0145928040410a0f
+hex: 0101010101010101010101010101011080601880c00420818080202a10636d000000000000000000000000000a32106765000000000000000000000000000b
+reject=Invalid(details.segment_id)
+pair=kind-io-replay-record-quarantined
+
+== refuse-quarantined-reason-zero
+hex: 08011210a03d000000000000000000000000003d18828008222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000728d29a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a420a2608041a10746e000000000000000000000000000222106e73000000000000000000000000000312066275636b65741a10626b000000000000
+hex: 000000000000000950145a020a006210727100000000000000000000000000056a1072710000000000000000000000000005aa01020a00ba01419280403d0a10
+hex: 7367000000000000000000000000000c1080601880c0042a10636d000000000000000000000000000a32106765000000000000000000000000000b
+reject=Invalid(details.reason_code)
+pair=kind-io-replay-record-quarantined
+
+== refuse-quarantined-commit-without-generation
+hex: 08011210a03d000000000000000000000000003d18828008222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000728d29a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a420a2608041a10746e000000000000000000000000000222106e73000000000000000000000000000312066275636b65741a10626b000000000000
+hex: 000000000000000950145a020a006210727100000000000000000000000000056a1072710000000000000000000000000005aa01020a00ba0134928040300a10
+hex: 7367000000000000000000000000000c1080601880c00420818080202a10636d000000000000000000000000000a
+reject=Invalid(details.commit_id)
+pair=kind-io-replay-record-quarantined
 
 == refuse-malformed-truncated
 hex: 08011210a00200000000000000000000000000021882801c22180a14080212106e640000000000000000000000000001100428979a89cd818081f11832020801

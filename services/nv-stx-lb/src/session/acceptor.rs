@@ -510,6 +510,44 @@ pub(crate) fn spawn_then(
     })
 }
 
+/// q81: [`spawn`], then storage goes away for `away` once the first connection has ended (its socket closed and its
+/// path removed, as a stopped storage leaves it: every connect meanwhile is refused), then binds the same path again
+/// and serves the next connection with `then`. The second report is the default if the lb never connects again
+/// within 30 s of the return.
+#[allow(
+    dead_code,
+    reason = "only lb_ready's storage-outage test lets storage go away and come back"
+)]
+pub(crate) fn spawn_away_then(
+    path: &Path,
+    id: StorageId,
+    first: Script,
+    away: Duration,
+    then: Script,
+) -> std::thread::JoinHandle<(Report, Report)> {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let Some(sock) = accept_within(&listener) else {
+            return (Report::default(), Report::default());
+        };
+        let one = serve(&sock, &path, &id, &first);
+        drop(sock);
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+        std::thread::sleep(away);
+        let listener = SeqpacketListener::bind(&path, 0o600).expect("bind again");
+        rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+        let Some(sock) = accept_within(&listener) else {
+            return (one, Report::default());
+        };
+        (one, serve(&sock, &path, &id, &then))
+    })
+}
+
 /// The next connection, with a 30 s receive timeout; `None` after 30 s without one.
 fn accept_within(listener: &SeqpacketListener) -> Option<SeqpacketSocket> {
     let start = Instant::now();
@@ -682,6 +720,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
             cap_key_share: our_share,
+            // D36 (c): only a storage worker holds early windows
+            max_early_windows: 0,
         }),
         cap_key_id,
         permit_key_ref: Vec::new(),

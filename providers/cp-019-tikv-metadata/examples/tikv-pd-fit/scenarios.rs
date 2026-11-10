@@ -34,6 +34,10 @@
 //!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
 //! - S15 (WP-D0-11 (e) slice 2c): the audit sealer's range reads `outbox_after` and `last_audit_batch`, the consumer
 //!   cursor `0x72` and batches `0x90`; B sees none of A's, and B's batch planted at A's key is `MD_OWNERSHIP_MISMATCH`.
+//! - S31 (§3.7 `GuardedTxn::scan`): a `ScopedRange` under one bucket answers only A's rows of that bucket, in key
+//!   order and paged by `after` (ALLOW); B under the same bucket sees only its own row, and a resume key outside the
+//!   range or a limit outside 1..=256 is `MD_KEY_MALFORMED` (DENY). (Its namespace-wide release-row arm is gone: D37 K1
+//!   groups the `0x81` release rows under each object, so they form no namespace range.)
 //! - S16 (multipart IO_PUBLISH_CONFLICT): eight transactions lock one shared record, the first holding it while the
 //!   others wait, and each writes only its own object; all eight commit (a waiter's PessimisticRetry is locked again).
 //! - S20 (D37 cut 3, unlocked inserts): two publications carrying one CommitId race to insert its marker, which neither
@@ -244,6 +248,7 @@ fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) ->
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: revision,
         last_commit_id: commit.to_vec(),
@@ -431,6 +436,145 @@ async fn s16_shared_lock_waiters(
 /// `limit`, empty past the head), `last_audit_batch` is `None` before the genesis, and one transaction that writes the
 /// consumer row and batches 1 and 2 makes it answer batch 2 with its exact bytes. DENY: B sees neither A's events nor
 /// A's batches, and B's correctly stamped batch planted at A's next key is `MD_OWNERSHIP_MISMATCH` to A, never a batch.
+/// S31 (§3.7 `GuardedTxn::scan`): heads written under a bucket drawn for the run in A (keys a, b, c) and under a
+/// second run bucket in A (x), and under the first bucket in B (z). A's `ScopedRange::lead(bucket)` answers exactly
+/// a, b, c in key order with their bodies (ALLOW), paged by `after`; B's answers only z (DENY: never A's rows); a
+/// resume key under the other bucket and limits 0 and 257 are `MD_KEY_MALFORMED` (DENY, before any read).
+async fn s31_scoped_scan(
+    auth: &TikvAuthority,
+    a: &MetadataScope,
+    b: &MetadataScope,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{MAX_SCAN_READ, ScopedRange, VersionReleaseRowKey};
+    use nv_stx_metadata::records::publication::VersionReleaseRow;
+    let one = ids(BucketId::from_bytes(run_bytes(0xD1)?), "bucket")?;
+    let two = ids(BucketId::from_bytes(run_bytes(0xD2)?), "bucket")?;
+    let hk = |bucket: BucketId, k: &str| -> Result<ObjectHeadKey, String> {
+        Ok(ObjectHeadKey {
+            bucket,
+            key: key(k)?,
+        })
+    };
+    let write = |s: MetadataScope, bucket: BucketId, k: &'static str| async move {
+        let g = ids(
+            InternalGenerationId::from_bytes(run_bytes(0xD3)?),
+            "generation",
+        )?;
+        let commit = run_bytes(0xD4)?;
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let (vk, h) = (
+            ObjectVersionKey {
+                bucket,
+                key: key(k)?,
+                generation: g,
+            },
+            hk(bucket, k)?,
+        );
+        let rk = VersionReleaseRowKey {
+            bucket,
+            key: key(k)?,
+            generation: g,
+        };
+        let staged = t
+            .put(&vk, &version(&g, 1, &commit))
+            .and_then(|()| t.put_if_revision(&h, &head(&g, 1, 1, &commit), None))
+            .and_then(|()| {
+                t.put(
+                    &rk,
+                    &VersionReleaseRow {
+                        release_state: 1,
+                        required_receipts: vec![],
+                        binding_set_generation: 1,
+                        changed_at_ns: 1,
+                    },
+                )
+            });
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("{k} stage: {:?}", e.code()));
+        }
+        let m = match marker(&commit, bucket, k, &g) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = t.rollback().await;
+                return Err(format!("{k} marker: {:?}", e.code()));
+            }
+        };
+        t.commit(Some(m))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{k} commit: {:?}", e.code()))
+    };
+    for (s, bucket, k) in [
+        (a, one, "s31-a"),
+        (a, one, "s31-b"),
+        (a, one, "s31-c"),
+        (a, two, "s31-x"),
+        (b, one, "s31-z"),
+    ] {
+        write(s.clone(), bucket, k).await?;
+    }
+    let scan = |s: MetadataScope, r: ScopedRange<ObjectHead>, limit: u32| async move {
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| e.code())?;
+        let got = t.scan(&r, limit).await;
+        let _ = t.rollback().await;
+        got.map_err(|e| e.code()).map(|rows| {
+            rows.into_iter()
+                .map(|(k, v)| {
+                    (
+                        k.bucket,
+                        String::from_utf8_lossy(k.key.as_bytes()).into_owned(),
+                        v.record.last_version_seq,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let want = |b: BucketId, ks: &[&str]| -> Vec<(BucketId, String, u64)> {
+        ks.iter().map(|k| (b, (*k).to_owned(), 1)).collect()
+    };
+    // ALLOW: A's three rows under the first bucket, in key order, bodies decoded
+    let got = scan(a.clone(), ScopedRange::lead(&one), MAX_SCAN_READ).await;
+    if got != Ok(want(one, &["s31-a", "s31-b", "s31-c"])) {
+        return Err(format!("A lead scan: {got:?}"));
+    }
+    // paging: one row after s31-a
+    let got = scan(
+        a.clone(),
+        ScopedRange::lead(&one).after(hk(one, "s31-a")?),
+        1,
+    )
+    .await;
+    if got != Ok(want(one, &["s31-b"])) {
+        return Err(format!("A paged scan: {got:?}"));
+    }
+    // DENY (tenancy): B, under the same bucket, sees only its own row
+    let got = scan(b.clone(), ScopedRange::lead(&one), MAX_SCAN_READ).await;
+    if got != Ok(want(one, &["s31-z"])) {
+        return Err(format!("B lead scan: {got:?}"));
+    }
+    // DENY: a resume key outside the range and limits outside 1..=256 are refused
+    for (r, limit) in [
+        (ScopedRange::lead(&one).after(hk(two, "s31-x")?), 5),
+        (ScopedRange::lead(&one), 0),
+        (ScopedRange::lead(&one), MAX_SCAN_READ + 1),
+    ] {
+        let got = scan(a.clone(), r, limit).await;
+        if got != Err(md::MD_KEY_MALFORMED) {
+            return Err(format!("refusal (limit {limit}): {got:?}"));
+        }
+    }
+    // no namespace-wide release-row scan: D37 K1 groups the version release rows (0x81) under each object's 0xE7
+    // prefix, so they are no longer one 0x81 range; a reader reaches one through its object's head
+    Ok(())
+}
+
 async fn s15_audit_sealer_reads(
     auth: &TikvAuthority,
     raw: &TransactionClient,
@@ -988,7 +1132,8 @@ async fn s22_writer_lock_ahead(
         &wg,
         "race winner resolve",
     )?;
-    // DENY: a writer-lock record at the object's lock key (planted raw: no product path writes one yet)
+    // DENY: a writer-lock record at the object's lock key (planted raw, so it does not decode: S4.6 keeps the MD class
+    // of an undecodable lock record, never a lock answer)
     let lk = WriterLockKey {
         bucket,
         key: key("s22-locked")?,
@@ -998,7 +1143,7 @@ async fn s22_writer_lock_ahead(
     raw_write(raw, lk.clone(), Some(vec![0x4D, 0x44])).await?;
     let (gl, cl) = (generation(0x42)?, run_bytes(0x44)?);
     match publish_guarded(auth, s, bucket, "s22-locked", &gl, &cl, None).await {
-        Err(e) if e.code() == err::ERR_FEATURE_DISABLED => {}
+        Err(e) if e.code() == nv_stx_errors::md::MD_VALUE_MALFORMED => {}
         other => {
             return Err(format!(
                 "a writer-lock record did not refuse the publication: {:?}",
@@ -2688,6 +2833,7 @@ pub(crate) async fn run(
         "s15_audit_sealer_reads",
         s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
     ));
+    out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));
     out.push((
         "s16_shared_lock_waiters",
         s16_shared_lock_waiters(auth, &a, bucket).await,
@@ -2775,6 +2921,12 @@ pub(crate) async fn run(
     out.push((
         "s31_crashed_publication_locks",
         s31_crashed_publication_locks(auth, raw, bucket).await,
+    ));
+    // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
+    #[cfg(feature = "bed-config-source")]
+    out.push((
+        "s32_bed_replay_reads",
+        s32_bed_replay_reads(auth, raw, bucket, &g1).await,
     ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
@@ -3408,6 +3560,191 @@ async fn s31_crashed_publication_locks(
     Ok(())
 }
 
+/// S32 (the bench (A) crash replay, XO 9 November 2026), bed-only reads on real TiKV:
+/// - (A) `bed_head_generations`: one batched read at one timestamp answers a published head's own generation and
+///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
+/// - (B) `bed_sweep_locks`: a dead transaction's pessimistic lock (no heartbeat, dropped) and a live one's (heartbeat
+///   on) are both left by a sweep while unexpired (never a rollback of an unexpired lock); after the dead lock's TTL
+///   the sweep removes it and leaves only the live one; after the live transaction rolls back, none is left.
+#[cfg(feature = "bed-config-source")]
+async fn s32_bed_replay_reads(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    bucket: BucketId,
+    g: &InternalGenerationId,
+) -> Result<(), String> {
+    use nv_stx_types::scope::NamespaceScope;
+    use tikv_client::TimestampExt;
+    let ns = |s: &MetadataScope| -> Result<NamespaceScope, String> {
+        Ok(NamespaceScope {
+            tenant: s.tenant_id().ok_or("tenant")?,
+            namespace: s.namespace_id().ok_or("namespace")?,
+        })
+    };
+    let (a, b) = (scope(1, 2)?, scope(1, 3)?);
+    step_ok(
+        publish(auth, &a, bucket, "s32", g, &run_bytes(0xD2)?, None).await,
+        "publish",
+    )?;
+    let keys = vec![(bucket, key("s32")?), (bucket, key("s32-none")?)];
+    let got = auth
+        .bed_head_generations(&ns(&a)?, &keys)
+        .await
+        .map_err(|e| format!("A heads: {:?}", e.code()))?;
+    if got != vec![Some(*g.as_bytes()), None] {
+        return Err(format!("A heads {got:?}"));
+    }
+    let other = auth
+        .bed_head_generations(&ns(&b)?, &keys[..1])
+        .await
+        .map_err(|e| format!("B heads: {:?}", e.code()))?;
+    if other != vec![None] {
+        return Err(format!("B reads A's head: {other:?}"));
+    }
+    // a head a live transaction locks (as a crashed publication's prewrite does until its TTL) is answered `None`, never
+    // read and never waited for, and the batch still answers every other head (#1552 crash series, 8 November 2026)
+    step_ok(
+        publish(auth, &a, bucket, "s32-b", g, &run_bytes(0xD3)?, None).await,
+        "publish s32-b",
+    )?;
+    {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let held = ObjectHeadKey {
+            bucket,
+            key: key("s32")?,
+        }
+        .encode_in(&ns(&a)?)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+        let mut holder = raw
+            .begin_pessimistic()
+            .await
+            .map_err(|e| format!("holder begin: {e}"))?;
+        if let Err(e) = holder.lock_keys(vec![held]).await {
+            return Err(format!("holder lock: {e}"));
+        }
+        let started = Instant::now();
+        let got = auth
+            .bed_head_generations(&ns(&a)?, &[(bucket, key("s32")?), (bucket, key("s32-b")?)])
+            .await;
+        let took = started.elapsed();
+        let _ = holder.rollback().await;
+        let got = got.map_err(|e| format!("locked batch failed: {:?}", e.code()))?;
+        if got != vec![None, Some(*g.as_bytes())] {
+            return Err(format!("locked batch answered {got:?}"));
+        }
+        if took > Duration::from_millis(1_000) {
+            return Err(format!(
+                "locked batch waited {took:?} (it must never wait for the lock)"
+            ));
+        }
+    }
+
+    // (B) on a namespace of its own, so no other scenario's lock is counted
+    let sweep_ns = NamespaceScope {
+        tenant: ids(TenantId::from_bytes([0x32; 16]), "tenant")?,
+        namespace: ids(NamespaceId::from_bytes([0x33; 16]), "namespace")?,
+    };
+    let base = nv_stx_metadata::key::ScopeHeader::namespace(
+        sweep_ns.tenant.as_bytes(),
+        sweep_ns.namespace.as_bytes(),
+    )
+    .map_err(|_| "scope header".to_owned())?
+    .as_bytes()
+    .to_vec();
+    let at = |tail: &[u8]| {
+        let mut k = base.clone();
+        k.extend_from_slice(tail);
+        k
+    };
+    let mut dead = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(tikv_client::transaction::HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("dead begin: {e}"))?;
+    dead.lock_keys(vec![at(b"s32-dead")])
+        .await
+        .map_err(|e| format!("dead lock: {e}"))?;
+    // the crash: the transaction is gone, its lock stays until its TTL (20 s) runs out
+    drop(dead);
+    // (C) a crashed publication's pessimistic locks on four keys (#94 lockwait run, 9 November 2026: a publication
+    // meeting them waited TiKV's 1 s lock wait once per key)
+    let publication: Vec<Vec<u8>> = (0u8..4).map(|i| at(&[b's', b'3', b'2', b'p', i])).collect();
+    let mut dead_pub = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(tikv_client::transaction::HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("dead publication begin: {e}"))?;
+    dead_pub
+        .lock_keys(publication.clone())
+        .await
+        .map_err(|e| format!("dead publication lock: {e}"))?;
+    drop(dead_pub);
+    let mut live = raw
+        .begin_pessimistic()
+        .await
+        .map_err(|e| format!("live begin: {e}"))?;
+    live.lock_keys(vec![at(b"s32-live")])
+        .await
+        .map_err(|e| format!("live lock: {e}"))?;
+    let live_ts = live.start_timestamp().version();
+    let sweep = |upto| async move {
+        auth.bed_sweep_locks(&sweep_ns, upto)
+            .await
+            .map_err(|e| format!("sweep: {:?}", e.code()))
+    };
+    let first = sweep(None).await?;
+    if first.before.len() != 6 || first.left.len() != 6 {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "unexpired: before {} left {} (an unexpired lock was rolled back, or a lock is missing)",
+            first.before.len(),
+            first.left.len()
+        ));
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    let second = sweep(Some(first.upto)).await?;
+    let left: Vec<u64> = second.left.iter().map(|l| l.version).collect();
+    if left != vec![live_ts] {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "after the TTL: left {left:?}, want only the live transaction's {live_ts}"
+        ));
+    }
+    // (C) the swept keys take a new publication's pessimistic locks at once: no TiKV lock wait (1 s per key unswept)
+    let mut next = raw
+        .begin_pessimistic()
+        .await
+        .map_err(|e| format!("publication begin: {e}"))?;
+    let asked = std::time::Instant::now();
+    let locked = next.lock_keys(publication).await;
+    let took = asked.elapsed();
+    let _ = next.rollback().await;
+    if let Err(e) = locked {
+        let _ = live.rollback().await;
+        return Err(format!("publication lock after the sweep: {e}"));
+    }
+    if took >= Duration::from_millis(800) {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "publication lock after the sweep took {took:?}: a swept lock was still waited out"
+        ));
+    }
+    live.rollback()
+        .await
+        .map_err(|e| format!("live rollback: {e}"))?;
+    let third = sweep(Some(first.upto)).await?;
+    if !third.left.is_empty() {
+        return Err(format!("after the rollback: {} left", third.left.len()));
+    }
+    Ok(())
+}
+
 /// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records the served layout (`RecordedNow`); the
 /// next finds it (`Recorded`).
 async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
@@ -3504,7 +3841,8 @@ async fn s30_metadata_layout_refusals(
 /// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
 ///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
 /// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
-///   next renewal is `MD_LEASE_FENCED` and the broker refuses new transactions.
+///   next renewal is `MD_LEASE_FENCED`, and a new transaction meanwhile is refused retryably (`MD_AUTHORITY_UNAVAILABLE`,
+///   never the fenced holder's `MD_LEASE_FENCED`).
 /// - ALLOW (recovery): the broker's following renewal registers a fresh lease (new `MvccLeaseId`, generation 2)
 ///   through the SafePoint check, and it serves again without a restart.
 #[cfg(feature = "test-doubles")]
@@ -3735,16 +4073,17 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
         ));
     }
     let fenced_id = lease.lease_id();
-    expect_code(
-        auth.renew_gc_lease().await.ok_or("no lease")?.map(|_| ()),
-        md::MD_LEASE_FENCED,
-    )?;
+    // the bare lease's renewal finds the fence (MD_LEASE_FENCED) and rotates the lease away
+    expect_code(lease.renew(raw).await.map(|_| ()), md::MD_LEASE_FENCED)?;
+    // XO defect (nv-stx8's M1 c32-major, 9 November 2026): a NEW transaction meanwhile waits for the fresh lease's
+    // registration, retryably (MD_AUTHORITY_UNAVAILABLE, a 503), never the fenced holder's MD_LEASE_FENCED (a 409)
     expect_code(
         auth.read_snapshot(a, None).await.map(|_| ()),
-        md::MD_LEASE_FENCED,
+        md::MD_AUTHORITY_UNAVAILABLE,
     )?;
     // ALLOW (recovery, pilot review H1): the broker re-registers a fresh lease through the SafePoint check and serves
-    // again without a restart; the fenced lease is never continued
+    // again without a restart; the fenced lease is never continued. The authority's renewal registers at once after a
+    // fence (`renew_gc_lease`), not at the next renewal period
     match auth.renew_gc_lease().await {
         Some(Ok(Renewed::Registered { protected_ts })) if protected_ts > sp2 => {}
         r => {
@@ -3820,6 +4159,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
+            "s32_bed_replay_reads",
         ]
     }
 }
@@ -4676,6 +5016,23 @@ async fn s12_bed_seed_bucket_policy_state(
                 other.map_err(|e| e.code())
             ));
         }
+    }
+    // option (A)'s versioning gate (XO, 9 November 2026) reads E's BucketRecord range: exactly the one bucket the seed
+    // wrote, with the seed's (unversioned) state; M, where every seed was refused, holds none
+    let states = auth
+        .bed_bucket_versioning(&e)
+        .await
+        .map_err(|x| format!("versioning of E: {:?}", x.code()))?;
+    let unversioned = nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32;
+    if states != vec![(bucket.as_bytes().to_vec(), unversioned)] {
+        return Err(format!("versioning of E: {states:?}"));
+    }
+    let none = auth
+        .bed_bucket_versioning(&m)
+        .await
+        .map_err(|x| format!("versioning of M: {:?}", x.code()))?;
+    if !none.is_empty() {
+        return Err(format!("versioning of M: {none:?}"));
     }
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: S9Endpoints {

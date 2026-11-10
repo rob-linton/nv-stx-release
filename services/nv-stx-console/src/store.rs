@@ -21,9 +21,34 @@
 //! - `0xC00B` `enrollment_grant` (upsert by `eg`; WP-D1-01 task 4): an unattended enrollment grant's metadata and
 //!   consumption state (SEAM-23 §3.4.5, content SEAM-13 §3.6 rule 7), with the SHA-256 of its signed bytes; the signed
 //!   bytes themselves are never stored, JSON.
-//! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
-//!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC017` `dev_run` (upsert by (`ds`, `seq`); WP-D1-09, PDK role only): a `D/runs` record (SEAM-17 §3.18.5): the
+//!   scenario, seed, cards, heartbeat and run cap a run was submitted with, its state and, once it has one, its
+//!   `RunOutcome`, JSON. The code is coordinated with nv-stx3: `0xC00D`-`0xC015` are held by families on open
+//!   branches and `0xC016` is left for nv-stx3's import-cache work.
+//! - `0xC010` `trust_policy` (singleton upsert; WP-D3-29 task 4): the console's `S/trust` package trust policy, the
+//!   accepted PUT body's exact bytes, re-parsed at every open ([`trust`]), JSON.
+//! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
+//!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
+//!   made durable and renamed into place before this record commits; a file with no record is removed at start.
+//! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
+//!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
+//! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
+//!   job, its wait reason or error code and the card's upload session, JSON. WP-D1-02 task 6 adds optional members
+//!   (absent in older records, read as absent): `staged_unix_ms`, and for a `core_upgrade` job the card's
+//!   `upgrade_id`, `upgrade_started`, the `loaded_digest` it reported and `disconnected_unix_ms`; `0xC00E` gains
+//!   `drain` (a `core_upgrade` job only).
+//! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
+//!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
+//!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write
+//!   (from 1, strictly increasing, never reused; next = the highest stored + 1) and the records hash-chained (`prev` =
+//!   SHA-256 of the previous payload; a broken chain fails the open). Payload v1 is the legacy interim JSON of WP-D1-01
+//!   task 4 (a development bed only): read explicitly as legacy, never written again, never a C1 event. Every other
+//!   family is payload v1. No secret, grant bytes or credential.
+//! - `0xC014` `cache_evicted` (append; WP-D3-29): removes the `0xC00D` entry of one artifact digest
+//!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
+//! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
+//!   ([`sources`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -49,13 +74,19 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
+pub(crate) mod sources;
+pub(crate) mod trust;
 pub(crate) use enrollment::{
-    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
-    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind,
-    PendingDelegation, Rec, RegisteredDevice, TxnError,
+    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
+    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevRun,
+    DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
+    GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState,
+    RegisteredDevice, RunHeartbeat, RunOutcome, RunState, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -87,14 +118,31 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// A `D/runs` record of a PDK session (SEAM-17 §3.18.5; JSON payload, WP-D1-09).
+pub(crate) const REC_DEV_RUN: u16 = 0xC017;
+/// The console's package trust policy (`S/trust`, singleton upsert; JSON payload, WP-D3-29 task 4).
+pub(crate) const REC_TRUST_POLICY: u16 = 0xC010;
+/// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
+pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
+/// A deployment job (SEAM-23 §3.18.1 `deployment_job`, upsert by `dj`; JSON payload, WP-D1-02 slice 1).
+pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
+/// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
+pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
+/// A package-cache eviction (SEAM-23 §3.16.4; JSON payload, WP-D3-29): removes the `0xC00D` entry of its digest.
+pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
+/// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
+pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// The only payload version slice 1 writes or reads.
-const PAYLOAD_V1: u16 = 1;
-/// The role byte of a PDK console (SEAM-23 console role).
+use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
+/// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
+pub(crate) const ROLE_PRODUCTION: u8 = 0;
+/// The role byte of a PDK console (SEAM-23 `console_role` code 1).
 pub(crate) const ROLE_PDK: u8 = 1;
 
 /// The `console_role` wire name of role byte `role` (SEAM-23: `production` | `pdk`). Only [`ROLE_PDK`] is `pdk`: any
 /// other byte reads as `production`, the role that never serves `/dev/v1`, so an unknown role is never presented as a
-/// development console. [`decode_identity`] admits only a PDK console today.
+/// development console. [`decode_identity`] admits only [`ROLE_PRODUCTION`] and [`ROLE_PDK`], so a stored identity
+/// only ever reaches this with a known byte.
 pub(crate) fn role_name(role: u8) -> &'static str {
     if role == ROLE_PDK {
         "pdk"
@@ -217,8 +265,23 @@ struct State {
     next_seq: u64,
     admins: Vec<Admin>,
     enrollment: Enrollment,
+    /// The `0xC010` trust policy ([`trust`]).
+    trust: Option<trust::StoredTrust>,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
+    /// Test fault hook: a batch's bytes are written, then its `fdatasync` fails (an outcome-unknown batch).
+    #[cfg(test)]
+    fail_sync: bool,
+}
+
+/// Writes one batch's bytes and makes them durable (`fdatasync`). An error leaves the batch possibly durable.
+fn write_batch(s: &mut State, bytes: &[u8]) -> io::Result<()> {
+    s.file.write_all(bytes)?;
+    #[cfg(test)]
+    if s.fail_sync {
+        return Err(io::Error::other("injected fdatasync failure"));
+    }
+    s.file.sync_data()
 }
 
 /// The journal-backed console store.
@@ -297,7 +360,8 @@ fn decode_identity(p: &[u8]) -> Option<Identity> {
     let role = c.u8()?;
     let console_id = ConsoleId::from_bytes(c.id()?).ok()?;
     let realm = RealmId::from_bytes(c.id()?).ok()?;
-    (c.0.is_empty() && role == ROLE_PDK).then_some(Identity {
+    // D329a-R2: production or pdk; any other byte fails the open (unknown is refused, never read as production)
+    (c.0.is_empty() && matches!(role, ROLE_PRODUCTION | ROLE_PDK)).then_some(Identity {
         role,
         console_id,
         realm,
@@ -358,6 +422,66 @@ fn append(file: &mut File, seq: u64, record_type: u16, payload: Vec<u8>) -> io::
 }
 
 /// Upserts `a` into `admins` (by principal).
+/// Commits one administrator batch under the held lock: `updated`'s `0xC002` record, then `recs`, which must all be C1
+/// records continuing the chain (else nothing is written). One durable batch (`fdatasync` before return); a failed
+/// write or `fdatasync` breaks the store until the next open's replay decides, and reports the batch to
+/// [`crate::api::audit::note_unknown`] so the request may reconcile by its ID.
+fn commit_admin<E>(s: &mut State, updated: Admin, recs: Vec<Rec>) -> Result<(), TxnError<E>> {
+    let mut link = s.enrollment.c1_next();
+    for r in &recs {
+        let Rec::C1(c) = r else {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        };
+        if (c.index, c.prev) != link {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        link = (c.index.saturating_add(1), c.digest());
+    }
+    if s.broken {
+        return Err(TxnError::Store(StoreError::Unavailable));
+    }
+    let mut frames = vec![(
+        REC_ADMIN,
+        PAYLOAD_V1,
+        encode_admin(&updated).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+    )];
+    for r in &recs {
+        frames.push(r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?);
+    }
+    let n = frames.len();
+    let mut bytes = Vec::new();
+    for (i, (record_type, payload_version, payload)) in frames.into_iter().enumerate() {
+        let mut flags = 0;
+        if i == 0 {
+            flags |= FLAG_BATCH_START;
+        }
+        if i + 1 == n {
+            flags |= FLAG_BATCH_END;
+        }
+        let frame = Frame {
+            flags,
+            seq: s.next_seq.saturating_add(i as u64),
+            record_type,
+            payload_version,
+            payload,
+        }
+        .encode()
+        .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        bytes.extend_from_slice(&frame);
+    }
+    if write_batch(s, &bytes).is_err() {
+        s.broken = true;
+        crate::api::audit::note_unknown(&recs);
+        return Err(TxnError::Store(StoreError::OutcomeUnknown));
+    }
+    s.next_seq = s.next_seq.saturating_add(n as u64);
+    apply_admin(&mut s.admins, updated);
+    for r in recs {
+        s.enrollment.apply(r);
+    }
+    Ok(())
+}
+
 fn apply_admin(admins: &mut Vec<Admin>, a: Admin) {
     if let Some(slot) = admins.iter_mut().find(|x| x.principal_id == a.principal_id) {
         *slot = a;
@@ -402,7 +526,10 @@ impl ConsoleStore {
                 next_seq: 3,
                 admins: vec![admin],
                 enrollment: Enrollment::default(),
+                trust: None,
                 broken: false,
+                #[cfg(test)]
+                fail_sync: false,
             }),
         }))
     }
@@ -420,6 +547,7 @@ impl ConsoleStore {
         let mut identity = None;
         let mut admins = Vec::new();
         let mut enrollment = Enrollment::default();
+        let mut trust = None;
         // the frames of the batch being read: applied only once its BATCH_END frame is read
         let mut batch: Vec<Frame> = Vec::new();
         while at < bytes.len() {
@@ -435,7 +563,8 @@ impl ConsoleStore {
             if f.seq != expect_seq
                 || f.flags & !(FLAG_BATCH_START | FLAG_BATCH_END) != 0
                 || starts != batch.is_empty()
-                || f.payload_version != PAYLOAD_V1
+                || !(f.payload_version == PAYLOAD_V1
+                    || (f.payload_version == PAYLOAD_C1 && f.record_type == REC_AUDIT))
             {
                 return Err(ConsoleStoreError::Damaged(
                     "frame out of order, outside a batch or of another version",
@@ -468,12 +597,24 @@ impl ConsoleStore {
                             | REC_CORE_BOOTSTRAP
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
-                            | REC_DEVICE_GROUP,
+                            | REC_DEVICE_GROUP
+                            | REC_DEV_RUN
+                            | REC_PACKAGE_CACHE
+                            | REC_DEPLOYMENT_JOB
+                            | REC_DEVICE_ROLLOUT
+                            | REC_CACHE_EVICTED
+                            | REC_PACKAGE_SOURCE,
                             true,
                         ) => enrollment.apply(
-                            Rec::decode(f.record_type, &f.payload)
+                            Rec::decode(f.record_type, f.payload_version, &f.payload)
                                 .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
                         ),
+                        (REC_TRUST_POLICY, true) => {
+                            trust = Some(
+                                trust::StoredTrust::decode(&f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("trust policy record"))?,
+                            );
+                        }
                         // a second identity, a record before the identity, or a type this build does not know (all
                         // critical)
                         _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
@@ -487,6 +628,10 @@ impl ConsoleStore {
             return Err(ConsoleStoreError::Damaged("torn batch"));
         }
         let identity = identity.ok_or(ConsoleStoreError::Damaged("no identity record"))?;
+        // the C1 records are one hash chain (SEAM-18 OD-TEL-22 (a), C1a)
+        if !enrollment.c1_chained() {
+            return Err(ConsoleStoreError::Damaged("C1 audit chain"));
+        }
         let file = OpenOptions::new().append(true).open(&path)?;
         Ok(Arc::new(Self {
             identity,
@@ -495,7 +640,10 @@ impl ConsoleStore {
                 next_seq: expect_seq,
                 admins,
                 enrollment,
+                trust,
                 broken: false,
+                #[cfg(test)]
+                fail_sync: false,
             }),
         }))
     }
@@ -528,6 +676,16 @@ impl ConsoleStore {
         if recs.is_empty() {
             return Ok(answer);
         }
+        // the batch's C1 records continue the chain (index and link from the state), else nothing is written
+        let mut link = s.enrollment.c1_next();
+        for r in &recs {
+            if let Rec::C1(c) = r {
+                if (c.index, c.prev) != link {
+                    return Err(TxnError::Store(StoreError::Unavailable));
+                }
+                link = (c.index.saturating_add(1), c.digest());
+            }
+        }
         if s.broken {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
@@ -541,25 +699,22 @@ impl ConsoleStore {
             if i + 1 == n {
                 flags |= FLAG_BATCH_END;
             }
-            let (record_type, payload) =
+            let (record_type, payload_version, payload) =
                 r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?;
             let frame = Frame {
                 flags,
                 seq: s.next_seq.saturating_add(i as u64),
                 record_type,
-                payload_version: PAYLOAD_V1,
+                payload_version,
                 payload,
             }
             .encode()
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
             bytes.extend_from_slice(&frame);
         }
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        if write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
+            crate::api::audit::note_unknown(&recs);
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }
         s.next_seq = s.next_seq.saturating_add(n as u64);
@@ -570,6 +725,43 @@ impl ConsoleStore {
     }
 
     /// The console's identity.
+    /// This console's `ConsoleId` bytes: the producer of its C1 audit records.
+    /// Appends one raw single-frame batch at the next sequence number, bypassing every check: how a test plants a
+    /// legacy or a damaged record.
+    #[cfg(test)]
+    pub(crate) fn append_raw(&self, record_type: u16, payload_version: u16, payload: Vec<u8>) {
+        let mut s = self.state.lock().unwrap();
+        let bytes = Frame {
+            flags: FLAG_BATCH_START | FLAG_BATCH_END,
+            seq: s.next_seq,
+            record_type,
+            payload_version,
+            payload,
+        }
+        .encode()
+        .unwrap();
+        s.file.write_all(&bytes).unwrap();
+        s.file.sync_data().unwrap();
+        s.next_seq += 1;
+    }
+
+    /// Test fault hook: every later batch is written and then its `fdatasync` fails, so its outcome is unknown.
+    #[cfg(test)]
+    pub(crate) fn fail_syncs(&self) {
+        self.state.lock().unwrap().fail_sync = true;
+    }
+
+    /// Swaps the journal's handle for a read-only one on `journal`, so the next batch's write fails as a disk would:
+    /// how a test fails a batch (the store is then broken until it is reopened).
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, journal: &std::path::Path) {
+        self.state.lock().unwrap().file = File::open(journal).unwrap();
+    }
+
+    pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {
+        *self.identity.console_id.as_bytes()
+    }
+
     pub(crate) const fn identity(&self) -> Identity {
         self.identity
     }
@@ -589,65 +781,81 @@ impl ConsoleStore {
             .map(|a| (a.login.clone(), a.generation)))
     }
 
-    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and returns the
-    /// record to write with its audit record, or `None` for no change. Both are one durable batch (`fdatasync` before
-    /// return), so a failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the
-    /// same state the write applies to: two concurrent changes can never both pass a check the second would fail.
+    /// Changes the active administrator `principal`'s password (C1c, `POST /v1/me/login-credentials`): one durable batch
+    /// of its `0xC002` record (the new `verifier`, the generation after `expected`, `must_change` cleared) and the C1
+    /// records `audit` builds from the state, so the change and its record are written together or not at all. The
+    /// generation advance ends every session of the principal (SEAM-14 §3.7 `session_generation`).
     ///
     /// # Errors
-    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be durable.
+    /// [`TxnError::Refused`] with `AUZ_STALE_GENERATION` when the administrator is no longer active at `expected` (a
+    /// concurrent change), or `audit`'s code; [`TxnError::Store`] when the batch is refused or its outcome unknown.
+    pub(crate) fn change_admin_password(
+        &self,
+        principal: PrincipalId,
+        expected: CredentialGeneration,
+        verifier: PhcString,
+        audit: impl FnOnce(&Enrollment, CredentialId) -> Result<Vec<Rec>, nv_stx_errors::ErrorCode>,
+    ) -> Result<(), TxnError<nv_stx_errors::ErrorCode>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let current = s
+            .admins
+            .iter()
+            .find(|a| {
+                a.principal_id == principal
+                    && a.generation == expected
+                    && a.state == CredentialState::Active
+            })
+            .cloned()
+            .ok_or(TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let generation = expected
+            .next()
+            .map_err(|_| TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let updated = Admin {
+            verifier,
+            generation,
+            must_change: false,
+            ..current
+        };
+        let recs = audit(&s.enrollment, updated.credential_id).map_err(TxnError::Refused)?;
+        commit_admin(&mut s, updated, recs)
+    }
+
+    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and the enrollment
+    /// state and returns the record to write with its C1 `con.admin.role_changed` record (built from that state, so
+    /// it continues the chain), or `None` for no change. Both are one durable batch (`fdatasync` before return), so a
+    /// failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the same state the
+    /// write applies to: two concurrent changes can never both pass a check the second would fail.
+    ///
+    /// # Errors
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write (also when it carries no C1
+    /// record, or one out of chain) or may or may not be durable.
     pub(crate) fn change_admin<E>(
         &self,
-        f: impl FnOnce(&[Admin]) -> Result<Option<(Admin, AuditRecord)>, E>,
+        f: impl FnOnce(&[Admin], &Enrollment) -> Result<Option<(Admin, Vec<Rec>)>, E>,
     ) -> Result<Option<Admin>, TxnError<E>> {
         let mut s = self
             .state
             .lock()
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-        let Some((admin, audit)) = f(&s.admins).map_err(TxnError::Refused)? else {
+        let Some((admin, recs)) = f(&s.admins, &s.enrollment).map_err(TxnError::Refused)? else {
             return Ok(None);
         };
-        if s.broken {
+        // an administrator change is never written without its audit record
+        if recs.is_empty() {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
-        let audit = Rec::Audit(audit);
-        let (audit_type, audit_payload) = audit
-            .encode()
-            .ok_or(TxnError::Store(StoreError::Unavailable))?;
-        let admin_payload =
-            encode_admin(&admin).map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-        let mut bytes = Vec::new();
-        for (i, (flags, record_type, payload)) in [
-            (FLAG_BATCH_START, REC_ADMIN, admin_payload),
-            (FLAG_BATCH_END, audit_type, audit_payload),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let frame = Frame {
-                flags,
-                seq: s.next_seq.saturating_add(i as u64),
-                record_type,
-                payload_version: PAYLOAD_V1,
-                payload,
-            }
-            .encode()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-            bytes.extend_from_slice(&frame);
-        }
-        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
-            s.broken = true;
-            return Err(TxnError::Store(StoreError::OutcomeUnknown));
-        }
-        s.next_seq = s.next_seq.saturating_add(2);
-        apply_admin(&mut s.admins, admin.clone());
-        s.enrollment.apply(audit);
+        commit_admin(&mut s, admin.clone(), recs)?;
         Ok(Some(admin))
+    }
+
+    /// Every administrator record as held in memory (tests: the secrets a byte scan looks for, the roles after a
+    /// failed batch).
+    #[cfg(test)]
+    pub(crate) fn admins(&self) -> Vec<Admin> {
+        self.state.lock().unwrap().admins.clone()
     }
 
     /// The active administrator `principal`'s current role (`None`: no such administrator), read at every request so a

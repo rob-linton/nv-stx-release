@@ -10,6 +10,7 @@
 //! guards and the SEAM-02 §3.13 `BucketContext` (SEAM-03 0.7), and since 0.25 the endpoint namespace's
 //! [`NamespaceAuthorityView`].
 
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::{
     EndpointGeneration, LimitsGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
     ProviderProfileGeneration,
@@ -20,7 +21,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
-use nv_stx_types::profile::TrustClass;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use nv_stx_types::{
     BucketContext, ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey,
     PolicyGuardSet, ProviderRef, PublicVersionId, PublicVersionSelector, Selection, VersionKind,
@@ -1127,6 +1128,26 @@ pub struct LbReadPlan {
     pub content_type: Vec<u8>,
     /// As stored, in the stored order: every name 1..=2,048 bytes, names plus values ≤ 2,048 bytes.
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// The version's ObjectTags `0x15` set (S4.6, field 16), as stored: empty for none, else 1..=10 tags ascending by key
+    /// ([`crate::records::object_tags::tag_set_rule`]).
+    pub tags: Vec<TagEntry>,
+}
+
+/// One S3 tag of an `LbReadPlan` (field 16). Customer data: `Debug` shows only the two lengths.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TagEntry {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for TagEntry {
+    // SEAM-03 INV-MD-34: a tag is customer data and is never rendered; only its lengths
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TagEntry")
+            .field("key_len", &self.key.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 impl core::fmt::Debug for LbReadPlan {
@@ -1149,6 +1170,7 @@ impl core::fmt::Debug for LbReadPlan {
             .field("last_modified_ms", &self.last_modified_ms)
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata", &self.user_metadata)
+            .field("tags", &self.tags)
             .finish()
     }
 }
@@ -1205,6 +1227,9 @@ impl LbReadPlan {
                 if !self.user_metadata.is_empty() {
                     return Err(ShapeReject::shape(OP, "a delete marker with user metadata"));
                 }
+                if !self.tags.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with tags"));
+                }
             }
         }
         // SEAM-02 INV-DM-42: one encoding per value; the null version is the absent field, never an explicit Null
@@ -1220,6 +1245,15 @@ impl LbReadPlan {
                 .map(|e| (e.name.as_slice(), e.value.as_slice())),
         )
         .map_err(|why| ShapeReject::shape(OP, why))?;
+        // SEAM-07 INV-S3-11: a tag set is empty or within S3's bounds, as the ObjectTags body stores it
+        if !self.tags.is_empty() {
+            crate::records::object_tags::tag_set_rule(
+                self.tags
+                    .iter()
+                    .map(|t| (t.key.as_slice(), t.value.as_slice())),
+            )
+            .map_err(|why| ShapeReject::shape(OP, why))?;
+        }
         self.pages.iter().try_for_each(PageSummary::check_shape)
     }
 }
@@ -1452,6 +1486,103 @@ impl NamespaceAuthorityView {
             ));
         }
         Ok(())
+    }
+}
+
+// (S1.23 P11) The three stand-in types below moved here from CP-019's `lb_adapter` (which re-exports them) so that the
+// one catalog parser, `crate::catalog`, can build them without CP-019; their fields and rules are unchanged.
+
+/// A principal's facts in one namespace (SEAM-03 0.32 §3.16 "The principal's facts"): what `LookupCredential` adds to
+/// its answer after `derive`. All three come from one (namespace, principal) row of the endpoint's namespace mirror
+/// (OD-MD-29 item (3) until the OD-MD-24 mirror body and SEAM-14's `0x42` NamespaceMembership exist), never from the
+/// administrative `0x04` Principal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalFacts {
+    /// SEAM-02 §3.6 `PrincipalKind`.
+    pub kind: PrincipalKind,
+    /// SEAM-02 §3.6 `PrincipalHome`. Passed through, except that `lookup_credential` answers a tenant home outside the
+    /// endpoint's tenant as an unknown key (defence in depth); the kernel refuses one too (INV-DM-30).
+    pub home: PrincipalHome,
+    /// `Active` only when the principal and its membership in the namespace are both `Active`.
+    pub membership: MembershipFact,
+}
+
+/// (SEAM-03 0.32, §12 D13) A principal's facts and the `PrincipalMirror(p)` generation that fences them, both read
+/// from one namespace-mirror row at one read. `LookupCredential` answers the generation as `CredentialAnswer` field 10,
+/// and nv-stx-lb binds exactly it as the decision's `PrincipalMirror(p)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FencedFacts {
+    pub facts: PrincipalFacts,
+    /// The row's `PrincipalMirror(p)` generation (guard kind `0x0005`); ≥ 1 by type.
+    pub mirror_generation: NonZeroU64,
+}
+
+/// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
+/// which `ReadPolicyState` always reads from NsPolicy stripe 0 at its snapshot. Static configuration, not a snapshot
+/// read; it leaves field by field with the records OD-MD-36 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceAuthorityStandIn {
+    /// NamespaceDescriptor `0x30`/`0x01` once it has a body.
+    pub profile_id: NamespaceProfileId,
+    pub profile_version: ProfileVersion,
+    /// Only `TrustedInfrastructure` is ever answered (the answer check refuses the other class).
+    pub trust_class: TrustClass,
+    /// NamespaceFence `0x0F` (SEAM-06 §3.17).
+    pub namespace_epoch: NamespaceEpoch,
+    /// A NamespaceDescriptor field once that body is registered.
+    pub storage_format_version: NonZeroU16,
+    /// The ProviderProfile `0x09` body.
+    pub authz_selection: Selection<ProviderRef>,
+    /// SEAM-18 OD-TEL-05's namespace audit policy.
+    pub read_audit: ReadAudit,
+    /// The `ServiceRole::Storage` ProviderProfile `0x09` generation.
+    pub storage_provider_profile_generation: ProviderProfileGeneration,
+}
+
+impl NamespaceAuthorityStandIn {
+    /// The stand-in for a namespace whose `NamespaceSecurityProfile` (SEAM-02 §3.9) is held in full: the profile
+    /// triple comes from the profile itself, after the baseline admission, so the view the adapter answers can never
+    /// carry a profile a baseline build refuses. The other fields are the records OD-MD-36 names, as before.
+    ///
+    /// # Errors
+    /// The profile's `admit_baseline` refusal: `ProfileNotImplemented` for the confidential class (never defaulted
+    /// to baseline), `UnknownProfile`, `UnknownRequiredCapability`, `UnsupportedSchema` or `UnknownRepresentation`.
+    pub fn from_profile(
+        profile: &NamespaceSecurityProfile,
+        namespace_epoch: NamespaceEpoch,
+        storage_format_version: NonZeroU16,
+        authz_selection: Selection<ProviderRef>,
+        read_audit: ReadAudit,
+        storage_provider_profile_generation: ProviderProfileGeneration,
+    ) -> Result<Self, DomainError> {
+        // SEAM-03 INV-MD-34 OD-MD-36: only a profile the baseline admits reaches the view (SEAM-02 INV-DM-11)
+        profile.admit_baseline()?;
+        let r = profile.reference();
+        Ok(Self {
+            profile_id: r.profile_id,
+            profile_version: r.profile_version,
+            trust_class: r.trust_class,
+            namespace_epoch,
+            storage_format_version,
+            authz_selection,
+            read_audit,
+            storage_provider_profile_generation,
+        })
+    }
+
+    /// The view, with `policy_generation` as read at the snapshot.
+    pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
+        NamespaceAuthorityView {
+            profile_id: self.profile_id,
+            profile_version: self.profile_version,
+            trust_class: self.trust_class,
+            policy_generation,
+            namespace_epoch: self.namespace_epoch,
+            storage_format_version: self.storage_format_version,
+            authz_selection: self.authz_selection.clone(),
+            read_audit: self.read_audit,
+            storage_provider_profile_generation: self.storage_provider_profile_generation,
+        }
     }
 }
 

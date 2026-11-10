@@ -145,6 +145,33 @@ def disk_add(read_b=0, write_b=0):
         f.write("  " + " ".join(cols) + "\n")
 
 
+def proc_io_path(role):
+    """The card's /proc/<pid>/io of an nv-stx arm role (the stub wrapper writes them), or None without an arm."""
+    try:
+        with open(os.path.join(shared(), "proc-io-pids.json")) as f:
+            pid = json.load(f)[role]
+    except (OSError, ValueError, KeyError):
+        return None
+    return os.path.join(shared(), "..", "card", "root", "proc", str(pid), "io")
+
+
+def proc_io_write(role, read_b, write_b):
+    p = proc_io_path(role)
+    if p:
+        write(p, f"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: {int(read_b)}\nwrite_bytes: {int(write_b)}\n"
+              "cancelled_write_bytes: 0\n")
+
+
+def proc_io_add(role, read_b=0, write_b=0):
+    """R4: what a stub client's window moved through an arm process's /proc/<pid>/io (a role without the file: none)."""
+    p = proc_io_path(role)
+    if not p or not os.path.exists(p):
+        return
+    with open(p) as f:
+        v = dict(ln.split(": ", 1) for ln in f.read().splitlines() if ": " in ln)
+    proc_io_write(role, int(v["read_bytes"]) + int(read_b), int(v["write_bytes"]) + int(write_b))
+
+
 def bump(name):
     """A shared counter (how many times the stub glue ran): returns the new value."""
     p = os.path.join(shared(), name)
@@ -163,6 +190,49 @@ def count(name):
             return int(f.read().strip() or 0)
     except (OSError, ValueError):
         return 0
+
+
+# the card's processes the receive-side sampler finds (pid, comm, [(tid, thread comm, processor, utime, stime)]): PIDs
+# above the kernel's pid_max (4194304), so no real process's /proc/<pid>/io the stub wrapper writes can share one
+NETCPU_PROCS = [(4194401, "tikv-server", [(4194401, "tikv-server", 1, 10, 5), (4194402, "raftstore-0", 3, 7, 3)]),
+                (4194410, "iperf3", [(4194410, "iperf3", 2, 20, 9)]),
+                (4194420, "kworker/0:1H-nvme-wq", [(4194420, "kworker/0:1H-nvme-wq", 0, 0, 4)]),
+                (4194430, "sshd", [(4194430, "sshd", 0, 1, 1)])]
+
+
+def netcpu_root(cr):
+    """The files the receive-side sampler (`card_netcpu`) reads under the card's $R: 8 cpus in /proc/stat and
+    /proc/softirqs, /proc/uptime, /proc/interrupts with two lines of the SF's PF (mlx5_comp0, mlx5_sf3) and one that is
+    not (arch_timer), their affinity files, the SF's device link (an auxiliary device under the PCI parent) and the
+    threads of NETCPU_PROCS (sshd's must not be read). Static: the session tests check what is read, the digest test
+    the arithmetic."""
+    cpus = range(8)
+    write(os.path.join(cr, "proc", "stat"), "cpu  800 0 400 6400 0 80 320 0 0 0\n"
+          + "".join(f"cpu{i} 100 0 50 800 0 10 40 0 0 0\n" for i in cpus) + "intr 12345\nctxt 678\n")
+    write(os.path.join(cr, "proc", "softirqs"), " " * 20 + "".join(f"CPU{i:<11}" for i in cpus) + "\n"
+          + "          HI:" + "".join(f"{0:>11}" for _ in cpus) + "\n"
+          + "      NET_RX:" + "".join(f"{1000 * (i + 1):>11}" for i in cpus) + "\n")
+    write(os.path.join(cr, "proc", "uptime"), "12345.67 98765.43\n")
+    hdr = " " * 11 + "".join(f"CPU{i:<7}" for i in cpus) + "\n"
+    counts = lambda base: "".join(f"{base + i:>10}" for i in cpus)  # noqa: E731
+    write(os.path.join(cr, "proc", "interrupts"), hdr
+          + f" 11:{counts(5)}     GICv3  27 Level     arch_timer\n"
+          + f" 45:{counts(100)}   ITS-MSI 1572864 Edge      mlx5_comp0@pci:0000:03:00.0\n"
+          + f" 46:{counts(200)}   ITS-MSI 1572865 Edge      mlx5_sf3@pci:0000:03:00.0\n")
+    for n, aff, eff in ((11, "0-7", "0"), (45, "0-7", "1"), (46, "0-7", "3")):
+        write(os.path.join(cr, "proc", "irq", str(n), "smp_affinity_list"), aff + "\n")
+        write(os.path.join(cr, "proc", "irq", str(n), "effective_affinity_list"), eff + "\n")
+    os.makedirs(os.path.join(cr, "sys", "devices", "pci0000:00", "0000:03:00.0", "mlx5_core.sf.2"), exist_ok=True)
+    os.makedirs(os.path.join(cr, "sys", "class", "net", IFACE), exist_ok=True)
+    os.symlink("../../../devices/pci0000:00/0000:03:00.0/mlx5_core.sf.2",
+               os.path.join(cr, "sys", "class", "net", IFACE, "device"))
+    for pid, comm, threads in NETCPU_PROCS:
+        write(os.path.join(cr, "proc", str(pid), "comm"), comm + "\n")
+        for tid, tcomm, cpu, ut, st in threads:
+            f = [str(tid), f"({tcomm})", "S"] + ["0"] * 49
+            f[13], f[14], f[38] = str(ut), str(st), str(cpu)
+            write(os.path.join(cr, "proc", str(pid), "task", str(tid), "comm"), tcomm + "\n")
+            write(os.path.join(cr, "proc", str(pid), "task", str(tid), "stat"), " ".join(f) + "\n")
 
 
 # ---------------------------------------------------------------------------------------------------------- build
@@ -190,13 +260,18 @@ def build(d, opts):
     if o.get("known_file", True):
         write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
     cr = os.path.join(stub, "card", "root")
-    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
-    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
-    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    # `ramp_cores` n: the operator's core-count ramp (9 Nov 2026): nr_cpus gone from the boot line and grub, all 16
+    # cores present, cpu0..cpu<n-1> online (bf3-cpu-limit still boots at 8)
+    ramp = o.get("ramp_cores")
+    lim = "" if ramp else " nr_cpus=8"
+    write(os.path.join(cr, "proc", "cmdline"), f"BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2{lim} quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), f'GRUB_CMDLINE_LINUX="{lim.strip()}"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), f"linux /vmlinuz{lim}\n")
     # root 0600 on the card: a plain read is refused, only the stub sudo below reads it
     os.chmod(os.path.join(cr, "boot", "grub", "grub.cfg"), 0)
     for k in ("possible", "present", "online"):
-        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+        cpus = "0-7" if not ramp else (f"0-{ramp - 1}" if k == "online" else "0-15")
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), cpus + "\n")
     write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
     write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
     write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
@@ -214,6 +289,7 @@ def build(d, opts):
     write(os.path.join(cr, "sys", "block", "nvme1n1", "stat"), "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
     write(os.path.join(cr, "sys", "class", "nvme", "nvme1", "nvme1c1n1", "stat"),
           "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
+    netcpu_root(cr)
     if o.get("marker_pending"):
         write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
     # the boot log: benign XFS and NVMe lines of a normal boot (mount, queues; an nvme0 line the data-device rule
@@ -502,7 +578,13 @@ def tool(host, name, argv):
         print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
     elif name == "ethtool":
         r, t = rdma_add()
-        print(f"NIC statistics:\n     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
+        # with two rx queues' counters and the global drop counters the receive-side sampler takes, and tx lines it
+        # must leave
+        print(f"NIC statistics:\n     rx_packets: 3000\n     rx_out_of_buffer: 4\n     rx_discards_phy: 0\n"
+              "     rx0_packets: 1000\n     rx0_bytes: 64000\n     rx0_xdp_drop: 0\n     rx0_buff_alloc_err: 0\n"
+              "     rx1_packets: 2000\n     rx1_bytes: 128000\n     rx1_xdp_drop: 0\n     rx1_buff_alloc_err: 0\n"
+              "     tx0_packets: 500\n"
+              f"     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
               f"     tx_vport_rdma_unicast_packets: 9\n     tx_vport_rdma_unicast_bytes: {t}")
     elif name == "ovs-vsctl":
         print("Bridge ovsbr1\n    Port p0")
@@ -793,6 +875,9 @@ def glue(argv):
         disk_add(write_b=moved)
     elif "--list-existing" in rest and not m.get("cached_get"):
         disk_add(read_b=moved)
+        # R4: on the nv-stx arm storage read the bytes and TiKV a little metadata (no pd file: unreadable)
+        proc_io_add("storage", read_b=moved)
+        proc_io_add("tikv", read_b=4096, write_b=512)
     log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
     bump("glue-count")
     report = (f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
@@ -918,6 +1003,10 @@ def nvstx_wrapper(argv):
     write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
           f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
     write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    # R4: the card's /proc/<pid>/io of the lb, storage and TiKV (PD's is left unreadable: no file)
+    write(os.path.join(shared(), "proc-io-pids.json"), json.dumps(pids))
+    for role in ("lb", "storage", "tikv"):
+        proc_io_write(role, 1000, 2000)
     port = listen.rsplit(":", 1)[1]
     bind = f"0.0.0.0:{port}" if m.get("nvstx_wildcard") else listen
     rows = [f"LISTEN 0 1024 {bind} 0.0.0.0:* users:((\"nv-stx-lb\",pid={pids['lb']},fd=41))"]

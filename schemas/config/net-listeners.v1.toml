@@ -12,17 +12,46 @@ x-nv-stx-seam-version = "1.0"
 # Rules (the generator refuses a violation):
 # - `id` is a u16, unique and non-zero; IDs are append-only and a retired ID is never reused (INV-NET-05, §3.3).
 # - `name` is dotted lowercase segments, unique.
-# - `service`: agent | lb | storage | kms | console | verifier | extension-host | frontend | os | third-party:<name>.
-#   A provider process unit (`nv-stx-provider@<unit>`) is not generated yet.
+# - `service`: agent | lb | storage | kms | console | verifier | role-service | extension-host | frontend | os |
+#   third-party:<name>. `role-service`: each role service (nv-stx-lb, nv-stx-storage, nv-stx-kms) binds its own
+#   instance. A provider process unit (`nv-stx-provider@<unit>`) is not generated yet.
 # - `plane`: local | management | frontend | control | fabric | client-rdma | kms-peer | external | platform (§3.1).
 # - `transport`: tcp-tls | tcp-proxy-v2-tls | udp-quic (each needs `alpn`, `default_port` and `tls_policy`) |
 #   unix-stream | unix-seqpacket (each needs `default_socket`, relative to the SEAM-19 runtime directory, on the `local`
-#   plane) | inherited-socketpair | rdma-cm | vendor.
-# - `socket_mode` (unix rows only, §3.3.1): absent unless §3.3.1 states the mode; the unix Binder refuses `None`.
+#   plane) | inherited-socketpair | rdma-cm | vendor. A `role-service` row's `default_socket` may carry the whole
+#   component `<role>`, which the unix Binder resolves from the binding process's own role.
+# - `socket_mode` (unix rows only, §3.3.1): absent unless §3.3.1 states the mode, or, for a row §3.3.1 does not list
+#   yet, SEAM-19 §3.9's `/run/nv-stx/` entry citing the row (CT-NET-05 holds either); the unix Binder refuses `None`.
 # - `tls_policy`: tls.s3 | tls.mgmt | tls.console | tls.service | tls.kms | tls.quic (§3.6).
 # - `preauth`: s3 | mgmt | service-mtls | kms | local (§3.7).
 # - `enabled_when`: host-enabled | role-assigned:<SEAM-11 role> | provider-installed:<cp-NNN> | profile-selected:<name>
-#   | assignment-installed | reserved.
+#   | assignment-installed | role-service-installed | reserved.
+
+[[listener]]
+id = 0x0005
+name = "svc.supervisor"
+service = "role-service"
+plane = "local"
+transport = "unix-seqpacket"
+# SEAM-19 §3.7: the role binds supervisor/<role>/supervisor.sock, nv-stx-agent connects (OD-NET-21 (1a)); one packet
+# per protobuf message, at most 64 KiB
+default_socket = "supervisor/<role>/supervisor.sock"
+# SEAM-19 §3.7 and §3.9: owner the role account, group nvstx-agent, 0660 (§3.3.1 has no 0x0005 row yet)
+socket_mode = 0o660
+preauth = "local"
+enabled_when = "role-service-installed"
+
+[[listener]]
+id = 0x0006
+name = "agent.admin.local"
+service = "agent"
+plane = "local"
+transport = "unix-stream"
+default_socket = "agent/admin.sock"
+# §3.3.1: owner nvstx-agent, the agent's own group, 0600
+socket_mode = 0o600
+preauth = "local"
+enabled_when = "host-enabled"
 
 [[listener]]
 id = 0x0010

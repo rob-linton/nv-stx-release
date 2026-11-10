@@ -163,6 +163,7 @@ fn dispatch(read: bool) -> Dispatch {
             fallback: 0,
         }),
         policy_guards: guard_set(owner_pairs()),
+        early_windows: 0,
     }
 }
 
@@ -542,6 +543,70 @@ fn put_target_generation() {
 /// 1,025-byte content type and 2,049 bytes of metadata are `Length`, an empty name `Length`, and unsorted or repeated
 /// names `Malformed`, each `PROTOCOL_VIOLATION`.
 #[test]
+fn put_target_tags_both_halves() {
+    // S4.6, PutTarget 7. ALLOW: no tags, two ascending tags, ten tags, a 128-character key and a 256-character value
+    // of four-byte characters. DENY: eleven tags (Length), a 129-character key or 257-character value (Length), an
+    // empty key (Length), a repeated or descending key (Malformed), a non-UTF-8 value (Malformed); each is
+    // PROTOCOL_VIOLATION before any authority read.
+    fn put_tags(tags: &[(Vec<u8>, Vec<u8>)]) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => {
+                p.tags = tags
+                    .iter()
+                    .map(|(k, v)| Tag {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+            }
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    let t = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    let ten: Vec<_> = (0..10).map(|i| t(&format!("k{i}"), "v")).collect();
+    let eleven: Vec<_> = (0..11).map(|i| t(&format!("k{i:02}"), "")).collect();
+    let wide = |c: char, n: usize| c.to_string().repeat(n);
+    for (what, tags) in [
+        ("none", vec![]),
+        ("two ascending", vec![t("env", "prod"), t("team", "")]),
+        ("ten", ten),
+        (
+            "at the character bounds",
+            vec![t(&wide('\u{10000}', 128), &wide('\u{10FFFF}', 256))],
+        ),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&put_tags(&tags), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    let len = ExecError::Length {
+        field: "target.tags",
+    };
+    let bad = ExecError::Malformed {
+        field: "target.tags",
+    };
+    for (what, tags, want) in [
+        ("eleven", eleven, len),
+        ("129-character key", vec![t(&wide('k', 129), "")], len),
+        ("257-character value", vec![t("k", &wide('v', 257))], len),
+        ("empty key", vec![t("", "v")], len),
+        ("repeated key", vec![t("a", "1"), t("a", "2")], bad),
+        ("descending keys", vec![t("b", ""), t("a", "")], bad),
+        ("non-UTF-8 value", vec![(b"k".to_vec(), vec![0xFF])], bad),
+    ] {
+        let r = validate_envelope(&put_tags(&tags), negotiated()).expect_err(what);
+        assert_eq!(r, want, "{what}");
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+}
+
+#[test]
 fn put_target_metadata_bounds() {
     use prost::Message as _;
     fn put_with(content_type: Vec<u8>, md: &[(&[u8], &[u8])]) -> Envelope {
@@ -715,6 +780,133 @@ fn delete_target_both_halves() {
     assert_eq!(
         validate_completed(&read_done, TargetKind::Delete, &[]).map_err(ExecError::name),
         Err("BodyMismatch")
+    );
+}
+
+/// S4.6 tagging slice 2: Put/DeleteObjectTagging is `TargetIdentity` field 7 (SEAM-08 §3.10 `Metadata`). PRESERVE: a
+/// PUT_TAGGING with a valid set (or none: removes it) and a DELETE_TAGGING with none validate as `TargetKind::Metadata`
+/// when `Dispatch.op` is the operation's S3OperationId, and their `Completed` passes as a DELETE's does. DENY: the other
+/// operation's op bytes, an unknown op code, a zero generation, tags on a DELETE_TAGGING, a set out of order or over 10,
+/// a release token, any `Accepted`, an ETag, and a prost round trip that would drop the member (tag 7 in the oneof list).
+#[test]
+fn metadata_target_both_halves() {
+    fn meta(op: u32, wire: u16, generation: Vec<u8>, tags: Vec<Tag>) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation,
+                tags,
+            })),
+        });
+        e
+    }
+    let tag = |k: &str, v: &str| Tag {
+        key: k.as_bytes().to_vec(),
+        value: v.as_bytes().to_vec(),
+    };
+    let set = vec![tag("env", "prod"), tag("team", "a")];
+    let (put_op, del_op) = (
+        crate::exec::METADATA_OPERATION_PUT_TAGGING,
+        crate::exec::METADATA_OPERATION_DELETE_TAGGING,
+    );
+    // ALLOW
+    for e in [
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], set.clone()),
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], Vec::new()),
+        meta(
+            METADATA_OP_DELETE_TAGGING,
+            del_op,
+            vec![0x77; 16],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        // the member survives a prost round trip (its tag is in the oneof's list)
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    // DENY
+    let eleven: Vec<Tag> = (0..11).map(|i| tag(&format!("k{i:02}"), "v")).collect();
+    for (e, why) in [
+        (
+            meta(METADATA_OP_PUT_TAGGING, del_op, vec![0x77; 16], set.clone()),
+            "Inconsistent",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                Vec::new(),
+            ),
+            "Inconsistent",
+        ),
+        (meta(0, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (meta(3, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0; 16], set.clone()),
+            "BadId",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                del_op,
+                vec![0x77; 16],
+                set.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            meta(
+                METADATA_OP_PUT_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                vec![tag("team", "a"), tag("env", "prod")],
+            ),
+            "Malformed",
+        ),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], eleven),
+            "Length",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let mut p = plan(false);
+    p.release_token = vec![1; 8];
+    assert_eq!(
+        validate_plan(&p, TargetKind::Metadata).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Metadata, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |etag: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x77; 16],
+                public_version_id: Vec::new(),
+                etag,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    assert!(validate_completed(&done(Vec::new()), TargetKind::Metadata, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Metadata, &[])
+            .map_err(ExecError::name),
+        Err("Unexpected")
     );
 }
 
@@ -1165,6 +1357,8 @@ fn bucket_policy_targets_both_halves() {
             name: name.to_vec(),
             bucket: vec![0x66; 16],
             document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1232,6 +1426,8 @@ fn bucket_versioning_target_both_halves() {
             name: name.to_vec(),
             bucket,
             document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1269,6 +1465,135 @@ fn bucket_versioning_target_both_halves() {
     );
 }
 
+/// WP-D2-05 task 2 PR-2: a CREATE_GRANT names its bucket and a 32-byte `release_digest`, a REVOKE_GRANT its bucket and
+/// a 16-byte `grant_id`; their Dispatch's `op` is S3OperationId 56 or 57. PRESERVE: both. DENY: CREATE_GRANT with no,
+/// a 31- or a 33-byte digest, or with a `grant_id`; REVOKE_GRANT with no, a zero or a 15-byte grant, or with a digest;
+/// either with a name, a document, a zero bucket or the other's code; and a grant field on every other bucket op. The
+/// minted grant in `BucketDone` is a 16-byte ID when present.
+#[test]
+fn bucket_grant_targets_both_halves() {
+    let target = |op: u32, code: u16, digest: Vec<u8>, grant: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: Vec::new(),
+            bucket: vec![0x66; 16],
+            document: Vec::new(),
+            release_digest: digest,
+            grant_id: grant,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let (create, revoke) = (BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_REVOKE_GRANT);
+    assert_eq!((create, revoke), (56, 57));
+    let digest = || vec![0xD1; 32];
+    let grant = || vec![0xD8; 16];
+    // PRESERVE: each with exactly its own argument
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, create, digest(), vec![])),
+        Ok(TargetKind::Bucket)
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant())),
+        Ok(TargetKind::Bucket)
+    );
+    // DENY: CREATE_GRANT's digest is required and exactly 32 bytes; a grant ID is refused
+    for d in [vec![], vec![0xD1; 31], vec![0xD1; 33]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_CREATE_GRANT, create, d.clone(), vec![])),
+            Err("Length"),
+            "{} bytes",
+            d.len()
+        );
+    }
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, create, digest(), grant())),
+        Err("Unexpected")
+    );
+    // DENY: REVOKE_GRANT's grant is required, a 16-byte non-zero ID; a digest is refused
+    for g in [vec![], vec![0; 16], vec![0xD8; 15]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], g.clone())),
+            Err("BadId"),
+            "{g:?}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, digest(), grant())),
+        Err("Unexpected")
+    );
+    // DENY: a name, a document, a zero bucket, the other op's code
+    let mut named = target(BUCKET_OP_CREATE_GRANT, create, digest(), vec![]);
+    if let Some(target_identity::Kind::Bucket(b)) = dmut(&mut named)
+        .target
+        .as_mut()
+        .and_then(|t| t.kind.as_mut())
+    {
+        b.name = b"abc".to_vec();
+    }
+    assert_eq!(dispatched(&named), Err("Unexpected"));
+    let mut doc = target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant());
+    if let Some(target_identity::Kind::Bucket(b)) =
+        dmut(&mut doc).target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        b.document = vec![2];
+    }
+    assert_eq!(dispatched(&doc), Err("Unexpected"));
+    let mut zero = target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant());
+    if let Some(target_identity::Kind::Bucket(b)) = dmut(&mut zero)
+        .target
+        .as_mut()
+        .and_then(|t| t.kind.as_mut())
+    {
+        b.bucket = vec![0; 16];
+    }
+    assert_eq!(dispatched(&zero), Err("BadId"));
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, revoke, digest(), vec![])),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, create, vec![], grant())),
+        Err("Inconsistent")
+    );
+    // DENY: a grant field on another bucket op (DeleteBucket, DeleteBucketPolicy)
+    for (op, code) in [
+        (BUCKET_OP_DELETE, BUCKET_OPERATION_DELETE),
+        (BUCKET_OP_DELETE_POLICY, BUCKET_OPERATION_DELETE_POLICY),
+    ] {
+        assert_eq!(
+            dispatched(&target(op, code, digest(), vec![])),
+            Err("Unexpected"),
+            "a digest on op {op}"
+        );
+        assert_eq!(
+            dispatched(&target(op, code, vec![], grant())),
+            Err("Unexpected"),
+            "a grant on op {op}"
+        );
+    }
+    // the answer: BucketDone's minted grant, a 16-byte non-zero ID when present
+    let done = |g: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: vec![0x66; 16],
+                commit_id: vec![0x77; 16],
+                grant_id: g,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(validate_completed(&done(grant()), TargetKind::Bucket, &[]).is_ok());
+    assert!(validate_completed(&done(vec![]), TargetKind::Bucket, &[]).is_ok());
+    for g in [vec![0; 16], vec![0xD8; 15], vec![0xD8; 17]] {
+        assert_eq!(
+            validate_completed(&done(g.clone()), TargetKind::Bucket, &[]).map_err(ExecError::name),
+            Err("BadId"),
+            "{g:?}"
+        );
+    }
+}
+
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
 /// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
 /// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
@@ -1281,6 +1606,8 @@ fn bucket_target_both_halves() {
             name: name.to_vec(),
             bucket: id,
             document: Vec::new(),
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {
@@ -1300,8 +1627,9 @@ fn bucket_target_both_halves() {
         dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
         Ok(TargetKind::Bucket)
     );
-    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1)
-    for op in [0, 6] {
+    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1; 6 and 7 the destination-grant
+    // writes since WP-D2-05 task 2 PR-2)
+    for op in [0, 8] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -1342,6 +1670,7 @@ fn bucket_target_both_halves() {
             kind: Some(outcome::Kind::Bucket(BucketDone {
                 bucket: id,
                 commit_id: commit,
+                grant_id: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1488,6 +1817,7 @@ fn principal_target_both_halves() {
             kind: Some(outcome::Kind::Bucket(BucketDone {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
+                grant_id: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1760,6 +2090,7 @@ fn accepted(kind: TargetKind) -> Accepted {
             ttl_ms: 10_000,
         }),
         served_inline: false,
+        first_granted_seq: 0,
     }
 }
 
@@ -1819,6 +2150,24 @@ fn accepted_both_halves() {
 /// `HeadConfirm.user_metadata` (field 9), the stored `x-amz-meta-*` the lb renders: ALLOW ascending names within
 /// SEAM-03 R3 (2,048 bytes of names plus values, exactly at the bound too); DENY an empty name, a repeated or
 /// descending name, and one byte over the bound, each before the lb renders anything.
+#[test]
+fn head_confirm_tag_count_both_halves() {
+    // S4.6, HeadConfirm 10: ALLOW 0 and 10; DENY 11, before the lb renders x-amz-tagging-count
+    let s = scope();
+    let with = |n: u32| {
+        let mut a = accepted(TargetKind::Read);
+        a.head.as_mut().expect("h").tag_count = n;
+        validate_accepted(&a, TargetKind::Read, &s)
+    };
+    assert!(with(0).is_ok() && with(10).is_ok());
+    assert_eq!(
+        with(11).expect_err("eleven"),
+        ExecError::Length {
+            field: "head.tag_count"
+        }
+    );
+}
+
 #[test]
 fn head_confirm_user_metadata_both_halves() {
     let s = scope();
@@ -2546,4 +2895,81 @@ fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
     assert_eq!(validate_relay_event(&posted(mib, &[1; 12]), mib), Ok(()));
     assert!(validate_relay_event(&posted(mib + 1, &[1; 12]), mib).is_err());
     assert!(validate_relay_event(&posted(12, &[1; 12]), 512 * 1024).is_err());
+}
+
+/// D36 (c), feature bit 20. PRESERVE: a local_ipc PutObject Dispatch with `early_windows` 1..=initial_window_credits
+/// and bit 20 required passes; `early_windows` 0 is unchanged. DENY (PROTOCOL_VIOLATION): bit 20 not required; bit 20
+/// required but not negotiated; a GET or a part with early windows; k above the plan's credits or MAX_EARLY_WINDOWS;
+/// an `Accepted` of a GET naming `first_granted_seq`.
+#[test]
+fn early_windows_need_bit_20_a_local_ipc_put_and_k_within_the_credits() {
+    let with_20 = negotiated().with(Feature::EXEC_EARLY_WINDOWS);
+    let early = |mut e: Envelope, k: u32| {
+        e.required = Some(with_20.into());
+        dmut(&mut e).early_windows = k;
+        e
+    };
+    let name =
+        |e: &Envelope, n: FeatureSet| validate_envelope(e, n).map(|_| ()).map_err(|x| x.name());
+    let credits = plan(false).initial_window_credits;
+    assert_eq!(name(&early(put(), 1), with_20), Ok(()));
+    assert_eq!(name(&early(put(), credits), with_20), Ok(()));
+    assert_eq!(name(&put(), negotiated()), Ok(()), "bitless unchanged");
+    let mut unrequired = early(put(), 1);
+    unrequired.required = Some(negotiated().into());
+    assert_eq!(name(&unrequired, with_20), Err("Inconsistent"));
+    assert_eq!(
+        name(&early(put(), 1), negotiated()),
+        Err("RequiredFeatureUnknown")
+    );
+    assert_eq!(name(&early(read(), 1), with_20), Err("Inconsistent"));
+    let part = with_target(target_identity::Kind::Part(PartTarget {
+        bucket: vec![0x66; 16],
+        key: b"photos/a b.jpg".to_vec(),
+        upload_id: vec![0x99; 16],
+        part_number: 1,
+        declared_len: Some(5),
+        generation: vec![0x77; 16],
+        checksum_alg: 0,
+    }));
+    assert_eq!(
+        name(&part, negotiated()),
+        Ok(()),
+        "the part itself is valid"
+    );
+    assert_eq!(name(&early(part, 1), with_20), Err("Inconsistent"));
+    assert_eq!(
+        name(&early(put(), credits + 1), with_20),
+        Err("Inconsistent")
+    );
+    let mut wide = early(put(), crate::hello::MAX_EARLY_WINDOWS + 1);
+    if let Some(p) = dmut(&mut wide).transport.as_mut() {
+        p.initial_window_credits = 64;
+    }
+    assert_eq!(name(&wide, with_20), Err("Inconsistent"));
+    let r = validate_envelope(&unrequired, with_20).expect_err("refused");
+    assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    // the wire form: Dispatch field 14, Accepted field 7, Hello field 22 (varints)
+    use prost::Message as _;
+    let d = Dispatch {
+        early_windows: 3,
+        ..Dispatch::default()
+    };
+    assert_eq!(d.encode_to_vec(), vec![0x70, 0x03]);
+    let a = Accepted {
+        first_granted_seq: 3,
+        ..Accepted::default()
+    };
+    assert_eq!(a.encode_to_vec(), vec![0x38, 0x03]);
+    let h = crate::proto::Hello {
+        max_early_windows: 4,
+        ..crate::proto::Hello::default()
+    };
+    assert_eq!(h.encode_to_vec(), vec![0xB0, 0x01, 0x04]);
+    // a GET's Accepted never names early windows
+    let s = scope();
+    let mut get = accepted(TargetKind::Read);
+    assert!(validate_accepted(&get, TargetKind::Read, &s).is_ok());
+    get.first_granted_seq = 1;
+    assert!(validate_accepted(&get, TargetKind::Read, &s).is_err());
 }

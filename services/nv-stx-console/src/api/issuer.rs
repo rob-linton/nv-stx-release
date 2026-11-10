@@ -11,8 +11,8 @@
 //!   the `RegisteredDevice` so a re-delivery is byte-identical (INV-CON-06).
 //! - The CA key also signs the unattended enrollment grants (SEAM-13 §3.6 rule 7: COSE_Sign1, ES256, over
 //!   deterministic CBOR; [`Issuer::sign_grant`]). The store's DER signature is converted to COSE's fixed `r || s`.
-//! - The desired-state key signs nothing yet (receipts and transfer authorizations are later slices); its SPKI is
-//!   delivered for the card to pin (`desired_state_key_spki_b64`).
+//! - The desired-state key signs the §3.15.3 desired-state receipts ([`Issuer::sign_receipt`], WP-D1-01 T5; transfer
+//!   authorizations are a later slice); its SPKI is delivered for the card to pin (`desired_state_key_spki_b64`).
 //!
 //! Time: the console's system clock (no SEAM-06 trusted time yet).
 
@@ -95,11 +95,15 @@ impl Issuer {
     ) -> Result<Self, OpenError> {
         let ca_spki = ensure(keys.as_ref(), DEVICE_CA_KEY, bound)?;
         let desired_state_spki = ensure(keys.as_ref(), DESIRED_STATE_KEY, bound)?;
-        // SEAM-23 INV-CON-48: the device-management CA and the desired-state key are separate roots
-        if ca_spki == desired_state_spki {
-            return Err(OpenError::Other(
-                "the device-management CA and desired-state keys are the same key".into(),
-            ));
+        // SEAM-23 INV-CON-48: the device-management CA and the desired-state key are separate roots (the one rule,
+        // `custody::first_shared_pair`, which `serve` also applies to all four console keys)
+        if let Some((a, b)) = crate::custody::first_shared_pair(&[
+            (DEVICE_CA_KEY, &ca_spki),
+            (DESIRED_STATE_KEY, &desired_state_spki),
+        ]) {
+            return Err(OpenError::Other(format!(
+                "the {a} and {b} keys are the same key"
+            )));
         }
         let ca_cert =
             issue_device_mgmt_ca(keys.as_ref(), DEVICE_CA_KEY, &console_id, IssueTime(now_s))
@@ -129,6 +133,20 @@ impl Issuer {
         sign1(&Sign1Header::new(CoseAlg::Es256), payload, &[], |tbs| {
             self.keys
                 .sign(DEVICE_CA_KEY, tbs)
+                .ok()
+                .and_then(|der| der_to_fixed(&der))
+        })
+    }
+
+    /// A desired-state receipt's COSE_Sign1 (SEAM-23 §3.15.3; WP-D1-01 T5), signed with the desired-state key, never
+    /// the CA key (INV-CON-48: separate roots), ES256 as the `alg` the card pinned at redeem records.
+    pub(crate) fn sign_receipt(
+        &self,
+        receipt: &nv_stx_console_proto::receipt::DesiredStateReceipt,
+    ) -> Result<Vec<u8>, nv_stx_console_proto::receipt::ReceiptError> {
+        receipt.sign(|tbs| {
+            self.keys
+                .sign(DESIRED_STATE_KEY, tbs)
                 .ok()
                 .and_then(|der| der_to_fixed(&der))
         })

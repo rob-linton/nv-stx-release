@@ -22,7 +22,7 @@
 use core::fmt;
 
 use nv_stx_types::ServiceRole;
-use nv_stx_types::id::{ClusterId, NodeId};
+use nv_stx_types::id::{AdmissionId, ClusterId, NodeId};
 use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
 
 use crate::evidence::IdCode;
@@ -82,7 +82,7 @@ fn parse_role(s: &str) -> Option<ServiceRole> {
 }
 
 /// The §3.12 `qualifier` production (L1112): 1 to 63 of lowercase letters, digits, `-`, `.` and `_`.
-fn is_qualifier(s: &str) -> bool {
+pub(crate) fn is_qualifier(s: &str) -> bool {
     (1..=MAX_QUALIFIER_LEN).contains(&s.len())
         && s.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_')
@@ -208,14 +208,85 @@ fn parse_svc(s: &str) -> Option<SvcUri> {
     })
 }
 
-/// Parses SAN URI 2 (`adm-uri`, §3.12 L1065, L1105) and returns its domain and cluster.
-fn parse_adm(s: &str) -> Option<(&str, ClusterId)> {
+/// Parses SAN URI 2 (`adm-uri`, §3.12 L1065, L1105) and returns its domain, cluster and admission.
+fn parse_adm(s: &str) -> Option<(&str, ClusterId, AdmissionId)> {
     let (domain, cluster, segs) = split_common(s)?;
     let ["admission", adm] = segs.as_slice() else {
         return None;
     };
-    nv_stx_types::id::AdmissionId::parse_text(adm).ok()?;
-    Some((domain, cluster))
+    let adm = AdmissionId::parse_text(adm).ok()?;
+    Some((domain, cluster, adm))
+}
+
+/// The admission lineage of a leaf certificate (§3.12 SAN URI 2, `adm-uri`): the `AdmissionId` its one admission URI
+/// names. Read through `webpki::EndEntityCert` like [`svc_uri_of`]; this function does not verify the chain and does
+/// not compare the URI's domain and cluster with the identity's ([`svc_uri_of`] does).
+///
+/// # Errors
+/// `ID_CERT_CHAIN_INVALID`: the DER is not a certificate webpki accepts, or the leaf has no admission URI or two or
+/// more (it is not a leaf of the §3.12 `svc` profile, which carries exactly one).
+pub fn admission_uri_of(leaf_der: &[u8]) -> Result<AdmissionId, IdCode> {
+    let der = CertificateDer::from(leaf_der);
+    let cert = webpki::EndEntityCert::try_from(&der).map_err(|_| IdCode::CertChainInvalid)?;
+    let mut found: Option<AdmissionId> = None;
+    for uri in cert.valid_uri_names() {
+        if !has_nvstx_scheme(uri) {
+            continue;
+        }
+        if let Some((_, _, adm)) = parse_adm(uri)
+            && found.replace(adm).is_some()
+        {
+            // SEAM-13 INV-ID-37: two lineages make the leaf's admission ambiguous; it is not a §3.12 leaf
+            return Err(IdCode::CertChainInvalid);
+        }
+    }
+    found.ok_or(IdCode::CertChainInvalid)
+}
+
+/// The admission lineages a leaf names (every SAN URI 2, §3.12 L1065), as 16-byte `AdmissionId`s; empty when it names
+/// none or does not parse. For the §3.13.1 and §3.19.1 revocation step, which checks the lineage without decision
+/// bytes; call it only on a leaf [`VerifiedLeaf::verify`] accepted (which already refused an `adm-uri` of another
+/// domain or cluster).
+pub(crate) fn lineage_of(leaf_der: &[u8]) -> Vec<[u8; 16]> {
+    let der = CertificateDer::from(leaf_der);
+    let Ok(cert) = webpki::EndEntityCert::try_from(&der) else {
+        return Vec::new();
+    };
+    cert.valid_uri_names()
+        .filter(|u| has_nvstx_scheme(u))
+        .filter_map(|u| parse_adm(u).map(|(_, _, id)| *id.as_bytes()))
+        .collect()
+}
+
+/// The validity window `(notBefore, notAfter)` of any certificate, a CA included, in Unix seconds, as webpki reads it.
+/// webpki checks a certificate's own validity before anything else (signature, basic constraints, issuer), so a
+/// verification at time 0 and at the end of time reports exactly those two bounds; this is how a trust anchor's
+/// validity, which webpki otherwise never checks, is read. `None` for DER webpki does not parse, an inverted window or
+/// one that starts at the epoch. It reads times only and verifies nothing.
+pub(crate) fn validity_window_s(der: &[u8]) -> Option<(u64, u64)> {
+    let der = CertificateDer::from(der);
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    let at = |secs: u64| {
+        cert.verify_for_usage(
+            SVC_META_SIG_ALGS,
+            &[],
+            &[],
+            UnixTime::since_unix_epoch(core::time::Duration::from_secs(secs)),
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+    };
+    let not_before = match at(0) {
+        Err(webpki::Error::CertNotValidYet { not_before, .. }) => not_before.as_secs(),
+        _ => return None,
+    };
+    let not_after = match at(u64::MAX) {
+        Err(webpki::Error::CertExpired { not_after, .. }) => not_after.as_secs(),
+        _ => return None,
+    };
+    (not_before <= not_after).then_some((not_before, not_after))
 }
 
 /// Whether a SAN URI uses the `nvstx` scheme, compared case-insensitively (RFC 3986 §3.1), so that an `NVSTX://` URI
@@ -250,7 +321,7 @@ pub fn svc_uri_of(leaf_der: &[u8]) -> Result<SvcUri, IdCode> {
         if !has_nvstx_scheme(uri) {
             continue;
         }
-        if let Some((domain, cluster)) = parse_adm(uri) {
+        if let Some((domain, cluster, _)) = parse_adm(uri) {
             lineage.push((domain.to_owned(), cluster));
             continue;
         }

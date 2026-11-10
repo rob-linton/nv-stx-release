@@ -65,7 +65,7 @@ def definition(x):
             + f_varint(7, x.get("vt", 0)) + f_varint(8, 1 if x.get("required") else 0)
             + f_varint(9, x.get("state", 0)) + f_varint(10, x.get("gen", 0))
             + f_msg(11, None if x.get("wm") is None else watermark(x["wm"]))
-            + f_bytes(12, x.get("reason", b"")))
+            + f_bytes(12, x.get("reason", b"")) + f_bytes(13, x.get("after", b"")))
 
 
 # §3.4 key bytes
@@ -114,6 +114,8 @@ OK = {
     "builtin-building-no-watermark": ("IndexDefinition", definition(d(drop(BUILTIN, "wm"), state=1))),
     "user-metadata-failed": ("IndexDefinition", definition(d(drop(BUILTIN, "sys"), kind=2, meta=b"color", vt=7,
                                                              state=3, reason=b"backfill aborted"))),
+    "building-with-resume": ("IndexDefinition", definition(d(drop(BUILTIN, "wm"), state=1, after=b"photos/a.jpg"))),
+    "building-resume-1024": ("IndexDefinition", definition(d(drop(BUILTIN, "wm"), state=1, after=b"k" * 1024))),
     "entry-empty": ("IndexEntry", b""),
     "entry-key-image-jpeg": ("IndexEntryKey", entry_key(BUCKET, 1, b"image/jpeg", b"photos/a.jpg", GEN)),
     "entry-key-nul-in-key": ("IndexEntryKey", entry_key(BUCKET, 1, b"text/plain", b"a\x00b", GEN)),
@@ -141,6 +143,8 @@ BAD = {
                                  "watermark frontier above 256"),
     "reason-outside-failed": (definition(d(BUILTIN, reason=b"x")), "failure_reason outside Failed"),
     "failed-without-reason": (definition(d(BUILTIN, state=3)), "Failed needs a failure_reason"),
+    "resume-1025": (definition(d(drop(BUILTIN, "wm"), state=1, after=b"k" * 1025)), "backfill_after above 1024"),
+    "resume-outside-building": (definition(d(BUILTIN, after=b"photos/a.jpg")), "backfill_after outside Building"),
     "noncanonical-unknown-field": (definition(BUILTIN) + f_varint(99, 1), "R4 unknown field"),
     "noncanonical-explicit-default": (definition(BUILTIN) + key(8, 0) + b"\x00", "R4 required false encoded"),
     "entry-unknown-field": (f_varint(1, 1), "R4 IndexEntry v1 has no fields"),

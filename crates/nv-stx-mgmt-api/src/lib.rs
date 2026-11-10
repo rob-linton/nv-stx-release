@@ -10,6 +10,8 @@
     clippy::arithmetic_side_effects
 )]
 
+/// Node-local accounts a node administrator creates, lists and disables (S0.7 WP-M0-07 task 7).
+pub mod accounts;
 /// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
 pub mod audit;
 pub mod auth;
@@ -23,9 +25,17 @@ pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
+pub mod installation;
+pub mod jcs;
 pub mod meta;
+/// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
+pub mod metrics;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;
+/// The node's observability configuration (SEAM-17 §3.12 Observability row; SEAM-18 §3.29):
+/// `POST /v1/system/observability/config/validate`.
+pub mod observability;
 /// The `0x0040` OperationRecord host-journal payload codec, its fold and the wire `Operation` (SEAM-17 operations).
 pub mod operation;
 /// The node's platform resource-ownership view (SEAM-17 §3.12; SEAM-26 §3.26):
@@ -34,11 +44,16 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+// WP-D1-18 slice 1a: the 0x8012 RecoveryPolicy payload and the policy route's wire types (SEAM-17 §3.19)
+pub mod recovery;
 /// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
 /// `GET /v1/system/nodes/{node_id}/resource-policy`.
 pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// The supervisor-channel (SCC) messages of `schemas/rpc/mgmt/v1/service-control.proto` (SEAM-17 §3.21.1), first
+/// slice: `Hello`/`HelloAck` with the per-launch instance-token check, and the `KmsAdmin`/`KmsAdminResult` relay.
+pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
@@ -46,6 +61,8 @@ pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
 pub mod trust;
 pub mod upgrade;
+/// The structured plugin-change warning (SEAM-17 §3.9, INV-MGT-21): the fixed MVP §20 L1456 text.
+pub mod warning;
 
 pub use route::{REGISTRY_VERSION, ROUTES};
 

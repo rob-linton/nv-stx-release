@@ -3,8 +3,8 @@
 //! prefix range (`family ‖ tenant ‖ namespace`).
 //!
 //! Only the families `decide_lease`'s [`StateView`](crate::policy::StateView) reads are implemented (WP-D3-14
-//! task 2). Families `0x18`, `0x19` and `0x23` and the Meta names are this slice's choices where SEAM-22 leaves the
-//! layout open; they are listed for the docs PR.
+//! task 2). Families `0x18`, `0x19`, `0x1A` (task 6), `0x23`, `0x41` (task 6 slice 3b) and the Meta names are this
+//! slice's choices where SEAM-22 leaves the layout open; they are listed for the docs PR.
 
 use nv_stx_kms_proto::keyref::KeyDomain;
 use nv_stx_locks::UnixMillis;
@@ -34,6 +34,9 @@ pub enum Family {
     /// `19 ‖ tenant ‖ namespace ‖ node_id ‖ instance_id`: an instance assigned to the namespace, from the agent
     /// descriptor (0x2219; chosen here).
     Assignment = 0x19,
+    /// `1A ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: the seal nonces of every write of that version's record while
+    /// it held key material (0x221A; chosen here, WP-D3-14 task 6): what a destruction scans the file for.
+    VersionSealLog = 0x1A,
     /// `20 ‖ tenant ‖ namespace ‖ lease_id`: `LeaseRecord` (0x2220).
     Lease = 0x20,
     /// `23 ‖ remove_at (ordered i64) ‖ tenant ‖ namespace ‖ lease_id`: empty index, so removal of expired lease
@@ -44,13 +47,18 @@ pub enum Family {
     /// `31 ‖ admission_id`: `{reason, feed_generation}` (0x2231); `31` alone: the verifier-feed watermark (0x2232;
     /// chosen here).
     AdmissionFloor = 0x31,
+    /// `41 ‖ expires_ms u64 ‖ nonce`: an admitted `KmsAdminAssertion` nonce (0x2241); `41` alone: the replay set's
+    /// monotonic high-water time (0x2242). Chosen here (WP-D3-14 task 6 slice 3b, SEAM-14 owner decision 9 Nov 2026):
+    /// written only by the `KmsAdmin` path, in the admitted op's own transaction or, when the handler refuses, in one
+    /// separate write that is the same for every refusal.
+    AdminNonce = 0x41,
     /// `7F ‖ name`: plaintext store metadata (format version, `min_software`, last applied stamp).
     Meta = 0x7F,
 }
 
 impl Family {
     /// Every implemented family, in code order.
-    pub const ALL: [Family; 12] = [
+    pub const ALL: [Family; 14] = [
         Family::Authority,
         Family::Domain,
         Family::Policy,
@@ -58,10 +66,12 @@ impl Family {
         Family::Version,
         Family::BucketProfile,
         Family::Assignment,
+        Family::VersionSealLog,
         Family::Lease,
         Family::LeaseExpiry,
         Family::Revocation,
         Family::AdmissionFloor,
+        Family::AdminNonce,
         Family::Meta,
     ];
 
@@ -87,10 +97,12 @@ impl Family {
             Family::Version => "kms.f14",
             Family::BucketProfile => "kms.f18",
             Family::Assignment => "kms.f19",
+            Family::VersionSealLog => "kms.f1a",
             Family::Lease => "kms.f20",
             Family::LeaseExpiry => "kms.f23",
             Family::Revocation => "kms.f30",
             Family::AdmissionFloor => "kms.f31",
+            Family::AdminNonce => "kms.f41",
             Family::Meta => "kms.f7f",
         }
     }
@@ -182,6 +194,15 @@ pub fn version_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<
     k
 }
 
+/// `1A ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: the seal-nonce log of a version.
+pub fn seal_log_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<u8> {
+    let mut k = key(Family::VersionSealLog, 57);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(key_id.as_bytes());
+    k.extend_from_slice(&version.to_be_bytes());
+    k
+}
+
 /// `18 ‖ tenant ‖ namespace ‖ bep_id`.
 pub fn bep_key(scope: &NamespaceScope, bep: &BucketEncryptionProfileId) -> Vec<u8> {
     let mut k = key(Family::BucketProfile, 49);
@@ -205,10 +226,16 @@ pub fn assignment_key(scope: &NamespaceScope, node: &NodeId, instance: &Instance
     k
 }
 
-/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
-pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+/// `20 ‖ tenant ‖ namespace`: every lease record of a namespace.
+pub fn lease_prefix(scope: &NamespaceScope) -> Vec<u8> {
     let mut k = key(Family::Lease, 49);
     push_scope(&mut k, scope);
+    k
+}
+
+/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
+pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+    let mut k = lease_prefix(scope);
     k.extend_from_slice(lease_id.as_bytes());
     k
 }
@@ -253,6 +280,23 @@ pub fn admission_floor_key(admission: &AdmissionId) -> Vec<u8> {
 /// `31`: the verifier-feed watermark (no admission ID; a real admission key is always 17 bytes).
 pub fn admission_feed_key() -> Vec<u8> {
     key(Family::AdmissionFloor, 1)
+}
+
+/// Length of an admin-nonce key: `41 ‖ expires_ms u64 ‖ nonce[16]`.
+pub const ADMIN_NONCE_KEY_LEN: usize = 25;
+
+/// `41 ‖ expires_ms u64 (big-endian) ‖ nonce`: one admitted `KmsAdminAssertion` nonce, ordered by expiry so the
+/// expired ones are a prefix range (chosen here, WP-D3-14 task 6 slice 3b).
+pub fn admin_nonce_key(expires_ms: u64, nonce: &[u8; 16]) -> Vec<u8> {
+    let mut k = key(Family::AdminNonce, ADMIN_NONCE_KEY_LEN);
+    k.extend_from_slice(&expires_ms.to_be_bytes());
+    k.extend_from_slice(nonce);
+    k
+}
+
+/// `41`: the admin replay set's monotonic high-water time (a nonce key is always [`ADMIN_NONCE_KEY_LEN`] bytes).
+pub fn admin_replay_mark_key() -> Vec<u8> {
+    key(Family::AdminNonce, 1)
 }
 
 /// `7F ‖ name`.

@@ -9,19 +9,21 @@
 //!     not count as another administrator;
 //!   - a login already held is `CON_LOGIN_TAKEN` (409); a role outside the two presets is 400;
 //!   - a read-only administrator can neither create nor change roles (`AUZ_DENIED`, 403).
-//! - AUDIT: one `con.admin.role_changed` (action 25) per write, naming the actor and target only; refusals write none;
-//!   the password appears in no response and no audit record.
+//! - AUDIT: one C1 `con.admin.role_changed` (action 25) per write, naming the actor (in its session), the target and
+//!   the role codes only; refusals write none; no interim v1 record; the password appears in no response and no audit
+//!   record.
 
 use std::net::SocketAddr;
 
 use nv_stx_auth::local::PasswordPolicy;
-use nv_stx_types::id::PrincipalId;
+use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_types::id::{CredentialId, PrincipalId};
 
 use super::enroll::{get, post, val};
 use super::{PASSWORD, ask, client, code, login};
-use crate::api::admins::{ADMINISTRATORS_PATH, AUDIT_ROLE_CHANGED};
-use crate::store::JOURNAL_FILE;
-use crate::store::tests::scratch;
+use crate::api::admins::ADMINISTRATORS_PATH;
+use crate::store::tests::{c1_view, scratch};
+use crate::store::{ConsoleRole, JOURNAL_FILE};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 const DEVICES: &str = "/v1/system/registered-devices";
@@ -63,6 +65,11 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
         let mut bodies = Vec::new();
         let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
         let a_token = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let a_refresh = val(&body)["refresh_token"].as_str().unwrap().to_owned();
+        let a_sid = val(&body)["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let a_id = val(&body)["session"]["principal"]["principal_id"]
             .as_str()
             .unwrap()
@@ -177,8 +184,6 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
             "{body}"
         );
         bodies.push(body);
-        let (_, body) = ask(get("/v1/me", Some(&b_token))).await.unwrap();
-        assert_eq!(val(&body)["roles"], serde_json::json!(["console.admin"]));
         let before = journal();
         let (st, _) = ask(patch(&item(&b_id), &a_token, &role("console.admin")))
             .await
@@ -201,6 +206,11 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
         held.store()
             .set_must_change(PrincipalId::parse_text(&b_id).unwrap(), false)
             .unwrap();
+        // B's first request it may make (C1c: a must_change session reaches only the password change and its sign-out)
+        // sees the promotion: the role applies to the next request
+        let (st, body) = ask(get("/v1/me", Some(&b_token))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["roles"], serde_json::json!(["console.admin"]));
 
         // ALLOW: with B an admin who can administer, A may demote itself; its next write is refused, its reads pass
         let (st, body) = ask(patch(&item(&a_id), &a_token, &role("console.read-only")))
@@ -222,19 +232,52 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
         // AUDIT: two creates and three changes, actor and target only; never the password or a login
         let audit: Vec<_> = held
             .store()
-            .read(|e| e.audit.clone())
+            .read(c1_view)
             .unwrap()
             .into_iter()
-            .filter(|r| r.kind == AUDIT_ROLE_CHANGED)
+            .filter(|r| r.kind == "con.admin.role_changed")
             .collect();
+        // no interim v1 record is written any more
+        assert!(held.store().read(|e| e.audit.is_empty()).unwrap());
+        let name = |code: Option<u32>| {
+            code.map_or("none", |c| {
+                ConsoleRole::from_code(u8::try_from(c).unwrap()).name()
+            })
+        };
         let rows: Vec<_> = audit
             .iter()
             .map(|r| {
+                assert_eq!(
+                    (
+                        r.resource_kind.as_str(),
+                        r.node.as_deref(),
+                        r.denied.as_deref()
+                    ),
+                    ("console_administrator", None, None)
+                );
+                assert_eq!(r.session, None, "no session bytes in the record");
+                let Some(Details::ConAdminRoleChanged(x)) =
+                    r.event.details.as_ref().and_then(|d| d.details.as_ref())
+                else {
+                    panic!("ConAdminRoleChanged details: {r:?}")
+                };
+                // the details name the same actor and target as the envelope
+                assert_eq!(
+                    (&x.actor[..], &x.target[..]),
+                    (
+                        &PrincipalId::parse_text(r.principal.as_ref().unwrap())
+                            .unwrap()
+                            .as_bytes()[..],
+                        &r.resource_id[..]
+                    )
+                );
                 (
                     r.principal.clone().unwrap(),
-                    r.target_principal.clone().unwrap(),
-                    r.outcome.clone(),
-                    r.action,
+                    PrincipalId::from_bytes(<[u8; 16]>::try_from(&r.resource_id[..]).unwrap())
+                        .unwrap()
+                        .to_text(),
+                    format!("{}->{}", name(x.from_role), name(x.to_role)),
+                    Some(r.action),
                 )
             })
             .collect();
@@ -255,6 +298,48 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
             !format!("{audit:?}").contains("b-reader"),
             "a login in the audit"
         );
+        // SECRETS: the written C1 records' bytes hold no password, verifier, session token or ID, or credential ID
+        let written: Vec<Vec<u8>> = held
+            .store()
+            .read(|e| {
+                e.c1.iter()
+                    .zip(c1_view(e))
+                    .filter(|(_, v)| v.kind == "con.admin.role_changed")
+                    .map(|(r, _)| r.payload())
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(written.len(), 5);
+        let sid = CredentialId::parse_text(&a_sid).unwrap();
+        let mut secrets: Vec<Vec<u8>> = vec![
+            PASSWORD.as_bytes().to_vec(),
+            B_PASSWORD.as_bytes().to_vec(),
+            a_token.as_bytes().to_vec(),
+            b_token.as_bytes().to_vec(),
+            a_refresh.as_bytes().to_vec(),
+            a_sid.as_bytes().to_vec(),
+            sid.as_bytes().to_vec(),
+        ];
+        for a in held.store().admins() {
+            secrets.push(a.verifier.as_str().as_bytes().to_vec());
+            // the verifier's salt and hash segments on their own, and the credential's ID
+            secrets.extend(
+                a.verifier
+                    .as_str()
+                    .rsplit('$')
+                    .take(2)
+                    .map(|s| s.as_bytes().to_vec()),
+            );
+            secrets.push(a.credential_id.as_bytes().to_vec());
+        }
+        for w in &written {
+            for s in &secrets {
+                assert!(
+                    !w.windows(s.len()).any(|x| x == s.as_slice()),
+                    "a secret in a C1 record"
+                );
+            }
+        }
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

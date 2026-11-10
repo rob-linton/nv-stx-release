@@ -31,6 +31,11 @@
         "in": "header",
         "name": "x-nv-stx-local-peer",
         "description": "Not a header: the caller is proven by SO_PEERCRED uid 0 on the agent.mgmt.local Unix socket (SEAM-17 §3.10.5, OD-MGT-13). Declared so the operation is not read as unauthenticated."
+      },
+      "recoverySession": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A recovery token `nvx1v_...` for this node (SEAM-17 §3.19), on agent.recovery.local only; the socket's uid confers nothing (§3.10.4)."
       }
     },
     "schemas": {
@@ -74,6 +79,36 @@
           "restricted_host_maintenance": { "type": "boolean" }
         }
       },
+      "AccountCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["login", "password", "roles"],
+        "properties": {
+          "login": { "type": "string" },
+          "password": { "type": "string", "writeOnly": true },
+          "roles": { "type": "array", "items": { "type": "string", "enum": ["node.operator", "node.read-only"] }, "minItems": 1, "maxItems": 2, "uniqueItems": true }
+        }
+      },
+      "AccountView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal_id", "login", "roles", "state", "credential_generation"],
+        "properties": {
+          "principal_id": { "type": "string" },
+          "login": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "state": { "type": "string", "enum": ["active", "disabled", "revoked"] },
+          "credential_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "AccountList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accounts"],
+        "properties": {
+          "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountView" } }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -95,7 +130,8 @@
           "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
           "key_prefix": { "type": "string", "maxLength": 1024 },
           "page_size": { "type": "integer", "minimum": 1, "maximum": 1000 },
-          "cursor": { "type": "string", "pattern": "^([0-9a-f]{2}){1,4096}$" }
+          "cursor": { "type": "string", "pattern": "^([0-9a-f]{2}){1,4096}$" },
+          "content_type": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready" }
         }
       },
       "SearchPage": {
@@ -117,7 +153,16 @@
               }
             }
           },
-          "next_cursor": { "type": ["string", "null"] }
+          "next_cursor": { "type": ["string", "null"] },
+          "watermark": {
+            "type": "object",
+            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "required": ["snapshot_ts", "frontier"],
+            "properties": {
+              "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+              "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+            }
+          }
         }
       },
       "LoginResponse": {
@@ -274,7 +319,7 @@
         "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
         "properties": {
           "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-          "kind": { "type": "string", "enum": ["upload_complete"] },
+          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation"] },
           "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
           "target": {
             "type": "object",
@@ -312,6 +357,40 @@
         "required": ["operations"],
         "properties": {
           "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/Operation" } }
+        }
+      },
+      "InstallationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "properties": {
+          "release": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_digest"],
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "package_id": { "description": "Refused (unsupported_feature): registration is not served" },
+              "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
+            }
+          },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "expected_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "desired_state": { "type": "string" },
+          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "resources": { "description": "Refused (unsupported_feature)" }
+        }
+      },
+      "InstallationAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "required": ["installation_id", "operation", "warnings"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },
       "KeyView": {
@@ -664,6 +743,133 @@
           }
         }
       },
+      "RecoveryPolicyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["alg", "public_key"],
+              "properties": {
+                "alg": { "type": "string", "enum": ["ed25519"] },
+                "public_key": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "unpadded base64url of the raw 32-byte public key" }
+              }
+            }
+          }
+        }
+      },
+      "RecoveryPolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["generation", "keys"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "decimal; \"0\" when no policy is set" },
+          "keys": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "alg", "public_key", "key_generation"],
+              "properties": {
+                "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                "alg": { "type": "string", "enum": ["ed25519"] },
+                "public_key": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+                "key_generation": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+              }
+            }
+          }
+        }
+      },
+      "RecoveryChallengeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key_id"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "RecoveryChallenge": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["challenge", "key_id", "node_id", "audience", "expires_at"],
+        "properties": {
+          "challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "unpadded base64url of the 32-byte nonce; single use, at most 60 s" },
+          "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "node_id": { "type": "string" },
+          "audience": { "type": "string", "description": "`nv-stx-recovery:node:<node_id>`" },
+          "expires_at": { "type": "string", "format": "date-time", "description": "display only; the host's monotonic clock decides" }
+        }
+      },
+      "RecoverySessionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key_id", "challenge", "signature"],
+        "properties": {
+          "key_id": { "type": "string" },
+          "challenge": { "type": "string" },
+          "signature": { "type": "string", "description": "unpadded base64url of the Ed25519 signature over \"nv-stx/recovery-login/v1\" 0x00 audience 0x00 nonce SHA-256(public_key)" }
+        }
+      },
+      "RecoverySessionResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recovery_token", "session"],
+        "properties": {
+          "recovery_token": { "type": "string", "description": "`nvx1v_...`, returned once; 10 minutes, never refreshed" },
+          "session": { "$ref": "#/components/schemas/SessionView" }
+        }
+      },
+      "RecoveryStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_id", "audience", "policy_generation", "session", "journal", "operations"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "audience": { "type": "string" },
+          "policy_generation": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+          "session": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["session_id", "key_id", "expires_at"],
+            "properties": {
+              "session_id": { "type": "string" },
+              "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+              "expires_at": { "type": "string", "format": "date-time" }
+            }
+          },
+          "journal": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["writable", "audit_tier"],
+            "properties": {
+              "writable": { "type": "boolean" },
+              "audit_tier": { "type": "string", "enum": ["normal", "warn", "mutation_floor", "recovery_floor", "unknown"] }
+            }
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["operation", "method", "path", "possible"],
+              "properties": {
+                "operation": { "type": "string" },
+                "method": { "type": "string" },
+                "path": { "type": "string" },
+                "possible": { "type": "boolean" },
+                "reason": { "type": "string", "description": "a registered code name, when not possible" }
+              }
+            }
+          }
+        }
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -868,6 +1074,114 @@
           "verification": { "$ref": "#/components/schemas/VerificationResult" },
           "failure": { "$ref": "#/components/schemas/UploadFailure" },
           "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}" }
+        }
+      },
+      "TelemetrySinksDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+              "properties": {
+                "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$", "description": "Unique in the document" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "endpoint": { "type": "string", "maxLength": 2048, "pattern": "^https://[^/?#@]+(/[^?#]*)?$", "description": "Class S3: never echoed. Lowercase https://, a host, an optional port 1-65535 and path; printable ASCII; no userinfo, query or fragment" },
+                "planes": { "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_ack": { "type": "string", "enum": ["durable", "none"], "description": "durable only for nvstx_cluster, worm_s3 and siem" }
+              }
+            }
+          }
+        }
+      },
+      "TelemetrySinksValidation": {
+        "type": "object",
+        "description": "A valid nv-stx.telemetry-sinks.v1 document as this node read it (nv-stx-mgmt-api observability::SinksValidationView): each sink's name, kind and planes in document order, never its endpoint. audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7, ruling S8), and null for any other",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "planes", "audit_copy"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
+        }
+      },
+      "UpgradePlanRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/upgrades (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradePlanRequest`. Every member is required. expected_config_generation is the generation GET /v1/system/config reports, and \"0\" means no config applied yet, which matches only a node that has applied none (XO ruling on SEAM-17, 9 November 2026); a missing member is refused, never read as 0",
+        "required": ["artifact_kind", "staged_artifact_digest", "expected_core_generation", "expected_config_generation", "expected_development_epoch", "drain"],
+        "properties": {
+          "artifact_kind": { "type": "string", "enum": ["core"] },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "expected_core_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "expected_config_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "expected_development_epoch": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "drain": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": { "mode": { "type": "string", "enum": ["not_required"] } }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode", "deadline_s"],
+                "properties": {
+                  "mode": { "type": "string", "enum": ["required"] },
+                  "deadline_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "UpgradeView": {
+        "type": "object",
+        "description": "A core upgrade (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradeView`, ResourceMeta flattened in (kind core_upgrade, lifecycle_state = state), the projection of the latest SEAM-19 0x8041 CoreUpgrade record. failure is present exactly in failed_before_boundary, failed_after_boundary and activation_uncertain (an outcome_unknown problem with effect unknown, reconciled by the operation)",
+        "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "unsafe_boundary_passed", "checks", "from_digest", "to_digest", "signature_status", "provenance_status"],
+        "properties": {
+          "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+          "request": { "$ref": "#/components/schemas/UpgradePlanRequest" },
+          "state": { "type": "string", "enum": ["planned", "started", "draining", "installing", "restarting", "committing", "completed", "cancelled", "failed_before_boundary", "activation_uncertain", "failed_after_boundary", "reverted_uncommitted"] },
+          "unsafe_boundary_passed": { "type": "boolean" },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "result"],
+              "properties": {
+                "name": { "type": "string" },
+                "result": { "type": "string", "enum": ["pass", "fail"] },
+                "detail": { "type": "string", "maxLength": 1024 }
+              }
+            }
+          },
+          "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "signature_status": { "type": "string" },
+          "provenance_status": { "type": "string" }
         }
       }
     },

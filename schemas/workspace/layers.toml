@@ -10,7 +10,8 @@ L0  = ["nv-stx-errors", "nv-stx-types",
        "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
        "nv-stx-peer-seal",   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
        "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
-L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
+L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-lb and nv-stx-storage only, never a core-only graph (INV-WS-09)
+       "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
@@ -32,7 +33,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-dev-gate"]   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
-       "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
+       "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output",
+       "nv-stx-pdk-probe"]   # WP-D1-08: the PDK probe plugin, no CP number (OQ-D1-06: kept apart from CP-007)
 L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
 L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp", "nv-stx-build"]   # nv-stx-build: lib, the one build pipeline (0.15)
 T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
@@ -47,10 +49,12 @@ L0 = [["nv-stx-types", "nv-stx-errors"],
 L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-kms-proto", "nv-stx-telemetry"],   # NeverEmit on the share-carrying KmsAdmin types (SEAM-18 INV-TEL-07; SEAM-01 §3.3 L1 row)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
-      ["nv-stx-console-proto", "nv-stx-dcbor"]]   # 0x8021 and 0x8023 console-claim payload codecs (SEAM-23 §3.5.1; WP-D0-09 slice 1, code first)
+      ["nv-stx-console-proto", "nv-stx-dcbor"],   # 0x8021 and 0x8023 console-claim payload codecs (SEAM-23 §3.5.1; WP-D0-09 slice 1, code first)
+      ["nv-stx-rpc", "nv-stx-telemetry"]]         # PermitKey is NeverEmit (SEAM-18 §3.2 INV-TEL-07, CT-TEL-03), the marker trait only; code first
 L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
       ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # QualifiedNow (nv-stx-s3), TrustedTime, MonotonicClock
       ["nv-stx-identity", "nv-stx-net"],
@@ -104,6 +108,7 @@ allowed-literals = [
   { literal = "nv-stx-attest-tpm", packages = ["nv-stx-identity"], reason = "the owner column of SEAM-13's static format table, format 4 (FormatOwner::Provider)" },
   { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
   { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
+  { literal = "redfish", packages = ["nv-stx-platform"], reason = "SEAM-26 §3.11 api.kind wire value; a BMC management API, not an attestation name (ApiKind::BmcRest's serde rename)" },
   { literal = "bmc-redfish", packages = ["nv-stx-types"], reason = "the SEAM-26 §3.6 selector ABNF's `rec/bmc-redfish` recovery-path name (schemas/formats/nvp/resource-id.v1.abnf), matched by the selector grammar: a platform resource ID, not attestation" },
 ]
 
@@ -139,7 +144,9 @@ allowed-literals = [
 # WP-D0-10 slice 1 (code first; the SEAM-01 row follows in the docs PR) adds the kinds of the console's own broker
 # (SEAM-14 §2: "own broker instance for console administrators"): PrincipalId 0x000F (the first console administrator),
 # CredentialId 0x0018 (its password credential and its sessions) and RealmId 0x00D0 (the console's local realm)
-"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
+# WP-D1-01 C1a (nv-stx's SEAM-01 grant of 8 November 2026, code first): AuditEventId 0x00A3, one per C1 audit record the
+# console journals in the 0xC00C v2 batch of the change it records, from the OS CSPRNG through the kind's generate path
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x004E", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
 # nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
 # principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
 # NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),
@@ -153,7 +160,8 @@ allowed-literals = [
 # issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
 # WP-D0-09 slice 1 (XO GO of 7 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds ConsoleBindingId 0x001A: the binding ID `POST /v1/system/console-bindings` issues with its pending 0x8021 (SEAM-17 §3.17.2; SEAM-23 §3.3).
 # S1.6 task 3 (XO GO; nv-stx ruling (a) of 8 November 2026, code first; the SEAM-01 row follows in the docs PR) adds OperationId 0x0017: the operation ID the management host journals for an accepted asynchronous request (SEAM-17 operations; SEAM-02 §3.2)
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0"]
+# WP-D0-07 S1.7 PR-2 (nv-stx ruling of 10 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds InstallationId 0x0042: minted once per accepted `POST /v1/system/plugin-installations`, from the OS CSPRNG through the kind's generate path, inside the batch that journals its 0x8032 record; a replay returns the stored ID (SEAM-17 §3.14.3; SEAM-16)
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00D0"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"
@@ -175,16 +183,18 @@ allowed-literals = [
                    "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
-                   "nv-stx-net"]                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
+                   "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
+                   "nv-stx-dcbor",                      # core-update (#1323): nv-stx-config's updater step-record codec
+                   "nv-stx-mgmt-api"]                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
-"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
+"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
                    "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cuobject-rdma"]      # only under the off-by-default feature provider-cuobject-rdma
-"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
+"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
                    "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
@@ -197,7 +207,8 @@ allowed-literals = [
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters",
-                   "nv-stx-locks"]   # WP-D3-14 PR-B: decide_lease's QualifiedNow/UnixMillis (SEAM-06 types in kms-core's API)
+                   "nv-stx-locks",   # WP-D3-14 PR-B: decide_lease's QualifiedNow/UnixMillis (SEAM-06 types in kms-core's API)
+                   "nv-stx-mgmt-api"]   # WP-D3-14 task 6 slice 3b: the SCC message set on its supervisor socket (SEAM-17 §3.21.1)
 "nv-stx-console" = ["nv-stx-runtime", "nv-stx-console-proto", "nv-stx-package", "nv-stx-mgmt-api", "nv-stx-auth",
                    "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",   # WP-D0-10: the ConsoleStore's NVJ1 frames (SEAM-23 §3.24, OD-CON-01 (a))
@@ -215,7 +226,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers"]
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

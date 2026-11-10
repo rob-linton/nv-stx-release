@@ -164,13 +164,18 @@ struct DocaEngine {
   // the device was observed to offer): LZ4 = the block task (OD-FFI-15 default), DEFLATE = raw deflate.
   struct doca_compress *cmp = nullptr;
   bool lz4 = false, deflate = false;
+  // Each decompress task's observed max buffer (0 = unavailable: no cap). The destination buffer handed to DOCA is
+  // capped at it; expected_out was validated against max_task_bytes, the smaller of the two, so it always fits.
+  uint64_t lz4_max_buf = 0, deflate_max_buf = 0;
   struct doca_pe *pe = nullptr;
   struct doca_buf_inventory *inv = nullptr;
   bool started = false;
   uint32_t max_list = 0;  // observed doca_ec_cap_get_max_buf_list_len (0 = unavailable: no check)
   // Completion ring (INV-FFI-19): written only by the callbacks inside doca_pe_progress, with no allocation and no
-  // lock (the engine lock is already held by the caller of progress). Its capacity is the num_tasks given to DOCA,
-  // the most tasks DOCA can have allocated, so it cannot overflow by construction (plan §3a).
+  // lock (the engine lock is already held by the caller of progress). Its capacity is the sum of the num_tasks given
+  // to DOCA over every configured task type (DOCA keeps a pool per type), the most tasks DOCA can have allocated, so
+  // it cannot overflow by construction (plan §3a), even after a fence stopped counting quarantined tasks the device
+  // still holds and one progress call delivers many completions (#1453 review L3).
   std::vector<DocaTask *> ring;
   size_t head = 0, count = 0;
   bool overflow = false;
@@ -272,7 +277,7 @@ class DocaBackend final : public Backend {
     auto *de = new (std::nothrow) DocaEngine;
     if (de == nullptr) return NVSTX_E_NO_MEMORY;
     try {
-      de->ring.assign(e.max_outstanding, nullptr);
+      de->ring.assign(static_cast<size_t>(e.max_outstanding) * 2, nullptr);  // the create and recover pools
     } catch (...) {
       delete de;
       return NVSTX_E_NO_MEMORY;
@@ -440,7 +445,8 @@ class DocaBackend final : public Backend {
     auto *de = new (std::nothrow) DocaEngine;
     if (de == nullptr) return NVSTX_E_NO_MEMORY;
     try {
-      de->ring.assign(e.max_outstanding, nullptr);
+      // One pool per configured decompress task type.
+      de->ring.assign(static_cast<size_t>(e.max_outstanding) * ((lz4 ? 1 : 0) + (deflate ? 1 : 0)), nullptr);
     } catch (...) {
       delete de;
       return NVSTX_E_NO_MEMORY;
@@ -448,6 +454,10 @@ class DocaBackend final : public Backend {
     de->dev = dev;
     de->lz4 = lz4;
     de->deflate = deflate;
+    if (lz4 && doca_caps::answer(dd.obs.decompress_lz4_block_max_buf) == doca_caps::Answer::Yes)
+      de->lz4_max_buf = dd.obs.decompress_lz4_block_max_buf.value;
+    if (deflate && doca_caps::answer(dd.obs.decompress_deflate_max_buf) == doca_caps::Answer::Yes)
+      de->deflate_max_buf = dd.obs.decompress_deflate_max_buf.value;
     doca_error_t r = doca_compress_create(dev, &de->cmp);
     if (r == DOCA_SUCCESS) r = doca_pe_create(&de->pe);
     struct doca_ctx *ctx = r == DOCA_SUCCESS ? doca_compress_as_ctx(de->cmp) : nullptr;
@@ -485,9 +495,12 @@ class DocaBackend final : public Backend {
     dt->task = &t;
     nvstx_status_t st = NVSTX_OK;
     struct doca_buf *src = nullptr, *dst = nullptr;
+    // SEAM-10 INV-FFI-20: the destination buffer never exceeds the task's observed max buffer (a pooled destination
+    // range may be larger than the device takes); the task itself is never split.
+    const uint64_t max_buf = codec == NVSTX_CODEC_LZ4 ? de->lz4_max_buf : de->deflate_max_buf;
     try {
       st = add_buf(de, t.src[0], true, dt, &src);
-      if (st == NVSTX_OK) st = add_buf(de, t.dst[0], false, dt, &dst);
+      if (st == NVSTX_OK) st = add_buf(de, t.dst[0], false, dt, &dst, max_buf);
     } catch (...) {
       st = NVSTX_E_NO_MEMORY;
     }
@@ -543,12 +556,14 @@ class DocaBackend final : public Backend {
     return dr->mmap;
   }
 
-  // One buffer for one range, appended to the task's chain. Sources carry their data; destinations start empty.
-  nvstx_status_t add_buf(DocaEngine *de, const RangeRef &rr, bool source, DocaTask *dt, struct doca_buf **head) {
+  // One buffer for one range, appended to the task's chain. Sources carry their data; destinations start empty. A
+  // nonzero cap shortens the buffer to at most cap bytes from the range's start (a destination only).
+  nvstx_status_t add_buf(DocaEngine *de, const RangeRef &rr, bool source, DocaTask *dt, struct doca_buf **head,
+                         uint64_t cap = 0) {
     struct doca_mmap *mm = region_mmap(*rr.region, de->dev);
     if (mm == nullptr) return NVSTX_E_DEVICE_ERROR;
     void *addr = rr.region->addr + rr.offset;
-    const size_t len = static_cast<size_t>(rr.length);
+    const size_t len = static_cast<size_t>(cap != 0 && rr.length > cap ? cap : rr.length);
     struct doca_buf *b = nullptr;
     if (doca_buf_inventory_buf_get_by_args(de->inv, mm, addr, len, addr, source ? len : 0, &b) != DOCA_SUCCESS)
       return NVSTX_E_RESOURCE_EXHAUSTED;

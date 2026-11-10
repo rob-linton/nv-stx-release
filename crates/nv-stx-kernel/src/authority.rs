@@ -44,6 +44,10 @@ use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
+/// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
+/// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
+pub use nv_stx_types::context::{OutboxScanGrant, OutboxScanPass};
+
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
 pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
@@ -68,6 +72,10 @@ pub mod op {
     pub const HEAD_OBJECT: OperationCode = OperationCode(22);
     /// SEAM-07 §3.9 `DeleteObject`.
     pub const DELETE_OBJECT: OperationCode = OperationCode(23);
+    /// SEAM-07 §3.9 `PutObjectTagging` (S4.6 tagging slice 2: a kind 14 `ObjectMetadata` token).
+    pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
+    /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
+    pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -91,10 +99,66 @@ pub mod op {
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.
     pub const CREATE_PRINCIPAL: OperationCode = OperationCode(55);
+    /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; SEAM-07 row owed in nv-stx's
+    /// docs PR): a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's
+    /// `OP_CREATE_DESTINATION_GRANT`.
+    pub const CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
+    /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57): likewise.
+    pub const REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+    /// (S4.6 writer locks, pilot allocation; SEAM-07 row owed in the docs PR) `WriterLockAcquire` (58; 56 and 57 are
+    /// nv-stx's DestinationGrant operations): a kind 15 `WriterLock` token with no token fingerprint.
+    pub const WRITER_LOCK_ACQUIRE: OperationCode = OperationCode(58);
+    /// `WriterLockHeartbeat` (59): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
+    /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
+///
+/// CT-DM-03 (SEAM-02 INV-DM-03, constructor half): no constructor takes a namespace from a header or host string.
+/// The type is readable:
+///
+/// ```
+/// use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
+/// use nv_stx_types::scope::NamespaceScope;
+/// fn scope(a: &AuthenticatedNamespaceAuthority) -> NamespaceScope {
+///     *a.scope()
+/// }
+/// ```
+///
+/// but it is never parsed from text:
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: a host or header value never becomes namespace authority
+/// let _: nv_stx_kernel::authority::AuthenticatedNamespaceAuthority = "ns_0123".parse().unwrap();
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: no conversion from a string
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::from("tenant.example.com");
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: no conversion from a string
+/// use core::convert::TryFrom;
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::try_from("ns_0123");
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: private fields; no struct literal outside the kernel
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority {
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     principal: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
+///     credential: unreachable!(),
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct AuthenticatedNamespaceAuthority {
     scope: NamespaceScope,
@@ -936,6 +1000,170 @@ pub fn revalidate(
     Ok(Arc::new(ctx))
 }
 
+/// Option (A) (kernel feature `recovery-mint`, enabled only by nv-stx-storage's data path `bed-config-source`;
+/// `PLANS/architecture/proposals/small-put-parity-replay.md` §4): the context a crash replay publishes an
+/// acknowledged PUT under, minted with no request. Like [`revalidate`], every authority value comes from the live
+/// view, never from the caller: the profile, policy generation, storage format and namespace epoch from the
+/// namespace, the bucket context from the bucket, which must be the namespace's own. The principal is the PUT's,
+/// recorded beside the object; the same principal rules as a claim apply. The operation is `PutObject`, with no
+/// endpoint, range, writer fence or placement pin.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance admitted now, the namespace is not active,
+///   the bucket is not the namespace's, the principal acts under node authority or has another tenant as home.
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a recovery context takes its authority from the live view only; the caller names, never grants
+#[cfg(feature = "recovery-mint")]
+#[allow(clippy::too_many_arguments)]
+pub fn mint_recovery_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    key: nv_stx_types::name::ObjectKey,
+    principal: PrincipalContext,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
+    if matches!(principal.authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-02 INV-DM-30: a tenant principal's home is the scope's own tenant
+    if matches!(principal.home, PrincipalHome::Tenant(t) if t != scope.tenant) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-02 INV-DM-18: the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PUT_OBJECT,
+            access: AccessClass::Write,
+            bucket: Some(bucket),
+            object: Some(ObjectTarget::Unresolved {
+                key,
+                selector: nv_stx_types::version::PublicVersionSelector::Current,
+            }),
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// The storage-instance checks every outbox-scan step starts with: `local` is a storage instance whose admission
+/// names it, admitted now at that admission (also the first-tenant bootstrap grant's check, P9 9b-2).
+#[cfg(any(feature = "outbox-scan-mint", feature = "bootstrap-mint"))]
+pub(crate) fn storage_admitted_now(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+) -> Result<(), DomainError> {
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => Err(DomainError::StaleGeneration),
+        Some(_) => Ok(()),
+    }
+}
+
+/// S6.25 (F) (SEAM-14 ruling of 9 November 2026, item 2; kernel feature `outbox-scan-mint`, enabled only by
+/// nv-stx-storage's data path): the read-only [`OutboxScanGrant`] a storage instance scans one idle namespace's outbox
+/// under after a restart, when no commit hands its feeds a context. Modelled on [`mint_recovery_context`]: every value
+/// comes from the live view, never from the caller; the caller only names the namespace. The grant names no
+/// principal; its actor is this storage instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active` (the view answers only an active one).
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: S6.25 (F) ruling 2, an admitted storage instance, now, for an Active namespace; nothing else
+#[cfg(feature = "outbox-scan-mint")]
+pub fn mint_outbox_scan_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxScanGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxScanGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxScanGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S6.25 (F) (SEAM-14 ruling item 2 and condition 1): re-check `grant` against the live view before ONE page. It passes
+/// only while the minting storage instance is still admitted at the same admission, the namespace is still present
+/// and `Active`, and its namespace epoch and policy generation still equal the grant's; the answer is the
+/// [`OutboxScanPass`] that page's delivery scope is built from (`MetadataScope::for_feed_delivery`), consumed by it.
+/// On a refusal the caller drops the grant and stops scanning the namespace; a new grant is minted at the next start
+/// or commit, never widened from this one.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `local` is not the grant's minter or not an admitted storage instance, or the
+///   namespace is no longer present or not `Active`.
+/// - `StaleGeneration`: the admission moved, the namespace epoch or the policy generation advanced, or the grant's
+///   deadline passed.
+// SEAM-14 INV-AUZ-30: S6.25 (F) ruling 2, revalidated before every page, never widened
+#[cfg(feature = "outbox-scan-mint")]
+pub fn revalidate_outbox_scan<'g>(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    grant: &'g OutboxScanGrant,
+) -> Result<OutboxScanPass<'g>, DomainError> {
+    if local.issuer != grant.minted_by() {
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let ns = live
+        .namespace(&grant.scope())
+        .ok_or(DomainError::ScopeMismatch)?;
+    if ns.namespace_epoch != grant.namespace_epoch()
+        || ns.policy_generation != grant.policy_generation()
+    {
+        return Err(DomainError::StaleGeneration);
+    }
+    if grant.deadline().expired(std::time::Instant::now()) {
+        return Err(DomainError::StaleGeneration);
+    }
+    Ok(OutboxScanPass::new(&SEAL, grant))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1134,6 +1362,40 @@ mod tests {
             mint_with(mismatched).unwrap_err(),
             DomainError::ScopeMismatch
         );
+    }
+
+    /// CT-DM-03 (SEAM-02 INV-DM-03, parent-chain half): IDs a request body names count only under the authority's own
+    /// parent chain. DENY: the authority's namespace ID under another tenant, as the target or as a bucket's owner, is
+    /// the concealed `ScopeMismatch`, so an ID that matches byte for byte never proves its chain. PRESERVE: the same
+    /// IDs under the authority's own tenant mint.
+    #[test]
+    fn ct_dm_03_ids_under_another_parent_chain_are_refused() {
+        let foreign_tenant = NamespaceScope {
+            tenant: TenantId::from_bytes([2; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+        };
+        let a = authority(2, 1);
+        // DENY: the target namespace ID is the authority's, its tenant is not.
+        let mut p = parts(2);
+        p.target_scope = foreign_tenant;
+        assert_eq!(
+            mint_request_context(&a, &local(), p).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // DENY: a bucket whose owner is the authority's namespace ID under another tenant.
+        let mut b = owned_bucket(2, 20);
+        b.scope.ns = foreign_tenant;
+        let mut p = parts(2);
+        p.bucket = Some(b);
+        assert_eq!(
+            mint_request_context(&a, &local(), p).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // PRESERVE: the same IDs under the authority's own tenant.
+        let mut p = parts(2);
+        p.bucket = Some(owned_bucket(2, 20));
+        let c = mint_request_context(&a, &local(), p).unwrap();
+        assert_eq!(c.scope(), a.scope());
     }
 
     /// MEDIUM 2 of the #360 review, SEAM-14 INV-AUZ-13. DENY: a principal acting under node authority never gets a
@@ -1341,7 +1603,7 @@ mod tests {
         let s = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
         assert_eq!(s.tenant_id(), Some(ctx.scope().tenant));
         assert_eq!(s.namespace_id(), Some(ctx.scope().namespace));
-        assert_eq!(s.principal(), ctx.principal());
+        assert_eq!(s.principal(), Some(ctx.principal()));
         assert_eq!(s.policy_generation(), ctx.policy_generation());
         assert_eq!(s.namespace_epoch(), ctx.fencing().namespace_epoch);
         assert_eq!(s.namespace_epoch(), NamespaceEpoch::new(7).unwrap());
@@ -1413,7 +1675,7 @@ mod tests {
             assert_eq!(s.operation(), Some(OperationCode(op)));
             assert_eq!(s.tenant_id(), Some(ctx.scope().tenant));
             assert_eq!(s.namespace_id(), Some(ctx.scope().namespace));
-            assert_eq!(s.principal(), ctx.principal());
+            assert_eq!(s.principal(), Some(ctx.principal()));
             assert_eq!(s.policy_generation(), ctx.policy_generation());
             assert_eq!(s.namespace_epoch(), ctx.fencing().namespace_epoch);
             assert_eq!(s.deadline(), ctx.deadline());
@@ -1833,6 +2095,275 @@ mod tests {
             );
             // PRESERVE on the same fixtures: the unmodified claim still passes
             assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// The bench arm's recovery mint (small-put-parity-replay.md §4, T5) on the same live view, with this storage
+        /// instance admitted.
+        #[cfg(feature = "recovery-mint")]
+        fn recover(
+            l: &Live,
+            local: &LocalService,
+            n: u8,
+            bucket: u8,
+            principal: PrincipalContext,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_recovery_context(
+                l,
+                local,
+                ns(n),
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+                principal,
+                RequestId::from_bytes([60; 16]).unwrap(),
+                deadline(),
+            )
+        }
+
+        #[cfg(any(feature = "recovery-mint", feature = "outbox-scan-mint"))]
+        fn storage_live() -> Live {
+            let mut l = live();
+            l.admissions.insert(local().issuer, local().admission);
+            l
+        }
+
+        /// ALLOW: the namespace's own bucket, the PUT's principal: a PutObject write context whose authority values
+        /// are the live view's, with this storage instance as issuer, no endpoint and no writer fence.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn a_recovery_context_takes_its_authority_from_the_live_view() {
+            let p = *authority(2, 1).principal();
+            let ctx = recover(&storage_live(), &local(), 2, 20, p).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(*ctx.principal(), p);
+            assert_eq!(ctx.policy_generation(), authority(2, 1).policy_generation);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            assert_eq!(ctx.operation(), op::PUT_OBJECT);
+            assert_eq!(ctx.access(), AccessClass::Write);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert!(ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none());
+            assert_eq!(
+                ctx.fencing().namespace_epoch,
+                NamespaceEpoch::new(1).unwrap()
+            );
+        }
+
+        /// DENY: another namespace's bucket (T5), an unknown namespace, a node-authority principal, a principal of
+        /// another tenant, an lb instance, and a storage instance not admitted now (absent or another generation).
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn a_recovery_context_is_refused_outside_the_live_view() {
+            let p = *authority(2, 1).principal();
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            // namespace 2 naming namespace 3's bucket: refused, concealed
+            assert_eq!(
+                recover(&other_ns, &local(), 2, 21, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "foreign bucket"
+            );
+            assert_eq!(
+                recover(&l, &local(), 9, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "unknown namespace"
+            );
+            let mut node = p;
+            node.authority = AuthorityScope::Node(NodeId::from_bytes([8; 16]).unwrap());
+            assert_eq!(
+                recover(&l, &local(), 2, 20, node).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "node authority"
+            );
+            let mut foreign = p;
+            foreign.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
+            assert_eq!(
+                recover(&l, &local(), 2, 20, foreign).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "another tenant's principal"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                recover(&lb_admitted, &lb(), 2, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an lb never mints a recovery context"
+            );
+            assert_eq!(
+                recover(&live(), &local(), 2, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "storage not admitted"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                recover(&stale, &local(), 2, 20, p).unwrap_err(),
+                DomainError::StaleGeneration,
+                "another admission generation"
+            );
+            // PRESERVE on the same fixtures: namespace 3's own bucket from namespace 3
+            assert!(recover(&other_ns, &local(), 3, 21, p).is_ok());
+        }
+
+        /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live
+        /// view's, the minter is this instance, and the grant passes its first revalidation.
+        #[cfg(feature = "outbox-scan-mint")]
+        #[test]
+        fn s625f_an_admitted_storage_instance_mints_an_outbox_scan_grant_from_the_live_view() {
+            let l = storage_live();
+            let g = mint_outbox_scan_grant(&l, &local(), ns(2), deadline()).unwrap();
+            let live_ns = *l.namespaces.get(&ns(2)).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
+            assert_eq!(g.minted_by(), local().issuer);
+            // SEAM-03 INV-MD-02: the scopes take every field from the grant, and name no principal
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            let s = MetadataScope::for_outbox_scan(&g, deadline());
+            assert_eq!(s.purpose(), ScopePurpose::OutboxScan);
+            assert_eq!(s.tenant_id(), Some(ns(2).tenant));
+            assert_eq!(s.namespace_id(), Some(ns(2).namespace));
+            assert_eq!(s.namespace_epoch(), g.namespace_epoch());
+            assert_eq!(s.policy_generation(), g.policy_generation());
+            assert!(s.principal().is_none());
+            let pass = revalidate_outbox_scan(&l, &local(), &g).unwrap();
+            assert_eq!(pass.grant().scope(), ns(2));
+            let d = MetadataScope::for_feed_delivery(pass, "dev-gate/object.committed", deadline())
+                .unwrap();
+            assert_eq!(d.purpose(), ScopePurpose::FeedDelivery);
+            assert_eq!(d.delivery_consumer(), Some("dev-gate/object.committed"));
+            assert!(d.principal().is_none());
+            let pass = revalidate_outbox_scan(&l, &local(), &g).unwrap();
+            assert_eq!(pass.grant().scope(), ns(2));
+            assert!(
+                MetadataScope::for_feed_delivery(pass, "", deadline()).is_err(),
+                "a consumer ID outside 1..=64 printable ASCII"
+            );
+            // ruling 1: Debug names the namespace and the epoch only
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && shown.contains("namespace_epoch"));
+            assert!(!shown.contains("policy_generation") && !shown.contains("minted_by"));
+        }
+
+        /// S6.25 (F) DENY (d): a non-storage role (lb), a storage instance not admitted now, and an admission whose
+        /// service is not the instance are each `ScopeMismatch`; a stale admission generation is `StaleGeneration`; an
+        /// unknown (or not Active: the view answers only Active ones) namespace is `ScopeMismatch`.
+        #[cfg(feature = "outbox-scan-mint")]
+        #[test]
+        fn s625f_d_an_outbox_scan_grant_is_refused_outside_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                mint_outbox_scan_grant(&lb_admitted, &lb(), ns(2), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a non-storage role"
+            );
+            assert_eq!(
+                mint_outbox_scan_grant(&live(), &local(), ns(2), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a storage instance not admitted now"
+            );
+            let mut wrong = local();
+            wrong.admission.service = lb().issuer;
+            assert_eq!(
+                mint_outbox_scan_grant(&l, &wrong, ns(2), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an admission naming another instance"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                mint_outbox_scan_grant(&stale, &local(), ns(2), deadline()).unwrap_err(),
+                DomainError::StaleGeneration,
+                "a stale admission"
+            );
+            assert_eq!(
+                mint_outbox_scan_grant(&l, &local(), ns(9), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a namespace the live view does not answer (unknown or not Active)"
+            );
+            // PRESERVE on the same fixtures
+            assert!(mint_outbox_scan_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// S6.25 (F) DENY (e): a grant is refused at revalidation once the namespace epoch or the policy generation
+        /// advanced, once the namespace is no longer Active (absent from the live view), once the minter's admission
+        /// moved or is gone, when another instance presents it, and past its deadline.
+        #[cfg(feature = "outbox-scan-mint")]
+        #[test]
+        fn s625f_e_revalidation_refuses_a_grant_after_the_namespace_moved() {
+            let l = storage_live();
+            let g = mint_outbox_scan_grant(&l, &local(), ns(2), deadline()).unwrap();
+            let bumped = |f: &dyn Fn(&mut LiveNamespace)| {
+                let mut m = l.clone();
+                f(m.namespaces.get_mut(&ns(2)).unwrap());
+                m
+            };
+            let epoch = bumped(&|n| n.namespace_epoch = n.namespace_epoch.next().unwrap());
+            assert_eq!(
+                revalidate_outbox_scan(&epoch, &local(), &g).unwrap_err(),
+                DomainError::StaleGeneration,
+                "namespace epoch advanced"
+            );
+            let policy = bumped(&|n| n.policy_generation = n.policy_generation.next().unwrap());
+            assert_eq!(
+                revalidate_outbox_scan(&policy, &local(), &g).unwrap_err(),
+                DomainError::StaleGeneration,
+                "policy generation advanced"
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                revalidate_outbox_scan(&inactive, &local(), &g).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "namespace not Active"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                revalidate_outbox_scan(&stale, &local(), &g).unwrap_err(),
+                DomainError::StaleGeneration,
+                "the minter's admission moved"
+            );
+            assert_eq!(
+                revalidate_outbox_scan(&live(), &local(), &g).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "the minter is no longer admitted"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                revalidate_outbox_scan(&lb_admitted, &lb(), &g).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "presented by another instance"
+            );
+            let past = mint_outbox_scan_grant(
+                &l,
+                &local(),
+                ns(2),
+                Deadline::after(Instant::now(), Duration::ZERO),
+            )
+            .unwrap();
+            assert_eq!(
+                revalidate_outbox_scan(&l, &local(), &past).unwrap_err(),
+                DomainError::StaleGeneration,
+                "past its deadline"
+            );
+            // PRESERVE on the same fixtures: the unmoved view still passes
+            assert!(revalidate_outbox_scan(&l, &local(), &g).is_ok());
         }
     }
 }

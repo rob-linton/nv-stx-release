@@ -49,7 +49,7 @@ use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
 use crate::acceptor::{
-    BedIdentity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
+    Identity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
 };
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 
@@ -83,6 +83,50 @@ impl core::fmt::Display for HostRefused {
 pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     adapter: LbAdapter<E, S, P, G, O, K, R, H>,
     rt: tokio::runtime::Handle,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: an active bench start's background publications, whose read barrier the
+    /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset in every other start.
+    #[cfg(feature = "bed-config-source")]
+    bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
+    /// Option (A), review M1 raised to HIGH by the XO: the start's crash replay finished (set by the exec host). Until
+    /// it has, every object read (`ResolveRead`, listing) is refused as unavailable, whatever `object_meta_one_sync`
+    /// says now: a crash with it on may have left answered PUTs only the replay publishes. Unset: no exec host, no gate.
+    #[cfg(feature = "bed-config-source")]
+    replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
+/// `MD_AUTHORITY_UNAVAILABLE` when the bucket's background publications did not end within `bound`.
+#[cfg(feature = "bed-config-source")]
+async fn bench_barrier(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    replayed: Option<&std::sync::atomic::AtomicBool>,
+    method: u16,
+    body: &[u8],
+    bound: Duration,
+) -> Result<(), ServeMetaError> {
+    if replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
+        && crate::exec::bench_ack::meta_bucket(method, body).is_some()
+    {
+        tracing::warn!(
+            method,
+            "OPTION (A): an object read before the start's crash replay finished; refused as unavailable"
+        );
+        return Err(ServeMetaError::Failed(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+        ));
+    }
+    match bench {
+        Some(b) if !b.meta_barrier(method, body, bound).await => {
+            tracing::warn!(
+                method,
+                "BENCH CEILING: a META read waited out the read barrier; refused as unavailable"
+            );
+            Err(ServeMetaError::Failed(
+                NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
@@ -94,7 +138,24 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         Self {
             adapter: LbAdapter::new(ports),
             rt,
+            #[cfg(feature = "bed-config-source")]
+            bench: std::sync::OnceLock::new(),
+            #[cfg(feature = "bed-config-source")]
+            replayed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// BENCH CEILING ONLY: puts an active bench start's read barrier in front of the `ResolveRead` and listing calls
+    /// (set once, at start, before READY).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_bench(&self, bench: Arc<crate::exec::bench_ack::BenchAck>) {
+        let _ = self.bench.set(bench);
+    }
+
+    /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_replay_gate(&self, replayed: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.replayed.set(replayed);
     }
 
     /// The adapter (its ports, for tests).
@@ -127,6 +188,19 @@ where
         // the timer is created inside block_on, where the runtime's context is entered (a `timeout` built on the
         // session thread itself panics: no reactor there)
         let served = self.rt.block_on(async {
+            // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first
+            #[cfg(feature = "bed-config-source")]
+            if let Err(e) = bench_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+                method,
+                body,
+                bound,
+            )
+            .await
+            {
+                return Ok(Err(e));
+            }
             tokio::time::timeout(bound, self.adapter.serve_meta(peer, method, body)).await
         });
         served_outcome(served, method, bound)
@@ -147,6 +221,20 @@ where
         let rt = self.rt.clone();
         let bound = budget.min(MAX_META_CALL);
         rt.spawn(async move {
+            // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first (on this task)
+            #[cfg(feature = "bed-config-source")]
+            if let Err(e) = bench_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+                method,
+                &body,
+                bound,
+            )
+            .await
+            {
+                done(served_outcome(Ok(Err(e)), method, bound));
+                return;
+            }
             let served =
                 tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
             done(served_outcome(served, method, bound));
@@ -169,6 +257,15 @@ where
     /// bounded by [`crate::broker::CALL_BOUND`].
     fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
         let bound = crate::broker::CALL_BOUND;
+        // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
+        // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        #[cfg(feature = "bed-config-source")]
+        if let Err(code) = search_barrier(
+            self.bench.get().map(|b| &**b),
+            self.replayed.get().map(|r| &**r),
+        ) {
+            return crate::broker::refusal(code);
+        }
         let served = self.rt.block_on(async {
             tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
         });
@@ -177,6 +274,41 @@ where
             crate::broker::deadline_refusal()
         })
     }
+}
+
+/// The longest a broker search waits for earlier answered publications: half its [`crate::broker::CALL_BOUND`], so
+/// the search itself keeps the other half.
+#[cfg(feature = "bed-config-source")]
+const SEARCH_BARRIER: Duration = Duration::from_millis(500);
+
+/// S6.25 (q77): the gate of one broker search (`POST /v1/search`). Before the start's crash replay finished it is
+/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` (the replay may still publish answered PUTs the search would
+/// miss); then it waits for every background publication answered before it arrived, of any bucket (the request names
+/// its bucket by name, which only CP-019 resolves), at most [`SEARCH_BARRIER`] (E4: never for PUTs answered after it),
+/// and is refused the same way when that runs out. So an object a client was answered for before the search is in it.
+#[cfg(feature = "bed-config-source")]
+fn search_barrier(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    replayed: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), nv_stx_errors::ErrorCode> {
+    use nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE;
+    let replay_pending = replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
+        || bench.is_some_and(crate::exec::bench_ack::BenchAck::replay_pending);
+    if replay_pending {
+        tracing::warn!(
+            "OPTION (A): a broker search before the start's crash replay finished; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    if let Some(b) = bench
+        && !b.settled_before(b.floor_epoch(), SEARCH_BARRIER)
+    {
+        tracing::warn!(
+            "BENCH CEILING: a broker search waited out the read barrier; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    Ok(())
 }
 
 /// One META call's outcome as the session reports it: a bound that ran out is `ERR_DEADLINE_EXCEEDED`.
@@ -254,6 +386,30 @@ pub(crate) struct BedMeta {
     pub(crate) source: SharedBedSource,
     /// Storage's own node from its verified admission decision: a pool row naming another node is never opened.
     pub(crate) own_node: [u8; 16],
+    /// S6.19: where option (A) falls back to two-sync (applied to the process's `BenchAck` by the start).
+    pub(crate) one_sync_fallback: OneSyncFallback,
+}
+
+/// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
+/// refused start: the PUTs concerned take two-sync.
+#[derive(Debug, Default)]
+pub(crate) struct OneSyncFallback {
+    /// Every PUT of the process takes two-sync, for this reason.
+    pub(crate) process: Option<String>,
+    /// The PUTs of these (versioned) buckets take two-sync.
+    pub(crate) buckets: Vec<nv_stx_types::id::BucketId>,
+}
+
+impl OneSyncFallback {
+    /// Applies the fallback to the process's `BenchAck`.
+    pub(crate) fn apply(&self, ack: &crate::exec::bench_ack::BenchAck) {
+        if let Some(why) = &self.process {
+            ack.two_sync_process(why);
+        }
+        for b in &self.buckets {
+            ack.two_sync_bucket(*b);
+        }
+    }
 }
 
 /// The host a bed build runs: one shared bed source in six ports, the shared real TiKV store, the bed host clock.
@@ -324,7 +480,7 @@ fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
 /// The META host of this configuration (see the module note): `None` when `[metadata] bed_source` is absent.
 pub(crate) async fn build(
     cfg: &StorageConfig,
-    ident: &BedIdentity,
+    ident: &Identity,
 ) -> Result<Option<BedMeta>, HostRefused> {
     let Some(path) = cfg.bed_source.as_deref() else {
         return Ok(None);
@@ -340,6 +496,35 @@ pub(crate) async fn build(
     )?;
     let source = BedConfigSource::load(path, &domain)
         .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
+    // q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; Rob may reverse): more than one storage
+    // node no longer sends every PUT to two-sync; the exec host keeps this node's window rows and every read waits on
+    // the other nodes' (`exec::bench_ack::cluster_window`)
+    let mut one_sync_fallback = OneSyncFallback::default();
+    if crate::exec::bench_ack::cluster_window(cfg.object_meta_one_sync, source.holder_count()) {
+        tracing::info!(
+            key = crate::config::OBJECT_META_ONE_SYNC_KEY,
+            holders = source.holder_count(),
+            "one-sync on a multi-node bed: every read waits on the other nodes' window rows"
+        );
+    }
+    // S6.25 slice 1 replaces the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November 2026)
+    // with the locked keys only, on ONE storage node: a one-sync PUT reads its key's lock in its permit view
+    // (`KeyLock`), and every lock transaction fences the key's answered PUTs first (`exec::serve::fenced_lock_txn`).
+    // With more than one storage node the fence reaches only this node, so the whole process stays two-sync under
+    // acquire until slice 2b; kept apart from the single-node rule above so that q90 (#1830) lifting that one keeps it
+    if one_sync_fallback.process.is_none()
+        && crate::exec::bench_ack::writer_lock_multi_node_fallback(
+            cfg.object_meta_one_sync,
+            cfg.writer_lock_acquire,
+            source.holder_count(),
+        )
+    {
+        one_sync_fallback.process = Some(format!(
+            "{} on with {} storage nodes: a lock fences only its own node's answered PUTs until S6.25 slice 2b",
+            crate::config::WRITER_LOCK_ACQUIRE_KEY,
+            source.holder_count()
+        ));
+    }
     // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
     // CP-019's TiKV client re-opens it by path
     drop(
@@ -421,6 +606,45 @@ pub(crate) async fn build(
             "storage: MVCC broker lease not registered in time; metadata requests wait for the lease keeper"
         ),
     }
+    // option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer
+    // generation superseded and does not publish it, which is right only for an unversioned bucket; S6.19 (automatic
+    // fallback, §9.12.4 item 2): the PUTs of every versioned bucket of the namespaces this node serves take two-sync,
+    // and when the versioning cannot be read every PUT of the process does (fail-safe, never a refused start)
+    if cfg.object_meta_one_sync && one_sync_fallback.process.is_none() {
+        let mut states = Vec::new();
+        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
+        // lb's node, and the size-index bed run (hbed, 9 November 2026) showed that list empty, which would pass this
+        // gate with no bucket read
+        let namespaces = source.namespaces();
+        for ns in &namespaces {
+            match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bed_bucket_versioning(ns)).await {
+                Ok(Ok(v)) => states.extend(v),
+                Ok(Err(e)) => {
+                    one_sync_fallback.process = Some(format!(
+                        "the buckets' versioning could not be read ({})",
+                        e.code()
+                    ));
+                    break;
+                }
+                Err(_) => {
+                    one_sync_fallback.process = Some(format!(
+                        "the buckets' versioning was not read within {} s",
+                        PD_CONNECT_TIMEOUT.as_secs()
+                    ));
+                    break;
+                }
+            }
+        }
+        if one_sync_fallback.process.is_none() {
+            match crate::exec::bench_ack::versioned_buckets(&states) {
+                Some(v) => one_sync_fallback.buckets = v,
+                None => {
+                    one_sync_fallback.process =
+                        Some("a bucket record's ID did not parse".to_owned());
+                }
+            }
+        }
+    }
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
     // S6 B1 (q40 B): the bed's read leases, unless `NVSTX_BED_READ_LEASES=0` turns them off (the A/B's other arm). The
@@ -461,6 +685,7 @@ pub(crate) async fn build(
         meta,
         source: shared,
         own_node: ident.node_id(),
+        one_sync_fallback,
     }))
 }
 

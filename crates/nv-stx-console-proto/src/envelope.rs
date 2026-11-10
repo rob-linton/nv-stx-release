@@ -5,9 +5,17 @@
 //! critical-keys array, unlisted unknown keys ignored, nested maps under owner ruling R-C1. The 64 KiB structured-body
 //! cap of R-C2 ([`crate::cbor::MAX_BODY_CBOR`]) applies to the whole envelope, inline body included.
 //!
-//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12 and 16, response keys 1-6. The inline body
-//! form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of`, 14 `dev` and 15
+//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12, 14 and 16, response keys 1-6. The inline
+//! body form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of` and 15
 //! `trace` are refused when present (and when key 0 lists them), fail closed, until the slice that uses them.
+//!
+//! Request key 14 `dev` ([`DevBinding`], WP-D1-01 T6a; nv-stx3's ruling as SEAM-23/SEAM-17 owner, 8 November 2026):
+//! `{1: node_id id128, 2: binding_generation uint ≥ 1, 3: principal id128 (PrincipalId), 4: dev_session_id id128,
+//! 5: development_epoch uint ≥ 1, ? 6: grant_id id128, 7: ttl_ms 1000-900000}`. Key 6 was a `DebugGrantId`; that kind
+//! (SEAM-02 0x001E `db`) is retired by operator ruling q78 with no Rust type, so key 6 is carried as an untyped
+//! [`Id128`] (non-zero), never minted or interpreted by this crate. It is present exactly
+//! when key 8 is a named `dev.*` operation. Unlike every other nested map here, an unknown key in it is refused, never
+//! ignored: it carries authority, so a new key comes with a new feature bit.
 //!
 //! Choices of this crate the seam text owes a row for:
 //! - Request key 8 `op.method` codes: 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE ([`HttpMethod`]).
@@ -30,7 +38,8 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::id::{DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::{ArtifactDigest, Id128};
 
 use crate::action_groups::ActionGroup;
 use crate::cbor::{
@@ -49,9 +58,23 @@ const RENEW_REQUEST_LAST: u64 = 5;
 const RENEW_RESPONSE_LAST: u64 = 3;
 /// The `con.delegation.update` request and answer bodies' highest key (nv-stx3's ruling R-C3-5).
 const DELEGATION_LAST: u64 = 2;
+/// The `dev.capabilities.get` answer's highest key.
+const DEV_CAPABILITIES_LAST: u64 = 3;
+/// The `dev.state.snapshot` answer's highest key.
+const DEV_STATE_LAST: u64 = 8;
+/// The `dev.faults.arm` request body's highest key.
+const DEV_FAULT_ARM_LAST: u64 = 7;
+/// The `dev.faults.arm` answer's highest key.
+const DEV_FAULT_ARMED_LAST: u64 = 3;
+/// The most entries in each list of a `dev.capabilities.get` answer.
+pub const MAX_DEV_CAPABILITIES: usize = 64;
 
-/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 14 `dev`, 15 `trace`.
-pub const UNBUILT_REQUEST_KEYS: [u64; 3] = [13, 14, 15];
+/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 15 `trace`.
+pub const UNBUILT_REQUEST_KEYS: [u64; 2] = [13, 15];
+/// [`DevBinding`]'s highest key.
+const DEV_BINDING_LAST: u64 = 7;
+/// The named operations that carry a [`DevBinding`] (key 14) start with this.
+pub const DEV_OP_PREFIX: &str = "dev.";
 /// The longest route path, in bytes (key 8).
 pub const MAX_PATH: usize = 2048;
 /// The longest query, in bytes (key 8).
@@ -85,11 +108,24 @@ pub const TRANSFER_OFFER_OP: &str = "con.transfer.offer";
 /// How long the console waits for the card's answer to `con.delegation.update` (`ttl_ms`, key 12).
 pub const DELEGATION_TTL_MS: u64 = 30_000;
 
-/// The fixed action group of a §3.13 console-originated named operation; `None` for any other name.
+/// SEAM-17 §3.18.4 (WP-D1-01 T6c): which debug, trace and fault capabilities this card build has. A read; no grant.
+pub const DEV_CAPABILITIES_GET_OP: &str = "dev.capabilities.get";
+/// SEAM-17 §3.18.4 (WP-D1-01 T6d): a bounded card state snapshot (generations, digests, journal summary). A read; no
+/// grant.
+pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
+/// SEAM-17 §3.18.4 (WP-D1-11): arm one named failpoint (§3.18.6) on this card. A mutation (it carries an
+/// `operation_key`); its body is [`DevFaultArm`], its 200 body [`DevFaultArmed`].
+pub const DEV_FAULTS_ARM_OP: &str = "dev.faults.arm";
+
+/// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
+/// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
 pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
+        DEV_CAPABILITIES_GET_OP | DEV_STATE_SNAPSHOT_OP | DEV_FAULTS_ARM_OP => {
+            Some(ActionGroup::Dev)
+        }
         _ => None,
     }
 }
@@ -303,10 +339,111 @@ pub struct ChannelRequest {
     pub headers: Vec<(RequestHeader, String)>,
     /// Key 12: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`].
     pub ttl_ms: u64,
+    /// Key 14: exactly when `op` is a named `dev.*` operation.
+    pub dev: Option<DevBinding>,
     /// Key 16.
     pub body: BodyDescriptor,
     /// Key 0: strictly ascending, known built keys only; empty = absent.
     pub critical_keys: Vec<u64>,
+}
+
+/// Request key 14 `dev` (SEAM-17 §3.18.4 `DevBinding`; keys by nv-stx3's ruling, 8 November 2026). The card checks it
+/// in §3.12 check 8 (a later slice): `node_id` is the target, `binding_generation` is key 4, the card is in
+/// development mode at `development_epoch`, and the deadline is the earlier of key 12 and `ttl_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBinding {
+    /// Key 1.
+    pub node_id: NodeId,
+    /// Key 2.
+    pub binding_generation: NonZeroU64,
+    /// Key 3.
+    pub principal: PrincipalId,
+    /// Key 4.
+    pub dev_session_id: DevSessionId,
+    /// Key 5.
+    pub development_epoch: NonZeroU64,
+    /// Key 6: required by process-affecting operations only. Untyped: its kind, `DebugGrantId`, is retired (q78).
+    pub grant_id: Option<Id128>,
+    /// Key 7: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`], relative to receipt.
+    pub ttl_ms: u64,
+}
+
+impl DevBinding {
+    fn value(&self) -> DValue {
+        let mut m = vec![
+            (u(1), bytes(self.node_id.as_bytes())),
+            (u(2), u(self.binding_generation.get())),
+            (u(3), bytes(self.principal.as_bytes())),
+            (u(4), bytes(self.dev_session_id.as_bytes())),
+            (u(5), u(self.development_epoch.get())),
+        ];
+        if let Some(g) = &self.grant_id {
+            m.push((u(6), bytes(g.as_bytes())));
+        }
+        m.push((u(7), u(self.ttl_ms)));
+        DValue::Map(m)
+    }
+
+    fn decode(v: &DValue) -> Res<DevBinding> {
+        let e = nested_map(v, "key 14 dev is not a map")?;
+        // nv-stx3's ruling: an unknown key in a DevBinding is refused, never ignored (it carries authority)
+        if e.iter()
+            .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=DEV_BINDING_LAST).contains(n)))
+        {
+            return Err(BodyError::UnknownKey);
+        }
+        const NODE: &str = "key 14.1 node_id is not a 16-byte ID";
+        const PRIN: &str = "key 14.3 principal is not a 16-byte ID";
+        const SESS: &str = "key 14.4 dev_session_id is not a 16-byte ID";
+        const GRANT: &str = "key 14.6 grant_id is not a 16-byte ID";
+        let ttl_ms = uint(
+            need(e, 7, "key 14.7 ttl_ms is missing")?,
+            "key 14.7 is not a uint",
+        )?;
+        if !(MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+            return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+        }
+        Ok(DevBinding {
+            node_id: NodeId::from_bytes(id16(need(e, 1, "key 14.1 node_id is missing")?, NODE)?)
+                .map_err(|_| BodyError::Rule(NODE))?,
+            binding_generation: nonzero(
+                need(e, 2, "key 14.2 binding_generation is missing")?,
+                "key 14.2 binding_generation is not a uint >= 1",
+            )?,
+            principal: PrincipalId::from_bytes(id16(
+                need(e, 3, "key 14.3 principal is missing")?,
+                PRIN,
+            )?)
+            .map_err(|_| BodyError::Rule(PRIN))?,
+            dev_session_id: DevSessionId::from_bytes(id16(
+                need(e, 4, "key 14.4 dev_session_id is missing")?,
+                SESS,
+            )?)
+            .map_err(|_| BodyError::Rule(SESS))?,
+            development_epoch: nonzero(
+                need(e, 5, "key 14.5 development_epoch is missing")?,
+                "key 14.5 development_epoch is not a uint >= 1",
+            )?,
+            grant_id: field(e, 6)
+                .map(|g| Id128::from_bytes(id16(g, GRANT)?).map_err(|_| BodyError::Rule(GRANT)))
+                .transpose()?,
+            ttl_ms,
+        })
+    }
+}
+
+/// Key 14 is present exactly when key 8 is a named `dev.*` operation.
+fn check_dev(op: &ChannelOp, dev: Option<&DevBinding>) -> Res<()> {
+    let dev_op = matches!(op, ChannelOp::Named(n) if n.starts_with(DEV_OP_PREFIX));
+    if dev_op != dev.is_some() {
+        return Err(BodyError::Rule(
+            "key 14 dev is present exactly for a named dev.* operation",
+        ));
+    }
+    if dev.is_some_and(|d| !(MIN_TTL_MS..=MAX_TTL_MS).contains(&d.ttl_ms)) {
+        return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+    }
+    Ok(())
 }
 
 /// The `channel-response` envelope (§3.11.2 keys 1-6).
@@ -734,6 +871,7 @@ impl ChannelRequest {
         }
         check_headers(&self.headers)?;
         check_ttl(self.ttl_ms)?;
+        check_dev(&self.op, self.dev.as_ref())?;
         check_body(&self.body)
     }
 
@@ -764,6 +902,9 @@ impl ChannelRequest {
         if let Some(r) = &self.expected_revision {
             f.push((u(10), DValue::text(r)));
         }
+        if let Some(d) = &self.dev {
+            f.push((u(14), d.value()));
+        }
         encode_body(f, &self.critical_keys, REQUEST_LAST)
     }
 
@@ -777,10 +918,10 @@ impl ChannelRequest {
         let v = decode_value(bytes_in)?;
         let b = body(&v, REQUEST_LAST, "the channel-request is not a map")?;
         check_request_critical(&b.critical)?;
-        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of, 14 dev and 15 trace are refused until built
+        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of and 15 trace are refused until built
         // (fail closed)
         if UNBUILT_REQUEST_KEYS.iter().any(|k| b.get(*k).is_some()) {
-            return Err(BodyError::Rule("keys 13, 14 and 15 are not built"));
+            return Err(BodyError::Rule("keys 13 and 15 are not built"));
         }
         const RID: &str = "key 1 request_id is not a 16-byte ID";
         let request_id =
@@ -828,6 +969,7 @@ impl ChannelRequest {
                 b.need(12, "key 12 ttl_ms is missing")?,
                 "key 12 is not a uint",
             )?,
+            dev: b.get(14).map(DevBinding::decode).transpose()?,
             body: decode_body_descriptor(b.need(16, "key 16 body is missing")?)?,
             critical_keys: b.critical.clone(),
         };
@@ -1180,11 +1322,126 @@ impl RenewResponse {
     }
 }
 
+/// §3.13: the card's notice before it closes the channel of a binding it no longer holds (§3.6.2, §3.7.1, §3.7.3).
+pub const BINDING_RELEASED_OP: &str = "con.binding.released";
+/// [`BindingReleased`]'s highest key.
+const BINDING_RELEASED_LAST: u64 = 1;
+
+/// §3.13 (0.5): why the card released its binding, `con.binding.released` key 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseReason {
+    /// 1: a completed transfer (§3.7.1).
+    Transferred,
+    /// 2: a local revocation (§3.6.2).
+    Revoked,
+    /// 3: a local unregister (§3.7.3).
+    Removed,
+}
+
+impl ReleaseReason {
+    /// The reason's code.
+    pub const fn code(self) -> u64 {
+        match self {
+            ReleaseReason::Transferred => 1,
+            ReleaseReason::Revoked => 2,
+            ReleaseReason::Removed => 3,
+        }
+    }
+
+    /// The reason of `code`; `None` outside 1-3 (§3.6.2: the console changes nothing and audits it).
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(ReleaseReason::Transferred),
+            2 => Some(ReleaseReason::Revoked),
+            3 => Some(ReleaseReason::Removed),
+            _ => None,
+        }
+    }
+}
+
+/// The `con.binding.released` body `{1: reason}` (§3.13, 0.5 [PROPOSED]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingReleased {
+    /// Key 1.
+    pub reason: ReleaseReason,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl BindingReleased {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![(u(1), u(self.reason.code()))],
+            &self.critical_keys,
+            BINDING_RELEASED_LAST,
+        )
+    }
+
+    /// Decode a `con.binding.released` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (no key 1, or a reason outside 1-3).
+    pub fn decode(bytes_in: &[u8]) -> Result<BindingReleased, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, BINDING_RELEASED_LAST, "the release notice is not a map")?;
+        let code = uint(
+            b.need(1, "key 1 reason is missing")?,
+            "key 1 reason is not a uint",
+        )?;
+        Ok(BindingReleased {
+            reason: ReleaseReason::from_code(code)
+                .ok_or(BodyError::Rule("key 1 reason is not 1, 2 or 3"))?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// §3.13's `{1: reason}`: the deterministic bytes are a one-entry map (0xA1) of uint 1 to uint 1-3, written out
+    /// by hand from RFC 8949 §3.1 (major 5, 0, then two small uints); every reason round-trips, and a reason outside
+    /// 1-3, a missing key 1 and an unknown key are refused.
+    #[test]
+    fn binding_released_body_is_one_small_map_and_refuses_other_reasons() {
+        for (reason, byte) in [
+            (ReleaseReason::Transferred, 1u8),
+            (ReleaseReason::Revoked, 2),
+            (ReleaseReason::Removed, 3),
+        ] {
+            let b = BindingReleased {
+                reason,
+                critical_keys: Vec::new(),
+            };
+            let bytes = b.encode().unwrap();
+            assert_eq!(bytes, vec![0xA1, 0x01, byte]);
+            assert_eq!(BindingReleased::decode(&bytes).unwrap(), b);
+        }
+        // reason 0 and 4, no key 1
+        for bad in [vec![0xA1, 0x01, 0x00], vec![0xA1, 0x01, 0x04], vec![0xA0]] {
+            assert!(BindingReleased::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        // SEAM-23 INV-CON-41: an unknown key 2 is ignored while unlisted ({1: 3, 2: 1}) and refused once key 0 lists
+        // it ({0: [2], 1: 3, 2: 1})
+        assert_eq!(
+            BindingReleased::decode(&[0xA2, 0x01, 0x03, 0x02, 0x01])
+                .unwrap()
+                .reason,
+            ReleaseReason::Removed
+        );
+        assert_eq!(
+            BindingReleased::decode(&[0xA3, 0x00, 0x81, 0x02, 0x01, 0x03, 0x02, 0x01]),
+            Err(BodyError::UnknownCriticalKey(2))
+        );
+        assert_eq!(BINDING_RELEASED_OP, "con.binding.released");
+    }
 
     #[test]
     fn renew_operation_key_shape() {
@@ -1264,5 +1521,858 @@ mod tests {
             Some(ActionGroup::Transfer)
         );
         assert_eq!(console_op_group(RENEW_OP), None);
+    }
+}
+
+// ---- dev.capabilities.get (WP-D1-01 T6c)
+
+/// The `dev.capabilities.get` 200 body (nv-stx3's T6c ruling): `{1: [* tstr] ops, 2: [* uint] debug, 3: [* tstr]
+/// faults}`, each strictly ascending (sorted, no repeats) and at most [`MAX_DEV_CAPABILITIES`] long; `ops` are the
+/// `dev.*` operations this card build serves, `debug` its SEAM-17 `DebugCapability` codes, `faults` its named
+/// failpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevCapabilities {
+    /// Key 1: every name starts with `dev.` and is at most [`MAX_OP_NAME`] bytes.
+    pub ops: Vec<String>,
+    /// Key 2.
+    pub debug: Vec<u64>,
+    /// Key 3: 1-[`MAX_OP_NAME`] bytes each.
+    pub faults: Vec<String>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+fn strictly_ascending<T: Ord>(v: &[T]) -> bool {
+    v.windows(2).all(|w| matches!(w, [a, b] if a < b))
+}
+
+impl DevCapabilities {
+    fn check(&self) -> Res<()> {
+        let names_ok = |v: &[String]| {
+            v.len() <= MAX_DEV_CAPABILITIES
+                && strictly_ascending(v)
+                && v.iter().all(|n| !n.is_empty() && n.len() <= MAX_OP_NAME)
+        };
+        if !names_ok(&self.ops) || !self.ops.iter().all(|n| n.starts_with(DEV_OP_PREFIX)) {
+            return Err(BodyError::Rule(
+                "key 1 ops is not a strictly ascending list of dev.* names",
+            ));
+        }
+        if self.debug.len() > MAX_DEV_CAPABILITIES || !strictly_ascending(&self.debug) {
+            return Err(BodyError::Rule(
+                "key 2 debug is not a strictly ascending list of codes",
+            ));
+        }
+        if !names_ok(&self.faults) {
+            return Err(BodyError::Rule(
+                "key 3 faults is not a strictly ascending list of names",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a list that is unordered, repeats, is too long or holds a bad name; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let names =
+            |v: &[String]| DValue::Array(v.iter().map(|n| DValue::Text(n.clone())).collect());
+        encode_body(
+            vec![
+                (u(1), names(&self.ops)),
+                (
+                    u(2),
+                    DValue::Array(self.debug.iter().map(|c| u(*c)).collect()),
+                ),
+                (u(3), names(&self.faults)),
+            ],
+            &self.critical_keys,
+            DEV_CAPABILITIES_LAST,
+        )
+    }
+
+    /// Decode a `dev.capabilities.get` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, a list breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevCapabilities, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_CAPABILITIES_LAST,
+            "the capabilities answer is not a map",
+        )?;
+        let names = |k: u64, missing: &'static str, what: &'static str| -> Res<Vec<String>> {
+            array(b.need(k, missing)?, what)?
+                .iter()
+                .map(|n| text(n, what).map(str::to_owned))
+                .collect()
+        };
+        let r = DevCapabilities {
+            ops: names(
+                1,
+                "key 1 ops is missing",
+                "key 1 ops is not an array of text",
+            )?,
+            debug: array(
+                b.need(2, "key 2 debug is missing")?,
+                "key 2 debug is not an array",
+            )?
+            .iter()
+            .map(|c| uint(c, "key 2 debug is not an array of uints"))
+            .collect::<Res<Vec<_>>>()?,
+            faults: names(
+                3,
+                "key 3 faults is missing",
+                "key 3 faults is not an array of text",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.state.snapshot (WP-D1-01 T6d)
+
+/// The `dev.state.snapshot` 200 body (nv-stx3's T6 ruling (5)): `{1: binding_generation, 2: credential_generation,
+/// 3: delegation_revision, 4: key_epoch, 5: mode (the SEAM-19 code, 0-4), 6: development_epoch, 7: journal_high_seq,
+/// ? 8: loaded_core (32-byte SHA-256)}`, all uints as the card reads them at the request; key 8 is absent while the
+/// card does not know its loaded core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevStateSnapshot {
+    /// Key 1.
+    pub binding_generation: NonZeroU64,
+    /// Key 2.
+    pub credential_generation: NonZeroU64,
+    /// Key 3.
+    pub delegation_revision: u64,
+    /// Key 4.
+    pub key_epoch: u64,
+    /// Key 5.
+    pub mode: crate::hello::ModeCode,
+    /// Key 6.
+    pub development_epoch: NonZeroU64,
+    /// Key 7.
+    pub journal_high_seq: u64,
+    /// Key 8.
+    pub loaded_core: Option<ArtifactDigest>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevStateSnapshot {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        let mut m = vec![
+            (u(1), u(self.binding_generation.get())),
+            (u(2), u(self.credential_generation.get())),
+            (u(3), u(self.delegation_revision)),
+            (u(4), u(self.key_epoch)),
+            (u(5), u(self.mode.code())),
+            (u(6), u(self.development_epoch.get())),
+            (u(7), u(self.journal_high_seq)),
+        ];
+        if let Some(d) = &self.loaded_core {
+            m.push((u(8), bytes(d.as_bytes())));
+        }
+        encode_body(m, &self.critical_keys, DEV_STATE_LAST)
+    }
+
+    /// Decode a `dev.state.snapshot` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a generation or epoch of 0, a mode outside 0-4, a
+    /// digest that is not 32 bytes).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevStateSnapshot, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_STATE_LAST, "the state snapshot is not a map")?;
+        Ok(DevStateSnapshot {
+            binding_generation: nonzero(
+                b.need(1, "key 1 binding_generation is missing")?,
+                "key 1 binding_generation is not a uint >= 1",
+            )?,
+            credential_generation: nonzero(
+                b.need(2, "key 2 credential_generation is missing")?,
+                "key 2 credential_generation is not a uint >= 1",
+            )?,
+            delegation_revision: uint(
+                b.need(3, "key 3 delegation_revision is missing")?,
+                "key 3 delegation_revision is not a uint",
+            )?,
+            key_epoch: uint(
+                b.need(4, "key 4 key_epoch is missing")?,
+                "key 4 key_epoch is not a uint",
+            )?,
+            mode: crate::hello::ModeCode::from_code(uint(
+                b.need(5, "key 5 mode is missing")?,
+                "key 5 mode is not a uint",
+            )?)
+            .ok_or(BodyError::Rule("key 5 mode is not 0-4"))?,
+            development_epoch: nonzero(
+                b.need(6, "key 6 development_epoch is missing")?,
+                "key 6 development_epoch is not a uint >= 1",
+            )?,
+            journal_high_seq: uint(
+                b.need(7, "key 7 journal_high_seq is missing")?,
+                "key 7 journal_high_seq is not a uint",
+            )?,
+            loaded_core: b
+                .get(8)
+                .map(|d| {
+                    fixed::<32>(d, "key 8 loaded_core is not a 32-byte digest").map(ArtifactDigest)
+                })
+                .transpose()?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+// ---- dev.faults.arm (WP-D1-11)
+//
+// The request body carries the SEAM-17 §3.18.6 fault fields plus the console's `D/faults` `seq`, with the same forms
+// and bounds as the PDK console's `D/faults` create (the console's validators, moved here so the card and the console
+// share one copy):
+//
+// `{1: seq uint 1..=u32::MAX, 2: failpoint tstr, 3: target {1: node_id id128, 2: service tstr, ? 3: instance tstr},
+//   4: action {1: code, ? 2: arg}, 5: trigger {1: code, ? 2: arg, ? 3: seed uint}, 6: lifetime {1: max_hits uint,
+//   2: expires_ms uint}, 7: cleanup uint}`
+//
+// - action codes (the §3.18.6 table order): 1 `delay` (arg ms, 1-60000), 2 `error` (arg the SEAM-20 code name, tstr
+//   `[A-Z][A-Z0-9_]{0,63}`), 3 `kill_process`, 4 `drop_connection`, 5 `exhaust_budget` (arg resource, tstr 1-64
+//   `[a-z0-9._-]`), 6 `withhold_destination`, 7 `reorder` (arg window, 1-1024), 8 `crash`; a code without an argument
+//   carries no key 2.
+// - trigger codes: 1 `always`, 2 `nth` (arg n, 1-1000000), 3 `probability` (arg p, the exact decimal text, never a
+//   float, in (0, 1] with at most 6 fraction digits; key 3 the seed, required), 4 `after` (arg ms, 1-3600000); only
+//   `probability` carries key 3.
+// - cleanup codes: 1 `auto`, 2 `on_session_stop`. Required on the wire, so each value has one encoding (the console's
+//   JSON default `auto` is filled before the body is built).
+// - The nested maps refuse an unknown key, as key 14 `dev` does: they carry authority (a fault armed on a card), so a
+//   new key comes with a new feature bit.
+//
+// The decoder checks every form and bound except two, which the card checks itself, in its order, after the target
+// (SEAM-17 §3.18.6; the card's refusal order): the lifetime bounds ([`FaultLifetime::within_bounds`]) and the
+// failpoint form ([`valid_failpoint`]). The encoder refuses exactly what the decoder refuses, so a card test can
+// carry a body that is out of those two bounds; [`DevFaultArm::validate`] checks all of it (the console's create).
+//
+// The 200 body: `{1: armed_id uint >= 1, 2: expires_in_ms uint 0..=3600000, 3: state uint (1 armed)}`.
+
+/// A failpoint name's longest form, in bytes.
+pub const MAX_FAILPOINT_LEN: usize = 128;
+/// The longest part of a failpoint name, in bytes.
+pub const MAX_FAILPOINT_PART_LEN: usize = 64;
+/// The longest target `service`, target `instance` and `exhaust_budget` resource, in bytes.
+pub const MAX_FAULT_NAME_LEN: usize = 64;
+/// `delay{ms}`, milliseconds.
+pub const FAULT_DELAY_MS: std::ops::RangeInclusive<u64> = 1..=60_000;
+/// `reorder{window}`, events.
+pub const FAULT_REORDER_WINDOW: std::ops::RangeInclusive<u64> = 1..=1024;
+/// `nth{n}`.
+pub const FAULT_NTH: std::ops::RangeInclusive<u64> = 1..=1_000_000;
+/// `after{ms}`, milliseconds.
+pub const FAULT_AFTER_MS: std::ops::RangeInclusive<u64> = 1..=3_600_000;
+/// `lifetime.max_hits`.
+pub const FAULT_MAX_HITS: std::ops::RangeInclusive<u64> = 1..=1_000_000;
+/// `lifetime.expires_ms`, milliseconds ("bounded; ≤ 1 h", SEAM-17 §3.18.6).
+pub const FAULT_EXPIRES_MS: std::ops::RangeInclusive<u64> = 1..=3_600_000;
+/// The most fraction digits of a `probability` `p`.
+pub const MAX_P_FRACTION_DIGITS: usize = 6;
+
+/// A failpoint name, `<domain>.<step>.<point>` (per SEAM-17 §3.18.6): three dot-separated parts, each 1-64 bytes of
+/// `[a-z0-9_]` starting with a letter, 1-128 bytes in all. The form only: whether the loaded build registers the name
+/// is the card's to know.
+pub fn valid_failpoint(s: &str) -> bool {
+    let part = |p: &str| {
+        (1..=MAX_FAILPOINT_PART_LEN).contains(&p.len())
+            && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let mut parts = s.split('.');
+    (1..=MAX_FAILPOINT_LEN).contains(&s.len())
+        && matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), Some(c), None) if part(a) && part(b) && part(c)
+        )
+}
+
+/// Whether `s` is 1-[`MAX_FAULT_NAME_LEN`] bytes, its first byte passes `first` and every byte passes `rest`.
+fn fault_name(s: &str, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool) -> bool {
+    (1..=MAX_FAULT_NAME_LEN).contains(&s.len())
+        && s.bytes().next().is_some_and(first)
+        && s.bytes().all(rest)
+}
+
+/// `[a-z0-9._-]`.
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// A target's `service`: 1-64 bytes of `[a-z0-9._@-]` starting with a letter.
+pub fn valid_service(s: &str) -> bool {
+    fault_name(s, |b| b.is_ascii_lowercase(), |b| name_byte(b) || b == b'@')
+}
+
+/// A target's `instance`, an `exhaust_budget` resource: 1-64 bytes of `[a-z0-9._-]`.
+pub fn valid_instance(s: &str) -> bool {
+    fault_name(s, name_byte, name_byte)
+}
+
+/// An `error` action's code, in the form of a SEAM-20 code name: `[A-Z][A-Z0-9_]{0,63}`. The form only.
+pub fn valid_error_code(s: &str) -> bool {
+    fault_name(
+        s,
+        |b| b.is_ascii_uppercase(),
+        |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_',
+    )
+}
+
+/// A `probability` trigger's `p`, an exact decimal string, never a float: `^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$` and
+/// strictly above 0 (so `0`, `0.0` … `0.000000` are refused; `1` and `1.0` … `1.000000` are accepted).
+pub fn valid_probability(p: &str) -> bool {
+    let (int, frac) = match p.split_once('.') {
+        None => (p, None),
+        Some((i, f)) => (i, Some(f)),
+    };
+    let digits = |f: &str| {
+        (1..=MAX_P_FRACTION_DIGITS).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())
+    };
+    match (int, frac) {
+        ("0", Some(f)) => digits(f) && f.bytes().any(|b| b != b'0'),
+        ("1", None) => true,
+        ("1", Some(f)) => digits(f) && f.bytes().all(|b| b == b'0'),
+        _ => false,
+    }
+}
+
+/// A fault's `target` (key 3): one card, one service on it and, optionally, one instance of that service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaultTarget {
+    /// Key 1.
+    pub node_id: NodeId,
+    /// Key 2: [`valid_service`].
+    pub service: String,
+    /// Key 3: [`valid_instance`].
+    pub instance: Option<String>,
+}
+
+/// A fault's `action` (key 4; SEAM-17 §3.18.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FaultAction {
+    /// Code 1: `delay{ms}`, [`FAULT_DELAY_MS`].
+    Delay {
+        /// Milliseconds.
+        ms: u64,
+    },
+    /// Code 2: `error{code}`, [`valid_error_code`].
+    Error {
+        /// A SEAM-20 code name.
+        code: String,
+    },
+    /// Code 3.
+    KillProcess,
+    /// Code 4.
+    DropConnection,
+    /// Code 5: `exhaust_budget{resource}`, [`valid_instance`].
+    ExhaustBudget {
+        /// The budget's resource name.
+        resource: String,
+    },
+    /// Code 6.
+    WithholdDestination,
+    /// Code 7: `reorder{window}`, [`FAULT_REORDER_WINDOW`].
+    Reorder {
+        /// Events.
+        window: u64,
+    },
+    /// Code 8.
+    Crash,
+}
+
+/// A fault's `trigger` (key 5; SEAM-17 §3.18.6, seeded for reproducibility).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FaultTrigger {
+    /// Code 1.
+    Always,
+    /// Code 2: `nth{n}`, [`FAULT_NTH`].
+    Nth {
+        /// The hit that fires.
+        n: u64,
+    },
+    /// Code 3: `probability{p, seed}`, [`valid_probability`].
+    Probability {
+        /// The exact decimal text as sent.
+        p: String,
+        /// The seed.
+        seed: u64,
+    },
+    /// Code 4: `after{ms}`, [`FAULT_AFTER_MS`].
+    After {
+        /// Milliseconds.
+        ms: u64,
+    },
+}
+
+/// A fault's `lifetime` (key 6; SEAM-17 §3.18.6, "bounded; ≤ 1 h"): both members required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultLifetime {
+    /// Key 1: [`FAULT_MAX_HITS`].
+    pub max_hits: u64,
+    /// Key 2: [`FAULT_EXPIRES_MS`], relative to the card's receipt of the request.
+    pub expires_ms: u64,
+}
+
+impl FaultLifetime {
+    /// Whether both members are within their bounds (the card's own check, after the target).
+    pub fn within_bounds(&self) -> bool {
+        FAULT_MAX_HITS.contains(&self.max_hits) && FAULT_EXPIRES_MS.contains(&self.expires_ms)
+    }
+}
+
+/// A fault's `cleanup` (key 7; SEAM-17 §3.18.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultCleanup {
+    /// Code 1.
+    Auto,
+    /// Code 2.
+    OnSessionStop,
+}
+
+impl FaultCleanup {
+    /// The wire code.
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Auto => 1,
+            Self::OnSessionStop => 2,
+        }
+    }
+
+    /// The cleanup of wire code `c`.
+    pub fn from_code(c: u64) -> Option<Self> {
+        match c {
+            1 => Some(Self::Auto),
+            2 => Some(Self::OnSessionStop),
+            _ => None,
+        }
+    }
+}
+
+/// The `dev.faults.arm` request body (see the section comment above).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevFaultArm {
+    /// Key 1: the console's `D/faults` `seq` within the development session (key 14.4).
+    pub seq: std::num::NonZeroU32,
+    /// Key 2: [`valid_failpoint`] (checked by the card, not the decoder).
+    pub failpoint: String,
+    /// Key 3.
+    pub target: FaultTarget,
+    /// Key 4.
+    pub action: FaultAction,
+    /// Key 5.
+    pub trigger: FaultTrigger,
+    /// Key 6: [`FaultLifetime::within_bounds`] (checked by the card, not the decoder).
+    pub lifetime: FaultLifetime,
+    /// Key 7.
+    pub cleanup: FaultCleanup,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+/// Refuses an entry of a fault's nested map outside keys `1..=last` (an unknown key there is refused, never ignored).
+fn strict_map<'a>(
+    v: &'a DValue,
+    last: u64,
+    not_a_map: &'static str,
+) -> Res<&'a [(DValue, DValue)]> {
+    let e = nested_map(v, not_a_map)?;
+    if e.iter()
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=last).contains(n)))
+    {
+        return Err(BodyError::UnknownKey);
+    }
+    Ok(e)
+}
+
+impl FaultAction {
+    const fn code(&self) -> u64 {
+        match self {
+            Self::Delay { .. } => 1,
+            Self::Error { .. } => 2,
+            Self::KillProcess => 3,
+            Self::DropConnection => 4,
+            Self::ExhaustBudget { .. } => 5,
+            Self::WithholdDestination => 6,
+            Self::Reorder { .. } => 7,
+            Self::Crash => 8,
+        }
+    }
+
+    fn within_bounds(&self) -> bool {
+        match self {
+            Self::Delay { ms } => FAULT_DELAY_MS.contains(ms),
+            Self::Error { code } => valid_error_code(code),
+            Self::ExhaustBudget { resource } => valid_instance(resource),
+            Self::Reorder { window } => FAULT_REORDER_WINDOW.contains(window),
+            Self::KillProcess | Self::DropConnection | Self::WithholdDestination | Self::Crash => {
+                true
+            }
+        }
+    }
+
+    fn value(&self) -> DValue {
+        let mut m = vec![(u(1), u(self.code()))];
+        match self {
+            Self::Delay { ms } => m.push((u(2), u(*ms))),
+            Self::Reorder { window } => m.push((u(2), u(*window))),
+            Self::Error { code } => m.push((u(2), DValue::Text(code.clone()))),
+            Self::ExhaustBudget { resource } => m.push((u(2), DValue::Text(resource.clone()))),
+            Self::KillProcess | Self::DropConnection | Self::WithholdDestination | Self::Crash => {}
+        }
+        DValue::Map(m)
+    }
+
+    fn decode(v: &DValue) -> Res<FaultAction> {
+        const ARG: &str =
+            "key 4.2 is missing, of the wrong type, or present for an action without an argument";
+        let e = strict_map(v, 2, "key 4 action is not a map")?;
+        let code = uint(
+            need(e, 1, "key 4.1 action code is missing")?,
+            "key 4.1 is not a uint",
+        )?;
+        let arg = field(e, 2);
+        let n = || arg.ok_or(BodyError::Rule(ARG)).and_then(|a| uint(a, ARG));
+        let t = || {
+            arg.ok_or(BodyError::Rule(ARG))
+                .and_then(|a| text(a, ARG))
+                .map(str::to_owned)
+        };
+        let none = |a: FaultAction| {
+            if arg.is_some() {
+                Err(BodyError::Rule(ARG))
+            } else {
+                Ok(a)
+            }
+        };
+        let a = match code {
+            1 => FaultAction::Delay { ms: n()? },
+            2 => FaultAction::Error { code: t()? },
+            3 => none(FaultAction::KillProcess)?,
+            4 => none(FaultAction::DropConnection)?,
+            5 => FaultAction::ExhaustBudget { resource: t()? },
+            6 => none(FaultAction::WithholdDestination)?,
+            7 => FaultAction::Reorder { window: n()? },
+            8 => none(FaultAction::Crash)?,
+            _ => return Err(BodyError::Rule("key 4.1 action code is not 1-8")),
+        };
+        Ok(a)
+    }
+}
+
+impl FaultTrigger {
+    const fn code(&self) -> u64 {
+        match self {
+            Self::Always => 1,
+            Self::Nth { .. } => 2,
+            Self::Probability { .. } => 3,
+            Self::After { .. } => 4,
+        }
+    }
+
+    fn within_bounds(&self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Nth { n } => FAULT_NTH.contains(n),
+            Self::Probability { p, seed: _ } => valid_probability(p),
+            Self::After { ms } => FAULT_AFTER_MS.contains(ms),
+        }
+    }
+
+    fn value(&self) -> DValue {
+        let mut m = vec![(u(1), u(self.code()))];
+        match self {
+            Self::Always => {}
+            Self::Nth { n } => m.push((u(2), u(*n))),
+            Self::After { ms } => m.push((u(2), u(*ms))),
+            Self::Probability { p, seed } => {
+                m.push((u(2), DValue::Text(p.clone())));
+                m.push((u(3), u(*seed)));
+            }
+        }
+        DValue::Map(m)
+    }
+
+    fn decode(v: &DValue) -> Res<FaultTrigger> {
+        const ARG: &str =
+            "key 5.2 is missing, of the wrong type, or present for a trigger without an argument";
+        const SEED: &str =
+            "key 5.3 seed is missing, not a uint, or present for a trigger other than probability";
+        let e = strict_map(v, 3, "key 5 trigger is not a map")?;
+        let code = uint(
+            need(e, 1, "key 5.1 trigger code is missing")?,
+            "key 5.1 is not a uint",
+        )?;
+        let (arg, seed) = (field(e, 2), field(e, 3));
+        if seed.is_some() != (code == 3) {
+            return Err(BodyError::Rule(SEED));
+        }
+        let n = || arg.ok_or(BodyError::Rule(ARG)).and_then(|a| uint(a, ARG));
+        let t = match code {
+            1 if arg.is_none() => FaultTrigger::Always,
+            2 => FaultTrigger::Nth { n: n()? },
+            3 => FaultTrigger::Probability {
+                p: text(arg.ok_or(BodyError::Rule(ARG))?, ARG)?.to_owned(),
+                seed: uint(seed.ok_or(BodyError::Rule(SEED))?, SEED)?,
+            },
+            4 => FaultTrigger::After { ms: n()? },
+            1 => return Err(BodyError::Rule(ARG)),
+            _ => return Err(BodyError::Rule("key 5.1 trigger code is not 1-4")),
+        };
+        Ok(t)
+    }
+}
+
+impl DevFaultArm {
+    /// The forms and bounds the decoder checks: everything but the lifetime bounds and the failpoint form.
+    fn check_shape(&self) -> Res<()> {
+        if !valid_service(&self.target.service) {
+            return Err(BodyError::Rule(
+                "key 3.2 service is not 1-64 bytes of [a-z0-9._@-] starting with a letter",
+            ));
+        }
+        if !self.target.instance.as_deref().is_none_or(valid_instance) {
+            return Err(BodyError::Rule(
+                "key 3.3 instance is not 1-64 bytes of [a-z0-9._-]",
+            ));
+        }
+        if !self.action.within_bounds() {
+            return Err(BodyError::Rule("key 4 action argument is out of bounds"));
+        }
+        if !self.trigger.within_bounds() {
+            return Err(BodyError::Rule("key 5 trigger argument is out of bounds"));
+        }
+        Ok(())
+    }
+
+    /// Every form and bound of the body, the two the card checks itself included (the console's create).
+    ///
+    /// # Errors
+    /// `Rule` naming the first member out of its form or bounds.
+    pub fn validate(&self) -> Result<(), BodyError> {
+        self.check_shape()?;
+        if !self.lifetime.within_bounds() {
+            return Err(BodyError::Rule(
+                "key 6 lifetime is not max_hits 1-1000000 and expires_ms 1-3600000",
+            ));
+        }
+        if !valid_failpoint(&self.failpoint) {
+            return Err(BodyError::Rule(
+                "key 2 failpoint is not <domain>.<step>.<point>",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for what the decoder refuses (a service, instance, action or trigger out of its form or bounds);
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check_shape()?;
+        let mut target = vec![
+            (u(1), bytes(self.target.node_id.as_bytes())),
+            (u(2), DValue::Text(self.target.service.clone())),
+        ];
+        if let Some(i) = &self.target.instance {
+            target.push((u(3), DValue::Text(i.clone())));
+        }
+        encode_body(
+            vec![
+                (u(1), u(u64::from(self.seq.get()))),
+                (u(2), DValue::Text(self.failpoint.clone())),
+                (u(3), DValue::Map(target)),
+                (u(4), self.action.value()),
+                (u(5), self.trigger.value()),
+                (
+                    u(6),
+                    DValue::Map(vec![
+                        (u(1), u(self.lifetime.max_hits)),
+                        (u(2), u(self.lifetime.expires_ms)),
+                    ]),
+                ),
+                (u(7), u(self.cleanup.code())),
+            ],
+            &self.critical_keys,
+            DEV_FAULT_ARM_LAST,
+        )
+    }
+
+    /// Decode a `dev.faults.arm` request body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (a nested map's unknown key), `Rule` (a missing key, a wrong
+    /// type, a `seq` of 0 or above `u32::MAX`, a node ID that is not 16 bytes or all zero, an unknown code, a
+    /// service, instance, action or trigger out of its form or bounds). The lifetime bounds and the failpoint form
+    /// are left to the caller ([`FaultLifetime::within_bounds`], [`valid_failpoint`]).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevFaultArm, BodyError> {
+        const NODE: &str = "key 3.1 node_id is not a 16-byte ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_FAULT_ARM_LAST, "the fault arm body is not a map")?;
+        let seq = u32::try_from(uint(
+            b.need(1, "key 1 seq is missing")?,
+            "key 1 seq is not a uint",
+        )?)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or(BodyError::Rule("key 1 seq is not 1..=u32::MAX"))?;
+        let t = strict_map(
+            b.need(3, "key 3 target is missing")?,
+            3,
+            "key 3 target is not a map",
+        )?;
+        let target = FaultTarget {
+            node_id: NodeId::from_bytes(id16(need(t, 1, "key 3.1 node_id is missing")?, NODE)?)
+                .map_err(|_| BodyError::Rule(NODE))?,
+            service: text(
+                need(t, 2, "key 3.2 service is missing")?,
+                "key 3.2 is not text",
+            )?
+            .to_owned(),
+            instance: field(t, 3)
+                .map(|i| text(i, "key 3.3 is not text").map(str::to_owned))
+                .transpose()?,
+        };
+        let l = strict_map(
+            b.need(6, "key 6 lifetime is missing")?,
+            2,
+            "key 6 lifetime is not a map",
+        )?;
+        let r = DevFaultArm {
+            seq,
+            failpoint: text(
+                b.need(2, "key 2 failpoint is missing")?,
+                "key 2 failpoint is not text",
+            )?
+            .to_owned(),
+            target,
+            action: FaultAction::decode(b.need(4, "key 4 action is missing")?)?,
+            trigger: FaultTrigger::decode(b.need(5, "key 5 trigger is missing")?)?,
+            lifetime: FaultLifetime {
+                max_hits: uint(
+                    need(l, 1, "key 6.1 max_hits is missing")?,
+                    "key 6.1 is not a uint",
+                )?,
+                expires_ms: uint(
+                    need(l, 2, "key 6.2 expires_ms is missing")?,
+                    "key 6.2 is not a uint",
+                )?,
+            },
+            cleanup: FaultCleanup::from_code(uint(
+                b.need(7, "key 7 cleanup is missing")?,
+                "key 7 cleanup is not a uint",
+            )?)
+            .ok_or(BodyError::Rule("key 7 cleanup is not 1-2"))?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check_shape()?;
+        Ok(r)
+    }
+}
+
+/// The `dev.faults.arm` answer's `state` (key 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultArmState {
+    /// Code 1: the fault is in the card's armed registry.
+    Armed,
+}
+
+impl FaultArmState {
+    /// The wire code.
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Armed => 1,
+        }
+    }
+
+    /// The state of wire code `c`.
+    pub fn from_code(c: u64) -> Option<Self> {
+        match c {
+            1 => Some(Self::Armed),
+            _ => None,
+        }
+    }
+}
+
+/// The `dev.faults.arm` 200 body: `{1: armed_id, 2: expires_in_ms, 3: state}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevFaultArmed {
+    /// Key 1: the card's ID of the armed entry, unique within the agent process; a repeat of the same arm answers
+    /// the same ID.
+    pub armed_id: NonZeroU64,
+    /// Key 2: the time left before the entry's monotonic deadline, in milliseconds, at the answer (0..=3 600 000).
+    pub expires_in_ms: u64,
+    /// Key 3.
+    pub state: FaultArmState,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevFaultArmed {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for an `expires_in_ms` above 3 600 000; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        if self.expires_in_ms > *FAULT_EXPIRES_MS.end() {
+            return Err(BodyError::Rule("key 2 expires_in_ms is above 3600000"));
+        }
+        encode_body(
+            vec![
+                (u(1), u(self.armed_id.get())),
+                (u(2), u(self.expires_in_ms)),
+                (u(3), u(self.state.code())),
+            ],
+            &self.critical_keys,
+            DEV_FAULT_ARMED_LAST,
+        )
+    }
+
+    /// Decode a `dev.faults.arm` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, an `armed_id` of 0, an `expires_in_ms` above
+    /// 3 600 000, an unknown state).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevFaultArmed, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_FAULT_ARMED_LAST,
+            "the fault arm answer is not a map",
+        )?;
+        let expires_in_ms = uint(
+            b.need(2, "key 2 expires_in_ms is missing")?,
+            "key 2 expires_in_ms is not a uint",
+        )?;
+        if expires_in_ms > *FAULT_EXPIRES_MS.end() {
+            return Err(BodyError::Rule("key 2 expires_in_ms is above 3600000"));
+        }
+        Ok(DevFaultArmed {
+            armed_id: nonzero(
+                b.need(1, "key 1 armed_id is missing")?,
+                "key 1 armed_id is not a uint >= 1",
+            )?,
+            expires_in_ms,
+            state: FaultArmState::from_code(uint(
+                b.need(3, "key 3 state is missing")?,
+                "key 3 state is not a uint",
+            )?)
+            .ok_or(BodyError::Rule("key 3 state is not 1 (armed)"))?,
+            critical_keys: b.critical.clone(),
+        })
     }
 }

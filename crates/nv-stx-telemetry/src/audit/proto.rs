@@ -221,6 +221,9 @@ pub struct LiveSource {
     /// Process boot epoch.
     #[prost(uint64, tag = "3")]
     pub boot_epoch: u64,
+    /// 16-byte `ConsoleId`: the producer of a C1 event (then `node_id` is empty); empty on every other stream.
+    #[prost(bytes = "vec", tag = "4")]
+    pub console_id: Vec<u8>,
 }
 
 /// `OriginalSource`.
@@ -553,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -567,6 +570,18 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00020002 `io.replay.record_quarantined` (SEAM-05).
+        #[prost(message, tag = "131074")]
+        IoReplayRecordQuarantined(super::IoReplayRecordQuarantined),
+        /// 0x00080004 `ext.installation.activating` (SEAM-16).
+        #[prost(message, tag = "524292")]
+        ExtInstallationActivating(super::ExtInstallationChange),
+        /// 0x00080005 `ext.installation.activated` (SEAM-16).
+        #[prost(message, tag = "524293")]
+        ExtInstallationActivated(super::ExtInstallationChange),
+        /// 0x00080006 `ext.installation.failed` (SEAM-16).
+        #[prost(message, tag = "524294")]
+        ExtInstallationFailed(super::ExtInstallationChange),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -585,6 +600,15 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000C `mgt.recovery.policy_set` (SEAM-17; WP-D1-18 slice 1a).
+        #[prost(message, tag = "458764")]
+        MgtRecoveryPolicySet(super::MgtRecoveryPolicySet),
+        /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458765")]
+        MgtAccountCreated(super::MgtAccountChanged),
+        /// 0x0007000E `mgt.account.disabled` (SEAM-17; S0.7 WP-M0-07 task 7).
+        #[prost(message, tag = "458766")]
+        MgtAccountDisabled(super::MgtAccountChanged),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -597,9 +621,27 @@ pub mod audit_details {
         /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
         #[prost(message, tag = "720900")]
         ConDelegationUpdated(super::ConDelegationUpdated),
+        /// 0x000B000B `con.desired_state.updated` (SEAM-23; WP-D1-01 T5).
+        #[prost(message, tag = "720907")]
+        ConDesiredStateUpdated(super::ConDesiredStateUpdated),
+        /// 0x000B000D `con.dev_session.invalidated` (SEAM-23; WP-D1-01 T6b).
+        #[prost(message, tag = "720909")]
+        ConDevSessionInvalidated(super::ConDevSessionInvalidated),
+        /// 0x000B000E `con.admin.role_changed` (SEAM-23; WP-D1-01 T3).
+        #[prost(message, tag = "720910")]
+        ConAdminRoleChanged(super::ConAdminRoleChanged),
+        /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
+        #[prost(message, tag = "720914")]
+        ConDeviceGroupChanged(super::ConDeviceGroupChanged),
+        /// 0x000B0013 `con.source.changed` (SEAM-23; WP-D3-29 task 2).
+        #[prost(message, tag = "720915")]
+        ConSourceChanged(super::ConSourceChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
+        /// 0x000C0002 `tel.audit.refusal_ceiling_reached` (SEAM-18).
+        #[prost(message, tag = "786434")]
+        TelAuditRefusalCeilingReached(super::TelAuditRefusalCeilingReached),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -622,6 +664,8 @@ pub enum MgtOrigin {
     ConsoleChannel = 4,
     /// `recovery`.
     Recovery = 5,
+    /// `http_console`: the console's own `console.api` (C1).
+    HttpConsole = 6,
 }
 
 /// `MgtCommon` (SEAM-17 §3.23).
@@ -675,6 +719,23 @@ pub struct MgtTrustUpdated {
     pub policy_class: String,
 }
 
+/// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryPolicySet {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced policy's generation; 0 when there was none.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation` + 1.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 1..=8 SHA-256 digests of 32 bytes each (the keys' `key_id`s), in policy order.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_ids: Vec<u8>,
+}
+
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MgtTrustReprovisioned {
@@ -696,6 +757,21 @@ pub struct MgtTrustReprovisioned {
     /// The `0x8011` records whose generation could not be read.
     #[prost(uint32, tag = "6")]
     pub unreadable_skipped: u32,
+}
+
+/// `MgtAccountChanged` (S0.7 WP-M0-07 task 7), the details of `mgt.account.created` and `mgt.account.disabled`: never
+/// the login, the password or its verifier.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtAccountChanged {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the account's `PrincipalId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
+    #[prost(uint32, tag = "3")]
+    pub role_set: u32,
 }
 
 /// `LocalOnlyTransport`.
@@ -856,6 +932,34 @@ pub struct ConBindingActivated {
     pub alg_desired_state: String,
 }
 
+/// `ConDesiredStateUpdated` (SEAM-23 §3.15.2): the revision replaced and the new one.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDesiredStateUpdated {
+    /// The revision replaced: 0 = absent (first PUT); a revision is never 0 (SEAM-18 §3.5 presence).
+    #[prost(uint64, tag = "1")]
+    pub from_revision: u64,
+    /// At least 1 and greater than `from_revision`.
+    #[prost(uint64, tag = "2")]
+    pub to_revision: u64,
+}
+
+/// `ConDevSessionInvalidated` (SEAM-23 §3.20.1): the card, its pin and what its HELLO showed.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionInvalidated {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// At least 1: the session's pin for the card.
+    #[prost(uint64, tag = "2")]
+    pub pinned_epoch: u64,
+    /// At least 1: the HELLO's development epoch.
+    #[prost(uint64, tag = "3")]
+    pub observed_epoch: u64,
+    /// 0-4: the HELLO's mode code.
+    #[prost(uint32, tag = "4")]
+    pub observed_mode: u32,
+}
+
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConDelegationUpdated {
@@ -879,6 +983,46 @@ pub struct ConDelegationUpdated {
     pub effective_groups: Vec<u8>,
 }
 
+/// `ConDeviceGroupChanged` (SEAM-23 §3.24; nv-stx3's ruling D329g-R7): the group is the envelope's target, never its
+/// name here.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDeviceGroupChanged {
+    /// 1-3: 1 created, 2 renamed, 3 deleted.
+    #[prost(uint32, tag = "1")]
+    pub change: u32,
+}
+
+/// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
+/// allowed hosts or the credential reference.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConSourceChanged {
+    /// 16 bytes, the `PackageSourceId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub source_id: Vec<u8>,
+    /// 1-3: 1 created, 2 updated, 3 deleted.
+    #[prost(uint32, tag = "2")]
+    pub change: u32,
+}
+
+/// `ConAdminRoleChanged` (SEAM-23 §11 presets; WP-D1-01 T3): role codes are the console store's `0xC002` role byte
+/// (1 `console.admin`, 2 `console.read-only`); IDs and codes only, never a login, password, verifier, session or
+/// credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConAdminRoleChanged {
+    /// 16 bytes, the acting administrator's `PrincipalId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub actor: Vec<u8>,
+    /// 16 bytes, the administrator changed (`PrincipalId`).
+    #[prost(bytes = "vec", tag = "2")]
+    pub target: Vec<u8>,
+    /// 1-255 when present: the stored role code before; absent on a create.
+    #[prost(uint32, optional, tag = "3")]
+    pub from_role: Option<u32>,
+    /// 1-2 when present: the role set, never `from_role`; absent only on a remove, so never both absent.
+    #[prost(uint32, optional, tag = "4")]
+    pub to_role: Option<u32>,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -891,9 +1035,29 @@ pub struct ConBindingRemoved {
     /// At least 1 (`0x8021` key 6).
     #[prost(uint64, tag = "3")]
     pub binding_generation: u64,
-    /// 1-8, the `0x8023` key 11 claim-cause code.
+    /// 1-8, the `0x8023` key 11 claim-cause code; 0 in the unregister form.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+    /// The unregister form (SEAM-23 §3.7.3): 1 active, 3 revoked or 4 removed (`0x8021` key 14 before); else 0.
+    #[prost(uint32, tag = "5")]
+    pub from_state: u32,
+    /// The unregister form: `0x8021` key 7, 0 when never established; else 0.
+    #[prost(uint64, tag = "6")]
+    pub credential_generation: u64,
+    /// The unregister form: true exactly when `from_state` is 4 (a no-op, SEAM-13 §3.3 item 8).
+    #[prost(bool, tag = "7")]
+    pub unchanged: bool,
+    /// The unregister form: 1 local; else 0.
+    #[prost(uint32, tag = "8")]
+    pub initiator: u32,
+}
+
+/// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelAuditRefusalCeilingReached {
+    /// At least 1.
+    #[prost(uint64, tag = "1")]
+    pub ceiling: u64,
 }
 
 /// `TelAuditReserveTierChanged`.
@@ -925,6 +1089,47 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoReplayRecordQuarantined {
+    /// 16 bytes, SEAM-04 `SegmentId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub segment_id: Vec<u8>,
+    /// The record's offset in its segment.
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// The quarantined span's length; 0 = to the segment's end.
+    #[prost(uint64, tag = "3")]
+    pub len: u64,
+    /// The SEAM-20 `ErrorCode` that refused it; never 0.
+    #[prost(uint32, tag = "4")]
+    pub reason_code: u32,
+    /// Empty, or 16 bytes, SEAM-02 `CommitId`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
+    /// Empty, or 16 bytes, `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub internal_generation: Vec<u8>,
+}
+
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
+/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationChange {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` (SHA-256 of the canonical manifest).
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation being activated.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
+    #[prost(string, tag = "4")]
+    pub code: String,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).
@@ -991,8 +1196,8 @@ pub struct AuditRef {
     /// 16 bytes, not all zero; required.
     #[prost(bytes = "vec", tag = "2")]
     pub event_id: Vec<u8>,
-    /// Exactly one position.
-    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7")]
+    /// Exactly one position. Every member's tag is listed here: prost silently drops a member whose tag is missing.
+    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7, 8")]
     pub position: Option<audit_ref::Position>,
 }
 
@@ -1016,6 +1221,9 @@ pub mod audit_ref {
         /// K1, V1 or C1.
         #[prost(message, tag = "7")]
         External(super::ExternalPosition),
+        /// T1, carried by a commit's carrier record before its outbox commit order is assigned (S6.20 E3b-1).
+        #[prost(message, tag = "8")]
+        Carried(super::CarriedPosition),
     }
 }
 
@@ -1072,4 +1280,13 @@ pub struct ExternalPosition {
     /// The store's log index.
     #[prost(uint64, tag = "2")]
     pub index: u64,
+}
+
+/// `CarriedPosition` (S6.20 E3b-1): the T1 event was durably admitted by the fdatasync of commit `commit_id`'s
+/// carrier record; a reader resolves it to its outbox position through SEAM-03 `PublicationMarker(commit_id)`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CarriedPosition {
+    /// 16 bytes, a SEAM-02 `CommitId`, not all zero; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
 }

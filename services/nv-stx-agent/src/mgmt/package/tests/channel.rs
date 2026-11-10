@@ -326,7 +326,9 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
     use nv_stx_console_proto::binding::ConsoleRole;
     use nv_stx_console_proto::envelope::{ChannelOp, ChannelRequest, HttpMethod, RequestHeader};
     use nv_stx_console_proto::frame::{DEFAULT_MAX_FRAME_BODY, FrameHeader, FrameType, HEADER_LEN};
-    use nv_stx_console_proto::hello::{ChannelLimits, CredentialStatus, FeatureSet, HelloAck};
+    use nv_stx_console_proto::hello::{
+        ChannelLimits, CredentialStatus, FeatureSet, HelloAck, ModeCode,
+    };
     use nv_stx_console_proto::session::{CHANNEL_CONTENT_TYPE, CHANNEL_SUFFIX};
     use nv_stx_identity::tls::console::ConsolePin;
     use nv_stx_types::id::{ChannelSessionId, ConsoleId};
@@ -395,9 +397,16 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         delegation_revision: 1,
         delegated_actions: vec![ActionGroup::Observe, ActionGroup::Packages],
         revoked_credential_floor: None,
+        desired_state_revision_seen: None,
         key_epoch: 1,
         chain: Vec::new(),
         journal_high_seq: 0,
+        // the binding's own role (T6c) and the node's mode and epoch for the HELLO (T6a): a production card
+        console_role: ConsoleRole::Production,
+        mode: ModeCode::Production,
+        development_epoch: NonZeroU64::MIN,
+        loaded_core: [0; 32],
+        core_generation: 0,
     };
     let keys = mk_store(&d.0.join("mk"));
     let renew_journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -422,6 +431,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         heartbeat_ms: NonZeroU64::new(30_000).unwrap(),
         renew_nonce: [5; 32],
         console_time_ms: 0,
+        // no `channel.dev`: this session serves the upload routes only
+        features_enabled: None,
         critical_keys: Vec::new(),
     };
     let (node_id, g, cg) = (t.node_id, t.g, t.credential_generation);
@@ -443,6 +454,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
             expected_revision: None,
             headers: Vec::new(),
             ttl_ms: 30_000,
+            // key 14 is only for a dev.* op
+            dev: None,
             body: BodyDescriptor::Empty,
             critical_keys: Vec::new(),
         }
@@ -567,4 +580,44 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
     // the console delegate's session is not the node administrator's
     let id = body(&answers[2])["upload_id"].as_str().unwrap().to_owned();
     assert_eq!(get(&h, &admin, &id).0, 404);
+}
+
+/// CT-MGT-69 (off-card half, allow; nv-stx3's SEAM-17/23 ruling C1-C4): over the console channel `system.trust.get`
+/// (group `observe`) runs the local route's handler body: the same body byte for byte, `application/json` and the
+/// same ETag, for the operator policy at generation 7.
+#[test]
+fn the_channel_trust_get_answers_what_the_local_route_answers() {
+    use nv_stx_console_proto::envelope::ResponseHeader;
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    let d = tmp("trust-channel");
+    let (h, operator, _) = trust_host(&d.0);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    let (_, admin) = tokens(&h);
+    let (status, head, local) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{local}");
+    assert!(head.contains("etag: \"7\"\r\n"), "{head}");
+    let resp = call(
+        &h,
+        BINDING,
+        op(
+            ActionGroup::Observe,
+            "GET",
+            TRUST_PATH.to_owned(),
+            None,
+            Vec::new(),
+            b"",
+        ),
+    );
+    assert_eq!((resp.http_status, code(&resp)), (200, None), "{resp:?}");
+    assert_eq!(
+        resp.headers,
+        vec![
+            (ResponseHeader::ContentType, "application/json".to_owned()),
+            (ResponseHeader::Etag, "\"7\"".to_owned()),
+        ]
+    );
+    let BodyDescriptor::Inline(b) = resp.body else {
+        panic!("an inline trust view")
+    };
+    assert_eq!(String::from_utf8(b).unwrap(), local);
 }

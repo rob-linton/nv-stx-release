@@ -1,8 +1,8 @@
-//! The bed lb's log (WP-D0-11 PR-3; bed-file-identity builds only): one `nvstx.log.v1` line per event (SEAM-18 §3.4;
-//! the encoder and its sensitivity filter are `nv_stx_telemetry::log`), replacing the stderr fmt subscriber of the XO
-//! ruling of 6 November 2026. Lines go to stderr until the admitted stage spool (`identity.files.stage_spool`, PR-2b)
-//! is attached, then to its bounded `log.v1.jsonl` (rotated once at [`LOG_FILE_CAP`]). Also the spool's bounded file,
-//! which `pipeline::stage` writes its stage lines through. Lb owner: nv-stx8 (WP-D0-16).
+//! The bed lb's log spool (WP-D0-11 PR-3; bed-file-identity builds only). Every build's subscriber (`crate::log`,
+//! S1.23) writes one `nvstx.log.v1` line per event; in a bed build its sink is [`LOG`]: stderr until the admitted stage
+//! spool (`identity.files.stage_spool`, PR-2b) is attached, then the spool's bounded `log.v1.jsonl` (rotated once at
+//! [`LOG_FILE_CAP`]). Also the spool's bounded file, which `pipeline::stage` writes its stage lines through. Lb owner:
+//! nv-stx8 (WP-D0-16).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, SystemTime};
 
-use nv_stx_telemetry::log::{Producer, encode_event};
+use crate::log::{LineSink, Stderr};
 
 /// The `nvstx.log.v1` file in the spool directory.
 pub(crate) const LOG_FILE: &str = "log.v1.jsonl";
@@ -101,6 +100,17 @@ pub(crate) enum Lines {
     /// `nvstx.log.v1` lines: a drop counts in `nvstx_tel_log_dropped_total{reason}` and a `log.gap` record follows.
     Log,
 }
+
+// CT-TEL-20: the two tracing field names in `Lines::gap` are registered metrics; removing either registry row (or
+// renaming it) fails this build.
+const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
+    nv_stx_telemetry::metric::metrics::TEL_SPANS_DROPPED_TOTAL.name,
+    "nvstx_tel_spans_dropped_total"
+));
+const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
+    nv_stx_telemetry::metric::metrics::TEL_LOG_DROPPED_TOTAL.name,
+    "nvstx_tel_log_dropped_total"
+));
 
 impl Lines {
     /// The loss report, written once the queue has drained again (so it has room), from the writer thread.
@@ -259,7 +269,7 @@ impl LogSink {
         Self(Mutex::new(None))
     }
 
-    fn write_line(&self, line: &[u8]) {
+    fn write_line_or_stderr(&self, line: &[u8]) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(w) = writer.as_ref() {
             match w.send(line.to_vec()) {
@@ -268,7 +278,7 @@ impl LogSink {
             }
         }
         drop(writer);
-        let _ = io::stderr().write_all(line);
+        Stderr.write_line(line);
     }
 
     /// Sends the following lines to the log file in `dir` (the admitted stage spool).
@@ -298,40 +308,14 @@ impl LogSink {
     }
 }
 
-/// The process's log sink, which the bed build's subscriber writes through.
+impl LineSink for LogSink {
+    fn write_line(&self, line: &[u8]) {
+        self.write_line_or_stderr(line);
+    }
+}
+
+/// The process's log sink, which the bed build's subscriber (`crate::log::install`) writes through.
 pub(crate) static LOG: LogSink = LogSink::new();
-
-/// The bed build's subscriber layer: each event as one `nvstx.log.v1` line into a [`LogSink`] (SEAM-18 §3.4; the
-/// encoder and its sensitivity filter are `nv_stx_telemetry::log`).
-#[derive(Debug)]
-pub(crate) struct LogLayer {
-    sink: &'static LogSink,
-    start: Instant,
-}
-
-impl LogLayer {
-    pub(crate) fn new(sink: &'static LogSink) -> Self {
-        Self {
-            sink,
-            start: Instant::now(),
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "SEAM-18 §3.4 `ts` is the producer's wall clock, informational: the bed-only record says `clk` unqualified; SEAM-06 TrustedTime is not wired to the log"
-    )]
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let producer = Producer { svc: "lb", boot: 0 };
-        let mono = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut line = String::with_capacity(512);
-        encode_event(&mut line, event, producer, SystemTime::now(), mono);
-        line.push('\n');
-        self.sink.write_line(line.as_bytes());
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -351,7 +335,8 @@ mod tests {
         let dir = temp("log");
         let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
         sink.attach(&dir).unwrap();
-        let sub = tracing_subscriber::registry().with(LogLayer::new(sink));
+        let sub = tracing_subscriber::registry().with(crate::log::LogLayer::new(sink));
+        crate::log::hold_a_second_dispatcher();
         tracing::subscriber::with_default(sub, || {
             tracing::error!(
                 err.code = "S3_INCOMPLETE_BODY",

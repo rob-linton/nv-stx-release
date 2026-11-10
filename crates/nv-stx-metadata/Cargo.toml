@@ -27,10 +27,21 @@ nv-stx-types  = { workspace = true }
 # SEAM-03 §3.5/§3.6.11: record bodies are proto3 via prost (pure serialization, INV-MD-59); policy class [product], as
 # for nv-stx-extension's nvwk/1 bodies.
 prost         = { workspace = true }
+# SEAM-03 OD-MD-17: the §3.5 value CRC32C, a pure hash crate (INV-MD-59); policy class [library], the workspace pin
+# (`std` only: no `ffi`, no `panic-handler`), as for nv-stx-format (D36 WP-D0-15). Run-time CPU detection.
+crc-fast      = { workspace = true }
 # Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
 zeroize       = { workspace = true }
 # SEAM-18 §3.2 (CT-TEL-03): the §3.16 `SigningKey` implements nv_stx_telemetry::scope::NeverEmit; L2 -> L1, downward
 nv-stx-telemetry = { workspace = true }
+# S1.23 P11 (SEAM-03 OD-MD-29): the `catalog` module, the one parser of the `nv-stx.bed-metadata-source.v1` document,
+# moved here from CP-019 so nv-stx-lb can read the same root-signed catalog without linking CP-019. Pure parsing, no
+# I/O (INV-MD-59): serde/serde_json read the JSON (policy class [library], as for nv-stx-package's manifest), and
+# SEAM-04's `desc::AttachmentClass` (L2 -> L1, downward, pure codec) types the `pools[]` rows. The signature stays in
+# CP-019 (SEAM-13 `trust::verify_catalog`); this crate names no nv-stx-identity type.
+nv-stx-format = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
 
 # SEAM-01 §3.9 (0.30), INV-WS-40: `test-doubles` adds `MetadataScope::for_test`, a scope without a kernel-minted
 # context, for CP-019's real-TiKV test only. Sealed by `layers.toml [mint.dev-only]`: only CP-019's [dev-dependencies]

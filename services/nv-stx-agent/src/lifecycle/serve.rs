@@ -491,6 +491,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         &share,
         staging_budget,
     );
+    if let Some(p) = &packages {
+        // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
+        p.set_channel_config(mgmt::package::ChannelConfig {
+            node: node.node_id,
+            footprint: footprint.clone(),
+        });
+        // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
+        p.reconcile_upgrades(true);
+    }
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
@@ -499,6 +508,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_resource_policy(Some(resources))
         .with_packages(packages.clone())
         .with_footprint(footprint)
+        // S4.22 step 2: the agent's own rss/pss, read at request time, served at GET /v1/system/metrics
+        .with_metrics(Some(std::sync::Arc::new(
+            mgmt::metrics_read::HostMetrics::new(crate::footprint::HostSources),
+        )))
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
         // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
@@ -515,7 +528,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
-            .map(|c| std::sync::Arc::new(c.with_packages(packages.clone()))),
+            // T6a: the channel's HELLO reports the node's mode and development epoch
+            .map(|h| {
+                std::sync::Arc::new(
+                    h.with_devmode(devmode.clone())
+                        .with_packages(packages.clone()),
+                )
+            }),
         )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
@@ -525,25 +544,30 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
-    // S1.18 slice 1: the CP-023 provider supervisor, on its own thread, only when node.toml's interim [providers]
-    // hosts cp-023; nothing hosted never touches the provider socket path. A bed's provider account is the owner of
-    // its state root (the test-only bed-probe-root build)
+    // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
+    // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
+    // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
+    // root (the test-only bed-probe-root build)
     #[cfg(feature = "bed-probe-root")]
-    let provider_cfg = a.state_root.as_ref().map_or_else(
-        || mgmt::providers::SupervisorConfig::production(&runtime_dir),
-        |s| {
-            let uid =
-                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
-            mgmt::providers::SupervisorConfig::bed(s, uid)
-        },
-    );
+    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
+        a.state_root.as_ref().map_or_else(
+            || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
+            |s| {
+                let uid = std::fs::metadata(s)
+                    .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+                mgmt::providers::SupervisorConfig::bed(s, uid, spec)
+            },
+        )
+    };
     #[cfg(not(feature = "bed-probe-root"))]
-    let provider_cfg = mgmt::providers::SupervisorConfig::production(&runtime_dir);
-    let (provider_status, mut provider_supervisor) = mgmt::providers::Supervisor::start(
-        providers.hosts(mgmt::providers::INSTANCE),
-        provider_cfg,
-    );
-    let claim_host = claim_host.with_provider(provider_status);
+    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
+        mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+    };
+    let ([cp023_status, cp020_status], mut provider_supervisors) =
+        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+    let claim_host = claim_host
+        .with_provider(cp023_status)
+        .with_cp020_provider(cp020_status);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -651,6 +675,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::session::Authority::Cluster,
         ))
     });
+    // management is ready (READY=1 sent, agent.mgmt serving): a committing core upgrade this process entered
+    // completes within its gate (SEAM-19 §3.18.2 R6)
+    if let Some(p) = &claim_host.packages {
+        p.set_management_ready();
+    }
     let at_stop = std::sync::Arc::clone(&claim_host);
     // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
     if let Some(console) = claim_host.console.clone() {
@@ -659,6 +688,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // S1.6 S6-R27: agent.admin.local's trust reprovision replaces the same store's policy
     let admin_packages = claim_host.packages.clone();
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
+    // WP-D3-17 B3 (operator ruling q74 (c)): agent.svcadmit.local, a supervised unit's development leaf issued here from
+    // the held root (refused outside Development). Bound only with the state machine open and a supervised unit's
+    // account installed; a missing group or a refused bind leaves it absent, the safe side
+    let svcadmit_path = devmode
+        .clone()
+        .and_then(|dev| crate::service_admission::start(&runtime_dir, dev, node.node_id));
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
@@ -682,6 +717,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     });
+    // agent.recovery.local (SEAM-12 0x0003; SEAM-17 §3.19; WP-D1-18 slice 1b): the recovery login and status, its own
+    // accept thread, its connections on this runtime. A missing nvstx-recovery group or a refused bind leaves the node
+    // serving without it (no recovery login then)
+    let recovery_path = crate::recovery::socket::start(
+        &runtime_dir,
+        std::sync::Arc::clone(&at_stop),
+        tokio::runtime::Handle::current(),
+    );
     let _node = node;
     let _ownership = ownership;
     loop {
@@ -691,6 +734,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
                 if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &recovery_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &svcadmit_path {
                     let _ = std::fs::remove_file(p);
                 }
                 // a clean stop writes the refusal fold's outstanding counts (SEAM-18 §3.7)
@@ -706,8 +755,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                         );
                     }
                 }
-                // S1.18 slice 1: the provider supervisor ends off the runtime, sending SHUTDOWN on an open session
-                if let Some(sup) = provider_supervisor.take() {
+                // S1.18 slice 1: the provider supervisors end off the runtime, sending SHUTDOWN on an open session
+                for sup in std::mem::take(&mut provider_supervisors) {
                     let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
                 }
                 return stop(event, &notifier, watchdog);
