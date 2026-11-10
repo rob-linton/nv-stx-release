@@ -1,0 +1,1 @@
+{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"worm","kind":"worm_s3","endpoint":"https://worm.example:8443/a","planes":["audit"],"audit_ack":"durable"}]}

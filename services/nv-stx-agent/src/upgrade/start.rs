@@ -49,34 +49,43 @@ impl Check {
     }
 }
 
-/// The facts the agent has no source for yet (WP-D1-03 task 1). The product's [`NoSources`] fails each one closed; a
-/// test double supplies them.
-pub(crate) trait PlanSources {
-    /// `cpu_bsp_abi`: the staged core against the node's CPU, BSP and ABI.
-    fn cpu_bsp_abi(&self) -> Check;
-    /// `generations`: `(core_generation, config_generation)` from the journal, or the failing check. A config
-    /// generation of 0 is "no desired config applied yet" (XO ruling on SEAM-17, 9 November 2026).
-    fn generations(&self) -> Result<(u64, u64), Check>;
-    /// `resources`: the install's space and memory.
-    fn resources(&self) -> Check;
-    /// `drain`: whether running services must drain first.
-    fn drain(&self) -> Result<Drain, Check>;
+/// What one evaluation of the plan reads besides the node's own facts, taken fresh at every plan and every start
+/// (never cached across them): the host journal's frames, read under the start path's journal lock, and the staged
+/// core's kept manifest (`staged/<digest>.manifest.json`, checked against the artifact digest; `None` when it is
+/// missing, unreadable or not a manifest, which fails the checks that read it).
+pub(crate) struct PlanInputs<'a> {
+    pub(crate) frames: &'a [Frame],
+    pub(crate) manifest: Option<&'a nv_stx_package::ArtifactManifest>,
 }
 
-/// The product's sources today: none, so every plan fails closed.
+/// The node's facts the plan checks read (WP-D1-03 task 1). The product's are `upgrade::sources::CardSources`; a store
+/// opened without them has [`NoSources`], which fails each check closed; a test double supplies them.
+pub(crate) trait PlanSources {
+    /// `cpu_bsp_abi`: the staged core against the node's CPU, BSP and ABI.
+    fn cpu_bsp_abi(&self, i: &PlanInputs<'_>) -> Check;
+    /// `generations`: `(core_generation, config_generation)` from the journal, or the failing check. A config
+    /// generation of 0 is "no desired config applied yet" (XO ruling on SEAM-17, 9 November 2026).
+    fn generations(&self, i: &PlanInputs<'_>) -> Result<(u64, u64), Check>;
+    /// `resources`: the install's space and memory.
+    fn resources(&self, i: &PlanInputs<'_>) -> Check;
+    /// `drain`: whether running services must drain first.
+    fn drain(&self, i: &PlanInputs<'_>) -> Result<Drain, Check>;
+}
+
+/// The sources of a store opened without the card's (`PackageHost::open`): none, so every plan fails closed.
 pub(crate) struct NoSources;
 
 impl PlanSources for NoSources {
-    fn cpu_bsp_abi(&self) -> Check {
+    fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
         Check::no_source("cpu_bsp_abi")
     }
-    fn generations(&self) -> Result<(u64, u64), Check> {
+    fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
         Err(Check::no_source("generations"))
     }
-    fn resources(&self) -> Check {
+    fn resources(&self, _: &PlanInputs<'_>) -> Check {
         Check::no_source("resources")
     }
-    fn drain(&self) -> Result<Drain, Check> {
+    fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
         Err(Check::no_source("drain"))
     }
 }
@@ -204,8 +213,9 @@ pub(crate) fn generations_match(
     expected_core: u64,
     expected_config: u64,
     s: &dyn PlanSources,
+    i: &PlanInputs<'_>,
 ) -> Result<(), ErrorCode> {
-    match s.generations() {
+    match s.generations(i) {
         Ok((core, config)) if core == expected_core && config == expected_config => Ok(()),
         Ok(_) => Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
         Err(Check::Fail(c, _)) => Err(c),
@@ -234,8 +244,12 @@ fn record_check(c: &Check) -> PlanCheckRecord {
 
 /// The plan's `0x8041` record: `started` when every check passes, otherwise `failed_before_boundary` with the first
 /// failing check's code (returned too, `None` for a started plan).
-pub(crate) fn plan(t: &PlanTarget, s: &dyn PlanSources) -> (CoreUpgradeRecord, Option<ErrorCode>) {
-    let (generations, gen_check) = match s.generations() {
+pub(crate) fn plan(
+    t: &PlanTarget,
+    s: &dyn PlanSources,
+    i: &PlanInputs<'_>,
+) -> (CoreUpgradeRecord, Option<ErrorCode>) {
+    let (generations, gen_check) = match s.generations(i) {
         Ok(g) => (
             Some(g),
             Check::Pass(format!(
@@ -245,7 +259,7 @@ pub(crate) fn plan(t: &PlanTarget, s: &dyn PlanSources) -> (CoreUpgradeRecord, O
         ),
         Err(c) => (None, c),
     };
-    let (drain, drain_check) = match s.drain() {
+    let (drain, drain_check) = match s.drain(i) {
         Ok(d) => (
             d,
             Check::Pass("drain policy from the running services".to_owned()),
@@ -254,10 +268,10 @@ pub(crate) fn plan(t: &PlanTarget, s: &dyn PlanSources) -> (CoreUpgradeRecord, O
     };
     let checks = [
         t.target_identity.clone(),
-        s.cpu_bsp_abi(),
+        s.cpu_bsp_abi(i),
         gen_check,
         t.signature_policy.clone(),
-        s.resources(),
+        s.resources(i),
         drain_check,
     ];
     let failure = checks.iter().find_map(|c| match c {
@@ -303,17 +317,25 @@ pub(crate) mod tests {
     pub(crate) struct AllPass;
 
     impl PlanSources for AllPass {
-        fn cpu_bsp_abi(&self) -> Check {
+        fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn generations(&self) -> Result<(u64, u64), Check> {
+        fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
             Ok((3, 7))
         }
-        fn resources(&self) -> Check {
+        fn resources(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn drain(&self) -> Result<Drain, Check> {
+        fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
             Ok(Drain::NotRequired)
+        }
+    }
+
+    /// No frames and no manifest: what a test double ignores.
+    pub(crate) fn none() -> PlanInputs<'static> {
+        PlanInputs {
+            frames: &[],
+            manifest: None,
         }
     }
 
@@ -342,7 +364,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_all_pass_plan_is_started_and_encodes() {
-        let (r, failure) = plan(&target(), &AllPass);
+        let (r, failure) = plan(&target(), &AllPass, &none());
         assert_eq!(failure, None);
         assert_eq!(r.state, StateCode::Started);
         assert_eq!(r.expected_core_generation, 3);
@@ -350,19 +372,43 @@ pub(crate) mod tests {
         assert_eq!(rec::decode(&rec::encode(&r).unwrap(), 1).unwrap(), r);
     }
 
+    /// WP-D1-03 task 1 (was `the_product_sources_fail_every_plan_closed`, over `NoSources`): the product's sources
+    /// (`CardSources`) still fail every source's closed case. Unprobed platform facts, no kept manifest, a state
+    /// filesystem `statvfs` cannot read, an undecodable `0x8041` frame and a role slice systemd cannot report fail checks
+    /// 2, 3, 5 and 6; checks 1 and 4 are the caller's. The store without the card's sources (`NoSources`) fails the
+    /// same four.
     #[test]
     fn the_product_sources_fail_every_plan_closed() {
-        let (r, failure) = plan(&target(), &NoSources);
-        assert_eq!(failure, Some(dep::DEP_NOT_READY));
-        assert_eq!(r.state, StateCode::FailedBeforeBoundary);
-        assert_eq!(r.dep_code.as_deref(), Some("DEP_NOT_READY"));
-        // checks 2, 3, 5 and 6 have no source; 1 and 4 are the caller's
-        let fails: Vec<usize> = (0..6)
-            .filter(|i| r.checks[*i].result == CheckResult::Fail)
-            .map(|i| i + 1)
-            .collect();
-        assert_eq!(fails, [2, 3, 5, 6]);
-        assert_eq!(rec::decode(&rec::encode(&r).unwrap(), 1).unwrap(), r);
+        use crate::upgrade::sources::tests::{Systemd, card_sources};
+        let d = crate::devmode::tests::tmp("plan-closed");
+        let mut unprobed = crate::upgrade::sources::tests::card_facts();
+        unprobed.kernel = String::new();
+        let s = card_sources(
+            unprobed,
+            d.0.join("staged"),
+            d.0.join("no-such-state-fs"),
+            Systemd::Fails,
+        );
+        let mut bad = frame(1, &plan(&target(), &AllPass, &none()).0);
+        bad.payload = vec![0xff];
+        let frames = [bad];
+        let i = PlanInputs {
+            frames: &frames,
+            manifest: None,
+        };
+        for (r, failure) in [
+            plan(&target(), &s, &i),
+            plan(&target(), &NoSources, &none()),
+        ] {
+            assert!(failure.is_some());
+            assert_eq!(r.state, StateCode::FailedBeforeBoundary);
+            let fails: Vec<usize> = (0..6)
+                .filter(|i| r.checks[*i].result == CheckResult::Fail)
+                .map(|i| i + 1)
+                .collect();
+            assert_eq!(fails, [2, 3, 5, 6]);
+            assert_eq!(rec::decode(&rec::encode(&r).unwrap(), 1).unwrap(), r);
+        }
     }
 
     #[test]
@@ -370,7 +416,7 @@ pub(crate) mod tests {
         let mut t = target();
         t.signature_policy =
             Check::Fail(dep::DEP_DEV_ONLY_ARTIFACT, "outside its epoch".to_owned());
-        let (r, failure) = plan(&t, &AllPass);
+        let (r, failure) = plan(&t, &AllPass, &none());
         assert_eq!(failure, Some(dep::DEP_DEV_ONLY_ARTIFACT));
         assert_eq!(r.dep_code.as_deref(), Some("DEP_DEV_ONLY_ARTIFACT"));
         assert_eq!(r.state, StateCode::FailedBeforeBoundary);
@@ -382,7 +428,7 @@ pub(crate) mod tests {
         assert_eq!(core_generation(&[]), Some(0));
         assert_eq!(known(&BOOTSTRAP_FROM_DIGEST), None);
         assert_eq!(known(&[9; 32]), Some(&[9; 32]));
-        let (mut r, _) = plan(&target(), &AllPass);
+        let (mut r, _) = plan(&target(), &AllPass, &none());
         // a started upgrade is in flight
         assert_eq!(
             from_digest(&[frame(1, &r)], None),
@@ -407,7 +453,7 @@ pub(crate) mod tests {
         );
         // a completed upgrade is core generation + 1 (SEAM-19 §3.18)
         assert_eq!(core_generation(&[started, committing, completed]), Some(4));
-        let (failed, _) = plan(&target(), &NoSources);
+        let (failed, _) = plan(&target(), &NoSources, &none());
         assert_eq!(
             from_digest(&[frame(4, &failed)], None),
             Ok(BOOTSTRAP_FROM_DIGEST)
@@ -421,7 +467,7 @@ pub(crate) mod tests {
     fn a_planned_upgrade_blocks_nothing_and_never_itself() {
         let mut t = target();
         t.pass_state = StateCode::Planned;
-        let (planned, failure) = plan(&t, &AllPass);
+        let (planned, failure) = plan(&t, &AllPass, &none());
         assert_eq!((planned.state, failure), (StateCode::Planned, None));
         assert_eq!(
             rec::decode(&rec::encode(&planned).unwrap(), 1).unwrap(),
@@ -460,7 +506,7 @@ pub(crate) mod tests {
                 deadline_s: std::num::NonZeroU32::new(30).unwrap(),
             },
         });
-        let (r, failure) = plan(&t, &AllPass);
+        let (r, failure) = plan(&t, &AllPass, &none());
         assert_eq!(failure, None);
         assert_eq!(
             (r.expected_core_generation, r.expected_config_generation),
@@ -469,14 +515,17 @@ pub(crate) mod tests {
         assert!(matches!(r.drain, Drain::Required { .. }));
         assert_eq!(rec::decode(&rec::encode(&r).unwrap(), 1).unwrap(), r);
         // ALLOW: the node's (3, 7) for (3, 7); DENY: any other pair, and no source
-        assert_eq!(generations_match(3, 7, &AllPass), Ok(()));
+        assert_eq!(generations_match(3, 7, &AllPass, &none()), Ok(()));
         for (core, config) in [(3, 0), (3, 8), (2, 7), (4, 7)] {
             assert_eq!(
-                generations_match(core, config, &AllPass),
+                generations_match(core, config, &AllPass, &none()),
                 Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
                 "{core} {config}"
             );
         }
-        assert_eq!(generations_match(3, 7, &NoSources), Err(dep::DEP_NOT_READY));
+        assert_eq!(
+            generations_match(3, 7, &NoSources, &none()),
+            Err(dep::DEP_NOT_READY)
+        );
     }
 }

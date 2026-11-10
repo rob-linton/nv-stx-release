@@ -30,8 +30,9 @@ use rustix::fs::{FileType, Mode, OFlags, fstat, openat, readlinkat};
 /// The state directory below `/` on a card: `var/lib/nv-stx`.
 pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
 
-/// CP-023's instance and entrypoint (`nv_stx_config::bootstrap`'s interim constants).
-pub(crate) const CP023: (&str, &str) = ("cp-023", "nv-stx-cp-023-admin");
+/// CP-023's instance and entrypoint, from the one table `nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS`
+/// (which `ActivateGeneration` also reads).
+pub(crate) const CP023: (&str, &str) = nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[0];
 
 /// Where the walk starts and what owner it expects.
 pub(crate) struct ReleaseRoot<'a> {

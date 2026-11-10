@@ -18,6 +18,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+#[cfg(any(test, feature = "bed-config-source"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,11 +30,16 @@ use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
 use nv_stx_encoded_store::pool::{
     Attachment, AttachmentClass, PoolLifecycle, PoolRegistration, StorageDiscovery,
 };
-use nv_stx_encoded_store::store::{EncodedStore, PfError};
-use nv_stx_errors::{ErrorCode, NvStxError};
+#[cfg(any(test, feature = "bed-config-source"))]
+use nv_stx_encoded_store::store::EncodedStore;
+use nv_stx_encoded_store::store::PfError;
+use nv_stx_errors::NvStxError;
 use nv_stx_kernel::ids::{self, Storage};
-use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig, Reuse};
+use nv_stx_kernel::resources::buffers::PoolConfig;
+#[cfg(any(test, feature = "bed-config-source"))]
+use nv_stx_kernel::resources::buffers::{HostPool, Reuse};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
+#[cfg(any(test, feature = "bed-config-source"))]
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
 use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
@@ -46,6 +52,7 @@ use tokio::time::Instant;
 use crate::engines::{Hosted, OpenDriver, Sources};
 
 /// The read runtime's worker threads (built by `serve::run` only in a bed-config-source build with `bed_source`).
+#[cfg(any(test, feature = "bed-config-source"))]
 pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
@@ -113,18 +120,15 @@ pub(crate) const POOL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const POOL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A segment's sealing threshold: SEAM-04 §3.7's [ARCH] "initially 256 MiB to 1 GiB".
-#[cfg(feature = "bed-config-source")]
 const SEGMENT_TARGET_BYTES: u64 = 1 << 30;
 
 // D9 E5 owes: the digest of the artifact that contains CP-014 (SEAM-04 §3.21a `PackageDigest`). It reaches a segment
 // header only through a write, and no write path is hosted before E5 (Q5; `pools::tests::no_write_path_reaches_an_opened_pool`
 // guards it)
-#[cfg(feature = "bed-config-source")]
 const STUB_PROVIDER_DIGEST_UNTIL_E5: nv_stx_types::ArtifactDigest =
     nv_stx_types::ArtifactDigest([0; 32]);
 
 // D9 E5 owes: S8 adoption reads the allocation's first segment generation; until then nothing writes a segment
-#[cfg(feature = "bed-config-source")]
 const STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8: u64 = 1;
 
 /// CP-014's segment IDs, minted by the storage kernel (kind 0x0009) from the OS CSPRNG.
@@ -178,11 +182,11 @@ impl ConfiguredRow {
         }
     }
 
-    /// A bed file's pool row (SEAM-03 0.28 §3.16 item (e)).
-    #[cfg(feature = "bed-config-source")]
-    fn from_bed(
+    /// A bed file's or a signed catalog's pool row (SEAM-03 0.28 §3.16 item (e); `BedPoolRow` is `CatalogPoolRow`).
+    #[cfg(any(feature = "bed-config-source", feature = "provider-cp-019"))]
+    fn from_row(
         cluster: [u8; 16],
-        r: &nv_stx_cp_019_tikv_metadata::bed_source::BedPoolRow,
+        r: &nv_stx_cp_019_tikv_metadata::catalog::CatalogPoolRow,
     ) -> Self {
         Self {
             mount: r.mount.clone(),
@@ -280,22 +284,88 @@ pub(crate) trait Discover: Send + Sync + 'static {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError>;
 }
 
-/// The node's own discovery: `/proc/self/mountinfo`, `/sys` and the udev database.
-#[cfg(feature = "bed-config-source")]
+/// The node's own discovery: `/proc/self/mountinfo`, `/sys` and the udev database (P7: in every build).
 pub(crate) struct HostDiscovery {
     cluster: [u8; 16],
     /// PILOT (`[metadata] bed_plain_pools`): the configured plain-directory pools, reported without reading the host.
+    #[cfg(feature = "bed-config-source")]
     plain: Option<Vec<PathBuf>>,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl Discover for HostDiscovery {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
         use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
-        match &self.plain {
-            Some(mounts) => Ok(mounts.iter().map(|m| plain_record(m)).collect()),
-            None => discover_host(&HostRoots::card(), self.cluster),
+        #[cfg(feature = "bed-config-source")]
+        if let Some(mounts) = &self.plain {
+            return Ok(mounts.iter().map(|m| plain_record(m)).collect());
         }
+        discover_host(&HostRoots::card(), self.cluster)
+    }
+}
+
+/// P7 (product data path, G3): where the open pass gets its registration rows (SEAM-03 0.28 pool rows), read once per
+/// pass before discovery. A source that has none refuses every configured mount (`no-registration-source`, SEAM-04
+/// §3.4 `failed`): the start is not refused, and the role reads `pools_not_open`.
+pub(crate) trait PoolRowSource: Send + Sync + 'static {
+    /// The registration rows.
+    ///
+    /// # Errors
+    /// The configuration rule the missing source breaks (`DEP_CONFIG_INVALID`).
+    fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str>;
+}
+
+/// Rows loaded before the pass (the bed file's pool rows; tests).
+impl PoolRowSource for Vec<ConfiguredRow> {
+    fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str> {
+        Ok(self.clone())
+    }
+}
+
+/// S1.23 P7b: the pool rows of the signed catalog accepted at start (`product_start`, SEAM-03 OD-MD-36 C1), with its
+/// cluster for discovery. No catalog ([`Self::NONE`]: none configured, one refused, or no product identity) refuses
+/// every configured mount (`no-registration-source`), and nothing stands in for the rows.
+#[cfg(any(test, not(feature = "bed-config-source")))]
+pub(crate) struct CatalogPoolRows {
+    #[cfg_attr(
+        feature = "bed-config-source",
+        allow(dead_code, reason = "a bed build has no product opening")
+    )]
+    cluster: [u8; 16],
+    rows: Option<Vec<ConfiguredRow>>,
+}
+
+#[cfg(any(test, not(feature = "bed-config-source")))]
+impl CatalogPoolRows {
+    /// No catalog: the cluster is unknown (IDs are never zero, so discovery owns no descriptor) and every mount refuses.
+    pub(crate) const NONE: Self = Self {
+        cluster: [0; 16],
+        rows: None,
+    };
+
+    /// The stand-ins' catalog rows under the catalog's cluster; [`Self::NONE`] without a catalog.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) fn of(stand_ins: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns) -> Self {
+        use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+        let ProductStandIns::Catalog(c) = stand_ins else {
+            return Self::NONE;
+        };
+        let cluster = *c.cluster().as_bytes();
+        Self {
+            cluster,
+            rows: Some(
+                c.pools()
+                    .iter()
+                    .map(|r| ConfiguredRow::from_row(cluster, r))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[cfg(any(test, not(feature = "bed-config-source")))]
+impl PoolRowSource for CatalogPoolRows {
+    fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str> {
+        self.rows.clone().ok_or("DEP_CONFIG_INVALID")
     }
 }
 
@@ -342,7 +412,7 @@ struct Inputs<L, D> {
     lc: L,
     discover: D,
     mounts: Vec<PathBuf>,
-    rows: Vec<ConfiguredRow>,
+    rows: Box<dyn PoolRowSource>,
     own_node: [u8; 16],
     log: Mutex<RefusalLog>,
 }
@@ -359,14 +429,14 @@ impl<L, D> Inputs<L, D> {
         &self,
         mount: &Path,
         kind: &str,
-        code: Option<ErrorCode>,
+        code: Option<&dyn std::fmt::Display>,
         row: Option<&ConfiguredRow>,
         observed: Option<AttachmentClass>,
     ) {
         if !self.log().transition(mount, kind) {
             return;
         }
-        let code = code.map_or_else(|| "none".to_owned(), |c| c.to_string());
+        let code = code.map_or_else(|| "none".to_owned(), ToString::to_string);
         let (pool, declared, observed) = refusal_fields(row, observed);
         tracing::warn!(
             mount = %mount_text(mount),
@@ -401,23 +471,33 @@ fn open_refusal_kind(e: &PfError) -> String {
 }
 
 async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool> {
+    // P7: no registration source, no pool: every mount is refused before the host is read (fail closed)
+    let rows = match inp.rows.rows() {
+        Ok(r) => r,
+        Err(rule) => {
+            for m in &inp.mounts {
+                inp.refused(m, "no-registration-source", Some(&rule), None, None);
+            }
+            return Pass::NotOpen;
+        }
+    };
     let records = match inp.discover.discover() {
         Ok(r) => r,
         Err(e) => {
             for m in &inp.mounts {
-                let row = only_row(m, &inp.rows);
-                inp.refused(m, "discovery-failed", Some(e.code()), row, None);
+                let row = only_row(m, &rows);
+                inp.refused(m, "discovery-failed", Some(&e.code()), row, None);
             }
             return Pass::DiscoveryFailed;
         }
     };
     let mut opened = Vec::with_capacity(inp.mounts.len());
     for mount in &inp.mounts {
-        let row = match row_for(mount, &inp.rows, inp.own_node) {
+        let row = match row_for(mount, &rows, inp.own_node) {
             Ok(r) => r,
             Err(kind) => {
                 // foreign-node and duplicate-pool have the mount's one row; no-row and duplicate-mount have none
-                inp.refused(mount, kind, None, only_row(mount, &inp.rows), None);
+                inp.refused(mount, kind, None, only_row(mount, &rows), None);
                 continue;
             }
         };
@@ -447,7 +527,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
             Err(e) => inp.refused(
                 mount,
                 &open_refusal_kind(&e),
-                Some(e.code()),
+                Some(&e.code()),
                 Some(row),
                 observed,
             ),
@@ -484,7 +564,7 @@ impl<L: PoolLifecycle, D: Discover> Opener<L, D> {
         lc: L,
         discover: D,
         mounts: Vec<PathBuf>,
-        rows: Vec<ConfiguredRow>,
+        rows: impl PoolRowSource,
         own_node: [u8; 16],
         read: Handle,
     ) -> Self {
@@ -493,7 +573,7 @@ impl<L: PoolLifecycle, D: Discover> Opener<L, D> {
                 lc,
                 discover,
                 mounts,
-                rows,
+                rows: Box::new(rows),
                 own_node,
                 log: Mutex::new(RefusalLog::default()),
             }),
@@ -591,6 +671,7 @@ pub(crate) trait Host<P> {
 pub(crate) mod spool;
 
 /// Hosts object-io's GET engine over the one open pool, on the read runtime.
+#[cfg(any(test, feature = "bed-config-source"))]
 pub(crate) struct GetHost<M> {
     meta: Option<M>,
     read: Handle,
@@ -603,6 +684,7 @@ pub(crate) struct GetHost<M> {
     spool_mount: Option<PathBuf>,
 }
 
+#[cfg(any(test, feature = "bed-config-source"))]
 impl<M> GetHost<M> {
     pub(crate) fn new(meta: M, read: Handle) -> Self {
         Self {
@@ -645,6 +727,7 @@ impl<M> GetHost<M> {
     }
 }
 
+#[cfg(any(test, feature = "bed-config-source"))]
 impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 'static> Host<P>
     for GetHost<M>
 {
@@ -766,10 +849,11 @@ pub(crate) fn bed_opening(
     use nv_stx_cp_014_xfs_store::store::BaselineRepr;
     let src = bed.source.source();
     let cluster = *src.cluster().as_bytes();
-    let rows = src
+    // P7: the bed file's pool rows are the bed's registration source
+    let rows: Vec<ConfiguredRow> = src
         .pools()
         .iter()
-        .map(|r| ConfiguredRow::from_bed(cluster, r))
+        .map(|r| ConfiguredRow::from_row(cluster, r))
         .collect();
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
@@ -803,6 +887,61 @@ pub(crate) fn bed_opening(
                 [one] => Some(one.clone()),
                 _ => None,
             }),
+    }
+}
+
+/// P7: hosts nothing over the open pools (no metadata connection before P5): they are kept open for the process and
+/// the role reports no engine.
+#[cfg(any(test, not(feature = "bed-config-source")))]
+pub(crate) struct Unhosted;
+
+#[cfg(any(test, not(feature = "bed-config-source")))]
+impl<P: Send + 'static> Host<P> for Unhosted {
+    fn host(&mut self, pools: Vec<P>) -> Hosted {
+        Hosted {
+            sources: Sources::none(),
+            keep: Box::new(pools) as Box<dyn Any + Send>,
+        }
+    }
+}
+
+/// P7 (product data path, G3): a product build's opening, CP-014's lifecycle and the host's discovery over the signed
+/// catalog's pool rows ([`CatalogPoolRows`], S1.23 P7b), the open pools [`Unhosted`] until P5b. `own_node` is the
+/// product identity's verified node, against which each row's node is checked (`foreign-node`). Called after
+/// `READY=1`: the pass is spawned on `rt` here; without a catalog it refuses every mount before the host is read, so
+/// the start is not refused and the role reads `pools_not_open`.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn product_opening(
+    mounts: &[PathBuf],
+    rt: Handle,
+    rows: CatalogPoolRows,
+    own_node: Option<[u8; 16]>,
+) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, Unhosted> {
+    use nv_stx_cp_014_xfs_store::discovery::HostRoots;
+    use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
+    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
+    // no product identity: the node is unknown, and IDs are never zero, so a row checked against it is `foreign-node`
+    // (no catalog loads without one either, so every mount refuses first)
+    const UNKNOWN: [u8; 16] = [0; 16];
+    let cluster = rows.cluster;
+    let lcc = XfsLifecycleConfig {
+        host: HostRoots::card(),
+        ids: Arc::new(KernelSegmentIds::new()),
+        repr: Arc::new(BaselineRepr),
+        provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
+        target_size_bytes: SEGMENT_TARGET_BYTES,
+        first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
+    };
+    Opening {
+        opener: Opener::start(
+            XfsLifecycle::new(lcc),
+            HostDiscovery { cluster },
+            mounts.to_vec(),
+            rows,
+            own_node.unwrap_or(UNKNOWN),
+            rt,
+        ),
+        host: Unhosted,
     }
 }
 

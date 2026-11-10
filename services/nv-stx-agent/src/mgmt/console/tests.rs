@@ -93,6 +93,36 @@ impl Journal for FaultJournal {
         }
         self.store.append_batch(records)
     }
+    // the teardown and audit-only doors keep the store's own batch classes (SEAM-13 §3.3 item 8), behind the same faults
+    fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::Teardown>(records)
+    }
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store
+            .append::<crate::journal::store::LocalOnlyMutation>(records)
+    }
+    fn append_audit_event(
+        &mut self,
+        ev: &nv_stx_telemetry::audit::DecodedAuditEvent,
+    ) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        self.store.append_audit_event(ev)
+    }
     fn frames(&self) -> &[Frame] {
         self.store.frames()
     }
@@ -1040,6 +1070,56 @@ fn a_replay_answers_the_same_202_and_a_different_body_conflicts() {
     assert_eq!(bindings(&c).len(), 1);
 }
 
+/// CT-ERR-14 (SEAM-20 §3.16 binding digest): the record binds the canonical body, not its bytes. ALLOW: the same
+/// request with other whitespace and member order replays the first `202`, journalling and sending nothing; DENY: a
+/// body with no RFC 8785 form (a duplicate member, which serde_json alone would take) is malformed and runs nothing.
+#[test]
+fn the_binding_digest_replays_a_reordered_body_and_refuses_a_duplicate_member() {
+    let d = tmp("binding");
+    let (c, admin, _) = card(&d.0, 12, true);
+    let (status, _, first) = post(&c, &admin, KEY, &c.body());
+    assert_eq!(status, 202);
+    let after = frames(&c);
+    let reordered = format!(
+        "{{ \"expected_trust\" : {{ \"ca_sha256\" : \"{}\" }},\n  \"console_url\" : \"{}\" }}",
+        hex(&c.double.anchor_sha256()),
+        c.double.url()
+    );
+    assert_ne!(reordered, c.body());
+    let (status, head, again) = post(&c, &admin, KEY, &reordered);
+    assert_eq!((status, &again), (202, &first));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true")
+    );
+    assert_eq!(frames(&c), after);
+    assert_eq!(c.double.requests().len(), 1);
+    let duplicate = format!(
+        r#"{{"console_url":"{u}/other","console_url":"{u}","expected_trust":{{"ca_sha256":"{}"}}}}"#,
+        hex(&c.double.anchor_sha256()),
+        u = c.double.url()
+    );
+    let (_, _, body) = post(&c, &admin, "ik_console_register_0002", &duplicate);
+    assert_eq!(detail(&body), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(frames(&c), after);
+    assert_eq!(c.double.requests().len(), 1);
+}
+
+/// The binding digest's `operation_id` and `target` are the register route's row in the compiled registry.
+#[test]
+fn the_binding_names_the_register_route() {
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == super::REGISTER_OPERATION)
+        .expect("the register route");
+    assert_eq!(row.path_template, super::REGISTER_TARGET);
+    assert_eq!(row.method, nv_stx_mgmt_api::route::Method::Post);
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+}
+
 /// SEAM-17 INV-MGT-10 (review HIGH-1): the listener drops a request at `HEAD_TIMEOUT`, sooner than the console
 /// exchange's deadline. DENY: a register whose handler is dropped while the console delays its `201` neither leaves
 /// the key unremembered nor lets the retry journal a second batch 1 or call the console again; PRESERVE: the retry
@@ -1379,3 +1459,6 @@ mod desired;
 
 /// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
 mod renew;
+
+/// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
+mod unbind;

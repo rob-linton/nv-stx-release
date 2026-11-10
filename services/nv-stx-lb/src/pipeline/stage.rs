@@ -12,29 +12,47 @@
 //!   directory is created 0700 and the file 0600, and neither is followed through a symlink. A spool that cannot be
 //!   opened is a warning and the lb serves without it; a write error is logged and ends the writer only.
 //! - The lines carry stage names and counters at system scope only (SEAM-18 INV-TEL-09).
+//! - A product build (S1.23) keeps the meters and has no spool: the writer and its file are bed-only.
 
+#[cfg(feature = "bed-file-identity")]
 use std::io;
+#[cfg(feature = "bed-file-identity")]
 use std::num::NonZeroU32;
+#[cfg(feature = "bed-file-identity")]
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
+#[cfg(feature = "bed-file-identity")]
+use std::sync::{Condvar, Mutex, PoisonError};
+#[cfg(feature = "bed-file-identity")]
 use std::thread::JoinHandle;
+#[cfg(feature = "bed-file-identity")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::names::is_dev_trust_domain;
-use nv_stx_telemetry::stage::{RunLabel, Stage, StageLine, StageMeter};
+use nv_stx_telemetry::stage::StageMeter;
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_telemetry::stage::{RunLabel, Stage, StageLine};
 
+#[cfg(feature = "bed-file-identity")]
 use crate::bed_log::SpoolFile;
+#[cfg(feature = "bed-file-identity")]
 use crate::config::{LbConfigError, field};
 
 /// The config key.
+#[cfg(feature = "bed-file-identity")]
 const KEY: &str = "identity.files.stage_spool";
 /// The stage-line file in the spool directory.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const STAGE_FILE: &str = "stage-meter.v1.jsonl";
 /// One file's cap before it is rotated to `.1`: the spool holds at most twice this.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const SPOOL_FILE_CAP: u64 = 4 << 20;
 /// How often a line per stage is written.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const EXPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// The run label of the lb's lines.
+#[cfg(feature = "bed-file-identity")]
 const RUN: &str = "lb";
 
 /// The lb's two stage meters (module doc).
@@ -49,6 +67,7 @@ pub(crate) struct LbMeters {
 pub(crate) struct LbStage {
     pub(crate) meters: Arc<LbMeters>,
     /// Held only to keep the writer running; dropping it writes a last tick and stops it.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) _spool: Option<StageSpool>,
 }
 
@@ -56,6 +75,7 @@ pub(crate) struct LbStage {
 ///
 /// # Errors
 /// A field refusal outside a dev trust domain.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn admit(path: &Path, trust_domain: &str) -> Result<PathBuf, LbConfigError> {
     if !is_dev_trust_domain(trust_domain) {
         return Err(field(KEY, "refused outside a dev trust domain (bed only)"));
@@ -64,15 +84,18 @@ pub(crate) fn admit(path: &Path, trust_domain: &str) -> Result<PathBuf, LbConfig
 }
 
 /// The stop signal: `true` once a stop is requested.
+#[cfg(feature = "bed-file-identity")]
 type Stop = Arc<(Mutex<bool>, Condvar)>;
 
 /// A running spool writer; dropping it writes a last line per stage and stops it.
+#[cfg(feature = "bed-file-identity")]
 #[derive(Debug)]
 pub(crate) struct StageSpool {
     stop: Stop,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "bed-file-identity")]
 impl StageSpool {
     /// Starts the writer of `meters` into `dir`, every `interval`.
     ///
@@ -142,6 +165,7 @@ impl StageSpool {
     }
 }
 
+#[cfg(feature = "bed-file-identity")]
 impl Drop for StageSpool {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.stop;
@@ -153,6 +177,7 @@ impl Drop for StageSpool {
     }
 }
 
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 mod tests {
     use super::*;

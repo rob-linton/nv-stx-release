@@ -204,6 +204,10 @@ impl World {
             service_cert_chain: self.dir.join("chain.pem"),
             key_store: store_dir,
             admission_result: self.dir.join("decision"),
+            meta: None,
+            secret_rings: None,
+            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
+            bootstrap_statement: None,
         };
         fs::write(&s.trust_bundle, self.root.sign_bundle(content).unwrap()).unwrap();
         fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
@@ -350,4 +354,322 @@ fn lb_checks_on_the_product_identity() {
         id_code(verify_lb_credentials(&ident, &chain, &d)),
         format!("{:?}", super::role_mismatch().1.code())
     );
+}
+
+// ---- S1.23 P9 integration: the product start's rings and bootstrap statement (`crate::product_start::check`) ----
+
+use nv_stx_identity::bootstrap::{TenantBootstrap, sign_bootstrap};
+use nv_stx_identity::keystore::Zeroizing;
+use nv_stx_identity::secrets::{
+    RingKey, RingKeyState, RingPurpose, RingScope, ServiceSecretRing, seal_ring,
+};
+
+use crate::config::SecretRings;
+use crate::product_start::check;
+
+const BOOT_MEMBER_ID: [u8; 16] = [0x4E; 16];
+
+fn sign_with(key: &EcdsaKeyPair) -> impl FnOnce(&[u8]) -> Option<Vec<u8>> + '_ {
+    move |tbs: &[u8]| {
+        key.sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|s| s.as_ref().to_vec())
+    }
+}
+
+/// [`World::content`] plus one tenant-bootstrap member holding `boot`'s key.
+fn with_boot_member(w: &World, boot: &EcdsaKeyPair) -> TrustBundleContent {
+    let cert = w
+        .root
+        .issue_leaf(
+            boot.public_key().as_ref(),
+            "bootstrap",
+            None,
+            NOW_S - 3600,
+            NOW_S + 86_400 * 30,
+        )
+        .unwrap();
+    let mut c = w.content();
+    c.members.push(BundleMember {
+        id: BOOT_MEMBER_ID,
+        node: [0x12; 16],
+        cert,
+        capabilities: vec![Capability::TenantBootstrap],
+    });
+    c
+}
+
+fn statement() -> TenantBootstrap {
+    TenantBootstrap {
+        trust_domain: TD.to_owned(),
+        cluster_id: CLUSTER,
+        tenant_name: "acme".to_owned(),
+        namespace_name: "acme-ns".to_owned(),
+        principal_name: "acme-root".to_owned(),
+        bucket_name: "acme-data".to_owned(),
+        nonce: [0x5A; 16],
+        issued_at_ms: NOW_MS - 1000,
+        not_after_ms: NOW_MS + 600_000,
+    }
+}
+
+/// Storage's store under `content`, with its ring-recipient key, both cluster rings sealed to it by the admission
+/// member, and a bootstrap statement signed by `boot_signer`.
+fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair) -> IdentityStore {
+    let mut s = w.storage(content);
+    let spki = FileKeyStore::open(&s.key_store)
+        .unwrap()
+        .generate(crate::config::DEFAULT_RING_KEY)
+        .unwrap();
+    let (_, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
+    let serial = si.leaf_serial().to_vec();
+    let mut paths = Vec::new();
+    for (purpose, name) in [
+        (RingPurpose::S3CredentialSeal, "ring-s3"),
+        (RingPurpose::Cp019TokenRoot, "ring-cp019"),
+    ] {
+        let ring = ServiceSecretRing {
+            purpose,
+            scope: RingScope::Cluster,
+            generation: 1,
+            keys: vec![RingKey {
+                key_id: 1,
+                state: RingKeyState::Active,
+                not_after_ms: NOW_MS + 7 * 86_400_000,
+                secret: Zeroizing::new([0x11; 32]),
+            }],
+        };
+        let p = w.dir.join(name);
+        fs::write(
+            &p,
+            seal_ring(&ring, &spki, &serial, sign_with(&w.member)).unwrap(),
+        )
+        .unwrap();
+        paths.push(p);
+    }
+    s.secret_rings = Some(SecretRings {
+        s3_credential_seal: paths[0].clone(),
+        cp019_token_root: paths[1].clone(),
+    });
+    let b = w.dir.join("bootstrap");
+    fs::write(
+        &b,
+        sign_bootstrap(&statement(), sign_with(boot_signer)).unwrap(),
+    )
+    .unwrap();
+    s.bootstrap_statement = Some(b);
+    s
+}
+
+fn unsynced() -> (u64, UnixTime) {
+    (0, UnixTime::since_unix_epoch(core::time::Duration::ZERO))
+}
+
+/// ALLOW: a signed bootstrap statement and both delivered rings: the product start passes, holding both rings and the
+/// verified statement (its signer the tenant-bootstrap member).
+#[test]
+fn p9_a_signed_bootstrap_and_delivered_rings_start() {
+    let w = World::new("p9-allow");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let p = check(&s, None, at_now).unwrap();
+    assert_eq!(p.rings.len(), 2);
+    assert_eq!(p.rings[0].ring().purpose, RingPurpose::S3CredentialSeal);
+    assert_eq!(p.rings[1].ring().purpose, RingPurpose::Cp019TokenRoot);
+    let v = p.bootstrap.expect("statement held");
+    assert_eq!(v.statement().tenant_name, "acme");
+    // a restart with the same rings is Unchanged, and still starts
+    assert!(check(&s, None, at_now).is_ok());
+    // no statement configured: the rings alone start (the statement is only for a first-tenant bootstrap)
+    let mut no_stmt = s.clone();
+    no_stmt.bootstrap_statement = None;
+    assert!(check(&no_stmt, None, at_now).unwrap().bootstrap.is_none());
+}
+
+/// DENY, one input each from the ALLOW: no ring configured, a ring file missing, an unsigned (corrupt) statement, a
+/// statement signed by a key outside the bundle's tenant-bootstrap members (the admission member; another root's
+/// member), and an unsynchronised clock. Each refuses the start (78).
+#[test]
+fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
+    let w = World::new("p9-deny");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let content = with_boot_member(&w, &boot);
+    let s = p9_store(&w, &content, &boot);
+
+    let mut none = s.clone();
+    none.secret_rings = None;
+    let e = check(&none, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.secret_rings"), "{e}");
+
+    let mut missing = s.clone();
+    missing.secret_rings = Some(SecretRings {
+        s3_credential_seal: s.secret_rings.as_ref().unwrap().s3_credential_seal.clone(),
+        cp019_token_root: w.dir.join("no-such-ring"),
+    });
+    let e = check(&missing, None, at_now).err().unwrap();
+    assert!(
+        e.starts_with("identity.store.secret_rings.cp019_token_root"),
+        "{e}"
+    );
+
+    let stmt = s.bootstrap_statement.clone().unwrap();
+    let good = fs::read(&stmt).unwrap();
+    let mut corrupt = good.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0x01;
+    fs::write(&stmt, &corrupt).unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    // signed, but by the admission-sign member: not a tenant-bootstrap member
+    fs::write(
+        &stmt,
+        sign_bootstrap(&statement(), sign_with(&w.member)).unwrap(),
+    )
+    .unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    // signed by another cluster root's tenant-bootstrap member
+    let other = World::new("p9-other");
+    let other_boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    drop(with_boot_member(&other, &other_boot));
+    fs::write(
+        &stmt,
+        sign_bootstrap(&statement(), sign_with(&other_boot)).unwrap(),
+    )
+    .unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    fs::write(&stmt, &good).unwrap();
+    assert!(
+        check(&s, None, at_now).is_ok(),
+        "the restored statement starts"
+    );
+    // an unsynchronised clock is the restartable refusal (75); every other refusal above is 78
+    let e = check(&s, None, unsynced).err().unwrap();
+    assert!(e.contains("unsynchronised"), "{e}");
+    assert!(
+        matches!(e, crate::product_start::Refused::Unsynced(_)),
+        "{e}"
+    );
+    let mut none = s.clone();
+    none.secret_rings = None;
+    assert!(matches!(
+        check(&none, None, at_now).err().unwrap(),
+        crate::product_start::Refused::Config(_)
+    ));
+}
+
+// ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------
+
+/// A complete v1 catalog of `w`'s trust domain and cluster: storage's node holds one pool at `/srv/pool-a`.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_doc() -> Vec<u8> {
+    use nv_stx_types::id::{
+        EndpointId, InstanceId, NamespaceId, NamespaceProfileId, PoolId, PrincipalId, TenantId,
+    };
+    let tenant = TenantId::from_bytes([0x11; 16]).unwrap().to_text();
+    let namespace = NamespaceId::from_bytes([0x22; 16]).unwrap().to_text();
+    let node = NodeId::from_bytes(STORAGE_NODE).unwrap().to_text();
+    serde_json::to_vec(&serde_json::json!({
+        "schema": nv_stx_cp_019_tikv_metadata::catalog::SCHEMA,
+        "trust_domain": TD,
+        "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+        "endpoints": [{
+            "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+            "generation": 7,
+            "tenant": tenant,
+            "namespace": namespace,
+        }],
+        "assignments": [{ "node": node, "tenant": tenant, "namespace": namespace }],
+        "namespaces": [{
+            "tenant": tenant,
+            "namespace": namespace,
+            "tenant_mirror": 2,
+            "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
+            "default_bucket_profile": "none",
+            "namespace_authority": {
+                "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                "profile_version": 2,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 3,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": "not-required",
+                "storage_provider_profile_generation": 5,
+            },
+        }],
+        "holders": [{
+            "node": node,
+            "instance": InstanceId::from_bytes([0x49; 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        }],
+        "pools": [{
+            "node": node,
+            "mount": "/srv/pool-a",
+            "pool": PoolId::from_bytes([0x50; 16]).unwrap().to_text(),
+            "fs_uuid": "51515151-5151-5151-5151-515151515151",
+            "attachment": "dpu-pcie",
+        }],
+    }))
+    .unwrap()
+}
+
+/// `[metadata] catalog` for a catalog file signed by `signer`, its floor file beside it.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_cfg(w: &World, signer: &pki::Ca, tag: &str) -> crate::config::CatalogConfig {
+    let path = w.dir.join(format!("catalog-{tag}.cbor"));
+    fs::write(&path, signer.sign_catalog(4, &p7b_catalog_doc()).unwrap()).unwrap();
+    crate::config::CatalogConfig {
+        path,
+        min_generation: core::num::NonZeroU64::new(1).unwrap(),
+        floor: w.dir.join(format!("catalog-{tag}.floor")),
+    }
+}
+
+/// P7b ALLOW: a catalog the cluster root signed loads at start, its floor file is raised to its generation, and the
+/// pools' rows are its row under its cluster, on storage's own node.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_root_signed_catalog_loads_at_start_and_gives_the_pool_rows() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-allow");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let c = p7b_catalog_cfg(&w, &w.root, "allow");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::Catalog(_)));
+    assert_eq!(fs::read(&c.floor).unwrap(), b"4\n");
+    let rows = CatalogPoolRows::of(&p.catalog).rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].mount, PathBuf::from("/srv/pool-a"));
+    assert_eq!(rows[0].node_id, p.identity.node_id());
+    assert_eq!((rows[0].cluster_id, rows[0].pool_id), (CLUSTER, [0x50; 16]));
+}
+
+/// P7b DENY (SEAM-03 OD-MD-36 C1): a catalog signed by another root is no stand-in, never a start refusal: the start
+/// passes, the floor file is not written and the pools' rows refuse (`DEP_CONFIG_INVALID`); no catalog configured is
+/// the same.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_catalog_under_another_root_holds_no_rows_and_raises_no_floor() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-deny");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let other = pki::new_root(NOW_S - 3600, NOW_S + 86_400 * 365).unwrap();
+    let c = p7b_catalog_cfg(&w, &other, "deny");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::None));
+    assert!(!c.floor.exists());
+    assert_eq!(
+        CatalogPoolRows::of(&p.catalog).rows().err(),
+        Some("DEP_CONFIG_INVALID")
+    );
+    let none = check(&s, None, at_now).unwrap();
+    assert!(matches!(none.catalog, ProductStandIns::None));
 }

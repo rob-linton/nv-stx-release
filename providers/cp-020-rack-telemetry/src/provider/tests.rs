@@ -479,6 +479,70 @@ fn a_restarted_provider_draws_a_fresh_epoch_so_old_cursors_reset() {
     );
 }
 
+/// [`checkpoint`] with `n` distinct counters in `scope`'s one block: a view of `n` edges.
+fn wide_checkpoint(k: u64, scope: &Scope, n: u16) -> Vec<u8> {
+    let mut f = NvtcFrame::decode(&checkpoint(k, &[*scope])).unwrap();
+    let e = f.sections[0].blocks[0].entries[0];
+    f.sections[0].blocks[0].entries = (0..n)
+        .map(|i| Entry {
+            key: CounterKey { src_ix: i, ..e.key },
+            ..e
+        })
+        .collect();
+    f.encode().unwrap()
+}
+
+#[test]
+fn s1_each_resume_reply_is_one_page_within_reply_budget_and_more_walks_the_rest() {
+    use crate::baseline::{REPLY_BUDGET, REPLY_ENVELOPE};
+    let t0 = Instant::now();
+    let mut s = state();
+    let a = scope_a();
+    let mut last = t0;
+    for k in 1..=6u64 {
+        last = t0 + SECOND * u32::try_from(k - 1).unwrap();
+        assert_eq!(
+            s.handle(0, METHOD_CHECKPOINT, &wide_checkpoint(k, &a, 1024), last),
+            Ok(Vec::new()),
+            "checkpoint {k}"
+        );
+    }
+    let after = last + Duration::from_millis(500);
+    let mut cursor: Option<String> = None;
+    let mut got: Vec<String> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let body = s
+            .handle(0, METHOD_RESUME, &resume_body(&a, cursor.as_deref()), after)
+            .expect("a resume of a valid cursor answers with status \"\"");
+        pages += 1;
+        assert!(
+            body.len() <= REPLY_BUDGET,
+            "page {pages}: {} bytes",
+            body.len()
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let entries = serde_json::to_vec(&v["entries"]).unwrap().len();
+        assert!(
+            body.len() - entries <= REPLY_ENVELOPE,
+            "page {pages}: envelope {}",
+            body.len() - entries
+        );
+        got.extend(entry_seqs(&v));
+        match v["more"].as_bool() {
+            Some(true) => cursor = Some(v["next_cursor"].as_str().unwrap().to_owned()),
+            Some(false) => break,
+            None => panic!("a resumed reply carries \"more\": {v}"),
+        }
+        assert!(pages < 20, "paging must end");
+    }
+    assert!(
+        pages >= 3,
+        "six 1024-edge views span several pages ({pages})"
+    );
+    assert_eq!(got, ["1", "2", "3", "4", "5", "6"]);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Sessions on a real socket
 // ---------------------------------------------------------------------------------------------------------------

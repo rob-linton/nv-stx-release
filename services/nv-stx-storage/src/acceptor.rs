@@ -593,6 +593,16 @@ impl Identity {
         clock: Clock,
         clock_label: &'static str,
     ) -> Result<Self, IdentityRefused> {
+        Self::load_product_with_source(store, clock, clock_label).map(|(ident, _)| ident)
+    }
+
+    /// [`Identity::load_product`], also returning the verified `ServiceIdentity` it was built from (P9: the secret rings
+    /// install against it, and the bootstrap statement verifies under its bundle).
+    pub(crate) fn load_product_with_source(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+    ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
         let (now_ms, _) = clock();
         let src = ServiceIdentitySource {
             root_spki_sha256: store.root_spki_sha256,
@@ -655,7 +665,7 @@ impl Identity {
             clock = clock_label,
             "storage product identity verified at load (refusal-only precheck)"
         );
-        Ok(Self {
+        let ident = Self {
             anchors,
             service_anchors: ServiceAnchors(live(Plane::Svc)),
             meta_anchors: MetaAnchors(live(Plane::Meta)),
@@ -672,7 +682,8 @@ impl Identity {
             service_key_spki_sha256: si.service_key_spki_sha256(),
             feed: None,
             chain,
-        })
+        };
+        Ok((ident, si))
     }
 
     /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
@@ -1525,6 +1536,25 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
 
+thread_local! {
+    /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
+    static PLACEMENT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This session thread took a REQUEST: one unit of load, once until [`placement_release`].
+fn placement_hold() {
+    if !PLACEMENT_HELD.with(|h| h.replace(true)) {
+        nv_stx_runtime::placement::enter();
+    }
+}
+
+/// This session thread waits (or its session ends): the unit it held, if any, is given back.
+fn placement_release() {
+    if PLACEMENT_HELD.with(|h| h.replace(false)) {
+        nv_stx_runtime::placement::leave();
+    }
+}
+
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
 /// hold off the drain budget).
 const TIMER_DEFER: Duration = Duration::from_secs(1);
@@ -1691,11 +1721,22 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
-        self.recv_or_wake(stop, None)
+        // inside a Dispatch (its window and event waits) the thread still holds its REQUEST: no placement release
+        self.recv_inner(stop, None, false)
     }
 
-    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call). The Ready
+    /// loop's wait for the next frame: the thread holds no request while it waits, so its placement unit is released.
     fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
+        self.recv_inner(stop, wake, true)
+    }
+
+    fn recv_inner(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+    ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1718,6 +1759,10 @@ impl Conn {
                 let timer = self.session.poll(now);
                 if self.exec(timer) {
                     return Recv::Closed;
+                }
+                // nothing waiting in the Ready loop: this thread is about to wait, so it holds no load
+                if idle_wait && !waiting {
+                    placement_release();
                 }
                 match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
                     Ok((_, true)) => return Recv::Wake,
@@ -1759,6 +1804,13 @@ impl Conn {
             let limits = self.session.decode_limits();
             let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
                 .map(|(h, _)| h);
+            // Quiet placement (SEAM-19 §3.10): a REQUEST makes this session thread one unit of load until it next waits
+            if decoded
+                .as_ref()
+                .is_ok_and(|h| h.frame_type() == FrameType::Request)
+            {
+                placement_hold();
+            }
             match decoded {
                 Ok(h) => return Recv::Frame(h, n),
                 Err(e) => {
@@ -1799,6 +1851,8 @@ impl Drop for Conn {
     /// REQUEST behind HELLO_FINISH, SEAM-08 rule 15). So: shut our write side (the peer reads our last frame, then
     /// EOF), discard what is queued (bounded, non-blocking), and wipe the buffer.
     fn drop(&mut self) {
+        // a session that ends while holding a request gives its unit of quiet-placement load back
+        placement_release();
         let _ = rustix::net::shutdown(&self.sock, rustix::net::Shutdown::Write);
         for _ in 0..64 {
             match rustix::net::recv(

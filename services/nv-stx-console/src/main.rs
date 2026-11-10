@@ -2,11 +2,16 @@
 //!
 //! ```text
 //! nv-stx-console init  --state-dir <dir> --admin <login> [--role production|pdk]   # the password is stdin's first line
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--core-upgrade-reconnect-timeout-s <s>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
 //!                                                            # (and `role <production|pdk>` on stderr)
+//! nv-stx-console keys show --state-dir <dir>                 # the console keys' algorithm, SPKI hash and custody
 //! nv-stx-console --version
 //! ```
+//!
+//! `--core-upgrade-reconnect-timeout-s` sets SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (default 600, 60-3 600;
+//! a value outside the range is refused, exit 64, never clamped): how long a core-upgrade job's card may stay away
+//! after its restart before its rollout carries `ERR_OUTCOME_UNKNOWN` (WP-D1-02 task 6).
 //!
 //! `--name` is the host cards reach the console by (their `console_url` host, a DNS name or an IP address; default
 //! `localhost`): a SAN of the certificate, the `console_identity` and the origin of `verification_uri` (SEAM-23 §3.1,
@@ -32,15 +37,23 @@
 //! - The role (WP-D3-29 task 1a, D329a-R1): `init --role` writes it once into the store identity (absent: `pdk`, as
 //!   before); `serve` and `pin` read it from the store, so one store has one role for life. A production console
 //!   serves no `/dev/v1` and delegates no `dev` group ([`api::role`]).
+//! - `keys show` (offline, as the console user; [`custody::show`]): one line per console key, `<name> <alg>
+//!   spki_sha256 <hex> custody ok`, `<name> absent` or `<name> custody refused: <why>`, then `distinct: yes`,
+//!   `distinct: no (<a> = <b>)` or `distinct: unknown (custody refused)`. Read-only through the key store's custody
+//!   checks; it creates no key and prints no private bytes or paths. Exit 78 on a refusal or a duplicate.
+//!   `serve` refuses to start (78) when any two of the four console keys are the same key (SEAM-23 INV-CON-48).
 //!
 //! `init` and `serve` log one `nvstx.log.v1` line per event to stderr ([`log_sink`]); stdout carries only results.
 //!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
-//! 74 I/O, 78 the store or key store is missing or damaged.
+//! 74 I/O, 78 the store or key store is missing or damaged, a key's custody is refused, or two console keys are the
+//! same key.
 #![forbid(unsafe_code)]
 
 mod api;
+mod custody;
 mod log_sink;
+mod release_keys;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -103,8 +116,10 @@ const RENEW_CHECK_S: u64 = 3_600;
 
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login> [--role production|pdk]  \
                      (password on stdin)\n       \
-                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
+                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] \
+                     [--core-upgrade-reconnect-timeout-s <60-3600>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
+                     nv-stx-console keys show --state-dir <dir>\n       \
                      nv-stx-console --version";
 
 /// A parsed command line.
@@ -120,8 +135,13 @@ enum Command {
         state_dir: PathBuf,
         listen: SocketAddr,
         name: Option<String>,
+        /// `core_upgrade.reconnect_timeout_s`, in 60-3 600.
+        reconnect_timeout_s: u64,
     },
     Pin {
+        state_dir: PathBuf,
+    },
+    KeysShow {
         state_dir: PathBuf,
     },
     Version,
@@ -168,11 +188,33 @@ fn parse(args: &[String]) -> Option<Command> {
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
             })
         }
+        Some((c, rest)) if c == "keys" => {
+            let (sub, rest) = rest.split_first()?;
+            (sub == "show").then_some(())?;
+            let f = flags(rest)?;
+            (f.len() == 1).then_some(())?;
+            Some(Command::KeysShow {
+                state_dir: PathBuf::from(get(&f, "--state-dir")?),
+            })
+        }
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
             let name = get(&f, "--name");
-            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
+            let timeout = get(&f, "--core-upgrade-reconnect-timeout-s");
+            (f.len() == 2 + usize::from(name.is_some()) + usize::from(timeout.is_some()))
+                .then_some(())?;
+            // core_upgrade.reconnect_timeout_s (SEAM-23 §3.26): refused outside 60-3 600, never clamped; canonical
+            // decimal only
+            let reconnect_timeout_s = match timeout {
+                None => api::rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+                Some(t) => {
+                    let canonical = !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+                    canonical.then_some(())?;
+                    api::rollout::upgrade::reconnect_timeout_s(t.parse().ok()?)?
+                }
+            };
             Some(Command::Serve {
+                reconnect_timeout_s,
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 // the port is the origin's (`verification_uri`), so it is never 0
                 listen: get(&f, "--listen")?
@@ -578,6 +620,46 @@ pub(crate) fn prepare_serving(
         Err(KeyStoreError::NotFound) => keys.generate(ANCHOR_KEY).map_err(|e| key_failure(&e))?,
         Err(e) => return Err(key_failure(&e)),
     };
+    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
+    // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
+    let bound = store
+        .read(|e| {
+            e.devices
+                .iter()
+                .any(|d| !d.credential_chain_der_hex.is_empty())
+        })
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    let issuer = api::issuer::Issuer::open(
+        Arc::clone(&keys),
+        store.identity().console_id,
+        now_s,
+        bound,
+    )
+    .map_err(|e| match e {
+        api::issuer::OpenError::Missing(key) => {
+            let dir = state_dir.join(KEYS_DIR);
+            tracing::error!(
+                f.key = key,
+                f.path = %dir.display(),
+                "console: a key is missing while registered devices hold credentials under it; refusing to serve \
+                 (re-creating it would break every bound card)"
+            );
+            Failure(
+                EX_CONFIG,
+                format!(
+                    "console key store: the {key} key is missing from {} while registered devices hold credentials \
+                     under it; refusing to serve (it is never re-created over bound devices)",
+                    dir.display()
+                ),
+            )
+        }
+        api::issuer::OpenError::Other(why) => {
+            tracing::error!(f.reason = %why, "console: the device-management issuer refused; refusing to serve");
+            Failure(EX_CONFIG, format!("console key store: {why}"))
+        }
+    })?;
+    // D329k-K1: every console key now exists; refuse an equal pair before any certificate is issued or written
+    custody::require_distinct(keys.as_ref())?;
     let (anchor, anchor_not_after) = match stored_anchor(state_dir, &anchor_spki, now_s)? {
         Some(a) => a,
         None => {
@@ -614,41 +696,45 @@ pub(crate) fn prepare_serving(
         stored_leaf,
         now_s,
     )?);
-    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
-    // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
-    let bound = store
-        .read(|e| {
-            e.devices
-                .iter()
-                .any(|d| !d.credential_chain_der_hex.is_empty())
-        })
-        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
-    let issuer = api::issuer::Issuer::open(
-        Arc::clone(&keys),
-        store.identity().console_id,
-        now_s,
-        bound,
-    )
-    .map_err(|e| match e {
-        api::issuer::OpenError::Missing(key) => {
-            let dir = state_dir.join(KEYS_DIR);
-            tracing::error!(
-                f.key = key,
-                f.path = %dir.display(),
-                "console: a key is missing while registered devices hold credentials under it; refusing to serve \
-                 (re-creating it would break every bound card)"
-            );
+    // SEAM-23 INV-CON-48: no console key may be a release key; their points are taken once, here, for this check and
+    // every PUT /v1/system/trust (K9, K10)
+    let mut points: release_keys::ConsolePoints = [("", [0; 65]); 4];
+    let names = [
+        TLS_KEY,
+        ANCHOR_KEY,
+        api::issuer::DEVICE_CA_KEY,
+        api::issuer::DESIRED_STATE_KEY,
+    ];
+    for (slot, name) in points.iter_mut().zip(names) {
+        let spki = keys.public_key_spki(name).map_err(|e| key_failure(&e))?;
+        let point = release_keys::p256_point(&spki).ok_or_else(|| {
             Failure(
                 EX_CONFIG,
-                format!(
-                    "console key store: the {key} key is missing from {} while registered devices hold credentials \
-                     under it; refusing to serve (it is never re-created over bound devices)",
-                    dir.display()
-                ),
+                format!("console key store: the {name} key is not an uncompressed ECDSA P-256 key"),
             )
-        }
-        api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
-    })?;
+        })?;
+        *slot = (name, point);
+    }
+    let stored = store
+        .trust()
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    if let Some((name, key_id)) = stored
+        .as_ref()
+        .and_then(|t| release_keys::first_release_collision(&points, &t.policy))
+    {
+        tracing::error!(
+            f.key = name,
+            f.key_id = %key_id,
+            "console: the stored trust policy lists a console key as a release-signing key; refusing to serve"
+        );
+        return Err(Failure(
+            EX_CONFIG,
+            format!(
+                "console trust policy: trust key {key_id} is the console's own {name} key, which can never sign \
+                 releases (SEAM-23 INV-CON-48); refusing to serve"
+            ),
+        ));
+    }
     // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
     // OPTIONAL client certificate verified under the device-management CA's subject and key
     let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
@@ -665,6 +751,7 @@ pub(crate) fn prepare_serving(
         issuer,
         packages,
         state_dir.to_path_buf(),
+        points,
     )
     .ok_or_else(|| {
         Failure(
@@ -715,9 +802,20 @@ pub(crate) fn pin_role(state_dir: &Path) -> Result<&'static str, Failure> {
     Ok(role_name(store.identity().role))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+fn serve(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    reconnect_timeout_s: u64,
+) -> Result<(), Failure> {
     log_sink::install();
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
+    if !console.set_reconnect_timeout_s(reconnect_timeout_s) {
+        return Err(Failure(
+            EX_USAGE,
+            "core_upgrade.reconnect_timeout_s must be 60-3600".into(),
+        ));
+    }
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -802,7 +900,8 @@ fn main() -> ExitCode {
             state_dir,
             listen,
             name,
-        } => serve(&state_dir, listen, name.as_deref()),
+            reconnect_timeout_s,
+        } => serve(&state_dir, listen, name.as_deref(), reconnect_timeout_s),
         Command::Pin { state_dir } => pin(&state_dir)
             .and_then(|(p, reused)| Ok((p, reused, pin_role(&state_dir)?)))
             .map(|(p, reused, role)| {
@@ -817,6 +916,11 @@ fn main() -> ExitCode {
                 );
             }
         }),
+        Command::KeysShow { state_dir } => {
+            let (report, verdict) = custody::show(&state_dir);
+            let _ = write!(stdout, "{report}");
+            verdict
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
