@@ -24,6 +24,8 @@ pub mod evidence;
 mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
+pub mod metrics_registry;
+pub mod net_registry;
 pub mod package_core;
 pub mod route_registry;
 pub mod schemas;
@@ -85,10 +87,13 @@ const USAGE: &str = "usage: cargo xtask <command>
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
                                     --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
-  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel] [--nextest]
-                                    the pilot gates (builds, tests, check-secrets, dependency guards); --all every
+  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--skip STEP]... [--full] [--parallel]
+     [--nextest]
+                                    the pilot gates (static checks first, then builds and tests); --all every
                                     gate; --only runs the named steps (repeatable, one exact name each),
-                                    --preflight the static pre-flight set (no compile step) (CT-WS-67); the tests
+                                    --preflight the static pre-flight set (fmt, check-seams, check-allow-all,
+                                    evidence validate, check-secrets, the three cargo deny steps and its one compile
+                                    step, test (xtask)) (CT-WS-67); --skip drops the named steps; the tests
                                     cover the changed packages and their reverse deps (--full: the workspace);
                                     --parallel runs the feature-package tests beside the default tests;
                                     --nextest runs the tests under cargo-nextest, then the doctests";
@@ -273,7 +278,10 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("ci") => {
             // CT-WS-67: a step selection; an unknown name or both flags exit 2 with the valid names
             let only = ci::only_args(args)?;
-            let select = ci::resolve(&only, has("--preflight"), has("--all"))?;
+            let select = ci::without(
+                ci::resolve(&only, has("--preflight"), has("--all"))?,
+                &ci::skip_args(args)?,
+            )?;
             ci::run(
                 &root,
                 &ci::Opts {

@@ -16,15 +16,17 @@
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey,
 };
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
     PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId, UploadId};
 use nv_stx_types::name::ObjectKey;
 
 use super::gc_handoff::{self, Handoff};
@@ -145,14 +147,34 @@ async fn attempt<T: GuardedTxn + Send>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
+    // S4.6: the removed version's ObjectTags 0x15 row goes with it (none, or one per version), never left behind
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the removed version commits with the
-    // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06)
+    // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06).
+    // design v2 H1: a Complete's version (linked, field 23) owns no record, so it hands off its upload instead of a
+    // root: the parts are the upload's, reclaimed only by the upload-level gate once no completion's version exists
+    let link = version
+        .record
+        .upload_link()
+        .and_then(|u| UploadId::from_bytes(u).ok());
     if let Some(root) = &version.record.manifest_root {
-        let h = Handoff::Deleted {
-            bucket: req.bucket,
-            key: req.key.clone(),
-            generation: req.generation,
-            root: root.clone(),
+        let h = match link {
+            Some(upload) => Handoff::CompletionRemoved {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                upload,
+            },
+            None => Handoff::Deleted {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                root: root.clone(),
+            },
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;

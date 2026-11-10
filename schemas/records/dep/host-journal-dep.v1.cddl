@@ -33,7 +33,7 @@ core-upgrade-v1 = {
   2 => digest,                    ; to_digest: the staged core's ArtifactDigest
   3 => digest,                    ; from_digest: the loaded core's ArtifactDigest when planned
   4 => uint,                      ; expected_core_generation (0 allowed)
-  5 => uint .ge 1,                ; expected_config_generation
+  5 => uint,                      ; expected_config_generation (0 = no config applied yet; XO ruling on SEAM-17, 9 Nov 2026)
   6 => uint .ge 1,                ; expected_development_epoch
   7 => state-code,                ; state
   ? 8 => dep-code,                ; dep_code: present iff state is 9 or 11
@@ -86,7 +86,8 @@ upload-progress-v1 = {
 }
 
 artifact-kind = "core" / "data-service" / "kms-service" / "management-service" / "provider" / "plugin" /
-                "native-dependency" / "third-party-runtime" / "debug-tool" / "profile"
+                "native-dependency" / "third-party-runtime" / "profile"
+; "debug-tool": retired by operator ruling q78; never reuse (a record naming it does not decode)
 upload-text = tstr .size (1..256)
 
 ; upload states (append-only, never 0): 1 open, 2 completing, 3 verified, 4 failed, 5 aborted, 6 expired

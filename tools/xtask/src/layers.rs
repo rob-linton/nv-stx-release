@@ -7671,15 +7671,8 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). DebugGrantId is agent-issued in SEAM-02 §3.2 too, but deferred until a slice needs it, so it
-        // stays refused until its own grant.
-        for k in [
-            "TenantId",
-            "BucketId",
-            "AdmissionId",
-            "RequestId",
-            "DebugGrantId",
-        ] {
+        // vacuously).
+        for k in ["TenantId", "BucketId", "AdmissionId", "RequestId"] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
                 assert!(
@@ -7687,6 +7680,14 @@ mod tests {
                     "{k}: {v:?}"
                 );
             }
+        }
+        // DENY: DebugGrantId 0x001E is retired (operator ruling q78), so it is refused as a retired kind
+        for src in forms("DebugGrantId") {
+            let v = mint_call_violations("nv-stx-agent", &src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("a retired DM registry kind")),
+                "DebugGrantId: {v:?}"
+            );
         }
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
@@ -7699,6 +7700,51 @@ mod tests {
                 [
                     "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
                     "0x00D0"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+    }
+
+    /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
+    /// condition 4): nv-stx-console mints `AuditEventId` 0x00A3 for its own C1 records, and its grant is exactly this
+    /// list, so a later widening fails here. WP-D1-14 #1382 (in #1652) widens it by `PackageUploadId` 0x004E (`pu_`),
+    /// the console's upload sessions (SEAM-23 §3.16.3, the SEAM-17 §3.14.2 contract the node serves).
+    #[test]
+    fn ct_ws_23_console_mints_its_c1_audit_event_ids() {
+        let l = layers();
+        for src in [
+            "fn audit() { let id = AuditEventId::generate(&mut e); }",
+            "fn audit() { let id = TypedId::<AuditEventKind>::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(v.is_empty(), "{v:?}");
+        }
+        for src in [
+            "fn audit() { let id = NodeId::generate(&mut e); }",
+            "fn audit() { let id = TenantId::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-console").cloned(),
+            Some(
+                [
+                    "0x000F",
+                    "0x0016",
+                    "0x0017",
+                    "0x0018",
+                    "0x001D",
+                    "0x004E",
+                    "0x00A3",
+                    "0x00C0-0x00CF",
+                    "0x00D0",
+                    "0x00E8"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -8403,13 +8449,16 @@ mod tests {
         ];
         assert_eq!(retired.len(), 32);
         for (n, c) in retired {
-            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            // DebugGrantId 0x001E was retired by operator ruling q78 (it keeps its code and emits no type)
+            let active = *n != "DebugGrantId";
+            assert_eq!(l.kinds.alias(n), Some((*c, active)), "{n}");
             let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
-            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+            assert_eq!(l.kinds.marker(&m), Some((*c, active)), "{m}");
         }
         // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
         assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
         assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        assert_eq!(l.kinds.alias("DebugGrantId"), Some((0x001E, false)));
         let text = include_str!("../../../schemas/workspace/layers.toml");
         assert!(!l.mint.contains_key("kind-codes"));
         assert!(
