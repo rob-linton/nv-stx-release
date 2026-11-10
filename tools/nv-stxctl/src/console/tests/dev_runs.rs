@@ -31,10 +31,10 @@ const ND2: &str = "nd_00000000000000000000000002";
 const DIGEST: &str = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const PATH: &str = "/dev/v1/sessions/ds_00000000000000000000000001/runs";
 /// The console's `RunView` of a fresh submit with the defaults.
-const VIEW: &str = r#"{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":7,"cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"requested","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":null}"#;
-const ITEMS: &str = r#"{"items":[{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":7,"cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"requested","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":null}]}"#;
+const VIEW: &str = r#"{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":"7","cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"requested","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":null}"#;
+const ITEMS: &str = r#"{"items":[{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":"7","cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"requested","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":null}]}"#;
 /// The same run once cancelled.
-const CANCELLED: &str = r#"{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":7,"cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"cancelled","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":"2026-11-09T00:01:00.000Z"}"#;
+const CANCELLED: &str = r#"{"session_id":"ds_00000000000000000000000001","seq":1,"scenario":"mgt/login","seed":"7","cards":["nd_00000000000000000000000001"],"heartbeat":{"source":"driver","timeout_s":15},"run_cap_s":600,"state":"cancelled","submitted_at":"2026-11-09T00:00:00.000Z","finished_at":"2026-11-09T00:01:00.000Z"}"#;
 /// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (per SEAM-20 INV-ERR-06).
 const CONCEALED: &str = "{\"type\":\"urn:nv-stx:problem:not_found\",\"title\":\"Not found\",\"status\":404,\
 \"code\":\"not_found\",\"detail\":\"The resource does not exist.\",\
@@ -184,30 +184,30 @@ fn dev_runs_submit_sends_exactly_the_grammar_body() {
     let cases: Vec<(Vec<&str>, String)> = vec![
         (
             SUBMIT.to_vec(),
-            r#"{"scenario":"mgt/login","seed":7,"heartbeat":{"source":"driver"}}"#.to_owned(),
+            r#"{"scenario":"mgt/login","seed":"7","heartbeat":{"source":"driver"}}"#.to_owned(),
         ),
         (
             with(&["--heartbeat", "session"]),
-            r#"{"scenario":"mgt/login","seed":7,"heartbeat":{"source":"session"}}"#.to_owned(),
+            r#"{"scenario":"mgt/login","seed":"7","heartbeat":{"source":"session"}}"#.to_owned(),
         ),
         (
             with(&["--heartbeat", "driver"]),
-            r#"{"scenario":"mgt/login","seed":7,"heartbeat":{"source":"driver"}}"#.to_owned(),
+            r#"{"scenario":"mgt/login","seed":"7","heartbeat":{"source":"driver"}}"#.to_owned(),
         ),
         (
             with(&["--run-card", ND1]),
             format!(
-                r#"{{"scenario":"mgt/login","seed":7,"cards":["{ND1}"],"heartbeat":{{"source":"driver"}}}}"#
+                r#"{{"scenario":"mgt/login","seed":"7","cards":["{ND1}"],"heartbeat":{{"source":"driver"}}}}"#
             ),
         ),
         (
             with(&["--heartbeat-timeout", "1"]),
-            r#"{"scenario":"mgt/login","seed":7,"heartbeat":{"source":"driver","timeout_s":1}}"#
+            r#"{"scenario":"mgt/login","seed":"7","heartbeat":{"source":"driver","timeout_s":1}}"#
                 .to_owned(),
         ),
         (
             with(&["--run-cap", "1800"]),
-            r#"{"scenario":"mgt/login","seed":7,"heartbeat":{"source":"driver"},"run_cap_s":1800}"#
+            r#"{"scenario":"mgt/login","seed":"7","heartbeat":{"source":"driver"},"run_cap_s":1800}"#
                 .to_owned(),
         ),
         (
@@ -224,29 +224,29 @@ fn dev_runs_submit_sends_exactly_the_grammar_body() {
                 "1",
             ]),
             format!(
-                r#"{{"scenario":"mgt/login","seed":7,"cards":["{ND1}","{ND2}"],"heartbeat":{{"source":"session","timeout_s":1800}},"run_cap_s":1}}"#
+                r#"{{"scenario":"mgt/login","seed":"7","cards":["{ND1}","{ND2}"],"heartbeat":{{"source":"session","timeout_s":1800}},"run_cap_s":1}}"#
             ),
         ),
         (
             replace(8, "0"),
-            r#"{"scenario":"mgt/login","seed":0,"heartbeat":{"source":"driver"}}"#.to_owned(),
+            r#"{"scenario":"mgt/login","seed":"0","heartbeat":{"source":"driver"}}"#.to_owned(),
         ),
         (
             replace(8, &max),
-            format!(r#"{{"scenario":"mgt/login","seed":{max},"heartbeat":{{"source":"driver"}}}}"#),
+            format!(r#"{{"scenario":"mgt/login","seed":"{max}","heartbeat":{{"source":"driver"}}}}"#),
         ),
         (
             replace(6, "a/b"),
-            r#"{"scenario":"a/b","seed":7,"heartbeat":{"source":"driver"}}"#.to_owned(),
+            r#"{"scenario":"a/b","seed":"7","heartbeat":{"source":"driver"}}"#.to_owned(),
         ),
         (
             replace(6, &s128),
-            format!(r#"{{"scenario":"{s128}","seed":7,"heartbeat":{{"source":"driver"}}}}"#),
+            format!(r#"{{"scenario":"{s128}","seed":"7","heartbeat":{{"source":"driver"}}}}"#),
         ),
         (
             sixteen,
             format!(
-                r#"{{"scenario":"mgt/login","seed":7,"cards":[{cards16_json}],"heartbeat":{{"source":"driver"}}}}"#
+                r#"{{"scenario":"mgt/login","seed":"7","cards":[{cards16_json}],"heartbeat":{{"source":"driver"}}}}"#
             ),
         ),
         (
@@ -270,7 +270,7 @@ fn dev_runs_submit_sends_exactly_the_grammar_body() {
                 DS,
             ],
             format!(
-                r#"{{"scenario":"s3.put/big-object_1","seed":42,"cards":["{ND2}","{ND1}"],"heartbeat":{{"source":"driver","timeout_s":15}},"run_cap_s":600}}"#
+                r#"{{"scenario":"s3.put/big-object_1","seed":"42","cards":["{ND2}","{ND1}"],"heartbeat":{{"source":"driver","timeout_s":15}},"run_cap_s":600}}"#
             ),
         ),
     ];

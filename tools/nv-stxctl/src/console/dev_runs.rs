@@ -103,7 +103,8 @@ pub(crate) struct Submit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct RunBody {
     scenario: String,
-    seed: u64,
+    /// The console's one wire form for a seed: the u64 as a decimal string (a JSON number is 422 on `seed`).
+    seed: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cards: Option<Vec<String>>,
     heartbeat: HeartbeatBody,
@@ -242,7 +243,7 @@ fn submit(ds: &str, flags: &[(&str, &str)]) -> Result<Submit, String> {
         ds,
         body: RunBody {
             scenario: scenario.to_owned(),
-            seed: seed_v,
+            seed: seed_v.to_string(),
             cards: (!cards.is_empty()).then_some(cards),
             heartbeat: HeartbeatBody { source, timeout_s },
             run_cap_s,
