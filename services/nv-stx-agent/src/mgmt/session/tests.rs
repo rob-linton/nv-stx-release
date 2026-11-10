@@ -861,8 +861,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .flat_map(|item| item.as_object().unwrap().values())
         .filter_map(|op| op["operationId"].as_str())
         .collect();
+    let mut recovery: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Recovery { .. }) {
+            // agent.recovery.local's: ABSENT from the network document, under its path and its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            recovery.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
             // ABSENT from the network document, under its path and under its operation name
             assert!(doc["paths"].get(path).is_none(), "{method} {path}");
@@ -911,6 +923,21 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     assert_eq!(ops.len(), 35, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 3, "the LocalOnly rows: {local_only:?}");
+    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
+    // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
+    assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
+    for (method, path) in &recovery {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(status, 421, "{method} {path}: {body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "MGT_AUTHORITY_MISMATCH",
+            "{body}"
+        );
+    }
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -1158,8 +1185,10 @@ fn every_served_row_enforces_the_roles_it_declares() {
         .iter()
         .filter(|r| {
             // reached at node authority by a verified session: not the login entry point, not a LocalOnly row (uid 0
-            // on agent.mgmt.local, no session)
+            // on agent.mgmt.local, no session), not a Recovery row (agent.recovery.local's, off the network document;
+            // a node session gets 421 MGT_AUTHORITY_MISMATCH, checked in ct_mgt_35_every_documented_operation_is_routed)
             r.class != RouteClass::LocalOnly
+                && !matches!(r.class, RouteClass::Recovery { .. })
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
         })
         .collect();
@@ -3297,6 +3326,43 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
+/// `GET /v1/readiness` lists `agent.recovery.local` only once the recovery socket is bound (WP-D1-18 slice 1b):
+/// DENY: before the bind (or when it failed: no group) it is absent; ALLOW: after `set_bound` it is listed, and the
+/// other listeners are unchanged.
+#[test]
+fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
+    let d = tmp("ready-rec");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let listeners = |h: &Arc<ClaimHost>| {
+        let (status, _, body) = ask(h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Readiness>(&body)
+            .unwrap()
+            .management
+            .listeners
+    };
+    let before = listeners(&h);
+    assert!(
+        !before.iter().any(|l| l == "agent.recovery.local"),
+        "{before:?}"
+    );
+    h.recovery.login.set_bound();
+    let after = listeners(&h);
+    assert!(
+        after.iter().any(|l| l == "agent.recovery.local"),
+        "{after:?}"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|l| *l != "agent.recovery.local")
+            .collect::<Vec<_>>(),
+        before.iter().collect::<Vec<_>>()
+    );
+}
+
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
 /// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
 /// neither its operation nor any `/local/v1` path is in the network document.
@@ -3315,11 +3381,11 @@ fn openapi_json_serves_only_the_non_planned_operations() {
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
-        } else if matches!(r.class, RouteClass::LocalOnly) {
+        } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
             local_only += 1;
             assert!(
                 doc["paths"].get(r.path_template).is_none(),
-                "{} is LocalOnly but in the network document",
+                "{} is LocalOnly or Recovery but in the network document",
                 r.operation.0
             );
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);

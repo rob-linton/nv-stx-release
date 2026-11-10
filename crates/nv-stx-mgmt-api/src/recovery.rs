@@ -12,10 +12,15 @@
 //!   policy_generation)}`, sorted bytewise by public key with no duplicates; 4 `set_unix_ms` (uint, display only).
 //!   Key 3 is reserved and refused; any other key, at either level, is refused; a new field is payload_version 2.
 //! - **alg:** 1 = ed25519 is the only code v1 accepts. 0 is invalid; 2 (ML-DSA-65) is reserved and refused in v1.
-//! - **principal_id:** optional in v1. The 1a writer never sets it (no ID is minted here); slice 1b will.
+//! - **principal_id:** optional in v1 (records written by the 1a agent have none). From slice 1b the writer always sets
+//!   it (ruling D118b-R1): the agent mints one with the CSPRNG for every key that has none ([`with_principals`]); this
+//!   crate mints nothing.
 //! - **Fold:** every frame is kept. Generations run 1, 2, 3, ... (+1 each). A key carried from one generation to the next
 //!   keeps its `key_generation`, and its `principal_id` when it has one; a new key's `key_generation` is the new
-//!   generation; a `principal_id` never moves to another key. Anything else is a damaged history.
+//!   generation; a `principal_id` never moves to another key, and once the history has seen it, it never reappears on a
+//!   key that did not carry it (a key removed and added again gets a new one). Anything else is a damaged history.
+//! - **Login (slice 1b):** the wire types of `POST /v1/recovery/challenges`, `POST /v1/recovery/sessions` and
+//!   `GET /v1/recovery` on `agent.recovery.local`, and the signed message's framing ([`login_message`]).
 //! - **key_id:** `"sha256:" + hex(SHA-256(public_key))`, derived and never stored; not a TypedId.
 
 use core::fmt;
@@ -339,6 +344,9 @@ pub enum PolicyFoldError {
     PrincipalChanged { index: usize },
     /// Record `index` put a `principal_id` on a key other than the one that first held it.
     PrincipalMoved { index: usize },
+    /// Record `index` gave a key that it did not carry (one removed and added again) a `principal_id` the history had
+    /// already bound: a removed key's principal never comes back.
+    PrincipalReused { index: usize },
 }
 
 impl fmt::Display for PolicyFoldError {
@@ -377,6 +385,10 @@ impl fmt::Display for PolicyFoldError {
                     "0x8012 record {index} moved a principal_id to another key"
                 )
             }
+            PolicyFoldError::PrincipalReused { index } => write!(
+                f,
+                "0x8012 record {index} gave a re-added key a principal_id the history had already bound"
+            ),
         }
     }
 }
@@ -400,7 +412,8 @@ fn step(
         });
     }
     for k in &next.keys {
-        match prev.and_then(|p| p.keys.iter().find(|o| o.public_key == k.public_key)) {
+        let carried = prev.and_then(|p| p.keys.iter().find(|o| o.public_key == k.public_key));
+        match carried {
             Some(old) => {
                 if old.key_generation != k.key_generation {
                     return Err(PolicyFoldError::KeyGenerationChanged { index });
@@ -417,16 +430,36 @@ fn step(
             }
         }
         if let Some(pid) = k.principal_id {
-            match owners.iter().find(|(p, _)| *p == pid) {
-                Some((_, pk)) if *pk != k.public_key => {
-                    return Err(PolicyFoldError::PrincipalMoved { index });
+            // kept: the carried key already held exactly this principal in the record before
+            let kept = carried.is_some_and(|old| old.principal_id == Some(pid));
+            if !kept {
+                // SEAM-17 INV-MGT-32: a principal the history has seen never reappears on a key that did not carry it
+                match owners.iter().find(|(p, _)| *p == pid) {
+                    Some((_, pk)) if *pk != k.public_key => {
+                        return Err(PolicyFoldError::PrincipalMoved { index });
+                    }
+                    Some(_) => return Err(PolicyFoldError::PrincipalReused { index }),
+                    None => owners.push((pid, k.public_key)),
                 }
-                Some(_) => {}
-                None => owners.push((pid, k.public_key)),
             }
         }
     }
     Ok(())
+}
+
+/// `p` with a fresh `principal_id` from `mint` on every key that has none: a new key (first added, or removed and added
+/// again, which [`next_policy`] never carries), or a key carried from a record written before slice 1b. A key that has
+/// one keeps it. `None` when `mint` fails, so nothing is written without a principal on every key (ruling D118b-R1).
+pub fn with_principals(
+    mut p: RecoveryPolicy,
+    mut mint: impl FnMut() -> Option<PrincipalId>,
+) -> Option<RecoveryPolicy> {
+    for k in &mut p.keys {
+        if k.principal_id.is_none() {
+            k.principal_id = Some(mint()?);
+        }
+    }
+    Some(p)
 }
 
 /// Folds the `0x8012` records of a journal, in seq order, as `(payload_version, payload)`: the current policy, or
@@ -678,10 +711,250 @@ impl RecoveryPolicyView {
     }
 }
 
+/// The status route on `agent.recovery.local` (SEAM-17 §3.19).
+pub const RECOVERY_PATH: &str = "/v1/recovery";
+/// The challenge route (pre-authentication).
+pub const RECOVERY_CHALLENGES_PATH: &str = "/v1/recovery/challenges";
+/// The session route (pre-authentication).
+pub const RECOVERY_SESSIONS_PATH: &str = "/v1/recovery/sessions";
+/// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
+pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
+/// The length of a challenge nonce.
+pub const NONCE_LEN: usize = 32;
+/// The length of an Ed25519 signature.
+pub const SIGNATURE_LEN: usize = 64;
+/// `SessionView.mechanism` of a recovery session.
+pub const MECHANISM_RECOVERY_KEY: &str = "recovery_key";
+/// `SessionView.assurance` of a recovery session: SEAM-14 §3.6 factor bit 1.
+pub const FACTOR_PUBLIC_KEY: &str = "public_key";
+
+/// The 32 digest bytes of a `key_id` (`"sha256:"` and 64 lowercase hex characters); `None` for any other text.
+#[must_use]
+pub fn parse_key_id(text: &str) -> Option<[u8; 32]> {
+    let hex = text.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| {
+        HEX.iter()
+            .position(|h| *h == c)
+            .and_then(|p| u8::try_from(p).ok())
+    };
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        let [hi, lo] = pair else { return None };
+        *o = (nibble(*hi)? << 4) | nibble(*lo)?;
+    }
+    Some(out)
+}
+
+/// The message a recovery key signs: `"nv-stx/recovery-login/v1" 0x00 ‖ audience (UTF-8) ‖ 0x00 ‖ nonce (32) ‖
+/// SHA-256(public_key) (32)`, with `key_digest` the caller's SHA-256 of the public key (this crate has no digest).
+#[must_use]
+pub fn login_message(audience: &str, nonce: &[u8; NONCE_LEN], key_digest: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(
+        LOGIN_DOMAIN
+            .len()
+            .saturating_add(audience.len())
+            .saturating_add(2 + NONCE_LEN + 32),
+    );
+    m.extend_from_slice(LOGIN_DOMAIN);
+    m.push(0);
+    m.extend_from_slice(audience.as_bytes());
+    m.push(0);
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(key_digest);
+    m
+}
+
+/// The body of `POST /v1/recovery/challenges`: the challenge is issued for this one key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryChallengeRequest {
+    pub key_id: String,
+}
+
+/// The 201 of `POST /v1/recovery/challenges`. Issued for any well-formed `key_id`, known or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryChallenge {
+    /// Unpadded base64url of the 32-byte nonce.
+    pub challenge: String,
+    pub key_id: String,
+    pub node_id: String,
+    /// `nv-stx-recovery:node:<node_id>`.
+    pub audience: String,
+    /// Display wall time of the expiry (the host's monotonic clock decides).
+    pub expires_at: crate::meta::Rfc3339Millis,
+}
+
+/// The body of `POST /v1/recovery/sessions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverySessionRequest {
+    pub key_id: String,
+    /// The challenge's base64url nonce, as returned.
+    pub challenge: String,
+    /// Unpadded base64url of the 64-byte Ed25519 signature over [`login_message`].
+    pub signature: String,
+}
+
+/// The 201 of `POST /v1/recovery/sessions`: the `nvx1v_` token, returned once, and the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverySessionResponse {
+    pub recovery_token: crate::auth::Secret,
+    /// `mechanism` `recovery_key`, `assurance` `["public_key"]`, `refresh_expires_at` the absolute expiry.
+    pub session: crate::auth::SessionView,
+}
+
+/// The recovery session in [`RecoveryStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverySessionRef {
+    pub session_id: String,
+    pub key_id: String,
+    pub expires_at: crate::meta::Rfc3339Millis,
+}
+
+/// The host journal's state in [`RecoveryStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryJournalView {
+    pub writable: bool,
+    /// The audit reserve tier (SEAM-18 §3.9), its lowercase name.
+    pub audit_tier: String,
+}
+
+/// One §3.19 operation in [`RecoveryStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryOperationView {
+    pub operation: String,
+    pub method: String,
+    pub path: String,
+    pub possible: bool,
+    /// A registered code name when `possible` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The 200 of `GET /v1/recovery`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryStatus {
+    pub node_id: String,
+    pub audience: String,
+    /// A decimal string (SEAM-02 §3.8).
+    pub policy_generation: String,
+    pub session: RecoverySessionRef,
+    pub journal: RecoveryJournalView,
+    pub operations: Vec<RecoveryOperationView>,
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_ids_parse_only_in_their_canonical_form() {
+        let d = [0xABu8; 32];
+        assert_eq!(parse_key_id(&key_id(&d)), Some(d));
+        let good = key_id(&d);
+        for bad in [
+            good.replace("sha256:", "sha512:"),
+            good.to_uppercase(),
+            good[..good.len() - 1].to_owned(),
+            format!("{good}0"),
+            good.replace('a', "g"),
+            String::new(),
+        ] {
+            assert_eq!(parse_key_id(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_login_message_is_the_ruled_framing() {
+        let m = login_message("nv-stx-recovery:node:nd_x", &[7; 32], &[9; 32]);
+        let mut want = b"nv-stx/recovery-login/v1\0nv-stx-recovery:node:nd_x\0".to_vec();
+        want.extend_from_slice(&[7; 32]);
+        want.extend_from_slice(&[9; 32]);
+        assert_eq!(m, want);
+    }
+
+    #[test]
+    fn the_login_bodies_refuse_unknown_members() {
+        assert!(serde_json::from_str::<RecoveryChallengeRequest>(r#"{"key_id":"k"}"#).is_ok());
+        assert!(
+            serde_json::from_str::<RecoveryChallengeRequest>(r#"{"key_id":"k","node":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<RecoverySessionRequest>(
+                r#"{"key_id":"k","challenge":"c","signature":"s","extra":0}"#
+            )
+            .is_err()
+        );
+    }
+
+    /// R1: a minted principal lands on every key without one, a carried key keeps its own, and a key removed and added
+    /// again gets a new one; the fold refuses a history that reuses the removed key's principal.
+    #[test]
+    fn principals_are_minted_once_per_key_and_never_reused() {
+        let mut n = 0u8;
+        let mut mint = || {
+            n += 1;
+            PrincipalId::from_bytes([n; 16]).ok()
+        };
+        let g1 = with_principals(
+            next_policy(None, &[[1; 32], [2; 32]], 0).unwrap(),
+            &mut mint,
+        )
+        .unwrap();
+        let (p1, p2) = (
+            g1.keys[0].principal_id.unwrap(),
+            g1.keys[1].principal_id.unwrap(),
+        );
+        assert_ne!(p1, p2);
+        // carried: key 1 keeps p1
+        let g2 =
+            with_principals(next_policy(Some(&g1), &[[1; 32]], 0).unwrap(), &mut mint).unwrap();
+        assert_eq!(g2.keys[0].principal_id, Some(p1));
+        // re-added: key 2 comes back with a new principal, never p2
+        let g3 = with_principals(
+            next_policy(Some(&g2), &[[1; 32], [2; 32]], 0).unwrap(),
+            &mut mint,
+        )
+        .unwrap();
+        assert_eq!(g3.keys[0].principal_id, Some(p1));
+        let p2b = g3.keys[1].principal_id.unwrap();
+        assert!(p2b != p2 && p2b != p1);
+        let enc = |p: &RecoveryPolicy| encode_recovery_policy(p).unwrap();
+        let (e1, e2, e3) = (enc(&g1), enc(&g2), enc(&g3));
+        assert_eq!(
+            fold([(1, e1.as_slice()), (1, e2.as_slice()), (1, e3.as_slice())]).unwrap(),
+            Some(g3.clone())
+        );
+        // DENY: the same history with the removed key's old principal back on it is damaged
+        let mut bad = g3.clone();
+        bad.keys[1].principal_id = Some(p2);
+        assert_eq!(
+            fold([
+                (1, e1.as_slice()),
+                (1, e2.as_slice()),
+                (1, enc(&bad).as_slice())
+            ]),
+            Err(PolicyFoldError::PrincipalReused { index: 2 })
+        );
+        // a 1a record's key (no principal) gains one at the next write, and the fold accepts it
+        let a = next_policy(None, &[[3; 32]], 0).unwrap();
+        assert_eq!(a.keys[0].principal_id, None);
+        let b = with_principals(next_policy(Some(&a), &[[3; 32]], 0).unwrap(), &mut mint).unwrap();
+        assert!(b.keys[0].principal_id.is_some());
+        assert!(fold([(1, enc(&a).as_slice()), (1, enc(&b).as_slice())]).is_ok());
+        // a failing mint writes nothing
+        assert!(with_principals(next_policy(None, &[[4; 32]], 0).unwrap(), || None).is_none());
+    }
 
     fn key(b: u8, generation: u64) -> RecoveryKey {
         RecoveryKey {

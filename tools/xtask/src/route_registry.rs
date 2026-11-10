@@ -41,6 +41,12 @@ const PAGE_SIZE_DEFAULT: u32 = 100;
 
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
+/// The recovery family (SEAM-17 §3.19): exactly the `recovery` class's paths.
+const RECOVERY_PREFIX: &str = "/v1/recovery";
+/// The recovery socket's two pre-authentication `POST`s.
+const RECOVERY_PRE_AUTH: [&str; 2] = ["/v1/recovery/challenges", "/v1/recovery/sessions"];
+/// The classes the network document leaves out: served on a local socket only.
+pub(crate) const OFF_NETWORK: [&str; 2] = ["local_only", "recovery"];
 /// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today).
 const NODE_ROLES: [&str; 1] = ["node.admin"];
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
@@ -333,11 +339,23 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
             ));
         }
         match (row.class.kind.as_str(), &row.class.stage) {
-            ("builtin" | "local_only", None) => {}
-            ("reserved", Some(s)) if stage_re.is_match(s) => {}
+            ("builtin" | "local_only" | "recovery", None) => {}
+            ("reserved", Some(s)) | ("recovery", Some(s)) if stage_re.is_match(s) => {}
             (k, s) => err(format!(
-                "class {k} with stage {s:?}: builtin and local_only take no stage, reserved needs one"
+                "class {k} with stage {s:?}: builtin and local_only take no stage, reserved needs one, recovery may have one"
             )),
+        }
+        // SEAM-14 INV-AUZ-12: the /v1/recovery family is the Recovery class and nothing else, so no builtin or product
+        // row can be served there, and a Recovery row cannot leave the family
+        let under_recovery = row.path_template == RECOVERY_PREFIX
+            || row
+                .path_template
+                .starts_with(&format!("{RECOVERY_PREFIX}/"));
+        if under_recovery != (row.class.kind == "recovery") {
+            err(format!(
+                "{}: a {RECOVERY_PREFIX} path is class recovery, and a recovery row is under {RECOVERY_PREFIX}",
+                row.path_template
+            ));
         }
         if row.action.fixed != format!("mgmt:{op}") {
             err(format!("action {} is not mgmt:{op}", row.action.fixed));
@@ -479,6 +497,14 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
             b,
             "        class: {p}RouteClass::Reserved {{ stage: {s:?} }},"
         )?,
+        ("recovery", Some(s)) => writeln!(
+            b,
+            "        class: {p}RouteClass::Recovery {{ stage: Some({s:?}) }},"
+        )?,
+        ("recovery", None) => writeln!(
+            b,
+            "        class: {p}RouteClass::Recovery {{ stage: None }},"
+        )?,
         _ => writeln!(b, "        class: {p}RouteClass::Builtin,")?,
     }
     writeln!(
@@ -571,6 +597,7 @@ fn openapi_operation(row: &Row) -> Value {
     let (class, listener) = match row.class.kind.as_str() {
         "local_only" => ("LocalOnly", "agent.mgmt.local"),
         "reserved" => ("Reserved", "agent.mgmt"),
+        "recovery" => ("Recovery", "agent.recovery.local"),
         _ => ("Builtin", "agent.mgmt"),
     };
     op.insert("x-nv-stx-listener".into(), json!(listener));
@@ -607,6 +634,13 @@ fn openapi_operation(row: &Row) -> Value {
     }
     let security = if row.class.kind == "local_only" {
         json!([{ "localRoot": [] }])
+    } else if row.class.kind == "recovery" {
+        // the two login routes are the recovery socket's only routes without a session
+        if row.method == "POST" && RECOVERY_PRE_AUTH.contains(&row.path_template.as_str()) {
+            json!([])
+        } else {
+            json!([{ "recoverySession": [] }])
+        }
     } else if (row.method.as_str(), row.path_template.as_str()) == AUTH_ENTRY {
         json!([])
     } else {
@@ -699,10 +733,15 @@ fn openapi_operation(row: &Row) -> Value {
 }
 
 /// The network management document `agent.mgmt` serves at `/v1/openapi.json`. A `local_only` row is served only on
-/// `agent.mgmt.local`, so it has no path here; the route registry and the coverage manifest keep it.
+/// `agent.mgmt.local` and a `recovery` row only on `agent.recovery.local`, so neither has a path here; the route
+/// registry and the coverage manifest keep them.
 fn render_openapi(r: &Registry, frame: &Frame) -> Result<String> {
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for row in r.routes.iter().filter(|row| row.class.kind != "local_only") {
+    for row in r
+        .routes
+        .iter()
+        .filter(|row| !OFF_NETWORK.contains(&row.class.kind.as_str()))
+    {
         let item = paths.entry(row.path_template.clone()).or_default();
         if !item.contains_key("parameters") {
             let names = template_params(&row.path_template).map_err(anyhow::Error::msg)?;
@@ -1211,6 +1250,70 @@ mod tests {
         assert!(out[0].1.contains("RouteClass::LocalOnly,"));
     }
 
+    /// DENY: a builtin row under `/v1/recovery/x`, and a recovery row outside `/v1/recovery`, are refused (SEAM-14
+    /// INV-AUZ-12: no other class reaches the recovery family). ALLOW: recovery rows under it, served or reserved,
+    /// compile to `RouteClass::Recovery`, carry `agent.recovery.local`, and are absent from the network document.
+    #[test]
+    fn the_recovery_family_is_exactly_the_recovery_class() {
+        let recovery = |op: &str, method: &str, path: &str, stage: &str| {
+            row(op, method, path).replacen(
+                r#""class":{"kind":"builtin"}"#,
+                &format!(r#""class":{{"kind":"recovery"{stage}}}"#),
+                1,
+            )
+        };
+        let mut rows = good();
+        rows.push(row("recovery.x", "GET", "/v1/recovery/x"));
+        let e = errs(&rows);
+        assert!(
+            e.contains("/v1/recovery/x: a /v1/recovery path is class recovery"),
+            "{e}"
+        );
+        let mut rows = good();
+        rows.push(recovery("recovery.y", "GET", "/v1/things", ""));
+        let e = errs(&rows);
+        assert!(
+            e.contains("/v1/things: a /v1/recovery path is class recovery"),
+            "{e}"
+        );
+        let mut rows = good();
+        rows.push(recovery("recovery.get", "GET", "/v1/recovery", ""));
+        rows.push(recovery(
+            "recovery.evidence.get",
+            "GET",
+            "/v1/recovery/evidence",
+            r#","stage":"D1""#,
+        ));
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0].1.contains("RouteClass::Recovery { stage: None },"),
+            "{}",
+            out[0].1
+        );
+        assert!(
+            out[0]
+                .1
+                .contains("RouteClass::Recovery { stage: Some(\"D1\") },"),
+            "{}",
+            out[0].1
+        );
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let paths = doc["paths"].as_object().unwrap();
+        assert!(
+            paths.keys().all(|p| !p.starts_with("/v1/recovery")),
+            "{:?}",
+            paths.keys()
+        );
+        assert_eq!(paths.len(), 2, "{:?}", paths.keys());
+        let ro = &rows[2];
+        assert!(ro.contains(r#""kind":"recovery""#));
+        let v: Value = serde_json::from_str(ro).unwrap();
+        let r: Row = serde_json::from_value(v).unwrap();
+        let op = openapi_operation(&r);
+        assert_eq!(op["x-nv-stx-listener"], "agent.recovery.local");
+        assert_eq!(op["security"], json!([{ "recoverySession": [] }]));
+    }
+
     /// The committed network document has no `/local/v1` path (LocalOnly rows live on `agent.mgmt.local` only), and
     /// what codegen renders from the committed registry agrees.
     #[test]
@@ -1251,9 +1354,27 @@ mod tests {
         // a LocalOnly row is served on agent.mgmt.local only and has no operation in the network document
         let network = rows
             .iter()
-            .filter(|r| r["class"]["kind"] != "local_only")
+            .filter(|r| {
+                !OFF_NETWORK
+                    .iter()
+                    .any(|k| r["class"]["kind"].as_str() == Some(k))
+            })
             .count();
         assert!(network < rows.len(), "the registry has a LocalOnly row");
+        // a Recovery row is served on agent.recovery.local only: no /v1/recovery path in the network document
+        assert!(
+            rows.iter().any(|r| r["class"]["kind"] == "recovery"),
+            "the registry has Recovery rows"
+        );
+        assert!(
+            doc["paths"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|p| !p.starts_with(RECOVERY_PREFIX)),
+            "{:?}",
+            doc["paths"].as_object().unwrap().keys()
+        );
         assert_eq!(ops.len(), network, "{ops:?}");
         assert_eq!(
             doc["paths"]["/v1/system/upgrades"]["get"]["x-nv-stx-stage"], "M1",

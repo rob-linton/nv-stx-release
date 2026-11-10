@@ -156,13 +156,16 @@ pub fn check_cli(openapis: &[Value], registry: &Value, calls: &[(String, String)
     f
 }
 
-/// The operations of the registry's `local_only` rows, as a document of their own (`paths` → method →
-/// `operationId`). They are served only on `agent.mgmt.local`, so the network management document has none of them,
-/// yet the coverage manifest lists them (rule 1) like every other row.
+/// The operations of the registry's off-network rows (`local_only` and `recovery`), as a document of their own
+/// (`paths` → method → `operationId`). They are served only on `agent.mgmt.local` or `agent.recovery.local`, so the
+/// network management document has none of them, yet the coverage manifest lists them (rule 1) like every other row.
 pub fn local_only_document(registry: &Value) -> Value {
     let mut paths = serde_json::Map::new();
     for r in registry["routes"].as_array().into_iter().flatten() {
-        if r["class"]["kind"].as_str() != Some("local_only") {
+        if !crate::route_registry::OFF_NETWORK
+            .iter()
+            .any(|k| r["class"]["kind"].as_str() == Some(k))
+        {
             continue;
         }
         let (Some(op), Some(m), Some(p)) = (

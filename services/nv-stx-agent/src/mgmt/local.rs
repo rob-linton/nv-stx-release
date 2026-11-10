@@ -529,7 +529,8 @@ impl ClaimHost {
                 }
             }
         }
-        written
+        // agent.recovery.local's refused logins (WP-D1-18 slice 1b), folded per uid
+        written.saturating_add(crate::recovery::login::flush(self))
     }
 
     fn login_fold(
