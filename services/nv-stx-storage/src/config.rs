@@ -66,7 +66,6 @@ pub(crate) const MAX_POOLS: usize = 16;
 /// Bounds of the `metadata.pd_endpoints` list.
 pub(crate) const MAX_PD_ENDPOINTS: usize = 3;
 /// The HELLO topology label bound (SEAM-08 §3.6, `nv_stx_rpc::hello::MAX_LABEL`).
-#[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_TOPOLOGY_LABEL: usize = nv_stx_rpc::hello::MAX_LABEL;
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +88,11 @@ pub(crate) struct Values {
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
     topology: TopologyValues,
+    /// S1.23 P3b: a product build's `[topology]` (the same SEAM-19 bootstrap keys); a start with `[identity.store]`
+    /// requires it, as the product acceptor's HELLO_ACK carries it.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    topology: Option<TopologyValues>,
     /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
@@ -109,17 +113,19 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-ack-before-publish")]
     #[serde(default)]
     bench_ack_before_publish: bool,
-    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
-    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
-    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
-    #[cfg(feature = "bed-config-source")]
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a `data-path` build (`default`,
+    /// `generic` and the bed since S1.23 P3b-2 S6) accepts it (every other build: unknown key, exit 78); ON when absent
+    /// (operator ruling q76, 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node
+    /// window (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); a product start, which keeps
+    /// no window, still sends every PUT to two-sync with more than one holder in its signed catalog
+    /// (`exec::bench_ack::OneSyncFallback::of_holders`). The start is never refused for it.
+    #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn object_meta_one_sync_default() -> bool {
     true
 }
@@ -131,7 +137,7 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
 /// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
 /// the unpublished ones before serving.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -329,8 +335,8 @@ struct NamespaceProfiles {
     writer_lock_acquire: bool,
 }
 
-/// The key path of the S4.6 writer-lock acquire switch.
-#[cfg(feature = "bed-config-source")]
+/// The key path of the S4.6 writer-lock acquire switch (named by the exec server's log lines in every `data-path` build).
+#[cfg(feature = "data-path")]
 pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.
@@ -338,7 +344,6 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -812,6 +817,9 @@ pub(crate) struct StorageConfig {
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
+    /// S1.23 P3b: a product build's topology labels (each 1-63 bytes); a start with `identity_store` requires them.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) topology: Option<TopologyValues>,
     /// Q8: the bed metadata source file ([`BED_SOURCE_KEY`]), absolute and normalized; `None` builds no META host.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_source: Option<PathBuf>,
@@ -848,7 +856,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
@@ -1108,6 +1116,21 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<StorageConfig, S
     parse_inner(bytes, uids)
 }
 
+/// A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a configuration error
+/// now.
+fn topology_labels(t: TopologyValues) -> Result<TopologyValues, StorageConfigError> {
+    for (s, key) in [
+        (&t.site, "topology.site"),
+        (&t.rack, "topology.rack"),
+        (&t.server, "topology.server"),
+    ] {
+        if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
+            return Err(field(key, "must be 1-63 bytes"));
+        }
+    }
+    Ok(t)
+}
+
 fn parse_inner(
     bytes: &[u8],
     #[cfg(feature = "bed-file-identity")] uids: UidView,
@@ -1213,21 +1236,11 @@ fn parse_inner(
         f
     };
     #[cfg(feature = "bed-file-identity")]
-    let topology = {
-        let t = v.topology;
-        for (s, key) in [
-            (&t.site, "topology.site"),
-            (&t.rack, "topology.rack"),
-            (&t.server, "topology.server"),
-        ] {
-            // A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a
-            // configuration error now
-            if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
-                return Err(field(key, "must be 1-63 bytes"));
-            }
-        }
-        t
-    };
+    let topology = topology_labels(v.topology)?;
+    // S1.23 P3b: the product acceptor's HELLO_ACK carries the labels; a product start with `[identity.store]` and no
+    // `[topology]` refuses (78) right after its identity check (`serve`), before any socket file is written
+    #[cfg(not(feature = "bed-file-identity"))]
+    let topology = v.topology.map(topology_labels).transpose()?;
     // Q8: the bed source path, under the pool rule (absolute, no `.` or `..`); CP-019 reads and checks the file at start
     #[cfg(feature = "bed-config-source")]
     let bed_source = v
@@ -1302,7 +1315,6 @@ fn parse_inner(
         identity_store,
         #[cfg(feature = "bed-file-identity")]
         identity_feed,
-        #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-config-source")]
         bed_source,
@@ -1326,7 +1338,7 @@ fn parse_inner(
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
         catalog,
         generation: eff.generation,

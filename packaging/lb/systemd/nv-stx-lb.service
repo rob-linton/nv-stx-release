@@ -10,6 +10,10 @@ Description=nv-stx S3 ingress role (nv-stx-lb)
 # ordering only: no Requires=/BindsTo= between roles (INV-DEP-23). time-sync.target orders the start after the host's
 # time daemon where one is configured; a clock still unsynchronised at start is exit 75, restarted below
 After=nv-stx-agent.service nv-stx-storage.service time-sync.target
+# the lb release's own root oneshot that writes its worker slots' /run/userdb records (S2.7; the SEAM-19 owner's
+# ruling of 10 November 2026): a unit of this release, not another role, so INV-DEP-23 allows the Requires=
+Requires=nv-stx-lbworker-slots.service
+After=nv-stx-lbworker-slots.service
 # a start that never reaches READY (no storage session, no synchronised clock) stops after 10 starts in 300 s, never
 # an endless loop; with RestartSec=30 below, those 10 exit-75 starts span about 300 s (10 x 30 s), long enough for NTP
 # to synchronise the clock before the limit is reached
@@ -42,7 +46,8 @@ ProtectSystem=strict
 # nvstx-lb, and is only connected to
 # /var/lib/nv-stx/lb is the lb's state directory (as /var/lib/nv-stx/storage is storage's): the signed catalog's floor
 # file (`[metadata] catalog_floor`, S1.23 P11; SEAM-13 INV-ID-12), never a key or a customer record
-ReadWritePaths=/var/lib/nv-stx/lb /var/lib/nv-stx/keys/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
+# /run/nv-stx/lbworkers holds the lb's per-slot worker broker sockets (S2.7, SEAM-16 §12.2 R-21)
+ReadWritePaths=/var/lib/nv-stx/lb /var/lib/nv-stx/keys/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb /run/nv-stx/lbworkers
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

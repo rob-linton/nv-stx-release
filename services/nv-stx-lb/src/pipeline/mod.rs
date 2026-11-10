@@ -75,6 +75,7 @@ mod md5x;
 pub(crate) mod metering;
 mod mpl_list;
 mod multipart;
+pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
 pub(crate) mod stage;
@@ -254,6 +255,10 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The budget for the WARN lines anyone can raise (SEAM-18; [`warn_gate::PRE_AUTH`] in the service, a test's own
     /// gate in the tests that count lines).
     pub(crate) warns: &'static warn_gate::WarnGate,
+    /// S2.7 (SEAM-16 OD-EXT-04 (a)): the `put.admit` metadata gate a PutObject passes before its Dispatch, its
+    /// `100 Continue` and its first body byte. `None` is the zero-plugin host (no binding can exist, so no hook runs,
+    /// INV-EXT-79); a `dev-worker` bed with a `[dev_worker]` table runs the worker supervisor's gate.
+    pub(crate) gate: Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
