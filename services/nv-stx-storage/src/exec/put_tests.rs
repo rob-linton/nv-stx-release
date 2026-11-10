@@ -125,6 +125,12 @@ struct MemStore {
     /// E3a: every TLV of each record that carries an OBJECT_META, in `metas` order (a test rewrites the carrier into a
     /// real CP-014 store with the product's own PROFILE_CONTEXT).
     meta_tlvs: Mutex<Vec<Vec<nv_stx_format::record::Tlv>>>,
+    /// Option (A): answer a record that carries an OBJECT_META with a receipt whose `logical_length` is off by one, a
+    /// step after the durable write that fails (`push_deferred_receipt` refuses it).
+    meta_receipt_off: std::sync::atomic::AtomicBool,
+    /// Option (A): answer a record that carries an OBJECT_META with a receipt naming another record (the store wrote
+    /// it; `DeferredRecord::write` then refuses the receipt).
+    meta_receipt_foreign: std::sync::atomic::AtomicBool,
     /// S6.20 E3b-2: when set, a batch holding a record that carries an OBJECT_META fails as its fdatasync would
     /// (`PF_FLUSH_FAILED`), before anything of it is recorded (the carrier never became durable).
     fail_marked: std::sync::atomic::AtomicBool,
@@ -189,6 +195,21 @@ impl EncodedStore for MemStore {
             if meta.is_some() {
                 self.meta_receipts.lock().unwrap().push(receipt.clone());
                 self.meta_tlvs.lock().unwrap().push(r.tlvs.to_vec());
+            }
+            let mut receipt = receipt;
+            if meta.is_some()
+                && self
+                    .meta_receipt_off
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                receipt.logical_length += 1;
+            }
+            if meta.is_some()
+                && self
+                    .meta_receipt_foreign
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                receipt.record_id = RecordId::from_bytes([0x5A; 16]).unwrap();
             }
             out.push(receipt);
         }
@@ -269,6 +290,9 @@ struct Pub {
     /// request with a gate runs it once per entry, as the real attempt loop does: every entry but the last stands for
     /// an attempt that then conflicted (rolled back, nothing written), and a refusal ends the publication there.
     attempts: RefCell<Vec<Attempt>>,
+    /// The committing attempt's bucket record said Unversioned (`PublishOutcome::unversioned`); `false` by default, a
+    /// versioned or suspended bucket.
+    unversioned: core::cell::Cell<bool>,
     /// Gate runs so far.
     gate_runs: core::cell::Cell<usize>,
 }
@@ -320,6 +344,7 @@ impl Pub {
             live: None,
             live_at_publish: RefCell::new(Vec::new()),
             attempts: RefCell::new(default_attempts()),
+            unversioned: core::cell::Cell::new(false),
             gate_runs: core::cell::Cell::new(0),
         }
     }
@@ -392,6 +417,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            unversioned: self.unversioned.get(),
         };
         match self.then {
             Then::Commit => {
@@ -687,6 +713,24 @@ fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
     assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
     assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
     assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+}
+
+/// The warp-mixed fix (b): ALLOW, a PUT whose publication read an Unversioned bucket record names no version (the
+/// client gets no `x-amz-version-id`, as AWS answers a never-versioned bucket). PRESERVE: the default publisher (a
+/// bucket that is not Unversioned) still names `null`, in `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn a_never_versioned_buckets_put_names_no_version() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    publisher.unversioned.set(true);
+    let c = completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    let o = committed_put(&c);
+    assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    assert!(o.public_version_id.is_empty(), "no version named");
+    assert_eq!(put.state(), PutState::Committed);
 }
 
 #[test]
@@ -2382,6 +2426,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 
@@ -3015,15 +3060,20 @@ mod bed_rerun {
                     answered.commit_id, version.commit_id,
                     "acked CommitId = published"
                 );
+                // the warp-mixed fix (b): a one-sync ack is of a never-versioned bucket (a versioned one is two-sync),
+                // so it names no version, as AWS answers; the event and the version row still record the null version
+                assert!(
+                    answered.public_version_id.is_empty(),
+                    "a never-versioned bucket's ack names no version"
+                );
                 assert_eq!(
-                    answered.public_version_id,
-                    details.public_version_id.as_bytes(),
-                    "acked version = the published event's version"
+                    details.public_version_id, "null",
+                    "the published event's version is the null version"
                 );
                 assert_eq!(
                     version.public_version,
                     nv_stx_metadata::records::publication::PublicVersionKind::Null as i32,
-                    "the version row is the unversioned (null) version the ack names"
+                    "the version row is the unversioned (null) version"
                 );
 
                 // a second replay: the version is current, nothing is added
@@ -5946,6 +5996,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 
@@ -6026,6 +6077,71 @@ mod bed_rerun {
                 }
             }
 
+            /// D36 (q66) with option (A) 1-sync on (the default of every bed-config-source build, q76): an armed
+            /// eligible PUT answered early counts its permit re-run as one awaited metadata reply, as the normal path
+            /// does, and its background publication (on its own unarmed thread) counts nothing.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_the_early_ack_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                drop(armed);
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let at_answer = w.begun();
+                assert!(at_answer >= 1, "the early-ack permit wait was not counted");
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    w.begun(),
+                    at_answer,
+                    "the background publication counted a wait"
+                );
+            }
+
+            /// The same count on the normal path (no early place: `bench` absent), so both PUT paths keep the worker
+            /// awake through their permit wait.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn the_normal_path_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(&mut s, &sync, None, &rt, RECORD_PATH).unwrap();
+                drop(armed);
+                assert_eq!(sync.count(), 1, "published on the normal path");
+                assert!(
+                    w.begun() >= 1,
+                    "the normal path's permit wait was not counted"
+                );
+            }
+
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
             /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
             /// answered), and the normal port publishes it with that record before the answer.
@@ -6067,6 +6183,182 @@ mod bed_rerun {
                 for t in &full {
                     ack.finish(t);
                 }
+            }
+
+            /// Option (A) 1-sync, a PUT refused after its mark became durable (`push_deferred_receipt` refuses the
+            /// receipt): what it answers when the route's withdrawal of its `CommitId` settles as `mark`, the
+            /// `CommitId`s the route reconciled, and the one its durable mark carries.
+            #[cfg(feature = "bed-config-source")]
+            fn refused_after_the_mark(mark: Mark) -> (PutFailure, Vec<CommitId>, CommitId) {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Ambiguous(mark));
+                let store = MemStore::default();
+                store
+                    .meta_receipt_off
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let f = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap_err();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "the mark was written");
+                let carried =
+                    CommitId::from_bytes(ObjectMetaV1::decode(&metas[0].1).unwrap().commit_id)
+                        .unwrap();
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "its place is released"
+                );
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(sync.count(), 0);
+                let reconciled = sync.reads.borrow().iter().map(|r| r.4).collect();
+                (f, reconciled, carried)
+            }
+
+            /// DENY (the XO, #1722 M1: a DELETE answered after this PUT must never be undone at restart): the route
+            /// withdraws the durable mark's `CommitId` (the marker reconcile writes `Abandoned`) before the answer,
+            /// so the replay never publishes it, and the refusal is definite, never outcome-unknown. The replay half is
+            /// `bench_replay_tests::a_put_refused_after_its_mark_stays_deleted_after_a_delete_and_a_crash`.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_refusal_after_the_mark_withdraws_its_commit_before_the_answer() {
+                for mark in [Mark::Withdrawn, Mark::Abandoned] {
+                    let (f, reconciled, carried) = refused_after_the_mark(mark);
+                    assert_eq!(reconciled, vec![carried], "the mark's own CommitId, once");
+                    assert_eq!(f.status, RpcStatus::Internal, "a definite refusal");
+                    assert_ne!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_ne!(f.error.effect(), Effect::Unknown);
+                }
+            }
+
+            /// ALLOW (SEAM-20 INV-ERR-13): a withdrawal that cannot settle the marker (it stays absent, or the store
+            /// does not answer) keeps the outcome open: outcome-unknown with the PUT's `CommitId`, never a definite
+            /// refusal, since the next start publishes the mark once (the replay half: an absent marker is published).
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_an_unsettled_withdrawal_answers_outcome_unknown() {
+                for mark in [Mark::Absent, Mark::ReadFails] {
+                    let (f, reconciled, carried) = refused_after_the_mark(mark);
+                    assert_eq!(reconciled, vec![carried]);
+                    assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                    assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_eq!(f.error.effect(), Effect::Unknown);
+                    assert_eq!(
+                        f.error.reconcile(),
+                        Some(&ReconcileRef::Commit {
+                            commit_id: u128::from_be_bytes(*carried.as_bytes()),
+                        })
+                    );
+                }
+            }
+
+            /// An eligible one-sync PUT over `store` whose step after the marked write fails (the caller arms the
+            /// fault): its answer, and the `CommitId` its durable mark carries.
+            #[cfg(feature = "bed-config-source")]
+            fn fault_after_the_mark(store: &MemStore) -> (PutFailure, CommitId) {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let f = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    store,
+                )
+                .unwrap_err();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "the mark was written");
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "its place is released"
+                );
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(sync.count(), 0);
+                let carried =
+                    CommitId::from_bytes(ObjectMetaV1::decode(&metas[0].1).unwrap().commit_id)
+                        .unwrap();
+                (f, carried)
+            }
+
+            /// The answer the next start's replay cannot contradict: outcome-unknown, reconciled by the mark's own
+            /// `CommitId` (the replay publishes an absent marker's mark once:
+            /// `bench_replay_tests::t1_an_unpublished_answered_put_is_published`).
+            #[cfg(feature = "bed-config-source")]
+            #[track_caller]
+            fn open_for_the_mark(f: &PutFailure, carried: CommitId) {
+                assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                assert_eq!(f.error.effect(), Effect::Unknown);
+                assert_eq!(
+                    f.error.reconcile(),
+                    Some(&ReconcileRef::Commit {
+                        commit_id: u128::from_be_bytes(*carried.as_bytes()),
+                    })
+                );
+            }
+
+            /// #1722 L1 (a): `worker.committed` failing after the marked flush (injected) answers outcome-unknown with
+            /// the mark's `CommitId`, never the definite `internal(Audit)`.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_failed_committed_after_the_mark_answers_outcome_unknown() {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        crate::exec::put::FAIL_EARLY_COMMITTED.with(|f| f.set(false));
+                    }
+                }
+                let _reset = Reset;
+                crate::exec::put::FAIL_EARLY_COMMITTED.with(|f| f.set(true));
+                let store = MemStore::default();
+                let (f, carried) = fault_after_the_mark(&store);
+                open_for_the_mark(&f, carried);
+            }
+
+            /// #1722 L1 (b): the store answers the marked write as done, but its receipt names another record
+            /// (`DeferredRecord::write` refuses it, `written`): outcome-unknown with the mark's `CommitId`, never a
+            /// definite refusal.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_mismatched_receipt_of_the_marked_write_answers_outcome_unknown() {
+                let store = MemStore::default();
+                store
+                    .meta_receipt_foreign
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let (f, carried) = fault_after_the_mark(&store);
+                open_for_the_mark(&f, carried);
+            }
+
+            /// #1722 L1 (c): an answered-early PUT whose inline publication (its background thread gone) failed
+            /// definitely: marked, the outcome is open with its `CommitId`; unmarked, the failure stands as it was.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_failed_inline_publication_of_a_marked_put_answers_outcome_unknown() {
+                let commit: CommitId = tid(0x77);
+                let definite = || NvStxError::builder(io::IO_GENERATION_EXISTS).build();
+                let f = crate::exec::put::inline_publication_failed(true, commit, definite());
+                open_for_the_mark(&f, commit);
+                let f = crate::exec::put::inline_publication_failed(false, commit, definite());
+                assert_eq!(f.error.code(), io::IO_GENERATION_EXISTS);
+                assert_ne!(f.status, RpcStatus::OutcomeUnknown);
             }
 
             /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an

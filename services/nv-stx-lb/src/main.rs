@@ -615,7 +615,17 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
+            // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
+            let metering = front.metering.clone();
+            // the connection tasks outlive the accept loop, so the orderly end can join them before the seal
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                Some(front),
+                &mut connections,
+            );
             let (me, ins, params) = (&id, &inputs, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
@@ -742,19 +752,34 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop.await;
                 let _ = stop_tx.send(true);
             };
-            tokio::pin!(supervise, serving, stop_all);
-            let mut stopping = false;
-            loop {
-                tokio::select! {
-                    h = &mut supervise => break h,
-                    never = &mut serving => match never {},
-                    () = &mut stop_all, if !stopping => stopping = true,
+            // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
+            let h = {
+                tokio::pin!(supervise, serving, stop_all);
+                let mut stopping = false;
+                loop {
+                    tokio::select! {
+                        h = &mut supervise => break h,
+                        never = &mut serving => match never {},
+                        () = &mut stop_all, if !stopping => stopping = true,
+                    }
                 }
-            }
+            };
+            // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
+            // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
+            let _final = serve::close(&mut connections, metering.as_deref()).await;
+            h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, None);
+            // no producer without CP-021: dropping the set at the end aborts every connection
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                None,
+                &mut connections,
+            );
             tokio::select! {
                 h = session::hold(ready, stop) => h,
                 never = serving => match never {},
@@ -832,6 +857,10 @@ struct FrontInputs {
     /// WP-D0-11 PR-2b: the admitted stage spool directory (dev trust domain only), if configured.
     #[cfg(feature = "bed-file-identity")]
     stage_spool: Option<std::path::PathBuf>,
+    /// WP-D3-20 task 1: the admitted producer assignment (dev trust domain only) and the directory of its epoch
+    /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
+    #[cfg(feature = "bed-file-identity")]
+    metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
@@ -882,6 +911,30 @@ impl FrontInputs {
                 }
             }
         });
+        // WP-D3-20 task 1: the producer, only with an installed ProducerId (SEAM-25 owner ruling B2); metering is
+        // disabled, so a producer that cannot start is a warning and the lb serves (and counts) without it
+        #[cfg(feature = "bed-file-identity")]
+        let metering = self.metering.as_ref().and_then(|(m, dir)| {
+            match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
+                Ok(lm) => {
+                    let lm = std::sync::Arc::new(lm);
+                    let period = std::time::Duration::from_millis(
+                        u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
+                    );
+                    match lm.spawn_period(period) {
+                        Ok(()) => Some(lm),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "lb metering: the period task cannot start; the lb serves without a producer");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, dir = ?dir, "lb metering: the producer cannot start; the lb serves without it");
+                    None
+                }
+            }
+        });
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -904,12 +957,27 @@ impl FrontInputs {
                 #[cfg(feature = "bed-file-identity")]
                 _spool: spool,
             },
+            #[cfg(feature = "bed-file-identity")]
+            metering,
+            // a product build has no producer assignment input (SEAM-25 owner ruling B2)
+            #[cfg(not(feature = "bed-file-identity"))]
+            metering: None,
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
     }
 }
+
+/// What [`bed_front`] admits: the clock, the endpoint directory, the stage spool and the producer assignment with its
+/// state directory.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+type BedFront = (
+    pipeline::HeadClock,
+    pipeline::EndpointDirectory,
+    Option<std::path::PathBuf>,
+    Option<(config::MeteringConfig, std::path::PathBuf)>,
+);
 
 /// The bed's head-time inputs: the bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint
 /// directory file (SEAM-03 OD-MD-29) and the stage spool, each on a dev trust domain only.
@@ -918,14 +986,7 @@ fn bed_front(
     cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
-) -> Result<
-    (
-        pipeline::HeadClock,
-        pipeline::EndpointDirectory,
-        Option<std::path::PathBuf>,
-    ),
-    config::LbConfigError,
-> {
+) -> Result<BedFront, config::LbConfigError> {
     let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
@@ -944,11 +1005,22 @@ fn bed_front(
         .as_deref()
         .map(|p| pipeline::stage::admit(p, trust_domain))
         .transpose()?;
+    // WP-D3-20 task 1: likewise the bed's producer assignment; its epoch counter lives under the runtime directory
+    let metering = cfg
+        .metering
+        .map(|m| pipeline::metering::admit(m, trust_domain))
+        .transpose()?
+        .map(|m| (m, pipeline::metering::bed_state_dir(&cfg.runtime_dir)));
     tracing::info!(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
     );
-    Ok((pipeline::HeadClock::Bed(clock), endpoints, stage_spool))
+    Ok((
+        pipeline::HeadClock::Bed(clock),
+        endpoints,
+        stage_spool,
+        metering,
+    ))
 }
 
 /// A product build's head-time inputs (S1.23): the synchronised kernel clock (`SyncedClock`, SEAM-06 OD-LK-25
@@ -986,7 +1058,7 @@ fn front_end_inputs(
     #[cfg(not(feature = "bed-file-identity"))] door: ProductDoor<'_>,
 ) -> Result<FrontInputs, config::LbConfigError> {
     #[cfg(feature = "bed-file-identity")]
-    let (clock, endpoints, stage_spool) = bed_front(cfg, id, start)?;
+    let (clock, endpoints, stage_spool, metering) = bed_front(cfg, id, start)?;
     #[cfg(not(feature = "bed-file-identity"))]
     let (clock, endpoints) = product_front(cfg, id, start, door);
     let config_generation =
@@ -1022,6 +1094,8 @@ fn front_end_inputs(
         endpoints,
         #[cfg(feature = "bed-file-identity")]
         stage_spool,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         clock,
         config_generation,
         cluster,

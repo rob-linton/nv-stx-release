@@ -1568,6 +1568,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
         cuobject: None,
         #[cfg(feature = "dev-worker")]
         dev_worker: None,
+        metering: None,
         generation: 3,
         release: [0xAB; 32],
     }

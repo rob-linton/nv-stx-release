@@ -994,6 +994,84 @@ fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
     );
 }
 
+/// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
+#[cfg(feature = "bed-file-identity")]
+fn producer_text() -> String {
+    nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+        .expect("producer id")
+        .to_text()
+}
+
+/// WP-D3-20 task 1 (SEAM-25 owner ruling B2, INV-BIL-30): the bed's `metering` table. PRESERVE: a canonical `tp_` ID and
+/// an index 0-65535 are carried; absent means no producer. DENY: another kind's ID, a non-canonical spelling, an index
+/// past u16, a missing field and an unknown key.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_metering_table_is_a_canonical_producer_id_and_a_u16_index() {
+    let c = parse_mapped(&file(values("meter-absent"), ROLE)).expect("valid");
+    assert_eq!(c.metering, None, "absent: no producer");
+    for index in [0u32, 65_535] {
+        let mut v = values(&format!("meter-ok-{index}"));
+        v["metering"] = json!({ "producer_id": producer_text(), "producer_index": index });
+        let c = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            c.metering,
+            Some(MeteringConfig {
+                producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+                    .expect("producer id"),
+                producer_index: u16::try_from(index).expect("u16"),
+            })
+        );
+    }
+    let node_text = nv_stx_types::id::NodeId::from_bytes([0x3C; 16])
+        .expect("node id")
+        .to_text();
+    for (what, id, key) in [
+        ("another kind", node_text, "metering.producer_id"),
+        (
+            "upper case",
+            producer_text().to_uppercase(),
+            "metering.producer_id",
+        ),
+        ("empty", String::new(), "metering.producer_id"),
+    ] {
+        let mut v = values(&format!("meter-{}", what.replace(' ', "-")));
+        v["metering"] = json!({ "producer_id": id, "producer_index": 0 });
+        assert!(
+            matches!(refused(v), LbConfigError::Field { key: k, .. } if k == key),
+            "{what}"
+        );
+    }
+    let mut v = values("meter-index");
+    v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 65_536 });
+    assert!(matches!(
+        refused(v),
+        LbConfigError::Field {
+            key: "metering.producer_index",
+            ..
+        }
+    ));
+    let mut v = values("meter-missing");
+    v["metering"] = json!({ "producer_id": producer_text() });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    let mut v = values("meter-unknown");
+    v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 0, "boot_seq": 1 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// SEAM-25 owner ruling B2 (INV-BIL-30): a production build has no producer assignment input, so the `metering` table
+/// is an unknown key and nothing is ever counted there.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_refuses_the_metering_table() {
+    let mut v = values("prod-meter");
+    v["metering"] = json!({
+        "producer_id": "tp_0000000000000000000000000z",
+        "producer_index": 0
+    });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
 // ---- S1.23: the product start (identity.store, the endpoint certificate, the synced clock, the storage account) ----
 
 /// A kernel reading at the product world's `NOW_MS`, synchronised within 20 ms.
