@@ -573,7 +573,7 @@ fn first_frame(frames: &[Frame], op: &OperationId) -> Option<usize> {
 /// ([`accept`] step 5). Only `principal`'s own operation records are matched, before the installation itself is
 /// read, so an installation another principal created and one nobody created answer alike. Read from the journal,
 /// never the in-memory operations store, which drops old terminal operations.
-fn created_by(frames: &[Frame], principal: PrincipalId, id: &InstallationId) -> bool {
+pub(crate) fn created_by(frames: &[Frame], principal: PrincipalId, id: &InstallationId) -> bool {
     let path = installation_path(id);
     op_frames(frames).any(|(at, r)| {
         r.initiated_by == principal
@@ -605,7 +605,9 @@ fn latest_op(frames: &[Frame], target: &str) -> Option<OperationRecord> {
 }
 
 /// The `0x8032` records in journal order with their frame index; `Err` when one does not decode (fail closed).
-fn indexed_records(frames: &[Frame]) -> Result<Vec<(usize, InstallationRecord)>, ErrorCode> {
+pub(crate) fn indexed_records(
+    frames: &[Frame],
+) -> Result<Vec<(usize, InstallationRecord)>, ErrorCode> {
     frames
         .iter()
         .enumerate()

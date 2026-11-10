@@ -303,6 +303,7 @@ message AuditDetails {
     ExtInstallationChange ext_installation_failed = 524294;           // 0x00080006, SEAM-16
     ExtInstallationDesired ext_installation_disabled = 524295;        // 0x00080007, SEAM-16 (S2.2 task 5b)
     ExtInstallationDesired ext_installation_enabled = 524296;         // 0x00080008, SEAM-16 (S2.2 task 5b)
+    ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -604,6 +605,28 @@ message ExtInstallationDesired {
   uint64 old_revision = 4;                      // >= 1: the installation's revision the If-Match named
   uint64 new_revision = 5;                      // old_revision + 1: its revision after this record
   ExtDesiredState desired_state = 6;            // DISABLED for ext.installation.disabled, ENABLED for .enabled
+}
+
+// Where a staged-artifact removal came from (S2.2 task 5c; the SEAM-18 actor's origin): closed and append-only, 0
+// refused.
+enum ExtRemovalOrigin {
+  EXT_REMOVAL_ORIGIN_UNSPECIFIED = 0;
+  EXT_REMOVAL_ORIGIN_LOCAL = 1;                 // a node-local session on agent.mgmt: initiator_id is its principal
+  EXT_REMOVAL_ORIGIN_CONSOLE_CHANNEL = 2;       // a console binding's delegate: initiator_id is the binding ID
+}
+
+// ext.package.staged_removed (S2.2 task 5c; nv-stx6's SEAM-16 details): DELETE
+// /v1/system/plugin-packages/staged/{artifact_digest} removed a staged artifact no installation references, in the
+// batch of its 0x8030 version-2 record. The staged package is the envelope's target (the upload that staged it). No
+// path or host file name; the package name and version are the verified manifest's, never principal-supplied text.
+message ExtPackageStagedRemoved {
+  bytes artifact_digest = 1;                    // 32 B: the SEAM-19 ArtifactDigest removed
+  uint64 size_bytes = 2;                        // the staged tree's regular-file bytes reclaimed (0 for an empty tree)
+  ExtRemovalOrigin origin = 3;                  // LOCAL or CONSOLE_CHANNEL
+  bytes initiator_id = 4;                       // 16 B, never all-zero: the principal (LOCAL) or the binding (CONSOLE_CHANNEL)
+  string package_name = 5;                      // the manifest name, ^[a-z0-9-]{1,64}$
+  string package_version = 6;                   // the manifest version, 5..128 chars
+  string publisher_key_id = 7;                  // the first admitted signer's key_id, ^[a-z0-9][a-z0-9._-]{0,63}$; empty when unsigned
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

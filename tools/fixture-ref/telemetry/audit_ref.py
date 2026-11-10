@@ -543,6 +543,15 @@ def validate_member(name, m):
         need(m.get("new_revision", 0) == old + 1, "details.new_revision")
         want = DESIRED_DISABLED if name == "ext_installation_disabled" else DESIRED_ENABLED
         need(m.get("desired_state", 0) == want, "details.desired_state")
+    elif name == "ext_package_staged_removed":
+        # S2.2 task 5c (nv-stx6's details): the digest, the bytes reclaimed, the initiator and the package
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("origin", 0) in (REMOVAL_LOCAL, REMOVAL_CONSOLE_CHANNEL), "details.origin")
+        need(id16(m.get("initiator_id", b"")), "details.initiator_id")
+        need(re.fullmatch(r"[a-z0-9-]{1,64}", m.get("package_name", "")) is not None, "details.package_name")
+        need(5 <= len(m.get("package_version", "")) <= 128, "details.package_version")
+        key = m.get("publisher_key_id", "")
+        need(key == "" or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", key) is not None, "details.publisher_key_id")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -760,6 +769,13 @@ PLUGIN_INSTALLATIONS_CREATE = 25
 K_INST_DISABLED, K_INST_ENABLED = 0x00080007, 0x00080008
 PLUGIN_INSTALLATIONS_UPDATE = 74
 DESIRED_ENABLED, DESIRED_DISABLED = 1, 2  # ExtDesiredState
+# S2.2 task 5c: DELETE /v1/system/plugin-packages/staged/{artifact_digest} removed a staged artifact no installation
+# references (ExtPackageStagedRemoved); action 75 = system.plugin_packages.staged.delete; the target is the staged
+# package, named by the upload that staged it
+K_PKG_STAGED_REMOVED = 0x00080009
+PLUGIN_PACKAGES_STAGED_DELETE = 75
+REMOVAL_LOCAL, REMOVAL_CONSOLE_CHANNEL = 1, 2  # ExtRemovalOrigin
+BINDING = bytes.fromhex("41000000000000000000000000000062")
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -996,6 +1012,17 @@ def goldens():
                   details={member: {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2,
                                     "old_revision": old, "new_revision": old + 1, "desired_state": desired}})
         g[name] = ev
+    # S2.2 task 5c: a console binding's delegate removed a signed staged artifact (the actor its delegate principal,
+    # realm local; the initiator the binding), in the batch of the 0x8030 version-2 record; action 75
+    ev = base(67, K_PKG_STAGED_REMOVED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_PACKAGES_STAGED_DELETE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "staged_package", "resource_id": UPLOAD},
+              details={"ext_package_staged_removed": {
+                  "artifact_digest": ARTIFACT, "size_bytes": 4096, "origin": REMOVAL_CONSOLE_CHANNEL,
+                  "initiator_id": BINDING, "package_name": "nv-stx-cp-023-admin", "package_version": "0.3.0",
+                  "publisher_key_id": "fixture-release-1"}})
+    g["kind-ext-package-staged-removed"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1458,6 +1485,26 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_enabled"].update(desired_state=0))
     mutate("refuse-desired-generation-zero", ena, "Invalid(details.generation)",
            lambda e: e["details"]["ext_installation_enabled"].update(generation=0))
+    # S2.2 task 5c: ExtPackageStagedRemoved's digest, origin, initiator and package text
+    rem, srm = "kind-ext-package-staged-removed", "ext_package_staged_removed"
+    mutate("refuse-staged-removed-digest-31", rem, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][srm].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-staged-removed-origin-unspecified", rem, "Invalid(details.origin)",
+           lambda e: e["details"][srm].update(origin=0))
+    mutate("refuse-staged-removed-origin-3", rem, "Invalid(details.origin)",
+           lambda e: e["details"][srm].update(origin=3))
+    mutate("refuse-staged-removed-initiator-zero", rem, "Invalid(details.initiator_id)",
+           lambda e: e["details"][srm].update(initiator_id=bytes(16)))
+    mutate("refuse-staged-removed-initiator-15", rem, "Invalid(details.initiator_id)",
+           lambda e: e["details"][srm].update(initiator_id=BINDING[:15]))
+    mutate("refuse-staged-removed-name-uppercase", rem, "Invalid(details.package_name)",
+           lambda e: e["details"][srm].update(package_name="NV-stx"))
+    mutate("refuse-staged-removed-name-empty", rem, "Invalid(details.package_name)",
+           lambda e: e["details"][srm].update(package_name=""))
+    mutate("refuse-staged-removed-version-4", rem, "Invalid(details.package_version)",
+           lambda e: e["details"][srm].update(package_version="0.30"))
+    mutate("refuse-staged-removed-key-id-dot", rem, "Invalid(details.publisher_key_id)",
+           lambda e: e["details"][srm].update(publisher_key_id=".k"))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

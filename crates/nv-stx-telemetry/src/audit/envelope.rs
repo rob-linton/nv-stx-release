@@ -307,6 +307,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
         (kinds::EXT_INSTALLATION_DISABLED, &LEAF),
         (kinds::EXT_INSTALLATION_ENABLED, &LEAF),
+        (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -387,6 +388,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
         Details::ExtInstallationDisabled(_) => kinds::EXT_INSTALLATION_DISABLED,
         Details::ExtInstallationEnabled(_) => kinds::EXT_INSTALLATION_ENABLED,
+        Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -776,6 +778,44 @@ fn installation_desired_ok(
     )
 }
 
+/// `ExtPackageStagedRemoved` (S2.2 task 5c): a 32-byte digest, an origin that is not unspecified, a 16-byte initiator
+/// ID that is not all-zero, the manifest name (`^[a-z0-9-]{1,64}$`) and version (5..=128 characters), and a publisher
+/// key ID that is empty or `^[a-z0-9][a-z0-9._-]{0,63}$`. Any `size_bytes` is valid.
+fn staged_removed_ok(r: &proto::ExtPackageStagedRemoved) -> Result<(), AuditCodecError> {
+    let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::ExtRemovalOrigin::try_from(r.origin),
+            Ok(proto::ExtRemovalOrigin::Local | proto::ExtRemovalOrigin::ConsoleChannel)
+        ),
+        "details.origin",
+    )?;
+    ensure(
+        r.initiator_id.len() == 16 && r.initiator_id.iter().any(|b| *b != 0),
+        "details.initiator_id",
+    )?;
+    let name = r.package_name.as_bytes();
+    ensure(
+        (1..=64).contains(&name.len()) && name.iter().all(|b| alnum(b) || *b == b'-'),
+        "details.package_name",
+    )?;
+    ensure(
+        (5..=128).contains(&r.package_version.chars().count()),
+        "details.package_version",
+    )?;
+    let key = r.publisher_key_id.as_bytes();
+    ensure(
+        key.is_empty()
+            || (key.len() <= 64
+                && key.first().is_some_and(alnum)
+                && key
+                    .iter()
+                    .all(|b| alnum(b) || matches!(b, b'.' | b'_' | b'-'))),
+        "details.publisher_key_id",
+    )
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -1041,6 +1081,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationEnabled(d) => {
             installation_desired_ok(d, proto::ExtDesiredState::Enabled)
         }
+        Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

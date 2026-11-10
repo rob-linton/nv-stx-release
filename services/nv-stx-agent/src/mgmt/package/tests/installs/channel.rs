@@ -875,3 +875,5 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
         Some(&(InstallationState::Active, DesiredState::Enabled))
     );
 }
+
+mod staged;

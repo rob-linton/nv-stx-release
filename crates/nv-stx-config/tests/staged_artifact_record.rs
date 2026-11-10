@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use nv_stx_config::staged_artifact::{
-    CodeTable, Mode, PAYLOAD_VERSION, PlatformFact, ProvenanceCode, RECORD_TYPE, RecordError,
-    SignatureCode, Signer, SignerAlg, StagedArtifactRecord, StagedState, artifact_hint, decode,
-    encode,
+    CodeTable, Mode, PAYLOAD_VERSION, PAYLOAD_VERSION_REMOVED, PlatformFact, ProvenanceCode,
+    RECORD_TYPE, RecordError, Removal, SignatureCode, Signer, SignerAlg, StagedArtifactRecord,
+    StagedState, artifact_hint, decode, encode,
 };
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
@@ -86,6 +86,19 @@ fn sample() -> StagedArtifactRecord {
         upload_id: PackageUploadId::from_bytes([7; 16]).unwrap(),
         owner: PrincipalId::from_bytes([9; 16]).unwrap(),
         release_id: "fixture-0.3.0".to_owned(),
+        removal: None,
+    }
+}
+
+/// `sample()` removed (S2.2 task 5c): staged state `removed` with its removal, payload version 2.
+fn removed() -> StagedArtifactRecord {
+    StagedArtifactRecord {
+        staged_state: StagedState::Removed,
+        removal: Some(Removal {
+            by: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+            key: "ik_staged_remove_0001".to_owned(),
+        }),
+        ..sample()
     }
 }
 
@@ -129,7 +142,90 @@ fn refuse_vectors_are_refused_with_their_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 44, "refuse vectors read");
+    assert_eq!(n, 46, "refuse vectors read");
+}
+
+/// S2.2 task 5c, payload version 2 (a removal): the accept vectors decode as `removed` with their removal, re-encode
+/// byte for byte, and are refused under version 1 (a removal is never a version-1 record).
+#[test]
+fn accept_v2_vectors_decode_as_removed_and_re_encode_byte_identically() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_REMOVED)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(rec.staged_state, StagedState::Removed, "{}", v.label);
+        assert!(rec.removal.is_some(), "{}", v.label);
+        assert_eq!(
+            rec.payload_version(),
+            PAYLOAD_VERSION_REMOVED,
+            "{}",
+            v.label
+        );
+        assert_eq!(
+            u64::from(rec.mode.code()),
+            v.arg.parse::<u64>().unwrap(),
+            "{}: mode",
+            v.label
+        );
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        assert_eq!(artifact_hint(&v.bytes), Some(rec.artifact), "{}", v.label);
+        // DENY: the same bytes are not a version-1 record (keys 20 and 21 are outside its table)
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 5, "accept-v2 vectors read");
+}
+
+#[test]
+fn refuse_v2_vectors_are_refused_with_their_class() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v2") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_REMOVED);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        n += 1;
+    }
+    assert_eq!(n, 17, "refuse-v2 vectors read");
+}
+
+/// One encoding per record: a removal round-trips as version 2, and `encode` refuses a removed state without its
+/// removal, a removal on a staged record, and a key outside SEAM-20's form.
+#[test]
+fn a_removal_round_trips_as_version_2_and_encode_refuses_a_broken_one() {
+    let rec = removed();
+    assert_eq!(rec.payload_version(), PAYLOAD_VERSION_REMOVED);
+    assert_eq!(sample().payload_version(), PAYLOAD_VERSION);
+    assert_eq!(
+        decode(&encode(&rec).unwrap(), PAYLOAD_VERSION_REMOVED).unwrap(),
+        rec
+    );
+    for bad in [
+        StagedArtifactRecord {
+            removal: None,
+            ..removed()
+        },
+        StagedArtifactRecord {
+            staged_state: StagedState::Staged,
+            ..removed()
+        },
+        StagedArtifactRecord {
+            removal: Some(Removal {
+                by: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+                key: "short".to_owned(),
+            }),
+            ..removed()
+        },
+    ] {
+        assert!(
+            matches!(encode(&bad), Err(RecordError::Rule(_))),
+            "encoded {bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -178,6 +274,8 @@ fn a_record_round_trips_and_the_code_tables_are_closed() {
         assert_eq!(PlatformFact::from_code(u64::from(p.code())), Some(*p));
     }
     assert_eq!(StagedState::from_code(0), None);
+    assert_eq!(StagedState::from_code(2), Some(StagedState::Removed));
+    assert_eq!(StagedState::from_code(3), None);
     assert_eq!(
         SignatureCode::from_text("verified"),
         Some(SignatureCode::Verified)

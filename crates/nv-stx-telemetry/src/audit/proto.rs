@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -588,6 +588,9 @@ pub mod audit_details {
         /// 0x00080008 `ext.installation.enabled` (SEAM-16; S2.2 task 5b).
         #[prost(message, tag = "524296")]
         ExtInstallationEnabled(super::ExtInstallationDesired),
+        /// 0x00080009 `ext.package.staged_removed` (SEAM-16; S2.2 task 5c).
+        #[prost(message, tag = "524297")]
+        ExtPackageStagedRemoved(super::ExtPackageStagedRemoved),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -1173,6 +1176,46 @@ pub struct ExtInstallationDesired {
     /// [`ExtDesiredState`]: `Disabled` for `ext.installation.disabled`, `Enabled` for `.enabled`.
     #[prost(enumeration = "ExtDesiredState", tag = "6")]
     pub desired_state: i32,
+}
+
+/// `ExtRemovalOrigin` (S2.2 task 5c): where a staged-artifact removal came from; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtRemovalOrigin {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// A node-local session on `agent.mgmt`: `initiator_id` is its principal.
+    Local = 1,
+    /// A console binding's delegate: `initiator_id` is the binding ID.
+    ConsoleChannel = 2,
+}
+
+/// `ExtPackageStagedRemoved` (SEAM-16; S2.2 task 5c, nv-stx6's details): the details of `ext.package.staged_removed`,
+/// a staged artifact no installation references, removed. The staged package is the envelope's target. No path or host
+/// file name; the name and version are the verified manifest's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtPackageStagedRemoved {
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` removed.
+    #[prost(bytes = "vec", tag = "1")]
+    pub artifact_digest: Vec<u8>,
+    /// The staged tree's regular-file bytes reclaimed.
+    #[prost(uint64, tag = "2")]
+    pub size_bytes: u64,
+    /// [`ExtRemovalOrigin`]: `Local` or `ConsoleChannel`.
+    #[prost(enumeration = "ExtRemovalOrigin", tag = "3")]
+    pub origin: i32,
+    /// 16 bytes, never all-zero: the principal (`Local`) or the console binding (`ConsoleChannel`).
+    #[prost(bytes = "vec", tag = "4")]
+    pub initiator_id: Vec<u8>,
+    /// The manifest name, `^[a-z0-9-]{1,64}$`.
+    #[prost(string, tag = "5")]
+    pub package_name: String,
+    /// The manifest version, 5..=128 characters.
+    #[prost(string, tag = "6")]
+    pub package_version: String,
+    /// The first admitted signer's key ID, `^[a-z0-9][a-z0-9._-]{0,63}$`; empty when unsigned.
+    #[prost(string, tag = "7")]
+    pub publisher_key_id: String,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

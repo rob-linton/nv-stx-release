@@ -24,14 +24,27 @@
 //! | 13 | `platform_match` | array of unique [`PlatformFact`] codes (1-11) |
 //! | 14 | `verified_at_journal_seq` | uint, 1..=[`MAX_SAFE_INTEGER`] |
 //! | 15 | `verifier_version` | tstr, 1..=128 chars |
-//! | 16 | `staged_state` | uint, a [`StagedState`] code (1 staged; append-only, never 0) |
+//! | 16 | `staged_state` | uint, a [`StagedState`] code (1 staged, 2 removed; append-only, never 0) |
 //! | 17 | `upload_id` | bstr, 16 bytes: the SEAM-02 `PackageUploadId` of the session that staged it, never all-zero |
 //! | 18 | `owner` | bstr, 16 bytes: that session's SEAM-02 `PrincipalId`, never all-zero |
 //! | 19 | `release_id` | tstr, 1..=[`MAX_TEXT_BYTES`] bytes |
+//! | 20 | `removed_by` | `payload_version` 2 only, and there required: bstr, 16 bytes, the SEAM-02 `PrincipalId` that removed it, never all-zero |
+//! | 21 | `removal_key` | `payload_version` 2 only, and there required: tstr, the removal's `Idempotency-Key` (16..=128 bytes of `[A-Za-z0-9._~-]`) |
 //!
 //! Every key is required except 6 (by rule), 10 and 12. An unknown key, a broken rule or an unknown `payload_version`
 //! is a typed refusal, and [`encode`] refuses what [`decode`] refuses. The code tables are owned here and are
-//! append-only; a new field, code or rule is `payload_version` 2.
+//! append-only; a new field, code or rule is a new `payload_version`.
+//!
+//! **Version 2** (S2.2 task 5c, `DELETE /v1/system/plugin-packages/staged/{artifact_digest}`; code first, the SEAM-19
+//! rows in the daily docs PR): the record of a staged artifact's removal. It is version 1's map with key 16 =
+//! 2 `removed` and keys 20 and 21, the [`Removal`] (who removed it, under which `Idempotency-Key`, so a replay after a
+//! restart answers the first removal and nothing is removed twice). Each record has one encoding: `staged` is always
+//! version 1 (keys 20 and 21 absent), `removed` always version 2 (both present). A version-1 frame with key 16 = 2, or
+//! with key 20 or 21, is refused, as is a version-2 frame with key 16 = 1 or without key 20 or 21; a version-2 frame
+//! with key 16 = 1 and neither key 20 nor 21 is the second encoding of a version-1 record, refused as
+//! [`RecordError::RemovalShape`] before any field rule (the SEAM-19 owner's rule for `0x8032`'s `DesiredShape`). A reader of
+//! version 1 only refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading a byte; the
+//! journal store then opens `ReadOnly` (SEAM-19 §3.20), never unclaimed.
 //!
 //! The golden vectors come from the independent reference `tools/fixture-ref/staged_artifact_ref.py`, never from this
 //! codec.
@@ -44,8 +57,10 @@ use nv_stx_types::id::{PackageUploadId, PrincipalId};
 
 /// The host-journal record type of this payload (SEAM-19 §3.20; critical, bit 15 set).
 pub const RECORD_TYPE: u16 = 0x8030;
-/// The one payload version this codec reads and writes.
+/// The payload version of a `staged` record (keys 20 and 21 absent).
 pub const PAYLOAD_VERSION: u16 = 1;
+/// The payload version of a `removed` record, and only of it (module doc, "Version 2").
+pub const PAYLOAD_VERSION_REMOVED: u16 = 2;
 /// The most signers a record holds (the schema's `maxItems`).
 pub const MAX_SIGNERS: usize = 8;
 /// The longest `release_id`, in UTF-8 bytes (as the `0x0031` payload's texts).
@@ -242,24 +257,37 @@ impl CodeTable for PlatformFact {
     }
 }
 
-/// The staged state of the verified tree: 1 staged.
+/// The staged state of the verified tree: 1 staged, 2 removed (version 2 only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StagedState {
     Staged,
+    /// The tree was removed and the artifact is no longer served (S2.2 task 5c); carries a [`Removal`].
+    Removed,
 }
 
 impl CodeTable for StagedState {
-    const ALL: &'static [Self] = &[StagedState::Staged];
+    const ALL: &'static [Self] = &[StagedState::Staged, StagedState::Removed];
     fn code(self) -> u8 {
         match self {
             StagedState::Staged => 1,
+            StagedState::Removed => 2,
         }
     }
     fn as_str(self) -> &'static str {
         match self {
             StagedState::Staged => "staged",
+            StagedState::Removed => "removed",
         }
     }
+}
+
+/// Who removed a staged artifact and under which `Idempotency-Key` (keys 20 and 21; version 2 only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    /// Key 20: never all-zero (SEAM-02 INV-DM-24).
+    pub by: PrincipalId,
+    /// Key 21: 16..=128 bytes of `[A-Za-z0-9._~-]` (SEAM-20 §3.17's key form).
+    pub key: String,
 }
 
 /// An admitted signer.
@@ -311,6 +339,8 @@ pub struct StagedArtifactRecord {
     pub owner: PrincipalId,
     /// Key 19.
     pub release_id: String,
+    /// Keys 20 and 21: present exactly when `staged_state` is [`StagedState::Removed`] (payload version 2).
+    pub removal: Option<Removal>,
 }
 
 /// Why a payload is refused.
@@ -318,9 +348,13 @@ pub struct StagedArtifactRecord {
 pub enum RecordError {
     /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6).
     Malformed(DcborError),
-    /// A top-level key other than uint 1..19.
+    /// A top-level key other than uint 1..19 (version 1) or 1..21 (version 2).
     UnknownKey,
-    /// A `payload_version` other than [`PAYLOAD_VERSION`].
+    /// A version-2 frame with key 16 = 1 (staged) and neither key 20 nor 21: the second encoding of a version-1
+    /// record, refused before any field rule (module doc, "Version 2"; the SEAM-19 owner's ruling for `0x8032`'s
+    /// `DesiredShape`). A refusal like every other: the journal store treats it as it treats [`RecordError::Malformed`].
+    RemovalShape,
+    /// A `payload_version` other than [`PAYLOAD_VERSION`] and [`PAYLOAD_VERSION_REMOVED`].
     UnknownPayloadVersion(u16),
     /// A rule of the module table is broken; the text names it.
     Rule(&'static str),
@@ -332,6 +366,7 @@ impl RecordError {
         match self {
             RecordError::Malformed(_) => "Malformed",
             RecordError::UnknownKey => "UnknownKey",
+            RecordError::RemovalShape => "RemovalShape",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
         }
@@ -343,6 +378,10 @@ impl std::fmt::Display for RecordError {
         match self {
             RecordError::Malformed(e) => write!(f, "0x8030 payload: {e}"),
             RecordError::UnknownKey => write!(f, "0x8030 payload: unknown key"),
+            RecordError::RemovalShape => write!(
+                f,
+                "0x8030 payload: payload_version 2 holds only a removed record (key 16 = 2 with keys 20 and 21)"
+            ),
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8030 payload: unknown payload_version {v}")
             }
@@ -372,7 +411,8 @@ const K_STAGED: u64 = 16;
 const K_UPLOAD_ID: u64 = 17;
 const K_OWNER: u64 = 18;
 const K_RELEASE: u64 = 19;
-const K_LAST: u64 = K_RELEASE;
+const K_REMOVED_BY: u64 = 20;
+const K_REMOVAL_KEY: u64 = 21;
 
 /// The artifact digest a payload names, read without judging the rest: the bytes are one `nvstx-dcbor-v1` map whose
 /// key 1 is a 32-byte bstr. The packages store uses it to stop serving exactly the digest an undecodable record
@@ -389,20 +429,23 @@ pub fn artifact_hint(bytes: &[u8]) -> Option<[u8; 32]> {
 ///
 /// # Errors
 /// [`RecordError::UnknownPayloadVersion`] before any byte is read; [`RecordError::Malformed`] when the bytes are not
-/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside 1..19; otherwise
+/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside 1..19 (version 1) or 1..21 (version
+/// 2); [`RecordError::RemovalShape`] for a version-2 frame with key 16 = 1 and neither key 20 nor 21; otherwise
 /// [`RecordError::Rule`] for the first rule broken.
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<StagedArtifactRecord, RecordError> {
-    if payload_version != PAYLOAD_VERSION {
-        return Err(RecordError::UnknownPayloadVersion(payload_version));
-    }
+    let last = match payload_version {
+        PAYLOAD_VERSION => K_RELEASE,
+        PAYLOAD_VERSION_REMOVED => K_REMOVAL_KEY,
+        v => return Err(RecordError::UnknownPayloadVersion(v)),
+    };
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
     let DValue::Map(entries) = value else {
         return Err(RecordError::Rule("the payload is not a map"));
     };
-    // a key outside the v1 table is refused, never skipped
+    // a key outside the version's table is refused, never skipped
     if entries
         .iter()
-        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=K_LAST).contains(n)))
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=last).contains(n)))
     {
         return Err(RecordError::UnknownKey);
     }
@@ -412,6 +455,16 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<StagedArtifactRecord
             .find(|(k, _)| *k == DValue::Uint(key))
             .map(|(_, v)| v)
     };
+    // the SEAM-19 owner's exact-shape rule (as 0x8032's): a staged record is only ever version 1, so a version-2 frame
+    // with key 16 = 1 and neither key 20 nor 21 is a second encoding of a version-1 record, refused before any field
+    // rule
+    if payload_version == PAYLOAD_VERSION_REMOVED
+        && opt(K_STAGED) == Some(&DValue::Uint(u64::from(StagedState::Staged.code())))
+        && opt(K_REMOVED_BY).is_none()
+        && opt(K_REMOVAL_KEY).is_none()
+    {
+        return Err(RecordError::RemovalShape);
+    }
     let need = |key: u64, what: &'static str| opt(key).ok_or(RecordError::Rule(what));
     let record = StagedArtifactRecord {
         artifact: fixed(
@@ -494,12 +547,37 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<StagedArtifactRecord
             "release_id is not a tstr",
         )?
         .to_owned(),
+        removal: removal(opt(K_REMOVED_BY), opt(K_REMOVAL_KEY))?,
     };
+    // one encoding per record: staged is version 1 only, removed version 2 only
+    if record.payload_version() != payload_version {
+        return Err(RecordError::Rule(
+            "staged_state is not the payload version's (1 staged, 2 removed)",
+        ));
+    }
     record.validate()?;
     Ok(record)
 }
 
-/// Encodes a record as its `payload_version` 1 bytes.
+/// Keys 20 and 21: both present (a [`Removal`]) or both absent; which one the state needs is [`validate`]'s rule.
+///
+/// [`validate`]: StagedArtifactRecord::validate
+fn removal(by: Option<&DValue>, key: Option<&DValue>) -> Result<Option<Removal>, RecordError> {
+    match (by, key) {
+        (None, None) => Ok(None),
+        (Some(by), Some(key)) => Ok(Some(Removal {
+            // SEAM-02 INV-DM-24: an all-zero ID is no ID
+            by: PrincipalId::from_bytes(fixed(by, "removed_by is not a 16-byte bstr")?)
+                .map_err(|_| RecordError::Rule("removed_by is all-zero, not a PrincipalId"))?,
+            key: text(key, "removal_key is not a tstr")?.to_owned(),
+        })),
+        _ => Err(RecordError::Rule(
+            "removed_by and removal_key are not present together",
+        )),
+    }
+}
+
+/// Encodes a record as the bytes of its [`StagedArtifactRecord::payload_version`] (1 staged, 2 removed).
 ///
 /// # Errors
 /// [`RecordError::Rule`] when the record breaks a rule, so the codec never writes a payload [`decode`] refuses.
@@ -564,6 +642,10 @@ pub fn encode(record: &StagedArtifactRecord) -> Result<Vec<u8>, RecordError> {
     if let Some(s) = record.trust_timestamp_sequence {
         map.push((u(K_TRUST_SEQ), u(s)));
     }
+    if let Some(r) = &record.removal {
+        map.push((u(K_REMOVED_BY), DValue::Bytes(r.by.as_bytes().to_vec())));
+        map.push((u(K_REMOVAL_KEY), t(&r.key)));
+    }
     let bytes = nv_stx_dcbor::encode(&DValue::Map(map)).map_err(RecordError::Malformed)?;
     // decode caps at MAX_CAP (the journal's payload bound), so encode never writes more
     if bytes.len() > MAX_CAP {
@@ -593,6 +675,16 @@ fn chars_ok(s: &str, min: usize, max: usize) -> bool {
 }
 
 impl StagedArtifactRecord {
+    /// The payload version this record is written as: [`PAYLOAD_VERSION`] for `staged`, [`PAYLOAD_VERSION_REMOVED`]
+    /// for `removed` (module doc, "Version 2").
+    #[must_use]
+    pub const fn payload_version(&self) -> u16 {
+        match self.staged_state {
+            StagedState::Staged => PAYLOAD_VERSION,
+            StagedState::Removed => PAYLOAD_VERSION_REMOVED,
+        }
+    }
+
     /// The rules the types cannot hold.
     ///
     /// # Errors
@@ -664,8 +756,23 @@ impl StagedArtifactRecord {
         rule(
             (1..=MAX_TEXT_BYTES).contains(&self.release_id.len()),
             "release_id is empty or too long",
+        )?;
+        rule(
+            (self.staged_state == StagedState::Removed) == self.removal.is_some(),
+            "removed_by and removal_key are not present exactly when staged_state is removed",
+        )?;
+        rule(
+            self.removal.as_ref().is_none_or(|r| key_ok(&r.key)),
+            "removal_key is not 16..128 bytes of [A-Za-z0-9._~-]",
         )
     }
+}
+
+/// SEAM-20 §3.17's `Idempotency-Key` form: 16..=128 bytes of `[A-Za-z0-9._~-]`.
+fn key_ok(k: &str) -> bool {
+    (16..=128).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
 
 fn fixed<const N: usize>(v: &DValue, what: &'static str) -> Result<[u8; N], RecordError> {

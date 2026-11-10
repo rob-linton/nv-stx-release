@@ -525,6 +525,10 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::installations::route(s, head, &session, host).await;
     }
+    // S2.2 task 5c: the staged-artifact removal reads its Idempotency-Key from the head
+    if package::staged_remove::is_route(&head.method, &head.target) {
+        return package::staged_remove::route(s, head, &session, host).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),

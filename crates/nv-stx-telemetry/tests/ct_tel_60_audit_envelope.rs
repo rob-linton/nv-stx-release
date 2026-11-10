@@ -597,6 +597,16 @@ impl Flat {
                     f.u(&format!("{p}new_revision"), x.new_revision);
                     f.e(&format!("{p}desired_state"), x.desired_state);
                 }
+                Some(Details::ExtPackageStagedRemoved(x)) => {
+                    let p = f.m("details.ext_package_staged_removed");
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.u(&format!("{p}size_bytes"), x.size_bytes);
+                    f.e(&format!("{p}origin"), x.origin);
+                    f.b(&format!("{p}initiator_id"), &x.initiator_id);
+                    f.s(&format!("{p}package_name"), &x.package_name);
+                    f.s(&format!("{p}package_version"), &x.package_version);
+                    f.s(&format!("{p}publisher_key_id"), &x.publisher_key_id);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);

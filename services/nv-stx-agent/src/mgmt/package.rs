@@ -3358,8 +3358,10 @@ fn reservation_modes(
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
-/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
-/// every digest any record names (whose trees the store keeps).
+/// names it) is never served; a record that names no digest is skipped with a warning. A digest whose last record is
+/// `removed` (S2.2 task 5c, [`staged_remove`]) is neither served nor kept, so its tree is removed at start; a later
+/// `staged` record of it (a re-upload) serves it again. Returns the served records and every digest whose tree the
+/// store keeps.
 fn fold_staged<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
 ) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
@@ -3370,7 +3372,11 @@ fn fold_staged<'a>(
     {
         match staged_rec::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
-                if !matches!(last.get(&rec.artifact), Some(None)) {
+                if matches!(last.get(&rec.artifact), Some(None)) {
+                    // never served again once a record of it did not decode
+                } else if rec.staged_state == StagedState::Removed {
+                    last.remove(&rec.artifact);
+                } else {
                     last.insert(rec.artifact, Some(rec));
                 }
             }
@@ -3438,6 +3444,7 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         upload_id: u.upload_id,
         owner: u.owner,
         release_id: m.release_id.clone(),
+        removal: None,
     })
 }
 
@@ -3718,6 +3725,7 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
 }
 
 pub(crate) mod staged_manifest;
+pub(crate) mod staged_remove;
 
 #[cfg(test)]
 mod tests;

@@ -2698,6 +2698,49 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/plugin-packages/staged/{artifact_digest}": {
+      "delete": {
+        "operationId": "system.plugin_packages.staged.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "Removed (or the replay of the same key)" },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove a staged artifact no installation references and reclaim its staged tree (SEAM-16 §3.7.1 Staged -> [*]; DIST §4 L119; S2.2 task 5c, code first). No body and no If-Match; Idempotency-Key required (the same key replays the 204, the key used for another digest is ERR_IDEMPOTENCY_KEY_REUSED). An installation in any state but removed that pins the digest (revoked and failed included), or an upload of the same digest still open, is 409 EXT_PACKAGE_REFERENCED, journalling nothing and keeping the tree; the check and the removal are one host-journal lock. Otherwise one host-journal batch (the 0x8030 record, payload version 2, state removed, with the remover and the key; ext.package.staged_removed, action 75) before the tree is removed and the 204. A re-upload of the same artifact stages it again. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that uploaded it: ownership is checked before the artifact is looked up, and another binding's or a node administrator's artifact, an unknown or a malformed digest is the same concealed 404 (INV-MGT-09)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.staged.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "artifact_digest",
+          "required": true,
+          "schema": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/system/plugin-packages/uploads": {
       "post": {
         "operationId": "system.plugin_packages.uploads.create",
