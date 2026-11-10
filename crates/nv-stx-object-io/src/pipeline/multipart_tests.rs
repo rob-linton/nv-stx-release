@@ -67,6 +67,7 @@ pub(crate) fn seed_bucket_in(
         bucket_policy_generation: 1,
         state: state as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))

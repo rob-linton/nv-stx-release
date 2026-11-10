@@ -1514,3 +1514,25 @@ mod principal_admin;
 #[cfg(test)]
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
+
+/// S4.6 Object Lock slice 2 (owner ruling D3 (ii)): the store's backstop on a BucketRecord rewrite. DENY: a lock-enabled
+/// record (field 64 present) rewritten without it is MD_VALUE_MALFORMED. ALLOW: the same attachment rewritten, a new
+/// one in its place (a new default rule), and an unlocked record made lock-enabled.
+#[test]
+fn a_bucket_record_rewrite_never_drops_its_lock_attachment() {
+    let unlocked = BucketRecord::default();
+    let locked = BucketRecord {
+        provider_attachment: vec![0x01],
+        ..BucketRecord::default()
+    };
+    let relocked = BucketRecord {
+        provider_attachment: vec![0x02],
+        ..BucketRecord::default()
+    };
+    let e = keeps_lock(&locked, &unlocked).expect_err("dropping field 64");
+    assert_eq!(e.code(), md::MD_VALUE_MALFORMED);
+    keeps_lock(&locked, &locked).expect("the same attachment");
+    keeps_lock(&locked, &relocked).expect("a new configuration");
+    keeps_lock(&unlocked, &locked).expect("enabling the lock");
+    keeps_lock(&unlocked, &unlocked).expect("an unlocked bucket stays unlocked");
+}
