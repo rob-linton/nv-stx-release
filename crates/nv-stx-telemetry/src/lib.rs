@@ -20,6 +20,7 @@ mod generated;
 pub mod live;
 pub mod log;
 pub mod metric;
+pub mod producer;
 pub mod sampling;
 pub mod scope;
 pub mod stage;

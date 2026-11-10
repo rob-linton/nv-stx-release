@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_types::id::NodeId;
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
@@ -64,7 +66,6 @@ pub(crate) const MAX_POOLS: usize = 16;
 /// Bounds of the `metadata.pd_endpoints` list.
 pub(crate) const MAX_PD_ENDPOINTS: usize = 3;
 /// The HELLO topology label bound (SEAM-08 §3.6, `nv_stx_rpc::hello::MAX_LABEL`).
-#[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_TOPOLOGY_LABEL: usize = nv_stx_rpc::hello::MAX_LABEL;
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +88,11 @@ pub(crate) struct Values {
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
     topology: TopologyValues,
+    /// S1.23 P3b: a product build's `[topology]` (the same SEAM-19 bootstrap keys); a start with `[identity.store]`
+    /// requires it, as the product acceptor's HELLO_ACK carries it.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    topology: Option<TopologyValues>,
     /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
@@ -107,17 +113,19 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-ack-before-publish")]
     #[serde(default)]
     bench_ack_before_publish: bool,
-    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
-    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
-    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
-    #[cfg(feature = "bed-config-source")]
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a `data-path` build (`default`,
+    /// `generic` and the bed since S1.23 P3b-2 S6) accepts it (every other build: unknown key, exit 78); ON when absent
+    /// (operator ruling q76, 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node
+    /// window (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); a product start, which keeps
+    /// no window, still sends every PUT to two-sync with more than one holder in its signed catalog
+    /// (`exec::bench_ack::OneSyncFallback::of_holders`). The start is never refused for it.
+    #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn object_meta_one_sync_default() -> bool {
     true
 }
@@ -129,7 +137,7 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
 /// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
 /// the unpublished ones before serving.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -327,8 +335,8 @@ struct NamespaceProfiles {
     writer_lock_acquire: bool,
 }
 
-/// The key path of the S4.6 writer-lock acquire switch.
-#[cfg(feature = "bed-config-source")]
+/// The key path of the S4.6 writer-lock acquire switch (named by the exec server's log lines in every `data-path` build).
+#[cfg(feature = "data-path")]
 pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.
@@ -336,7 +344,6 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -612,10 +619,33 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedValues {
-    verifier: String,
+    voters: Vec<VoterValues>,
     cluster_id: String,
     #[serde(default)]
     max_staleness_s: Option<u64>,
+}
+
+/// One `[[identity.feed.voters]]` entry as written.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoterValues {
+    member_id: String,
+    node: String,
+    addr: String,
+}
+
+/// One verifier member storage reads the feed from (SEAM-13 §3.3 item 8, r11; XO ruling D2 of 9 Nov 2026: a
+/// configured list until SEAM-12 names the member-endpoint source).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FeedVoterConfig {
+    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file.
+    pub(crate) member_id: [u8; 16],
+    /// `node` (a `NodeId` in its text form): the node the member's `verifier` leaf names.
+    pub(crate) node: NodeId,
+    /// `addr`: the member's own `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
+    pub(crate) addr: SocketAddr,
 }
 
 /// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
@@ -625,8 +655,8 @@ struct FeedValues {
 #[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedConfig {
-    /// `identity.feed.verifier`: the verifier's `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
-    pub(crate) verifier: SocketAddr,
+    /// `identity.feed.voters`: every verifier member (1-16, each `member_id` once), read by the restart read.
+    pub(crate) voters: Vec<FeedVoterConfig>,
     /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
     pub(crate) cluster_id: [u8; 16],
     /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
@@ -641,6 +671,20 @@ const FEED_MAX_STALENESS_S: u64 = 120;
 #[cfg(feature = "bed-file-identity")]
 const MAX_CLOCK_SKEW_S: u64 = 300;
 
+/// Exactly 32 hex digits.
+#[cfg(feature = "bed-file-identity")]
+fn hex16(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+        *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(feature = "bed-file-identity")]
 fn feed_config(
     f: Option<&FeedValues>,
@@ -649,28 +693,40 @@ fn feed_config(
     let Some(f) = f else {
         return Ok(None);
     };
-    let verifier: SocketAddr = f
-        .verifier
-        .parse()
-        .map_err(|_| field("identity.feed.verifier", "must be an IP:port literal"))?;
-    // SEAM-12 INV-NET-01: a named destination only
-    if verifier.ip().is_unspecified() || verifier.ip().is_multicast() || verifier.port() == 0 {
+    if f.voters.is_empty() || f.voters.len() > nv_stx_identity::revocation::MAX_MEMBER_KEYS {
         return Err(field(
-            "identity.feed.verifier",
-            "must name a unicast address and a port 1-65535",
+            "identity.feed.voters",
+            "must name 1 to 16 verifier members",
         ));
     }
-    let hex = f.cluster_id.as_bytes();
-    let mut cluster_id = [0u8; 16];
-    if hex.len() != 32 {
-        return Err(field("identity.feed.cluster_id", "must be 32 hex digits"));
+    let mut voters: Vec<FeedVoterConfig> = Vec::with_capacity(f.voters.len());
+    for v in &f.voters {
+        let addr: SocketAddr = v
+            .addr
+            .parse()
+            .map_err(|_| field("identity.feed.voters.addr", "must be an IP:port literal"))?;
+        // SEAM-12 INV-NET-01: a named destination only
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+            return Err(field(
+                "identity.feed.voters.addr",
+                "must name a unicast address and a port 1-65535",
+            ));
+        }
+        let member_id = hex16(&v.member_id)
+            .ok_or_else(|| field("identity.feed.voters.member_id", "must be 32 hex digits"))?;
+        let node = NodeId::parse_text(&v.node)
+            .map_err(|_| field("identity.feed.voters.node", "must be a NodeId"))?;
+        if voters.iter().any(|w| w.member_id == member_id) {
+            return Err(field("identity.feed.voters", "a member named twice"));
+        }
+        voters.push(FeedVoterConfig {
+            member_id,
+            node,
+            addr,
+        });
     }
-    for (i, b) in cluster_id.iter_mut().enumerate() {
-        *b = core::str::from_utf8(&hex[2 * i..2 * i + 2])
-            .ok()
-            .and_then(|d| u8::from_str_radix(d, 16).ok())
-            .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
-    }
+    let cluster_id = hex16(&f.cluster_id)
+        .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
     let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
     if !(1..=3600).contains(&staleness) {
         return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
@@ -680,7 +736,7 @@ fn feed_config(
         return Err(field("identity.max_clock_skew_s", "0 to 3600"));
     }
     Ok(Some(FeedConfig {
-        verifier,
+        voters,
         cluster_id,
         max_staleness_ms: staleness * 1000,
         max_skew_ms: skew * 1000,
@@ -765,6 +821,9 @@ pub(crate) struct StorageConfig {
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
+    /// S1.23 P3b: a product build's topology labels (each 1-63 bytes); a start with `identity_store` requires them.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) topology: Option<TopologyValues>,
     /// Q8: the bed metadata source file ([`BED_SOURCE_KEY`]), absolute and normalized; `None` builds no META host.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_source: Option<PathBuf>,
@@ -801,7 +860,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
@@ -1061,6 +1120,21 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<StorageConfig, S
     parse_inner(bytes, uids)
 }
 
+/// A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a configuration error
+/// now.
+fn topology_labels(t: TopologyValues) -> Result<TopologyValues, StorageConfigError> {
+    for (s, key) in [
+        (&t.site, "topology.site"),
+        (&t.rack, "topology.rack"),
+        (&t.server, "topology.server"),
+    ] {
+        if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
+            return Err(field(key, "must be 1-63 bytes"));
+        }
+    }
+    Ok(t)
+}
+
 fn parse_inner(
     bytes: &[u8],
     #[cfg(feature = "bed-file-identity")] uids: UidView,
@@ -1166,21 +1240,11 @@ fn parse_inner(
         f
     };
     #[cfg(feature = "bed-file-identity")]
-    let topology = {
-        let t = v.topology;
-        for (s, key) in [
-            (&t.site, "topology.site"),
-            (&t.rack, "topology.rack"),
-            (&t.server, "topology.server"),
-        ] {
-            // A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a
-            // configuration error now
-            if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
-                return Err(field(key, "must be 1-63 bytes"));
-            }
-        }
-        t
-    };
+    let topology = topology_labels(v.topology)?;
+    // S1.23 P3b: the product acceptor's HELLO_ACK carries the labels; a product start with `[identity.store]` and no
+    // `[topology]` refuses (78) right after its identity check (`serve`), before any socket file is written
+    #[cfg(not(feature = "bed-file-identity"))]
+    let topology = v.topology.map(topology_labels).transpose()?;
     // Q8: the bed source path, under the pool rule (absolute, no `.` or `..`); CP-019 reads and checks the file at start
     #[cfg(feature = "bed-config-source")]
     let bed_source = v
@@ -1254,7 +1318,6 @@ fn parse_inner(
         identity_store,
         #[cfg(feature = "bed-file-identity")]
         identity_feed,
-        #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-config-source")]
         bed_source,
@@ -1277,7 +1340,7 @@ fn parse_inner(
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
         catalog,
         generation: eff.generation,

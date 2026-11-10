@@ -48,8 +48,8 @@ use crate::state::records::{
     RevocationClass, RevocationReason, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
-    EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store, StoreError,
-    VersionCreate, ViewContext, destroy_commitment,
+    AdmittedNonce, EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store,
+    StoreError, VersionCreate, ViewContext, destroy_commitment,
 };
 
 // ---- fixtures -----------------------------------------------------------------------------------------------
@@ -426,8 +426,25 @@ impl Bed {
         }
     }
 
+    /// Handles `op` for `ctx` through the public entry point, sealed as `verify_admin_request` would seal it, with an
+    /// expiry no entry of these tests reaches (the expiry itself is tested in `wire`).
     fn run(&mut self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
-        handle_destroy(self.store.as_mut().unwrap(), ctx, &op)
+        let nonce = self.admitted(ctx, u64::MAX);
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_destroy(self.store.as_mut().unwrap(), verified)
+    }
+
+    /// The admitted nonce of `ctx` (as `verify_admin_request` makes one; one per entry, so one per context) judged at
+    /// `ctx`'s entry time, live until `until`.
+    fn admitted(&self, ctx: &AdminContext, until: u64) -> AdmittedNonce {
+        let n = ctx.entry.audit.0;
+        let mut nonce = [0x6e; 16];
+        nonce[8..].copy_from_slice(&n.to_be_bytes());
+        AdmittedNonce {
+            nonce,
+            expires_ms: until,
+            high_water_ms: u64::try_from(ctx.entry.now.upper().as_millis()).unwrap(),
+        }
     }
 
     /// The seal-nonce log of v`n` in namespace A.
@@ -1343,7 +1360,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
         cooling_days: 7,
     };
     assert!(matches!(
-        handle_destroy(bed.store.as_mut().unwrap(), &own, &op),
+        bed.run(&own, op),
         Ok(DestroyOutcome::ApprovalPending { .. })
     ));
 }
@@ -1393,3 +1410,96 @@ fn concealed_and_role_codes_are_the_registered_auz_codes() {
     assert_eq!(AdminRefusal::Denied.code(), Some("AUZ_DENIED"));
     assert_eq!(OP_KEY_DESTRUCTION, 0x0225);
 }
+
+// ---- the admitted nonce (in-process layer, slice 3b) -------------------------------------------------------------
+
+/// The persisted replay state as a set, with its high-water time.
+fn replay_state(bed: &Bed) -> (u64, BTreeSet<([u8; 16], u64)>) {
+    let (hw, live) = bed.store().admin_replay_state().unwrap();
+    (hw, live.into_iter().collect())
+}
+
+/// In-process layer (kms-core; SEAM-14 owner decision, 9 Nov 2026, amended): a refused op writes its admitted nonce and
+/// nothing else, and the write is the same for another namespace's key and an unknown key (one nonce more, the same
+/// high-water time); an admitted op carries its nonce in its own transaction.
+#[test]
+fn inproc_a_refused_op_writes_only_its_nonce_the_same_for_a_foreign_and_an_unknown_key() {
+    let mut bed = Bed::new("nonce-refused");
+    let unknown = KeyId::from_bytes(id16(0x99)).unwrap();
+    let (hw0, set0) = replay_state(&bed);
+    assert_eq!((hw0, set0.len()), (0, 0));
+
+    let mut written = Vec::new();
+    for kid in [kid_b(), unknown] {
+        let c = bed.ctx(requester(), 1, T0);
+        let nonce = bed.admitted(&c, u64::MAX);
+        let (_, before) = replay_state(&bed);
+        let op = DestroyOp::Request {
+            key: target(kid, 1),
+            reason: reason(),
+            cooling_days: 7,
+        };
+        let err = bed.denied(&c, op, 1, "AUZ_NOT_FOUND");
+        let (hw, after) = replay_state(&bed);
+        let added: Vec<_> = after.difference(&before).copied().collect();
+        assert_eq!(added, vec![(nonce.nonce, u64::MAX)], "exactly its nonce");
+        assert!(before.is_subset(&after));
+        written.push((err, hw, added.len()));
+    }
+    assert_eq!(written[0], written[1], "the same answer and the same write");
+    assert_eq!(written[0].1, u64::try_from(T0 + WIDTH).unwrap());
+
+    // an expired verification is refused before the store is read, and its nonce is written the same way
+    let c = bed.ctx(requester(), 1, T0);
+    let nonce = bed.admitted(&c, u64::try_from(T0).unwrap());
+    let before: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    let verified =
+        VerifiedAdminRequest::seal(c, request_op(1, 7), u64::try_from(T0).unwrap(), nonce);
+    let err = handle_destroy(bed.store.as_mut().unwrap(), verified).unwrap_err();
+    assert_eq!(err.code(), Some("AUZ_TOKEN_EXPIRED"));
+    assert_eq!(before, (1..=3).map(|k| bed.rec(k)).collect::<Vec<_>>());
+    // (its expiry is not after the high-water time, so the write is the mark alone: it can never be replayed)
+    assert_eq!(replay_state(&bed).1.len(), 2);
+
+    // PRESERVE: an admitted op writes its record and its nonce in one transaction
+    let c = bed.ctx(requester(), 1, T0);
+    let nonce = bed.admitted(&c, u64::MAX);
+    assert!(matches!(
+        bed.run(&c, request_op(1, 7)),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+    assert!(bed.rec(1).destroy.is_some());
+    assert!(replay_state(&bed).1.contains(&(nonce.nonce, u64::MAX)));
+}
+
+/// In-process layer: when the nonce cannot be written the answer is `AUZ_DEPENDENCY_UNAVAILABLE`, the op is not
+/// applied (an admitted op and a refused one alike), and a replay cache cannot be seeded from that store (fail closed).
+#[test]
+fn inproc_a_nonce_that_cannot_be_written_refuses_dependency_unavailable_and_applies_nothing() {
+    let mut bed = Bed::new("nonce-fail");
+    // PRESERVE first: the same op is admitted on a healthy store
+    let mut healthy = Bed::new("nonce-fail-ok");
+    assert!(matches!(
+        healthy.run(&healthy.ctx(requester(), 1, T0), request_op(1, 7)),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+
+    bed.store()
+        .corrupt_admin_replay_mark(&bed.entry(T0))
+        .unwrap();
+    let before: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    for op in [request_op(1, 7), request_op(9, 7)] {
+        let err = bed.run(&bed.ctx(requester(), 1, T0), op).unwrap_err();
+        assert_eq!(err, AdminRefusal::NonceUnavailable);
+        assert_eq!(err.code(), Some("AUZ_DEPENDENCY_UNAVAILABLE"));
+    }
+    assert_eq!(before, (1..=3).map(|k| bed.rec(k)).collect::<Vec<_>>());
+    assert!(bed.rec(1).destroy.is_none());
+    assert_eq!(
+        crate::admin::open_admin_replay(bed.store()).unwrap_err(),
+        AdminRefusal::NonceUnavailable
+    );
+}
+
+/// `verify_admin_request` (slice 3a), on this module's store fixtures.
+mod wire;

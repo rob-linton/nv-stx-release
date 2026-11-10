@@ -7,8 +7,9 @@
 //! - the current head is the meta's own generation: already published, skipped;
 //! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
 //! - otherwise its marker is read, read only (a reconcile would withdraw an absent one and lose the PUT): `Committed`
-//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm: the commit
-//!   can never land) is a loss, logged as an error and counted, never a boot loop; absent, the meta is published with
+//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm, or by exec put
+//!   for a PUT refused after its mark was durable: the commit can never land) is logged as an error and counted (a
+//!   loss in the first case), never a boot loop; absent, the meta is published with
 //!   its own generation and `CommitId` by the same publication the background thread runs
 //!   ([`super::bench_ack::publish_settled`]), under a kernel recovery context
 //!   (`nv_stx_kernel::authority::mint_recovery_context`, R5).
@@ -846,6 +847,10 @@ fn replay_one(
                         namespace = %live.scope.namespace,
                         bucket = ?n.bucket,
                         generation = ?n.generation,
+                        commit_id = %hex16(n.commit_id.as_bytes()),
+                        // exec put also withdraws the mark of a PUT REFUSED after it was durable (its warn names the
+                        // same commit_id): that one is not a loss
+                        also = "or a PUT refused after its mark was durable (exec put's withdrawn warn)",
                         "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
@@ -916,16 +921,14 @@ pub(crate) fn deadline() -> Deadline {
 
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
 /// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
-#[cfg(feature = "bed-config-source")]
 pub(crate) struct MdReplay {
-    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) publisher: super::route_put::MdBackground,
     pub(crate) rt: tokio::runtime::Handle,
     /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
     pub(crate) upto: Option<u64>,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl ReplayPort for MdReplay {
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {
@@ -934,7 +937,7 @@ impl ReplayPort for MdReplay {
         settle_until_clear(
             &mut || {
                 self.rt
-                    .block_on(self.meta.authority().bed_sweep_locks(scope, Some(upto)))
+                    .block_on(self.meta.authority().sweep_locks(scope, Some(upto)))
                     .map(|s| (s.before.len(), s.left.len()))
             },
             &mut std::thread::sleep,
@@ -985,7 +988,7 @@ impl ReplayPort for MdReplay {
         keys: &[(BucketId, ObjectKey)],
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
         self.rt
-            .block_on(self.meta.authority().bed_head_generations(scope, keys))
+            .block_on(self.meta.authority().head_generations(scope, keys))
     }
 
     fn audit_quarantine(
@@ -1065,23 +1068,21 @@ pub(crate) async fn commit_quarantine_audit<M: nv_stx_metadata::authority::Metad
 
 /// How long after the first lock sweep the second one runs: past TiKV's longest lock TTL (20 s, the client's
 /// `MAX_TTL`), so a crashed transaction's lock has expired by then and the reader resolution may roll it back.
-#[cfg(feature = "bed-config-source")]
 pub(crate) const SWEEP_SETTLE: std::time::Duration = std::time::Duration::from_secs(21);
 
-/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `bed_sweep_locks`, the reader
+/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `sweep_locks`, the reader
 /// resolution: never a rollback of an unexpired lock), logged as a summary and, for the locks it left, per-lock lines
 /// (at most 32), never key bytes. A failed sweep is logged; it never stops the data path (a reader resolves what it
 /// meets itself).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn lock_sweep(
-    meta: &crate::meta_host::SharedAuthority,
+    meta: &crate::meta_serve::SharedAuthority,
     rt: &tokio::runtime::Handle,
     scope: &NamespaceScope,
     upto: u64,
     phase: &'static str,
 ) {
     let started = std::time::Instant::now();
-    match rt.block_on(meta.authority().bed_sweep_locks(scope, Some(upto))) {
+    match rt.block_on(meta.authority().sweep_locks(scope, Some(upto))) {
         Ok(s) => {
             for l in s.left.iter().take(32) {
                 tracing::warn!(
