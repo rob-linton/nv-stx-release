@@ -1396,6 +1396,13 @@ mod tests {
             assert!(g.iter().any(|x| x.name == VERIFIER), "harness: empty graph");
             assert!(g.iter().any(|x| x.name == own), "{own} missing: {g:?}");
             assert!(!g.iter().any(|x| x.name == other), "{other} present");
+            // operator ruling q74 (c): neither profile resolves the host development verifier
+            assert!(
+                !g.iter()
+                    .any(|x| x.name == VERIFIER
+                        && x.features.iter().any(|f| f == "dev-host-verifier")),
+                "generic={generic}: dev-host-verifier resolved: {g:?}"
+            );
             let mut f = Findings::default();
             audit_attestation_profile(VERIFIER, generic, &declares, &g, &mut f);
             assert!(f.ok(), "generic={generic}: {f:?}");
@@ -1566,6 +1573,10 @@ mod tests {
         let mut f = Findings::default();
         audit_release_failpoints("release", &[n("nv-stx-storage", &["failpoints-x"])], &mut f);
         assert!(f.has("nv-stx-storage/failpoints-x"));
+        // WP-D1-11: the agent's `dev-failpoints` (the SEAM-17 §3.18.6 name) is a fault-point feature too
+        let mut f = Findings::default();
+        audit_release_failpoints("release", &[n("nv-stx-agent", &["dev-failpoints"])], &mut f);
+        assert!(f.has("nv-stx-agent/dev-failpoints"), "{:?}", f.errors);
         let mut f = Findings::default();
         audit_release_failpoints("dev", &fp, &mut f);
         assert!(f.ok(), "{:?}", f.errors);
@@ -1635,6 +1646,23 @@ mod tests {
         // since SEAM-01 0.49: the bed's scratch CA is test tooling (refused); the bed build's product features are not
         assert!(forbidden_feature("bed-test-pki"));
         assert!(!forbidden_feature("bed-files") && !forbidden_feature("bed-file-identity"));
+        // operator ruling q74 (c): the verifier's host development verifier never enters an artifact. PRESERVE: the
+        // verifier's profile features
+        let verifier = |feats: &[&str]| {
+            let mut f = Findings::default();
+            audit_graph(
+                "nv-stx-verifier",
+                "card",
+                &[n("nv-stx-verifier", feats)],
+                &layers(),
+                &mut f,
+            );
+            f
+        };
+        let f = verifier(&["default", "provider-attest-bf3", "dev-host-verifier"]);
+        assert!(f.has("nv-stx-verifier/dev-host-verifier"), "{f:?}");
+        assert!(verifier(&["default", "provider-attest-bf3"]).ok());
+        assert!(verifier(&["generic", "provider-attest-tpm"]).ok());
     }
 
     /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an
@@ -1687,6 +1715,119 @@ mod tests {
         );
         let f = agent(&[n("nv-stx-agent", &["generic"])], &l);
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// Storage's bench ceiling (XO GO 8 November 2026: a PUT acknowledged before its publication, not crash-safe) can
+    /// never be a release artifact. DENY, from dist's own selection over the real manifest: no build `build_matrix`
+    /// accepts for nv-stx-storage (the `default` set of bluefield, the `generic` set of generic-host, the features `run`
+    /// derives) enables `bench-ack-before-publish`, transitively; and a caller who adds it with `--features` is refused
+    /// by the graph audit dist runs on the resolved graph (`forbidden_feature`). PRESERVE: the matrix is not empty, the
+    /// feature is declared (so the closure check can see it), and the bed build dist does make (`bed-config-source`, as
+    /// tools/pilot/build-pilot-binaries.sh asks for) passes the same audit.
+    #[test]
+    fn the_bench_ceiling_is_in_no_dist_build_and_refused_in_every_artifact() {
+        const BENCH: &str = "bench-ack-before-publish";
+        const STORAGE: &str = "nv-stx-storage";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let pkg = ws
+            .pkgs
+            .get(STORAGE)
+            .expect("storage is a workspace package");
+        assert!(
+            pkg.features.contains_key(BENCH),
+            "harness: the feature is declared"
+        );
+        let builds = build_matrix(pkg);
+        assert!(!builds.is_empty(), "harness: dist builds storage");
+        for b in &builds {
+            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
+            if !b.no_default_features {
+                roots.push("default");
+            }
+            for root in roots {
+                let c = crate::layers::feature_closure(pkg, root);
+                assert!(
+                    !c.contains(BENCH),
+                    "{STORAGE} {} {} {:?}: `{root}` reaches {BENCH}",
+                    b.class,
+                    b.target,
+                    b.deployment_profile
+                );
+            }
+        }
+        let audit = |feats: &[&str]| {
+            let mut f = Findings::default();
+            audit_graph(STORAGE, "card", &[n(STORAGE, feats)], &layers(), &mut f);
+            f
+        };
+        let f = audit(&["generic", "bed-config-source", BENCH]);
+        assert!(f.has(&format!("{STORAGE}/{BENCH}")), "{f:?}");
+        assert!(forbidden_feature(BENCH));
+        let f = audit(&["generic", "bed-config-source", "bed-file-identity"]);
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// Option (A) left the bench flag (XO, 9 November 2026): storage's data path (`bed-config-source`, the bed build
+    /// dist makes) enables the OBJECT_META codec, its CP-014 scan, object-io's commit lane and the kernel's recovery
+    /// mint, and that build passes the artifact audit (PRESERVE). The old bench names are declared nowhere, and the
+    /// ceiling (`bench-ack-before-publish`) stays refused (the test above).
+    #[test]
+    fn option_a_is_on_the_data_path_and_its_bench_names_are_gone() {
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        for p in [
+            "nv-stx-storage",
+            "nv-stx-object-io",
+            "nv-stx-format",
+            "nv-stx-cp-014-xfs-store",
+            "nv-stx-kernel",
+        ] {
+            let pkg = ws.pkgs.get(p).expect("a workspace package");
+            for old in ["bench-object-meta", "bench-recovery-mint"] {
+                assert!(!pkg.features.contains_key(old), "{p} still declares {old}");
+            }
+        }
+        let pkg = ws.pkgs.get("nv-stx-storage").expect("storage");
+        // P1 of the product data path (XO GO, 10 November 2026): the release sets carry the same record format as the
+        // bed, so a product storage and the bed read and write the same records
+        for set in ["bed-config-source", "default", "generic"] {
+            let c = crate::layers::feature_closure(pkg, set);
+            for need in [
+                "nv-stx-kernel/recovery-mint",
+                "nv-stx-object-io/object-meta",
+                "nv-stx-format/object-meta",
+                "nv-stx-cp-014-xfs-store?/object-meta",
+            ] {
+                assert!(c.contains(need), "{set} does not reach {need}: {c:?}");
+            }
+            assert!(!c.contains("bench-ack-before-publish"), "{set}: {c:?}");
+        }
+        // DENY: the release sets reach none of the bed sources (identity files, the bed metadata source, plain dirs)
+        for set in ["default", "generic"] {
+            let c = crate::layers::feature_closure(pkg, set);
+            for bed in [
+                "bed-config-source",
+                "bed-file-identity",
+                "nv-stx-cp-014-xfs-store?/bed-plain-dir",
+            ] {
+                assert!(!c.contains(bed), "{set} reaches {bed}: {c:?}");
+            }
+        }
+        // PRESERVE: both the release build and the bed build pass the artifact audit
+        for feats in [
+            &["generic"][..],
+            &["default"][..],
+            &["generic", "bed-config-source"][..],
+        ] {
+            let mut f = Findings::default();
+            audit_graph(
+                "nv-stx-storage",
+                "card",
+                &[n("nv-stx-storage", feats)],
+                &layers(),
+                &mut f,
+            );
+            assert!(f.ok(), "{feats:?}: {f:?}");
+        }
     }
 
     #[test]

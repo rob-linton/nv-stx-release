@@ -280,7 +280,13 @@ pub(crate) struct Script {
     pub(crate) exec_offer: bool,
     /// Storage offers feature bit 12 `exec.reserve-inline` (OD-RPC-15 (b)), as the real storage does.
     pub(crate) reserve_inline: bool,
+    /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
+    /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
+    pub(crate) events: Option<EventsFor>,
 }
+
+/// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
+pub(crate) type EventsFor = std::sync::Arc<dyn Fn(&MetaSeen) -> Vec<Vec<u8>> + Send + Sync>;
 
 impl Script {
     /// The `max_frame_body` this script's storage offers.
@@ -317,6 +323,7 @@ impl Script {
             responder: None,
             exec_offer: false,
             reserve_inline: false,
+            events: None,
         }
     }
 
@@ -503,6 +510,44 @@ pub(crate) fn spawn_then(
     })
 }
 
+/// q81: [`spawn`], then storage goes away for `away` once the first connection has ended (its socket closed and its
+/// path removed, as a stopped storage leaves it: every connect meanwhile is refused), then binds the same path again
+/// and serves the next connection with `then`. The second report is the default if the lb never connects again
+/// within 30 s of the return.
+#[allow(
+    dead_code,
+    reason = "only lb_ready's storage-outage test lets storage go away and come back"
+)]
+pub(crate) fn spawn_away_then(
+    path: &Path,
+    id: StorageId,
+    first: Script,
+    away: Duration,
+    then: Script,
+) -> std::thread::JoinHandle<(Report, Report)> {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let Some(sock) = accept_within(&listener) else {
+            return (Report::default(), Report::default());
+        };
+        let one = serve(&sock, &path, &id, &first);
+        drop(sock);
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+        std::thread::sleep(away);
+        let listener = SeqpacketListener::bind(&path, 0o600).expect("bind again");
+        rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+        let Some(sock) = accept_within(&listener) else {
+            return (one, Report::default());
+        };
+        (one, serve(&sock, &path, &id, &then))
+    })
+}
+
 /// The next connection, with a 30 s receive timeout; `None` after 30 s without one.
 fn accept_within(listener: &SeqpacketListener) -> Option<SeqpacketSocket> {
     let start = Instant::now();
@@ -675,6 +720,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
             cap_key_share: our_share,
+            // D36 (c): only a storage worker holds early windows
+            max_early_windows: 0,
         }),
         cap_key_id,
         permit_key_ref: Vec::new(),
@@ -888,6 +935,21 @@ fn meta(
         }
         for (id, n) in pending.drain(..).rev() {
             if let Some(respond) = &s.responder {
+                let events = s.events.as_ref().map(|f| f(&r.meta[n])).unwrap_or_default();
+                for ev in events {
+                    // each EVENT with a credit of the acceptor's machine: wait for the lb's STREAM_CREDIT
+                    while machine.send_event(id).is_err() {
+                        let Some((h, body)) = recv_live(sock, buf, machine) else {
+                            return;
+                        };
+                        if !take_lb_frame(machine, h, &body, r) {
+                            drain(sock, buf, r);
+                            return;
+                        }
+                    }
+                    send_live(sock, machine, FrameType::Event, 0, id, &ev);
+                    r.events_sent += 1;
+                }
                 let body = respond(&r.meta[n], n);
                 send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
                 let _ = machine.local_end(id);

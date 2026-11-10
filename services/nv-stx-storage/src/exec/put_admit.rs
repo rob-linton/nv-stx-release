@@ -7,6 +7,8 @@
 //! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
 //! byte is staged, and none of them is ever a pass (INV-EXT-18).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +16,12 @@ use nv_stx_errors::{ErrorCode, ext};
 use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
+
+use super::gate_buckets::GateBuckets;
 
 /// How long one `put.admit` may take before the gate fails (closed).
 pub(crate) const PUT_ADMIT_DEADLINE: Duration = Duration::from_secs(2);
@@ -24,6 +29,33 @@ pub(crate) const PUT_ADMIT_DEADLINE: Duration = Duration::from_secs(2);
 /// The gate every build starts with: the zero-plugin host (INV-EXT-79).
 pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
     Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
+}
+
+/// The PutObject arm's gate step with the bed's bucket list (WP-D1-07 task 3, interim): `put.admit` through `gate`
+/// ([`run`]) when `ctx`'s bucket is listed, nothing when it is not (the empty plan, SEAM-16 INV-EXT-38). The bucket's
+/// name comes from its stored `BucketRecord` in `md`, read under the PUT's own scope ([`GateBuckets::bound`]); a
+/// read that fails or finds nothing, a context with no bucket, or a scope that cannot be built gates the PUT (fail
+/// closed, INV-EXT-18). The arm calls [`run`] directly when no list is configured.
+pub(crate) async fn admit<M: MetadataAuthority>(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    list: &GateBuckets,
+    md: &M,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let bound = match (
+        ctx.bucket(),
+        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+    ) {
+        (Some(b), Ok(scope)) => list.bound(md, &scope, b.bucket).await,
+        _ => true,
+    };
+    if bound {
+        run(gate, package, ctx, t)
+    } else {
+        Ok(())
+    }
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With
@@ -83,6 +115,32 @@ fn gate_answer(
     }
 }
 
+/// A gate step's answer: `Err` is the refusal's status and registered code.
+pub(crate) type GateAnswer = Result<(), (RpcStatus, ErrorCode)>;
+
+/// `put.admit`, then the PUT arm `put`, which is the first to read the Dispatch stream (D36 (c): its early windows
+/// included). A Deny or a failed gate answers without calling `put`, so no held window ever reaches a hook, worker or
+/// transform before Continue (nv-stx6's SEAM-16 condition); the refused stream's held windows are wiped when it drops.
+///
+/// The gate step follows the bed's bucket list (WP-D1-07 task 3, interim): with `list`, [`admit`] (the bucket's name
+/// is read from `md` under the PUT's scope, driven to completion by `block_on`, and only a listed bucket's PUT reaches
+/// the gate); without one, [`run`] for every PUT. Either way `put` runs only after the step answered `Ok`.
+pub(crate) fn then_put<M: MetadataAuthority, R>(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    list: Option<(&GateBuckets, &M)>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    match list {
+        None => run(gate, package, ctx, t)?,
+        Some((list, md)) => block_on(std::pin::pin!(admit(gate, package, list, md, ctx, t)))?,
+    }
+    Ok(put())
+}
+
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed
 /// (WP-D1-07 task 7, both `gate_indeterminate`), and every other failure as unavailable. All of them refuse.
 pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {
@@ -90,6 +148,11 @@ pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {
         ExtError::ProviderMissing => ext::EXT_PROVIDER_MISSING,
         ExtError::HookTimeout => ext::EXT_HOOK_TIMEOUT,
         ExtError::WorkerCrashed => ext::EXT_WORKER_CRASHED,
+        // WP-D2-04 slice 5: a provider's binding or capability refusal keeps its own code (a failed gate still never
+        // reports the veto's EXT_HOOK_DENIED)
+        ExtError::BindingSuspended => ext::EXT_BINDING_SUSPENDED,
+        ExtError::BindingRevoked => ext::EXT_BINDING_REVOKED,
+        ExtError::CapabilityDenied => ext::EXT_CAPABILITY_DENIED,
         _ => ext::EXT_PROVIDER_UNAVAILABLE,
     }
 }
@@ -116,6 +179,19 @@ mod tests {
         assert_eq!(
             gate_failure(ExtError::ProviderUnavailable),
             ext::EXT_PROVIDER_UNAVAILABLE
+        );
+        // WP-D2-04 slice 5: the binding and capability refusals keep their own codes
+        assert_eq!(
+            gate_failure(ExtError::BindingRevoked),
+            ext::EXT_BINDING_REVOKED
+        );
+        assert_eq!(
+            gate_failure(ExtError::BindingSuspended),
+            ext::EXT_BINDING_SUSPENDED
+        );
+        assert_eq!(
+            gate_failure(ExtError::CapabilityDenied),
+            ext::EXT_CAPABILITY_DENIED
         );
         // every failure maps to a registered EXT code that is not the veto's: a failed gate is never a Deny
         for e in ExtError::ALL {

@@ -26,6 +26,10 @@ capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
 # `layers.toml` `[mint.dev-only]` to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io; no other feature
 # may enable it, and `xtask dist` refuses `test-doubles` in any artifact (INV-WS-15, INV-WS-40)
 test-doubles = []
+# Option (A) (small-put-parity-replay.md §4): `authority::mint_recovery_context`, the context option (A)'s crash
+# replay publishes an acknowledged PUT under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled
+# only by its `data-path` feature (in storage's `default`, `generic` and `bed-config-source`; P1 of the product data path)
+recovery-mint = []
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }

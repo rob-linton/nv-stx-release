@@ -61,6 +61,27 @@ pub enum DomainError {
     /// A scoped token fails any check (SEAM-02 §3.14, §6); `DM_TOKEN_INVALID`: one uniform error whatever the cause,
     /// so nothing about another scope is disclosed.
     TokenInvalid,
+    /// A profile identifier that is not in the §3.12 registry (SEAM-02 §3.9); `DM_PROFILE_UNSUPPORTED`.
+    UnknownProfile,
+    /// A registered profile this build does not implement, such as `confidential-namespace` in every baseline build
+    /// (INV-DM-11); `DM_PROFILE_UNSUPPORTED`.
+    ProfileNotImplemented,
+    /// A `Required` capability this build does not implement (INV-DM-10); `DM_UNKNOWN_REQUIRED_CAPABILITY`.
+    UnknownRequiredCapability,
+    /// A profile change §3.9 forbids: a changed profile identity, base profile or owner, a downgrade-class change
+    /// without `allow_downgrade_class`, or a confidential change that is not a tightening; `DM_IMMUTABLE`.
+    ProfileDowngradeForbidden,
+    /// A changed trust class (CONF §1.2 L46; INV-DM-12); `DM_IMMUTABLE`.
+    TrustClassImmutable,
+    /// A persisted representation field that is absent or zeroed (SEAM-02 §3.10, §3.11; INV-DM-14): never read as
+    /// `none`; `DM_REPRESENTATION_UNKNOWN`.
+    MissingRepresentation,
+    /// A selected provider the namespace does not admit, or that is not installed (SEAM-02 §3.10, INV-DM-16): the
+    /// operation fails and never becomes `none`; `DM_PROFILE_UNSUPPORTED`.
+    ProfileNotAdmitted,
+    /// A change to a bucket's encryption profile (SEAM-02 §3.10, INV-DM-13): a new bucket and a copy instead;
+    /// `DM_IMMUTABLE`.
+    EncryptionProfileImmutable,
 }
 
 impl fmt::Display for DomainError {
@@ -86,6 +107,20 @@ impl fmt::Display for DomainError {
             Self::ContextWidening => f.write_str("the request context cannot be widened"),
             // SEAM-02 INV-DM-19: the same text for every cause
             Self::TokenInvalid => f.write_str("the token is invalid"),
+            Self::UnknownProfile => f.write_str("the profile is not registered"),
+            Self::ProfileNotImplemented => f.write_str("the profile is not implemented"),
+            Self::UnknownRequiredCapability => f.write_str("a required capability is unknown"),
+            Self::ProfileDowngradeForbidden => {
+                f.write_str("the profile change is not permitted; create a new namespace")
+            }
+            Self::TrustClassImmutable => {
+                f.write_str("the trust class cannot change; create a new namespace")
+            }
+            Self::MissingRepresentation => f.write_str("a representation field is missing"),
+            Self::ProfileNotAdmitted => f.write_str("the selected provider is not admitted"),
+            Self::EncryptionProfileImmutable => f.write_str(
+                "the bucket encryption profile cannot change; create a new bucket and copy",
+            ),
         }
     }
 }
@@ -115,6 +150,14 @@ impl DomainError {
             Self::InvalidUtf8 => dm::DM_INVALID_UTF8,
             Self::ContextWidening => dm::DM_CONTEXT_WIDENING,
             Self::TokenInvalid => dm::DM_TOKEN_INVALID,
+            Self::UnknownProfile | Self::ProfileNotImplemented | Self::ProfileNotAdmitted => {
+                dm::DM_PROFILE_UNSUPPORTED
+            }
+            Self::UnknownRequiredCapability => dm::DM_UNKNOWN_REQUIRED_CAPABILITY,
+            Self::ProfileDowngradeForbidden
+            | Self::TrustClassImmutable
+            | Self::EncryptionProfileImmutable => dm::DM_IMMUTABLE,
+            Self::MissingRepresentation => dm::DM_REPRESENTATION_UNKNOWN,
         }
     }
 }
@@ -244,6 +287,20 @@ mod tests {
             (DomainError::InvalidUtf8, "DM_INVALID_UTF8"),
             (DomainError::ContextWidening, "DM_CONTEXT_WIDENING"),
             (DomainError::TokenInvalid, "DM_TOKEN_INVALID"),
+            (DomainError::UnknownProfile, "DM_PROFILE_UNSUPPORTED"),
+            (DomainError::ProfileNotImplemented, "DM_PROFILE_UNSUPPORTED"),
+            (
+                DomainError::UnknownRequiredCapability,
+                "DM_UNKNOWN_REQUIRED_CAPABILITY",
+            ),
+            (DomainError::ProfileDowngradeForbidden, "DM_IMMUTABLE"),
+            (DomainError::TrustClassImmutable, "DM_IMMUTABLE"),
+            (
+                DomainError::MissingRepresentation,
+                "DM_REPRESENTATION_UNKNOWN",
+            ),
+            (DomainError::ProfileNotAdmitted, "DM_PROFILE_UNSUPPORTED"),
+            (DomainError::EncryptionProfileImmutable, "DM_IMMUTABLE"),
             (
                 DomainError::InvalidName {
                     kind: NameKind::ObjectKey,

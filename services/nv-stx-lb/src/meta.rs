@@ -378,6 +378,13 @@ impl MetaClient {
         true
     }
 
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.lost
+            .iter()
+            .any(|l| l.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Puts `session` in place `i` (a re-established session in a lost one's place). `false` when there is no place
     /// `i`.
     pub(crate) fn replace(&self, i: usize, session: Client) -> bool {
@@ -535,13 +542,17 @@ impl MetaClient {
                 "the ResolveRead request is outside its SEAM-03 shape",
             )
         })?;
+        // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
+        let timer = crate::bed_spans::Timer::start();
         let bytes = self
             .call(
                 h,
                 method::RESOLVE_READ,
                 proto::envelope::Body::ResolveRead(body),
             )
-            .await?;
+            .await;
+        timer.end("meta.resolve_read", bytes.is_ok());
+        let bytes = bytes?;
         wire::decode_lb_read_plan(&bytes, req.window_pages).map_err(|_| {
             fail(
                 method::RESOLVE_READ,

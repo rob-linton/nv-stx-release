@@ -323,6 +323,8 @@ pub struct MemPolicyStore {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     snapshots: AtomicUsize,
     down: bool,
+    /// Snapshots take no TSO of their own ([`PolicySnapshot::read_ts`] answers `None`), as a pinned or leased one.
+    no_tso: bool,
     trips: std::sync::Arc<AtomicUsize>,
 }
 
@@ -334,6 +336,10 @@ impl MemPolicyStore {
     /// Removes `key`.
     pub fn remove(&mut self, key: &[u8]) {
         self.map.remove(key);
+    }
+    /// Every later snapshot reads but takes no TSO of its own (`read_ts` is `None`).
+    pub fn set_no_tso(&mut self, no_tso: bool) {
+        self.no_tso = no_tso;
     }
     /// Every later snapshot fails with `MD_QUORUM_UNAVAILABLE`.
     pub fn set_down(&mut self, down: bool) {
@@ -350,10 +356,28 @@ impl MemPolicyStore {
     }
 }
 
-/// One [`MemPolicyStore`] snapshot.
-pub struct MemSnapshot(BTreeMap<Vec<u8>, Vec<u8>>, std::sync::Arc<AtomicUsize>);
+/// One [`MemPolicyStore`] snapshot, with its TSO-shaped stamp ([`mem_tso`]).
+pub struct MemSnapshot(
+    BTreeMap<Vec<u8>, Vec<u8>>,
+    std::sync::Arc<AtomicUsize>,
+    Option<u64>,
+);
+
+/// A test TSO: PD's shape (physical milliseconds above 18 logical bits), from a fixed physical time (9 November 2026;
+/// no host clock is read) and strictly increasing in this process, as PD's is across its clients.
+#[must_use]
+pub fn mem_tso() -> u64 {
+    // PD's 18 logical bits (`gc_safepoint::physical_ms`)
+    static LAST: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1_794_182_400_000 << 18);
+    LAST.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+}
 
 impl PolicySnapshot for MemSnapshot {
+    fn read_ts(&self) -> Option<u64> {
+        self.2
+    }
+
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.get(&key).cloned())
@@ -409,6 +433,7 @@ impl PolicyStateStore for MemPolicyStore {
         Ok(MemSnapshot(
             self.map.clone(),
             std::sync::Arc::clone(&self.trips),
+            (!self.no_tso).then(mem_tso),
         ))
     }
 }

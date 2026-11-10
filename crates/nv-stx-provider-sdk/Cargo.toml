@@ -14,7 +14,8 @@ workspace = true
 # (an L2 facade edge, layers.toml [same-layer])
 nv-stx-extension-api = { workspace = true }
 prost = { workspace = true }
-rustix = { workspace = true, features = ["net"] }
+# `process`: the HELLO's SCM_CREDENTIALS name this process (getpid, geteuid, getegid; SEAM-16 §3.19.5)
+rustix = { workspace = true, features = ["net", "process"] }
 # SEAM-16 OD-EXT-36 (a): `activation::listener` adopts the socket unit's listener without first-party `unsafe`
 listenfd = { workspace = true }
 
