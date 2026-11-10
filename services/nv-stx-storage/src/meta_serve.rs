@@ -101,7 +101,8 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
-/// `MD_AUTHORITY_UNAVAILABLE` when the bucket's background publications did not end within `bound`. Before it, option
+/// `MD_AUTHORITY_UNAVAILABLE` when the earlier background publications of the keys it reads (S6.25: per key, never the
+/// whole bucket) did not end within `bound`. Before it, option
 /// (A)'s replay gate (every `data-path` build): an object read before the start's crash replay finished is refused alike.
 #[cfg(feature = "data-path")]
 async fn bench_barrier(
@@ -112,7 +113,7 @@ async fn bench_barrier(
     bound: Duration,
 ) -> Result<(), ServeMetaError> {
     if replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
-        && crate::exec::bench_ack::meta_bucket(method, body).is_some()
+        && crate::exec::bench_ack::meta_read(method, body).is_some()
     {
         tracing::warn!(
             method,
