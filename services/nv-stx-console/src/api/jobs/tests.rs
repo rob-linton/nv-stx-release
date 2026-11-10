@@ -999,3 +999,4 @@ fn job_paths_parse() {
 }
 
 mod core_upgrade;
+mod groups_eligibility;

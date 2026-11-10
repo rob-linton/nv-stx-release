@@ -842,6 +842,27 @@ pub(crate) struct DeploymentJob {
     /// administrator with the same body answers this job; another body is `ERR_IDEMPOTENCY_KEY_REUSED`.
     pub(crate) idempotency_key: String,
     pub(crate) request_sha256: String,
+    /// The resolved targets the create excluded, each with its reason, in resolution order (SEAM-23 §3.18.1 "Target
+    /// resolution at create", INV-CON-45; WP-D3-29 task 6). Frozen at create; left out of the JSON while empty, so a
+    /// record written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) excluded: Vec<ExcludedTarget>,
+    /// The offline-safety verdict recorded at create (SEAM-23 §3.18.3, INV-CON-27): `not_applicable` for a job whose
+    /// action affects active roles (`core_upgrade`) on a console with no cluster association; absent for `stage` and
+    /// for records written before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) offline_safety: Option<String>,
+}
+
+/// One resolved target a deployment job excluded at create, and why (SEAM-23 INV-CON-45: listed, never dropped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExcludedTarget {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `target_ineligible` (not registered, removed or revoked) | `action_not_delegated` (the artifact kind's channel
+    /// group is not delegated).
+    pub(crate) reason: String,
 }
 
 /// One card's rollout in a job (SEAM-23 §3.18.2; `0xC00F`).

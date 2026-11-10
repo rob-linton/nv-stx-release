@@ -3,21 +3,38 @@
 //! anything (PDE §4 L91, INV-CON-22, -23).
 //!
 //! - `POST /v1/system/deployment-jobs` (`Idempotency-Key`, `console:jobs.run`), body
-//!   `{"artifact": "sha256:…", "targets": {"devices": ["nd_…"]}, "action": "stage"}`: exactly one device and the
+//!   `{"artifact": "sha256:…", "targets": {"devices": ["nd_…"], "groups": ["gp_…"]}, "action": "stage"}` with the
 //!   `stage` or `core_upgrade` action (WP-D1-02 task 6, SEAM-23 §3.19; with an optional `"drain": bool`, default
-//!   `true`); groups, roles, several devices or another action are `ERR_UNSUPPORTED`. No `action` is `stage` (a core
-//!   upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another kind, or a
-//!   plugin-installation action (`install`, `update`, `set_state`) of a core, is `MGT_FIELD_INVALID` with nothing
-//!   recorded and nothing sent (INV-CON-31; [`action_for`]). A replay by the same administrator with the same body
-//!   answers the same job; another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`.
+//!   `true`) and an optional `"rollout": {"group_size": n}`; `roles` or another action are `ERR_UNSUPPORTED`. No
+//!   `action` is `stage` (a core upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another
+//!   kind, or a plugin-installation action (`install`, `update`, `set_state`) of a core, is `MGT_FIELD_INVALID` with
+//!   nothing recorded and nothing sent (INV-CON-31; [`action_for`]). A replay by the same administrator with the same
+//!   body answers the same job; another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`.
 //! - `GET /v1/system/deployment-jobs` and `GET …/{dj}` (`console:jobs.run`): the jobs, each with its per-card rollouts
-//!   and their counts; `GET …/{dj}/devices` (`console:jobs.read`, a read): one job's per-card rollout states.
+//!   and their counts, its `excluded` targets (`[]` when none) and its `offline_safety` verdict (absent for `stage`);
+//!   `GET …/{dj}/devices` (`console:jobs.read`, a read): one job's per-card rollout states.
+//!
+//! Target resolution at create (SEAM-23 §3.18.1; WP-D3-29 task 6, nv-stx3's rulings R1-R6 of 10 November 2026,
+//! [`resolve`]): the listed devices in request order, then the current members of each listed `S/device-groups`
+//! group in request order (each group's members in node order), deduplicated. An unknown group is `MGT_FIELD_INVALID`
+//! (`targets.groups`) with nothing recorded. Each resolved card is then checked as rule 1's card check below; an
+//! ineligible card is **excluded** with its reason (`target_ineligible` or `action_not_delegated`) and listed in the
+//! job (INV-CON-45). A request naming exactly one device and no group keeps the one-card rule: an ineligible card
+//! refuses the request with its code. Otherwise no eligible card is `CON_TARGET_INELIGIBLE` and more than one is
+//! `ERR_UNSUPPORTED` (several cards per job is WP-D4-16), each with nothing recorded; one eligible card gets the job.
+//!
+//! `rollout.group_size` (SEAM-23 §3.18.1 `RolloutPolicy`): below 1 is `MGT_FIELD_INVALID`, and so is any value above 1
+//! for a `core_upgrade` job (it affects active roles: rejected, never reduced, INV-CON-27). A `stage` job takes 1 only
+//! (one card per job; a larger group is `ERR_UNSUPPORTED`, never accepted and ignored). Nothing about it is recorded.
+//! A `core_upgrade` job records `offline_safety: not_applicable` (§3.18.3: the console has no cluster association).
 //!
 //! Fail-closed create (the XO's rules of 9 November 2026), in order:
-//! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and [`target_refusal`] again
-//!    here): else `AUZ_DENIED`. The card is registered and neither removed nor revoked (`CON_TARGET_INELIGIBLE`), and
-//!    its binding delegates the artifact kind's channel group (`packages`, or `core_upgrade` for `core` and for every
-//!    `core_upgrade` job; `CON_ACTION_NOT_DELEGATED`). Any of these refuses the request with **no job recorded** and nothing sent.
+//! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and again here): else
+//!    `AUZ_DENIED`, for the whole request whatever its targets. The card is registered and neither removed nor revoked
+//!    (`CON_TARGET_INELIGIBLE`), and its binding delegates the artifact kind's channel group (`packages`, or
+//!    `core_upgrade` for `core` and for every `core_upgrade` job; `CON_ACTION_NOT_DELEGATED`) ([`device_refusal`]).
+//!    A refusal refuses the request with **no job recorded** and nothing sent; a resolved card that fails the card
+//!    checks is excluded instead (target resolution above).
 //! 2. **Artifact** ([`artifact_refusal`]): a cache entry for the digest (`0xC00D`), its recorded precheck `verified`
 //!    ([`precheck_refusal`]: no failed step; steps 2-4, 9-11 and 14 passed; steps 5-8 are the card's and never
 //!    re-decided; the signature `verified`, or `not_required_development` on a PDK console with visibility
@@ -49,7 +66,9 @@ use super::channel::{REMOVED, REVOKED};
 use super::enroll::{json, now_ms, parse, store_answer};
 use super::rollout::{RolloutState, code_name, group_of, hex};
 use super::{Answer, Console, actions, audit, entropy};
-use crate::store::{CacheEntry, DeploymentJob, DeviceRollout, Enrollment, ROLE_PDK, Rec};
+use crate::store::{
+    CacheEntry, DeploymentJob, DeviceRollout, Enrollment, ExcludedTarget, ROLE_PDK, Rec,
+};
 
 /// The deployment jobs (SEAM-23 §3.22).
 pub(crate) const DEPLOYMENT_JOBS_PATH: &str = "/v1/system/deployment-jobs";
@@ -98,6 +117,60 @@ struct CreateBody {
     /// `core_upgrade` only (SEAM-23 §3.18.1 `CoreUpgrade { drain }`); default `true`.
     #[serde(default)]
     drain: Option<bool>,
+    /// SEAM-23 §3.18.1 `RolloutPolicy`: only `group_size` so far (module doc).
+    #[serde(default)]
+    rollout: Option<RolloutBody>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolloutBody {
+    #[serde(default)]
+    group_size: Option<u16>,
+}
+
+/// `offline_safety` of a job whose action affects active roles on a console with no cluster association (§3.18.3).
+const OFFLINE_SAFETY_NOT_APPLICABLE: &str = "not_applicable";
+/// The exclusion reasons (SEAM-23 INV-CON-45): the card checks' codes, by name.
+const EXCLUDED_TARGET_INELIGIBLE: &str = "target_ineligible";
+const EXCLUDED_ACTION_NOT_DELEGATED: &str = "action_not_delegated";
+
+/// The exclusion reason of a card check's refusal, or `None` for a refusal that is not the card's (the store
+/// unavailable): that one refuses the whole request.
+fn exclusion_reason(code: ErrorCode) -> Option<&'static str> {
+    if code == con::CON_TARGET_INELIGIBLE {
+        Some(EXCLUDED_TARGET_INELIGIBLE)
+    } else if code == con::CON_ACTION_NOT_DELEGATED {
+        Some(EXCLUDED_ACTION_NOT_DELEGATED)
+    } else {
+        None
+    }
+}
+
+/// The create's targets resolved (module doc, R1): `devices` in request order, then the current members of each of
+/// `groups` in request order (each group's members in node order), each card once. `None` when a group is not a live
+/// group of this console.
+pub(crate) fn resolve(
+    e: &Enrollment,
+    devices: &[String],
+    groups: &[String],
+) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: String| {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    for d in devices {
+        add(d.clone());
+    }
+    for gp in groups {
+        e.device_group(gp)?;
+        for m in e.device_group_members(gp) {
+            add(m);
+        }
+    }
+    Some(out)
 }
 
 /// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
@@ -173,14 +246,22 @@ pub(crate) fn target_refusal(
         Ok(_) => return Some(auz::AUZ_DENIED),
         Err(_) => return Some(auz::AUZ_DEPENDENCY_UNAVAILABLE),
     }
+    c.store
+        .read(|e: &Enrollment| device_refusal(e, node, kind))
+        .unwrap_or(Some(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+}
+
+/// Why `node` may not take an artifact of `kind` in `e`, or `None`: the card is registered, neither removed nor
+/// revoked (`CON_TARGET_INELIGIBLE`), and delegates the kind's group (`CON_ACTION_NOT_DELEGATED`). The card half of
+/// [`target_refusal`], without the administrator's right.
+pub(crate) fn device_refusal(e: &Enrollment, node: &str, kind: &str) -> Option<ErrorCode> {
     let group = group_of(kind);
-    let verdict = c.store.read(|e: &Enrollment| match e.device(node) {
+    match e.device(node) {
         None => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if d.state == REMOVED || d.state == REVOKED => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if !d.delegates(group.name()) => Some(con::CON_ACTION_NOT_DELEGATED),
         Some(_) => None,
-    });
-    verdict.unwrap_or(Some(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+    }
 }
 
 /// Why `e`'s recorded precheck is not `verified` for this console's role, or `None` (module doc, rule 2).
@@ -308,6 +389,11 @@ struct JobView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     drain: Option<bool>,
     targets: &'a [String],
+    /// The resolved targets excluded at create, with their reasons (`[]` when none; INV-CON-45).
+    excluded: &'a [ExcludedTarget],
+    /// The offline-safety verdict recorded at create (`not_applicable`), absent for `stage` (INV-CON-27).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offline_safety: Option<&'a str>,
     desired_generation: u64,
     state: &'a str,
     revision: u64,
@@ -330,6 +416,8 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &'a [DeviceRollout]) -> JobView<
         action: &j.action,
         drain: j.drain,
         targets: &j.targets,
+        excluded: &j.excluded,
+        offline_safety: j.offline_safety.as_deref(),
         desired_generation: j.desired_generation,
         state: &j.state,
         revision: j.revision,
@@ -393,22 +481,12 @@ pub(crate) fn create_blocking(
     {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
-    // this slice: one device, the stage or core_upgrade action (several cards, selectors and the other actions are
-    // later slices)
-    let [node] = req.targets.devices.as_slice() else {
-        return Answer::Problem(
-            if req.targets.devices.is_empty()
-                && req.targets.groups.is_empty()
-                && req.targets.roles.is_empty()
-            {
-                err::ERR_MALFORMED_MESSAGE
-            } else {
-                err::ERR_UNSUPPORTED
-            },
-            None,
-        );
-    };
-    if !req.targets.groups.is_empty() || !req.targets.roles.is_empty() {
+    let targets = &req.targets;
+    if targets.devices.is_empty() && targets.groups.is_empty() && targets.roles.is_empty() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    // role selectors need the cards' role facts, which the console does not persist yet (WP-D3-29 t6b)
+    if !targets.roles.is_empty() {
         return Answer::Problem(err::ERR_UNSUPPORTED, None);
     }
     let request_sha = hex(digest(&SHA256, body).as_ref());
@@ -448,7 +526,6 @@ pub(crate) fn create_blocking(
         Ok(a) => a,
         Err(code) => {
             tracing::info!(
-                f.node_id = %node,
                 f.artifact = %req.artifact,
                 f.action = req.action.as_deref().unwrap_or(""),
                 f.kind = kind.as_deref().unwrap_or(""),
@@ -458,21 +535,101 @@ pub(crate) fn create_blocking(
             return Answer::Problem(code, None);
         }
     };
+    if let Some(n) = req.rollout.as_ref().and_then(|r| r.group_size) {
+        // SEAM-23 INV-CON-27: an action that affects active roles runs one card at a time; a larger group is
+        // rejected, never reduced
+        if n == 0 || (n > 1 && action == CORE_UPGRADE) {
+            tracing::info!(
+                f.group_size = n,
+                f.action = action,
+                "console: deployment job refused for its rollout group size; nothing recorded"
+            );
+            return super::field_invalid(
+                "rollout.group_size",
+                "/rollout/group_size".to_owned(),
+                "at least 1; exactly 1 for an action that affects active roles (core_upgrade)",
+            );
+        }
+        // one card per job: a stage group size above 1 is refused, never accepted and ignored
+        if n > 1 {
+            return Answer::Problem(err::ERR_UNSUPPORTED, None);
+        }
+    }
     // a core upgrade's card check is the core_upgrade group's, also for a digest the cache does not hold
     let group_kind = if action == CORE_UPGRADE {
         "core"
     } else {
         kind.as_deref().unwrap_or("")
     };
-    // rule 1, the card: refused with nothing recorded and nothing sent
-    if let Some(code) = target_refusal(c, principal, node, group_kind) {
-        tracing::info!(
-            f.node_id = %node,
-            f.code = %code_name(code),
-            "console: deployment job refused; nothing recorded"
-        );
-        return Answer::Problem(code, None);
+    // target resolution and rule 1, the cards (module doc): refused with nothing recorded and nothing sent, or one
+    // eligible card with the others excluded
+    let one_card = targets.devices.len() == 1 && targets.groups.is_empty();
+    let resolved = c.store.read(|e: &Enrollment| {
+        resolve(e, &targets.devices, &targets.groups).map(|all| {
+            all.into_iter()
+                .map(|n| {
+                    let refusal = device_refusal(e, &n, group_kind);
+                    (n, refusal)
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let resolved = match resolved {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            tracing::info!(
+                f.groups = targets.groups.len(),
+                "console: deployment job names an unknown device group; nothing recorded"
+            );
+            return super::field_invalid(
+                "targets.groups",
+                "/targets/groups".to_owned(),
+                "the IDs of live device groups of this console",
+            );
+        }
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let mut eligible: Vec<String> = Vec::new();
+    let mut excluded: Vec<ExcludedTarget> = Vec::new();
+    for (n, refusal) in resolved {
+        let Some(code) = refusal else {
+            eligible.push(n);
+            continue;
+        };
+        match exclusion_reason(code) {
+            // SEAM-23 INV-CON-45: an ineligible card of a resolved set is listed with its reason, never dropped
+            Some(reason) if !one_card => excluded.push(ExcludedTarget {
+                device: n,
+                reason: reason.to_owned(),
+            }),
+            _ => {
+                tracing::info!(
+                    f.node_id = %n,
+                    f.code = %code_name(code),
+                    "console: deployment job refused; nothing recorded"
+                );
+                return Answer::Problem(code, None);
+            }
+        }
     }
+    let node = match eligible.as_slice() {
+        [one] => one.clone(),
+        none_or_many => {
+            let code = if none_or_many.is_empty() {
+                con::CON_TARGET_INELIGIBLE
+            } else {
+                // several cards per job is WP-D4-16's fanout: the executor runs one card
+                err::ERR_UNSUPPORTED
+            };
+            tracing::info!(
+                f.eligible = none_or_many.len(),
+                f.excluded = excluded.len(),
+                f.code = %code_name(code),
+                "console: deployment job refused for its resolved targets; nothing recorded"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
     // rule 2, the artifact: refused and recorded failed, nothing sent
     let verdict = artifact_refusal(c, &req.artifact);
     let Ok(dj_id) = DeploymentJobId::generate(&mut entropy()) else {
@@ -501,6 +658,10 @@ pub(crate) fn create_blocking(
         created_unix_ms: now,
         idempotency_key: key.to_owned(),
         request_sha256: request_sha.clone(),
+        excluded,
+        // SEAM-23 INV-CON-27: a core upgrade affects active roles; with no cluster association (this console has
+        // none, §3.18.3) the offline-safety check is NotApplicable and recorded as such, never treated as Safe
+        offline_safety: (action == CORE_UPGRADE).then(|| OFFLINE_SAFETY_NOT_APPLICABLE.to_owned()),
     };
     let rollout = DeviceRollout {
         job: dj.clone(),
@@ -575,6 +736,7 @@ pub(crate) fn create_blocking(
                 f.artifact = %req.artifact,
                 f.state = job_state,
                 f.code = code.as_deref().unwrap_or(""),
+                f.excluded = job.excluded.len(),
                 "console: deployment job recorded"
             );
             answer_job(201, c, &id)
