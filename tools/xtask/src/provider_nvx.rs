@@ -423,8 +423,8 @@ pub struct Opts {
 
 /// Entry point of `package-provider`.
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
-    // SEAM-01 §3.21 (plan-check A5): drift is refused and pending fragments are noted, as `xtask dist` does for the
-    // build it packages. Owner ruling R3's strict form (pending refused too) is `package-core`'s alone
+    // the stamp gate of `xtask dist` for the build it packages (SEAM-01 §3.21, plan-check A5): drift is refused and
+    // pending fragments are noted. Owner ruling R3's strict form (pending refused too) is `package-core`'s alone
     match crate::seam_stamp::dist_gate(root) {
         Ok(None) => {}
         Ok(Some(note)) => println!("package-provider: {note}"),
