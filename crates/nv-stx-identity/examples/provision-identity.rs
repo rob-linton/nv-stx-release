@@ -11,6 +11,8 @@
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
 //!   [--key-name service] [--ttl-s 86400]
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- sign-catalog \
+//!   --pki <dir> --catalog <catalog.json> --generation <n> --out <new file>
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
 //!   --pki <dir> --identity <issue's --out> --key-store <dir> --purpose <s3-credential-seal|cp019-token-root> \
 //!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name service] \
@@ -36,6 +38,9 @@
 //!   URI and signs the service decision with the member key. It writes `chain.pem`, `admission.cbor` and a copy of
 //!   `trust-bundle.cbor` into `--out`. Before it returns, it loads the result with `service_identity::load`, so it
 //!   never leaves an identity the service would refuse.
+//! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
+//!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
+//!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
 //! - `ring` (P9r 9r-2, SEAM-13 §3.19) makes the storage role's cluster ring of `--purpose` at `--generation`: one
 //!   fresh `Active` AES-256-GCM key `--key-id`, valid for `--ttl-s` (7 days by default, the §3.19 rotation). It
 //!   generates the ring-recipient key `--ring-key-name` in the role's key store when absent; that key is never the
@@ -95,6 +100,7 @@ fn usage(msg: &str) -> ExitCode {
         "usage: provision-identity init --pki <dir> --trust-domain <td> --cluster-id <32 hex> --now-ms <ms>\n       \
          provision-identity issue --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <dir> \
          --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
+         provision-identity sign-catalog --pki <dir> --catalog <json file> --generation <n> --out <new file>\n       \
          provision-identity ring --pki <dir> --identity <dir> --key-store <dir> --purpose <p> --generation <n> \
          --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]\n       \
          provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
@@ -407,6 +413,27 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// (S1.23 P6) Signs the catalog file `--catalog` with the root in `--pki` as a v1 metadata catalog
+/// (`trust::sign_catalog`) and writes it to the new file `--out`. The bytes are signed as they are; CP-019 checks the
+/// document, and that its trust domain and cluster are the bundle's, when it loads it.
+fn sign_catalog(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let doc = read(Path::new(get(f, "--catalog")?))?;
+    let out = PathBuf::from(get(f, "--out")?);
+    let generation: u64 = get(f, "--generation")?
+        .parse()
+        .ok()
+        .filter(|g| *g >= 1)
+        .ok_or("--generation: a number, at least 1 (above every catalog signed before)")?;
+    let root = pki::load_root(&read(&pki.join("root.p8"))?, &read(&pki.join("root.der"))?)?;
+    let signed = root
+        .sign_catalog(generation, &doc)
+        .map_err(|e| format!("catalog: {e}"))?;
+    write_new(&out, &signed)?;
+    println!("catalog signed under root pin {}", hex(&root.pin()?));
+    Ok(())
+}
+
 fn ring(f: &[(String, String)]) -> Result<(), String> {
     let pki = PathBuf::from(get(f, "--pki")?);
     let ident = PathBuf::from(get(f, "--identity")?);
@@ -642,6 +669,7 @@ fn main() -> ExitCode {
     let r = match cmd.as_str() {
         "init" => init(&f),
         "issue" => issue(&f),
+        "sign-catalog" => sign_catalog(&f),
         "ring" => ring(&f),
         "bootstrap" => bootstrap(&f),
         "endpoint-ca" => endpoint_ca(&f),
@@ -803,6 +831,34 @@ mod tests {
         };
         load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
         assert!(load(&src, ServiceRole::Lb, 1_800_000_000_000).is_err());
+        // (S1.23 P6) sign-catalog: the output verifies under the root pin and holds the file byte for byte; a second
+        // run into the same output refuses
+        let doc = dir.join("catalog.json");
+        fs::write(&doc, b"{}").unwrap();
+        let out = dir.join("catalog.cbor");
+        let args = s(&[
+            "--pki",
+            pki.to_str().unwrap(),
+            "--catalog",
+            doc.to_str().unwrap(),
+            "--generation",
+            "3",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        sign_catalog(&args).unwrap();
+        assert!(sign_catalog(&args).is_err(), "never overwrites");
+        let signed = fs::read(&out).unwrap();
+        let v = nv_stx_identity::trust::verify_catalog(&signed, &pin).unwrap();
+        assert_eq!((v.generation, v.document), (3, b"{}".to_vec()));
+        // DENY: generation 0 is a usage error and writes nothing
+        let zero = dir.join("catalog-0.cbor");
+        let mut a0 = args.clone();
+        a0.retain(|(k, _)| k != "--generation" && k != "--out");
+        a0.push(("--generation".to_owned(), "0".to_owned()));
+        a0.push(("--out".to_owned(), zero.to_str().unwrap().to_owned()));
+        assert!(sign_catalog(&a0).is_err());
+        assert!(!zero.exists());
 
         // P9r 9r-2: a ring for the storage identity, then storage's install path
         let ring_args = |generation: &str, file: &str, ring_key: &str| {

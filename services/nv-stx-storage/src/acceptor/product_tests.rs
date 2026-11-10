@@ -204,6 +204,7 @@ impl World {
             service_cert_chain: self.dir.join("chain.pem"),
             key_store: store_dir,
             admission_result: self.dir.join("decision"),
+            meta: None,
             secret_rings: None,
             ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
             bootstrap_statement: None,

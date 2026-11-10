@@ -22,8 +22,17 @@ mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
+// S1.23 P6 slice 2: the signed metadata catalog and its floor file; P5b's product META host calls it at start
+#[cfg(feature = "provider-cp-019")]
+#[allow(dead_code, reason = "called by P5b's product META host")]
+mod catalog_source;
 mod config;
 mod engines;
+// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
+// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+#[cfg(feature = "provider-cp-019")]
+#[allow(dead_code, reason = "served by the product acceptor at P8")]
+mod product_meta;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
