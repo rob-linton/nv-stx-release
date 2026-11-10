@@ -911,11 +911,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 34 = WP-D1-01 S2.1's LocalOnly DELETE /v1/system/console-bindings/{binding_id} (31) beside WP-D1-03 T6a's
-    // core-upgrade plan, view and start (30 + 3 = 33; the delete makes 34), S4.2 c's POST /v1/search (30), S5c's GET
+    // 34 = S1.7 PR-2's POST /v1/system/plugin-installations (33 + 1; without a key it answers its documented 400)
+    // beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3), S4.2 c's POST /v1/search (30), S5c's GET
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 34, "the routes this host serves: {ops:?}");
+    // 37 = S0.7 WP-M0-07 task 7's three account routes (34 + 3) beside them
+    // 38 = WP-D1-01 S2.1's LocalOnly DELETE /v1/system/console-bindings/{binding_id} (37 + 1)
+    assert_eq!(ops.len(), 38, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 2, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -1160,8 +1162,10 @@ fn seed_account(j: &Arc<Mutex<dyn Journal>>, login: &str, roles: &[&str], tag: u
 /// own hand-written `require_node_admin` calls: a row the registry marks `node.admin` that the agent serves to a caller
 /// without it, or a row marked `[]` that the agent refuses, fails here whatever the registry says. A Reserved row has no
 /// handler, so there the gate is the registry's own column (`session::require_roles`), applied before the planned 501.
-/// DENY: on every `node.admin` row, served or Reserved, 403 `AUZ_DENIED` for the claim's restricted host-maintenance
-/// session and for a full session of an active account that holds every other node-local role but `node.admin`.
+/// DENY: on every gated row, served or Reserved, 403 `AUZ_DENIED` for the claim's restricted host-maintenance session
+/// and for a full session of an account whose roles the row does not list (S0.7 WP-M0-07 task 7: a `node.read-only` and
+/// a `node.operator` account created through `system.accounts.create`, and an account holding every node-local role
+/// but `node.admin`).
 /// ALLOW: on every `[]` row neither is refused for its role nor unauthenticated, and the administrator's full session
 /// is never `AUZ_DENIED` anywhere (a Reserved row still answers it 501 `ERR_FEATURE_PLANNED`). A `[]` row whose own data
 /// rule refuses the restricted session (SEAM-14 INV-AUZ-13: it reaches no tenant data) is named in
@@ -1189,7 +1193,9 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let mut gated = 0;
     for r in &rows {
         assert!(
-            r.roles.iter().all(|role| *role == NODE_ADMIN_ROLE),
+            r.roles
+                .iter()
+                .all(|role| [NODE_ADMIN_ROLE, "node.operator", "node.read-only"].contains(role)),
             "{}: a role the agent has no gate for: {:?}",
             r.operation.0,
             r.roles
@@ -1229,8 +1235,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
         )
         .into_bytes()
     };
-    // `holds_role`: whether the caller holds node.admin as a full session
-    let check = |h: &Arc<ClaimHost>, who: &str, bearer: &str, holds_role: bool| {
+    // `held`: the node roles the caller's full session holds (none for the restricted session, whatever its account's)
+    let check = |h: &Arc<ClaimHost>, who: &str, bearer: &str, held: &[&str]| {
         for (n, r) in rows.iter().enumerate() {
             let (status, _, body) = ask(h, &request(r, bearer, n));
             let code = serde_json::from_str::<serde_json::Value>(&body)
@@ -1240,7 +1246,10 @@ fn every_served_row_enforces_the_roles_it_declares() {
             let op = r.operation.0;
             let by_rule =
                 who == "the restricted session" && RESTRICTED_REFUSED_BY_RULE.contains(&op);
-            if (!holds_role && !r.roles.is_empty()) || by_rule {
+            let holds = r.roles.iter().any(|role| held.contains(role));
+            if (!holds && !r.roles.is_empty()) || by_rule {
+                // DENY: a role the row does not list is refused (a read-only account on a write route, an operator
+                // on node configuration)
                 assert!(denied, "{op}: {who} got {status} {body}");
             } else {
                 assert!(!denied, "{op}: {who} refused for its role: {body}");
@@ -1258,7 +1267,13 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let d = tmp("roles");
     let (rt, h, journal) = served_host(&d.0);
     let restricted = format!("Bearer {}", claim(&h, "admin"));
-    check(&h, "the restricted session", &restricted, false);
+    check(&h, "the restricted session", &restricted, &[]);
+    // S0.7 WP-M0-07 task 7: one account per grantable role, created through the route by the administrator
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let (_, read_only) = new_account_session(&h, &admin, 900, "ro", r#"["node.read-only"]"#);
+    let (_, op_only) = new_account_session(&h, &admin, 901, "op", r#"["node.operator"]"#);
+    check(&h, "node.read-only", &read_only, &["node.read-only"]);
+    check(&h, "node.operator", &op_only, &["node.operator"]);
     // every node-local role but node.admin
     let others: Vec<&str> = NODE_LOCAL_ROLES
         .iter()
@@ -1272,9 +1287,9 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let (_poll_rt, h, _journal) = served_host_on(&d.0, journal);
     drop(rt);
     let operator = format!("Bearer {}", login(&h, "operator"));
-    check(&h, "the operator", &operator, false);
+    check(&h, "the operator", &operator, &others);
     let admin = format!("Bearer {}", login(&h, "admin"));
-    check(&h, "the administrator", &admin, true);
+    check(&h, "the administrator", &admin, &[NODE_ADMIN_ROLE]);
 }
 
 /// `GET /v1/health` (SEAM-17 §3.11, OD-MGT-27 (b); CT-MGT-70), sent as `nv-stxctl health show` sends it
@@ -2380,6 +2395,12 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
                 "nv-stx-provider@cp-023",
                 "nv-stx-provider@cp-023.service",
                 "not_installed"
+            ),
+            // WP-D3-21 slice 3: nor is CP-020's management session
+            (
+                "nv-stx-provider@cp-020",
+                "nv-stx-provider@cp-020.service",
+                "not_installed"
             )
         ]
     );
@@ -2443,6 +2464,127 @@ fn the_cp023_service_entry_follows_the_supervisor_and_builtins_answer_in_an_outa
         assert_eq!(status, 200, "{body}");
         let (status, _, body) = ask(&h, ctl(READINESS_PATH, Some(&token)).as_bytes());
         assert_eq!(status, 200, "{body}");
+    }
+}
+
+/// WP-D3-21 slice 3: the two provider entries of `/services` and `/v1/system/health` follow their own supervisors.
+/// Over every pair of states: each entry carries its own state; a hosted entry's health component passes only when
+/// `running` (an `unavailable` one fails only its own component, INV-MGT-06); a not-installed entry has no component;
+/// the overall status fails only when a hosted entry is down. With CP-020 not hosted, the CP-023 entry, the health
+/// components and status are exactly those of a host where CP-020's status was never attached (cp-023 unchanged).
+#[test]
+fn each_provider_entry_follows_its_own_supervisor() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::SYSTEM_HEALTH_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    const STATES: [ProviderState; 3] = [
+        ProviderState::NotInstalled,
+        ProviderState::Unavailable,
+        ProviderState::Running,
+    ];
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    // (services, health components, health status) of a host with these statuses (None: CP-020 never attached)
+    let observe = |s23: ProviderState, s20: Option<ProviderState>| {
+        let d = tmp("twoproviders");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(44).as_bytes()).unwrap(),
+        ));
+        let mut h = ClaimHost::open(j, node(44), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_provider(ProviderStatus::fixed(s23));
+        if let Some(s20) = s20 {
+            h = h.with_cp020_provider(ProviderStatus::fixed(s20));
+        }
+        let h = Arc::new(h);
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let own = node(44).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let services: NodeServices = serde_json::from_str(&body).unwrap();
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let health = json(&body);
+        (
+            services.services,
+            health["components"].clone(),
+            health["status"].clone(),
+        )
+    };
+    let entry = |services: &[nv_stx_mgmt_api::node::NodeService], name: &str| {
+        services
+            .iter()
+            .filter(|s| s.service == name)
+            .map(|s| (s.unit.clone(), s.state.clone()))
+            .collect::<Vec<_>>()
+    };
+    let component = |components: &serde_json::Value, name: &str| {
+        components
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == name)
+            .map(|c| c["status"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let want_component = |s: ProviderState| match s {
+        ProviderState::NotInstalled => vec![],
+        ProviderState::Unavailable => vec!["fail".to_owned()],
+        ProviderState::Running => vec!["pass".to_owned()],
+    };
+    for s23 in STATES {
+        let (base_services, base_components, base_status) = observe(s23, None);
+        for s20 in STATES {
+            let (services, components, status) = observe(s23, Some(s20));
+            assert_eq!(
+                entry(&services, "nv-stx-provider@cp-023"),
+                [(
+                    "nv-stx-provider@cp-023.service".to_owned(),
+                    s23.as_str().to_owned()
+                )],
+                "{s23:?}/{s20:?}"
+            );
+            assert_eq!(
+                entry(&services, "nv-stx-provider@cp-020"),
+                [(
+                    "nv-stx-provider@cp-020.service".to_owned(),
+                    s20.as_str().to_owned()
+                )],
+                "{s23:?}/{s20:?}"
+            );
+            assert_eq!(
+                component(&components, "nv-stx-provider@cp-023"),
+                want_component(s23)
+            );
+            assert_eq!(
+                component(&components, "nv-stx-provider@cp-020"),
+                want_component(s20)
+            );
+            let down = [s23, s20].contains(&ProviderState::Unavailable);
+            assert_eq!(
+                status,
+                if down { "fail" } else { "pass" },
+                "{s23:?}/{s20:?}"
+            );
+            // every other entry is the base host's
+            let others = |v: &[nv_stx_mgmt_api::node::NodeService]| {
+                v.iter()
+                    .filter(|s| s.service != "nv-stx-provider@cp-020")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(others(&services), others(&base_services), "{s23:?}/{s20:?}");
+            if s20 == ProviderState::NotInstalled {
+                // cp-023 unchanged: CP-020 not hosted is the host without CP-020's status at all
+                assert_eq!(services, base_services);
+                assert_eq!(components, base_components);
+                assert_eq!(status, base_status);
+            }
+        }
     }
 }
 
@@ -2833,6 +2975,48 @@ fn api_b04_follows_the_cp023_provider_state() {
     }
 }
 
+/// WP-D3-21 slice 3 (H5'): CP-020 feeds no discovery fact. For each CP-023 state, every CP-020 state leaves the whole
+/// `/v1/capabilities` body byte-equal to the host's without CP-020's status, so API-B04 still follows CP-023 alone.
+#[test]
+fn the_cp020_state_never_changes_capabilities() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    const STATES: [ProviderState; 3] = [
+        ProviderState::NotInstalled,
+        ProviderState::Unavailable,
+        ProviderState::Running,
+    ];
+    let body_of = |s23: ProviderState, s20: Option<ProviderState>| {
+        let d = tmp("caps-cp020");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(70).as_bytes()).unwrap(),
+        ));
+        let mut h = ClaimHost::open(j, node(70), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_provider(ProviderStatus::fixed(s23));
+        if let Some(s20) = s20 {
+            h = h.with_cp020_provider(ProviderStatus::fixed(s20));
+        }
+        let h = Arc::new(h);
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    for s23 in STATES {
+        let base = body_of(s23, None);
+        for s20 in STATES {
+            assert_eq!(body_of(s23, Some(s20)), base, "{s23:?}/{s20:?}");
+        }
+    }
+    // not vacuous: the same body does change with the CP-023 state
+    assert_ne!(
+        body_of(ProviderState::NotInstalled, None),
+        body_of(ProviderState::Running, None)
+    );
+}
+
 /// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers
 /// 503 `dependency_unavailable` through the real router (a table entry whose handler does not need the store fails
 /// here); and a served operation of the same feature that is not in the table (`system.trust.get`) does not.
@@ -2880,7 +3064,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
             others.push(r);
         }
     }
-    assert_eq!(table.len(), 6);
+    // 7: S1.7 PR-2's installation create needs the packages store too
+    assert_eq!(table.len(), 7);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -4097,4 +4282,414 @@ fn search_without_a_reachable_broker_is_503() {
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
+}
+
+/// `POST /v1/system/accounts` as `bearer` with `body` under idempotency key `n`.
+fn create_account(h: &Arc<ClaimHost>, bearer: &str, n: u32, body: &str) -> (u16, String, String) {
+    ask(
+        h,
+        format!(
+            "POST /v1/system/accounts HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_accounts{n:018}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+}
+
+/// An account create body for `login` holding `roles` (a JSON array) with the shared password.
+fn account_body(login: &str, roles: &str) -> String {
+    format!(r#"{{"login":"{login}","password":"{PW}","roles":{roles}}}"#)
+}
+
+/// The new account `login` holding `roles`, created by `admin`: its principal and a session's bearer.
+fn new_account_session(
+    h: &Arc<ClaimHost>,
+    admin: &str,
+    n: u32,
+    login: &str,
+    roles: &str,
+) -> (String, String) {
+    let (status, _, body) = create_account(h, admin, n, &account_body(login, roles));
+    assert_eq!(status, 201, "{body}");
+    let principal = json(&body)["principal_id"].as_str().unwrap().to_owned();
+    (principal, format!("Bearer {}", self::login(h, login)))
+}
+
+/// `POST /v1/system/accounts/{principal}/disable` as `bearer`.
+fn disable_account(h: &Arc<ClaimHost>, bearer: &str, principal: &str) -> (u16, String, String) {
+    ask(
+        h,
+        format!(
+            "POST /v1/system/accounts/{principal}/disable HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_disable00000000000000001\r\ncontent-length: 0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+}
+
+/// One account audit event: (kind, action, actor, account principal, role_set).
+type AccountEvent = (u32, u32, Vec<u8>, Vec<u8>, u32);
+
+/// The account records' audit events in `store`.
+fn account_events(store: &Arc<Mutex<Store>>) -> Vec<AccountEvent> {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    use nv_stx_telemetry::audit::proto::audit_details::Details as D;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter_map(|ev| {
+            let Some(A::Principal(a)) = ev.actor.as_ref()?.actor.clone() else {
+                return None;
+            };
+            match ev.details.as_ref()?.details.as_ref()? {
+                D::MgtAccountCreated(m) | D::MgtAccountDisabled(m) => Some((
+                    ev.kind_code,
+                    ev.action,
+                    a.principal_id,
+                    m.principal_id.clone(),
+                    m.role_set,
+                )),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// S0.7 WP-M0-07 task 7: node.admin creates, lists and disables node.operator and node.read-only accounts, and only
+/// node.admin does.
+/// - ALLOW: the admin creates a read-only and an operator account (201, audited `mgt.account.created`, action 39), both
+///   log in, the read-only account reads its node view and the operator also reads the footprint (diagnostics), the
+///   admin lists all three and disables the read-only account (200, audited, action 40); the same key and body replay
+///   the first answer; the accounts survive a refold of the journal.
+/// - DENY: the claim's restricted session, the read-only account and the operator are refused the create before the
+///   body (403 `AUZ_DENIED`, so an operator asking for node.admin learns nothing of the body rules); the admin is
+///   refused node.admin, node.kms-officer, an unknown, a repeated or no role (422 `roles`), a short password (422
+///   `password`) and a taken login (422 `login`); the read-only account is refused the footprint, the config and the
+///   list; the disabled account's session is refused (403 `AUZ_PRINCIPAL_INACTIVE`) and a new login fails (401); an admin account cannot be disabled (403)
+///   and an unknown principal is the concealed 404; the same key with another body is refused.
+#[test]
+fn node_accounts_are_node_admins_and_grant_only_operator_and_read_only() {
+    let d = tmp("accounts");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(11).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(
+        ClaimHost::open(j.clone(), node(11), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let denied = |r: &(u16, String, String)| r.0 == 403 && detail(&r.2) == "AUZ_DENIED";
+    let field = |r: &(u16, String, String)| {
+        assert_eq!(r.0, 422, "{}", r.2);
+        assert_eq!(detail(&r.2), "MGT_FIELD_INVALID");
+        json(&r.2)["field_errors"][0]["field_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // DENY: the claim's restricted session holds node.admin but may not create accounts
+    let r = create_account(
+        &h,
+        &restricted,
+        1,
+        &account_body("ro", r#"["node.read-only"]"#),
+    );
+    assert!(denied(&r), "{r:?}");
+
+    // DENY: only node.operator and node.read-only are grantable; the rules run before the hash
+    let before = h.node_login.computed();
+    for (n, roles) in [
+        (2, r#"["node.admin"]"#),
+        (3, r#"["node.kms-officer"]"#),
+        (4, r#"["node.reader"]"#),
+        (5, r#"["node.operator","node.operator"]"#),
+        (6, "[]"),
+        (7, r#"["node.operator","node.admin"]"#),
+    ] {
+        assert_eq!(
+            field(&create_account(&h, &admin, n, &account_body("x1", roles))),
+            "roles",
+            "{roles}"
+        );
+    }
+    let short = r#"{"login":"x1","password":"short","roles":["node.operator"]}"#;
+    assert_eq!(field(&create_account(&h, &admin, 8, short)), "password");
+    assert_eq!(
+        field(&create_account(
+            &h,
+            &admin,
+            9,
+            &account_body("Bad Login", r#"["node.operator"]"#)
+        )),
+        "login"
+    );
+    assert_eq!(
+        h.node_login.computed(),
+        before,
+        "a refused create spends no hash"
+    );
+
+    // ALLOW: a read-only and an operator account, created and logged in
+    let first = account_body("ro", r#"["node.read-only"]"#);
+    let r = create_account(&h, &admin, 10, &first);
+    assert_eq!(r.0, 201, "{}", r.2);
+    let v = json(&r.2);
+    assert_eq!(v["roles"], serde_json::json!(["node.read-only"]));
+    assert_eq!(
+        (v["state"].as_str(), v["credential_generation"].as_str()),
+        (Some("active"), Some("1"))
+    );
+    assert!(
+        !r.2.contains("argon2") && !r.2.contains(PW),
+        "no verifier or password in the view"
+    );
+    let ro_principal = v["principal_id"].as_str().unwrap().to_owned();
+    // the same key and body replay the first answer; the same key with another body is refused
+    let again = create_account(&h, &admin, 10, &first);
+    assert_eq!((again.0, again.2.as_str()), (201, r.2.as_str()));
+    assert!(again.1.contains("idempotent-replayed: true"), "{}", again.1);
+    let other = create_account(
+        &h,
+        &admin,
+        10,
+        &account_body("ro2", r#"["node.read-only"]"#),
+    );
+    assert_eq!(detail(&other.2), "ERR_IDEMPOTENCY_KEY_REUSED", "{other:?}");
+    // a taken login, under a new key
+    assert_eq!(
+        field(&create_account(
+            &h,
+            &admin,
+            11,
+            &account_body("ro", r#"["node.operator"]"#)
+        )),
+        "login"
+    );
+    let ro = format!("Bearer {}", login(&h, "ro"));
+    let (op_principal, op) = new_account_session(&h, &admin, 12, "op", r#"["node.operator"]"#);
+
+    // DENY: neither can create an account, and an operator asking for node.admin is refused before the body
+    assert!(denied(&create_account(
+        &h,
+        &ro,
+        13,
+        &account_body("x2", r#"["node.read-only"]"#)
+    )));
+    assert!(denied(&create_account(
+        &h,
+        &op,
+        14,
+        &account_body("x3", r#"["node.admin"]"#)
+    )));
+    assert!(denied(&create_account(
+        &h,
+        &op,
+        15,
+        &account_body("x4", r#"["node.operator"]"#)
+    )));
+
+    // ALLOW and DENY by role: reads for both, diagnostics for the operator, node configuration for neither
+    let own = format!("/v1/system/nodes/{}", node(11).to_text());
+    let get = |b: &str, t: &str| ask(&h, &with_auth("GET", t, Some(b)));
+    for b in [&ro, &op] {
+        assert_eq!(get(b, &own).0, 200, "{b}");
+        assert!(denied(&get(b, "/v1/system/config")), "{b}");
+        assert!(denied(&get(b, "/v1/system/accounts")), "{b}");
+    }
+    assert!(denied(&get(&ro, "/v1/system/footprint")));
+    assert!(!denied(&get(&op, "/v1/system/footprint")));
+    assert!(denied(&disable_account(&h, &op, &ro_principal)));
+
+    // ALLOW: the admin lists all three, by login
+    let r = get(&admin, "/v1/system/accounts");
+    assert_eq!(r.0, 200, "{}", r.2);
+    let list = json(&r.2);
+    let logins: Vec<&str> = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, ["admin", "op", "ro"]);
+    assert!(!r.2.contains("argon2"));
+
+    // DENY: an admin account is never disabled; an unknown or malformed principal is the concealed 404
+    let admin_principal = json(&get(&admin, "/v1/me").2)["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = disable_account(&h, &admin, &admin_principal);
+    assert!(denied(&r), "{r:?}");
+    let unknown = PrincipalId::from_bytes([7; 16]).unwrap().to_text();
+    for p in [unknown.as_str(), "pr_x"] {
+        let r = disable_account(&h, &admin, p);
+        assert_eq!(
+            (r.0, detail(&r.2).as_str()),
+            (404, "not_found"),
+            "{p}: {r:?}"
+        );
+    }
+
+    // ALLOW: disabling the read-only account; DENY: its session and a new login no longer work
+    let r = disable_account(&h, &admin, &ro_principal);
+    assert_eq!(r.0, 200, "{}", r.2);
+    assert_eq!(
+        (
+            json(&r.2)["state"].as_str(),
+            json(&r.2)["credential_generation"].as_str()
+        ),
+        (Some("disabled"), Some("2"))
+    );
+    // the live session is refused with its own answer (it closed the connection unanswered before this slice)
+    let r = get(&ro, &own);
+    assert_eq!(
+        (r.0, detail(&r.2).as_str()),
+        (403, "AUZ_PRINCIPAL_INACTIVE"),
+        "{r:?}"
+    );
+    assert_eq!(ask(&h, &login_request("local", "ro", PW)).0, 401);
+    // a second disable writes nothing and answers the view; the operator still works
+    assert_eq!(
+        json(&disable_account(&h, &admin, &ro_principal).2)["state"],
+        "disabled"
+    );
+    assert_eq!(get(&op, &own).0, 200);
+
+    // each change is audited once with its account and role set, by the admin
+    let ev = account_events(&store);
+    let pr = |t: &str| PrincipalId::parse_text(t).unwrap().as_bytes().to_vec();
+    let a = pr(&admin_principal);
+    use nv_stx_telemetry::audit::kinds::{MGT_ACCOUNT_CREATED as C, MGT_ACCOUNT_DISABLED as X};
+    assert_eq!(
+        ev,
+        [
+            (C, 39, a.clone(), pr(&ro_principal), 2),
+            (C, 39, a.clone(), pr(&op_principal), 1),
+            (X, 40, a, pr(&ro_principal), 2),
+        ]
+    );
+
+    // the journal refolds to the same accounts
+    let again = ClaimHost::open(j, node(11), 1_762_400_000_000).unwrap().0;
+    let states: Vec<(
+        String,
+        CredentialGeneration,
+        nv_stx_auth::local::CredentialState,
+    )> = again
+        .store
+        .accounts()
+        .unwrap()
+        .into_iter()
+        .map(|a| {
+            (
+                a.login.as_str().to_owned(),
+                a.record.generation,
+                a.record.state,
+            )
+        })
+        .collect();
+    use nv_stx_auth::local::CredentialState::{Active, Disabled};
+    let g = |n| CredentialGeneration::new(n).unwrap();
+    assert_eq!(
+        states,
+        [
+            ("admin".to_owned(), g(1), Active),
+            ("op".to_owned(), g(1), Active),
+            ("ro".to_owned(), g(2), Disabled),
+        ]
+    );
+}
+
+/// S0.7 WP-M0-07 task 7, the API's limit schema: every served row that takes a body publishes its bound as
+/// `x-nv-stx-max-body-bytes`, and the agent enforces exactly that number. DENY: a request declaring one byte more is
+/// 413, for the admin's full session with every header the row needs. ALLOW: a body of exactly the bound is never 413
+/// (whatever the handler then says about its content). A row with no body publishes no bound.
+#[test]
+fn every_served_body_row_enforces_the_bound_it_publishes() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("body-bounds");
+    let (_poll_rt, h, _journal) = served_host(&d.0);
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let mut bodies = 0;
+    for r in nv_stx_mgmt_api::ROUTES {
+        let (method, path) = (r.method.as_str(), r.path_template);
+        let op = &doc["paths"][path][method.to_lowercase()];
+        let bound = match r.body {
+            nv_stx_mgmt_api::route::BodyKind::Json { max_bytes }
+            | nv_stx_mgmt_api::route::BodyKind::Chunk { max_bytes } => max_bytes,
+            nv_stx_mgmt_api::route::BodyKind::None => {
+                assert!(
+                    op.get("x-nv-stx-max-body-bytes").is_none(),
+                    "{method} {path}: {op}"
+                );
+                continue;
+            }
+        };
+        // the LocalOnly row is not in the network document and not served on this listener
+        if r.class != nv_stx_mgmt_api::route::RouteClass::Builtin {
+            continue;
+        }
+        assert_eq!(
+            op["x-nv-stx-max-body-bytes"],
+            serde_json::json!(bound),
+            "{method} {path}"
+        );
+        bodies += 1;
+        // a chunk answers only on an upload session this caller owns, one larger than both bodies sent
+        let upload = if path.contains("{upload_id}") {
+            let body = br#"{"artifact_kind":"plugin","release":{"package_id":"p","release_id":"r","version":"1.0.0"},"expected_digest":"sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","total_size":4194304}"#;
+            let mut req = format!(
+                "POST /v1/system/plugin-packages/uploads HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds{bodies:014}\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            let (s, _, b) = ask(&h, &req);
+            assert_eq!(s, 201, "{b}");
+            json(&b)["upload_id"].as_str().unwrap().to_owned()
+        } else {
+            String::new()
+        };
+        let target = path
+            .replace("{upload_id}", &upload)
+            .replace("{offset}", "0")
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect::<Vec<_>>()
+            .join("/");
+        let head = |len: u32| {
+            format!(
+                "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds00000000000001\r\nif-match: \"1\"\r\n\
+                 {}: {}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n",
+                nv_stx_mgmt_api::package::CHUNK_SHA256_HEADER,
+                "0".repeat(64)
+            )
+            .into_bytes()
+        };
+        let (status, _, body) = ask(&h, &head(bound + 1));
+        assert_eq!(status, 413, "{method} {path} above its bound: {body}");
+        let mut at = head(bound);
+        at.extend(std::iter::repeat_n(b' ', bound as usize));
+        let (status, _, body) = ask(&h, &at);
+        assert_ne!(status, 413, "{method} {path} at its bound: {body}");
+    }
+    assert!(bodies >= 6, "the test proves nothing: {bodies} body rows");
 }

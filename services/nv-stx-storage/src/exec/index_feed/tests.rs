@@ -104,6 +104,7 @@ fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) 
         owner_principal: vec![6; 16],
         payload_sha256: vec![],
         inline_payload: vec![],
+        upload_id: vec![],
         provider_attachment: vec![],
     };
     let vk = ObjectVersionKey {
@@ -137,6 +138,7 @@ fn head(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, kind: EntryKind) {
             etag: if object { b"\"e\"".to_vec() } else { vec![] },
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: vec![g.wrapping_add(1); 16],

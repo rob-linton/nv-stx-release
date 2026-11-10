@@ -61,6 +61,7 @@ use crate::store::{Accounts, ConsoleStore};
 pub(crate) mod actions;
 pub(crate) mod admins;
 pub(crate) mod audit;
+pub(crate) mod cache_evict;
 pub(crate) mod channel;
 pub(crate) mod desired;
 pub(crate) mod dev;
@@ -73,6 +74,8 @@ pub(crate) mod local;
 pub(crate) mod packages;
 pub(crate) mod role;
 pub(crate) mod rollout;
+pub(crate) mod sources;
+pub(crate) mod trust;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -144,6 +147,14 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// `core_upgrade.reconnect_timeout_s` (SEAM-23 §3.26; WP-D1-02 task 6): 600 s unless `serve` was given another
+    /// value in 60-3 600 ([`rollout::upgrade`]).
+    reconnect_timeout_s: std::sync::atomic::AtomicU64,
+    /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
+    state_dir: std::path::PathBuf,
+    /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
+    /// INV-CON-48; [`crate::release_keys`]).
+    release_points: crate::release_keys::ConsolePoints,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -180,8 +191,9 @@ impl Console {
         self.packages.cache_file(artifact)
     }
 
-    /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
-    /// throttle key cannot be made.
+    /// The console over `store`, verifying passwords under `policy`, refusing trust policies that list one of
+    /// `release_points`; `None` if the CSPRNG, the dummy verifier or the throttle key cannot be made.
+    #[allow(clippy::too_many_arguments, reason = "the console's parts, one each")]
     pub(crate) fn new(
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
@@ -189,6 +201,8 @@ impl Console {
         name: PublicName,
         issuer: issuer::Issuer,
         packages: packages::Packages,
+        state_dir: std::path::PathBuf,
+        release_points: crate::release_keys::ConsolePoints,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -221,6 +235,11 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
+                rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+            ),
+            state_dir,
+            release_points,
         })
     }
 
@@ -503,6 +522,10 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 /// What a request is answered with.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// JSON with an `ETag` (the quoted entity tag), the `S/trust` revision ([`trust`]).
+    Tagged(u16, String, Vec<u8>),
+    /// A problem document already rendered (one with `field_errors`, [`trust`]).
+    ProblemBody(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -773,6 +796,14 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
+    if let Some(rest) = head
+        .target
+        .strip_prefix(packages::PACKAGE_CACHE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        return cache_evict::route(&head, rest, &session, console).await;
+    }
     // WP-D1-14 slice 7: the package uploads and cache
     if head
         .target
@@ -987,6 +1018,32 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
+        ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
+        ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
+        ("GET", t) if sources::item(t).is_some() => {
+            sources::get(sources::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if sources::item(t).is_some() => {
+            sources::update(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if sources::item(t).is_some() => {
+            sources::delete(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // the §3.4.5 unattended enrollment grants (console:devices.approve)
         ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
         ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
@@ -998,6 +1055,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        // WP-D3-29 task 4: S/trust (console:trust.admin)
+        ("GET", trust::TRUST_PATH) => trust::get(console),
+        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1385,6 +1445,15 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
 fn render(a: Answer) -> Option<Vec<u8>> {
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
+        Answer::Tagged(status, tag, body) => Some(response(
+            status,
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ProblemBody(status, body) => {
+            Some(response(status, "application/problem+json", "", &body))
+        }
         Answer::Problem(code, status) => {
             problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
         }

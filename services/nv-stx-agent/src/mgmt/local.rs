@@ -132,6 +132,10 @@ pub(crate) struct ClaimHost {
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
+    /// The state of the agent's management session with the CP-020 provider process, behind its services-list entry
+    /// and health component only (WP-D3-21 slice 3): `not_installed` until a supervisor is attached. It feeds no
+    /// discovery fact.
+    pub(crate) cp020: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -154,6 +158,8 @@ pub(crate) struct ClaimHost {
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
     /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
     mgmt_spki_sha256: Option<[u8; 32]>,
+    /// The account creates' replays (S0.7 WP-M0-07 task 7, `POST /v1/system/accounts`).
+    pub(crate) account_replays: super::accounts::Replays,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -253,6 +259,7 @@ impl ClaimHost {
                 topology: None,
                 resource_policy: None,
                 provider: super::providers::ProviderStatus::not_installed(),
+                cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 broker: None,
@@ -264,6 +271,7 @@ impl ClaimHost {
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
+                account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
             },
             created,
         ))
@@ -343,20 +351,45 @@ impl ClaimHost {
         self
     }
 
+    /// The host reporting the CP-020 management-session supervisor's state (WP-D3-21 slice 3).
+    pub(crate) fn with_cp020_provider(mut self, cp020: super::providers::ProviderStatus) -> Self {
+        self.cp020 = cp020;
+        self
+    }
+
     /// The node-administration rule of the upload and footprint routes: the claim's restricted host-maintenance
     /// session is refused, and only an active account holding `node.admin` passes (SEAM-14 INV-AUZ-13).
     ///
     /// # Errors
     /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
     pub(crate) fn require_node_admin(&self, session: &VerifiedSession) -> Result<(), Refusal> {
+        self.require_any_role(session, &[NODE_ADMIN_ROLE])
+    }
+
+    /// The registry's role gate (S0.7 WP-M0-07 task 7; SEAM-14 INV-AUZ-13): the claim's restricted host-maintenance
+    /// session is refused, and only an active account holding at least one of `roles` passes. An empty `roles` passes
+    /// no one: a row that needs no role never calls this.
+    ///
+    /// # Errors
+    /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
+    pub(crate) fn require_any_role(
+        &self,
+        session: &VerifiedSession,
+        roles: &[&str],
+    ) -> Result<(), Refusal> {
         if session.restriction == Restriction::HostMaintenance {
             return Err(Refusal::problem(auz::AUZ_DENIED));
         }
         match self.store.active_account_of(session.principal_id) {
-            Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => Ok(()),
+            Ok(Some((_, _, held))) if held.iter().any(|r| roles.contains(&r.as_str())) => Ok(()),
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The password policy new verifiers are made under (the claim consume's and an account create's).
+    pub(crate) fn password_policy(&self) -> &PasswordPolicy {
+        &self.policy
     }
 
     /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
