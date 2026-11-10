@@ -20,6 +20,8 @@ pub mod error;
 pub mod guard;
 pub mod local;
 pub mod node;
+/// The `nv-stx.authn.v1` provider family bodies and the `ref-keypair` mechanism's crypto (SEAM-14 §3.6; WP-D3-07 4a).
+pub mod provider;
 /// Role bindings and the delegation check (SEAM-14 §3.9; CT-AUZ-15).
 pub mod rbac;
 pub mod realm;

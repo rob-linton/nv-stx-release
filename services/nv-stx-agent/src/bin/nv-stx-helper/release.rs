@@ -1,6 +1,7 @@
 //! The admitted release of a hosted provider (interim, S1.18 slice 2a, R-D of the SEAM-19 and SEAM-16 owners): the one
-//! implementation, shared by `nv-stx-helper`'s `UnitControl` and the agent's CP-023 supervisor (`mgmt::providers`,
-//! which includes this file by path, as it does `accounts.rs`).
+//! implementation, shared by `nv-stx-helper`'s `UnitControl` and the agent's provider supervisors (`mgmt::providers`,
+//! which includes this file by path, as it does `accounts.rs`): CP-023 and, keyed by its own
+//! `("cp-020", "nv-stx-cp-020-rack-telemetry")`, CP-020's management session (WP-D3-21 slice 3).
 //!
 //! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active`. The
 //! rule is `nv_stx_config::bootstrap::INTERIM_CP023_ACTIVE`'s:
@@ -29,8 +30,9 @@ use rustix::fs::{FileType, Mode, OFlags, fstat, openat, readlinkat};
 /// The state directory below `/` on a card: `var/lib/nv-stx`.
 pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
 
-/// CP-023's instance and entrypoint (`nv_stx_config::bootstrap`'s interim constants).
-pub(crate) const CP023: (&str, &str) = ("cp-023", "nv-stx-cp-023-admin");
+/// CP-023's instance and entrypoint, from the one table `nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS`
+/// (which `ActivateGeneration` also reads).
+pub(crate) const CP023: (&str, &str) = nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[0];
 
 /// Where the walk starts and what owner it expects.
 pub(crate) struct ReleaseRoot<'a> {

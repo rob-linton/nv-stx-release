@@ -33,7 +33,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, id as id_codes, registry};
 use nv_stx_identity::cert::{self, KeyUsage, TrustAnchor};
-use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+use nv_stx_identity::decision::{DecisionKind, VerifiedDecision, VerifyContext, verify_decision};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
@@ -60,7 +60,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::admission::{self, BedIdentity, PEER_AUDIENCE, SERVICE_KEY_NAME};
+use crate::admission::{self, Identity, PEER_AUDIENCE, SERVICE_KEY_NAME};
 use crate::config::{LbConfig, LbConfigError, Topology, UidView, field, process_uids};
 
 /// The start budget (plan §0, M6): connecting and the whole handshake together. A constant, not a SEAM-19 tunable (no
@@ -75,8 +75,6 @@ const TICK: Duration = Duration::from_millis(250);
 const MAX_STREAMS: u32 = 1_024;
 /// Control-event credits granted per stream (as storage grants; no stream carries events before P5-3d).
 const INITIAL_EVENT_CREDITS: u32 = 16;
-/// SEAM-13 §3.15a: until a `TrustBundle` exists, both sides of a bed session send and sign with generation 1.
-const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// SEAM-11 OD-TOP-02: the lb's per-process instance generation in the bed.
 const BED_INSTANCE_GENERATION: u64 = 1;
 /// The largest trust-bundle file read.
@@ -415,6 +413,12 @@ struct Sock {
     poll_until: AtomicU64,
     /// How long the window stays open with no answer ([`POLL_WINDOW`]; a test sets its own).
     poll_window: Duration,
+    /// Whether the open window is a body-phase tail ([`arm_tail`](Self::arm_tail)): a receive in it yields between
+    /// tries, and a tail that passes with nothing leaves [`waiting`](Self::waiting).
+    tail: AtomicBool,
+    /// How long a tail stays open with no packet ([`POLL_TAIL`]; 0 when [`POLL_TAIL_ENV`] switches it off; a test
+    /// sets its own).
+    tail_window: Duration,
     /// Whether this session counts in [`waiting`](Self::waiting): a Dispatch sent, no packet received since.
     awaiting: AtomicBool,
     /// The sessions of this process waiting on storage's answer ([`WAITING`]; a test gives its own).
@@ -432,6 +436,45 @@ const POLL_WINDOW: Duration = Duration::from_micros(500);
 /// lb is mostly idle (its cores would sleep into C6); under concurrency the cores stay awake anyway, and a spinning
 /// worker would take CPU from the other requests (option (b)'s A/B: 64 KiB c32 lost 11 % to a poll at any load).
 const POLL_MAX_WAITING: usize = 2;
+
+/// How long after a packet from storage that leaves one of the lb's streams open (a GET's next window, a PUT's next
+/// release) a receive may poll instead of parking: [`POLL_WINDOW`] extended into the body phase (ab31, XO 9 November
+/// 2026: a 1 ms yield-poll on every receive gave x86 512 KiB GET c1 +12-23 % but, unbounded, cost 512 KiB c32
+/// 10.5 %; so it counts in [`WAITING`] and stops above [`POLL_MAX_WAITING`] like the Dispatch window).
+const POLL_TAIL: Duration = Duration::from_millis(1);
+
+/// The tail's switch: `NVSTX_POLL_TAIL` = `0` off, `1` on; unset, on for x86_64 and off elsewhere, from the A/Bs
+/// (9 November 2026, MinIO beside, C6 on): x86 ab33 512 KiB GET c1 +19 % (0.81x -> 0.97x MinIO) with every c32 cell
+/// flat; arm64 ab34 c1 +1-3 % for about 45 % more lb CPU, already 1.2-1.5x MinIO, c32 flat. Any other value keeps the
+/// default, logged once. Read once per process.
+const POLL_TAIL_ENV: &str = "NVSTX_POLL_TAIL";
+
+/// The tail window this process uses: [`POLL_TAIL`], or 0 (no tail) when [`POLL_TAIL_ENV`] switches it off.
+fn tail_window() -> Duration {
+    static WINDOW: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        let on = tail_wanted(std::env::var_os(POLL_TAIL_ENV).as_deref());
+        tracing::info!(
+            on,
+            "lb: storage session body-phase poll tail ({POLL_TAIL_ENV})"
+        );
+        if on { POLL_TAIL } else { Duration::ZERO }
+    });
+    *WINDOW
+}
+
+/// Whether the tail is on for this value of [`POLL_TAIL_ENV`].
+fn tail_wanted(v: Option<&std::ffi::OsStr>) -> bool {
+    let default = cfg!(target_arch = "x86_64");
+    match v.map(|v| v.to_str()) {
+        None => default,
+        Some(Some("0")) => false,
+        Some(Some("1")) => true,
+        Some(other) => {
+            tracing::warn!(value = ?other, "lb: {POLL_TAIL_ENV} is not 0 or 1; the default holds");
+            default
+        }
+    }
+}
 
 /// The process's sessions waiting on storage's answer ([`Sock::waiting`]).
 static WAITING: std::sync::LazyLock<Arc<AtomicUsize>> =
@@ -585,6 +628,8 @@ impl Sock {
             epoch: Instant::now(),
             poll_until: AtomicU64::new(0),
             poll_window: POLL_WINDOW,
+            tail: AtomicBool::new(false),
+            tail_window: tail_window(),
             awaiting: AtomicBool::new(false),
             waiting: Arc::clone(&WAITING),
         })
@@ -605,7 +650,10 @@ impl Sock {
     /// While the poll window of a Dispatch is open (until storage's first packet back, at most
     /// [`poll_window`](Self::poll_window)) and at most [`POLL_MAX_WAITING`] sessions of the process wait on storage, it
     /// first spins on the socket ([`spin`](Self::spin)) instead of parking its worker; else, and once the window has
-    /// passed with nothing, it waits for readiness. Cancel-safe: the only await is the readiness wait, and a packet
+    /// passed with nothing, it waits for readiness. A body-phase tail ([`arm_tail`](Self::arm_tail)) polls the same
+    /// way, yielding between tries ([`tail_poll`](Self::tail_poll)); a receive that parks while a tail is still open
+    /// (over the bound) leaves [`waiting`](Self::waiting) when the tail's window ends, so a stalled stream never keeps
+    /// the count up. Cancel-safe: the awaits are the yield, the readiness wait and the tail's deadline, and a packet
     /// received is returned with no await after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
@@ -616,13 +664,29 @@ impl Sock {
                 return Rx::Failed;
             }
             if self.may_spin() {
-                if let Some(ev) = self.spin() {
+                let got = if self.tail.load(Ordering::Relaxed) {
+                    self.tail_poll().await
+                } else {
+                    self.spin()
+                };
+                if let Some(ev) = got {
                     return ev;
                 }
                 // the window passed with nothing, or more sessions now wait: wait for readiness, as before
                 continue;
             }
-            let Ok(mut ready) = self.fd.readable().await else {
+            let ready = match self.tail_left() {
+                // a tail still open but over the bound: park, and leave the count when its window ends
+                Some(left) => tokio::select! {
+                    r = self.fd.readable() => r,
+                    () = tokio::time::sleep(left) => {
+                        self.settle();
+                        continue;
+                    }
+                },
+                None => self.fd.readable().await,
+            };
+            let Ok(mut ready) = ready else {
                 self.done.store(true, Ordering::Relaxed);
                 return Rx::Failed;
             };
@@ -682,6 +746,37 @@ impl Sock {
         }
     }
 
+    /// How long the open tail has left; `None` with no tail. A tail that passed with nothing leaves the count here:
+    /// storage owes nothing yet.
+    fn tail_left(&self) -> Option<Duration> {
+        if !self.tail.load(Ordering::Relaxed) {
+            return None;
+        }
+        let left = self
+            .poll_until
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.since_epoch());
+        if left == 0 {
+            self.settle();
+            return None;
+        }
+        Some(Duration::from_nanos(left))
+    }
+
+    /// A tail's poll: like [`spin`](Self::spin), but it yields to the runtime between tries, because the packet that
+    /// armed the tail woke a request onto this worker (tokio's LIFO slot, which no other worker steals), and that
+    /// request must run while the session waits for storage's next packet. Cancel-safe: the only await is the yield.
+    async fn tail_poll(&self) -> Option<Rx> {
+        loop {
+            match self.try_take() {
+                Take::Got(ev) => return Some(ev),
+                Take::Retry => {}
+                Take::Empty if self.may_spin() => tokio::task::yield_now().await,
+                Take::Empty => return None,
+            }
+        }
+    }
+
     /// Whether a receive may spin now: the poll window is open and at most [`POLL_MAX_WAITING`] sessions of the
     /// process wait on storage (checked on every try, so a spin stops as soon as the lb gets busy).
     fn may_spin(&self) -> bool {
@@ -692,6 +787,7 @@ impl Sock {
     /// runtime and the request it woke runs, and the session leaves [`waiting`](Self::waiting).
     fn settle(&self) {
         self.poll_until.store(0, Ordering::Relaxed);
+        self.tail.store(false, Ordering::Relaxed);
         if self.awaiting.swap(false, Ordering::Relaxed) {
             self.waiting.fetch_sub(1, Ordering::Relaxed);
         }
@@ -725,7 +821,31 @@ impl Sock {
     /// After a Dispatch's REQUEST: opens the poll window, and the session waits on storage's answer until a packet
     /// comes.
     fn arm_poll(&self) {
-        let until = self.since_epoch().saturating_add(nanos(self.poll_window));
+        self.open_window(self.poll_window, false);
+    }
+
+    /// After a packet from storage (a stream's window, or its end, after which the client's next request is likely
+    /// soon): the window opens again for [`tail_window`](Self::tail_window), as a tail ([`tail_poll`](Self::tail_poll)),
+    /// and the session counts in [`waiting`](Self::waiting) until the next packet or until the tail passes, polling or
+    /// parked. Nothing when the tail is off, and never over an open Dispatch window (its spin and count stay as they
+    /// are).
+    fn arm_tail(&self) {
+        if self.tail_window.is_zero() || (self.polling() && !self.tail.load(Ordering::Relaxed)) {
+            return;
+        }
+        // a tail over the bound would not poll: arm none, so a busy lb pays one load per packet and no count or timer
+        // (ab36: arming every packet at 64 KiB c32 cost 1.5 %)
+        if !self.awaiting.load(Ordering::Relaxed)
+            && self.waiting.load(Ordering::Relaxed) >= POLL_MAX_WAITING
+        {
+            return;
+        }
+        self.open_window(self.tail_window, true);
+    }
+
+    fn open_window(&self, window: Duration, tail: bool) {
+        let until = self.since_epoch().saturating_add(nanos(window));
+        self.tail.store(tail, Ordering::Relaxed);
         self.poll_until.store(until, Ordering::Relaxed);
         if !self.awaiting.swap(true, Ordering::Relaxed) {
             self.waiting.fetch_add(1, Ordering::Relaxed);
@@ -950,12 +1070,11 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
     })
 }
 
-/// The bed's system clock as Unix milliseconds and webpki time (SEAM-13 §3.15a "Bed-only exception, time at
-/// HELLO_ACK"; this module exists only in a `bed-file-identity` build).
-fn bed_clock() -> Result<(u64, UnixTime), SessionError> {
+/// The identity's clock as Unix milliseconds and webpki time: in a bed build the system clock (SEAM-13 §3.15a "Bed-only
+/// exception, time at HELLO_ACK"), for a product identity SEAM-06 trusted time (P8).
+fn identity_clock(me: &Identity) -> Result<(u64, UnixTime), SessionError> {
     // SEAM-13 INV-ID-56: the system clock stands in for SEAM-06 TrustedTime only in a bed build, named in the log
-    let ms = admission::system_now_ms().map_err(|_| SessionError::Local("system clock"))?;
-    Ok((ms, UnixTime::since_unix_epoch(Duration::from_millis(ms))))
+    (me.clock)().ok_or(SessionError::Local("clock"))
 }
 
 /// Storage, as verified at HELLO_ACK.
@@ -1005,25 +1124,18 @@ fn registered(code: IdCode) -> ErrorCode {
         .unwrap_or(err::ERR_INTERNAL)
 }
 
-/// SEAM-13 §3.15 checks 1 and 5 (with §3.15a's bed context) on storage's HELLO_ACK, first failure wins.
-fn verify_storage(
-    ack: &ValidHelloAck,
-    me: &BedIdentity,
+/// SEAM-13 §3.15 checks 1 and 5's decision half on storage's credentials, on `me`'s peer trust (the bed's signers file
+/// or the product bundle's admission members): the chain to `anchors` (serverAuth), and the decision under the peer
+/// trust at `now_ms`, bound to that leaf. Gives the leaf's DER SPKI and the verified decision; first failure wins.
+fn verify_storage_credentials(
+    me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    service_cert_chain: &[Vec<u8>],
+    admission_result: &[u8],
     now: (u64, UnixTime),
-) -> Result<VerifiedStorage, IdRefusal> {
-    let h = &ack.hello;
-    // SEAM-13 INV-ID-56: until a TrustBundle exists both sides of a bed session run on generation 1 (§3.15a); the
-    // chain below is judged against that bundle only, so another generation is refused, never taken from the message
-    if h.trust_bundle_generation.get() != BED_TRUST_BUNDLE_GENERATION {
-        return Err((
-            "storage's trust_bundle_generation is not the bed's 1",
-            registered(IdCode::CertChainInvalid),
-        ));
-    }
+) -> Result<(Vec<u8>, VerifiedDecision), IdRefusal> {
     // SEAM-08 INV-RPC-18: a local session authenticates the peer's service identity
-    let chain: Vec<CertificateDer<'_>> = h
-        .service_cert_chain
+    let chain: Vec<CertificateDer<'_>> = service_cert_chain
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
@@ -1041,24 +1153,59 @@ fn verify_storage(
         "storage's leaf certificate does not parse",
         registered(IdCode::CertChainInvalid),
     ))?;
-    let members = me.signers.member_keys();
-    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a)
+    let members = me.peers.member_keys();
+    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a); a product feed is not enabled yet (P3a)
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
-        trust_domain: me.signers.trust_domain(),
-        cluster_id: *me.signers.cluster_id(),
+        trust_domain: &me.peers.trust_domain,
+        cluster_id: me.peers.cluster_id,
         audience: PEER_AUDIENCE,
         expected_kind: DecisionKind::Service,
         now_ms: now.0,
         member_keys: &members,
-        require_production: false,
+        // SEAM-13 INV-ID-17: outside a dev-* domain a development decision is refused (the bed's is always dev-*)
+        require_production: me.peers.require_production,
         is_revoked: &never,
         // SEAM-13 INV-ID-08: storage's decision must bind the key of the leaf it presented
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
-    let v = verify_decision(&h.admission_result, &ctx)
+    let v = verify_decision(admission_result, &ctx)
         .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
     drop(members);
+    // SEAM-08 INV-RPC-18: the peer's admitted role (decision key 31) is Storage
+    if !v
+        .decision
+        .service
+        .as_ref()
+        .is_some_and(|s| s.role == u64::from(ServiceRole::Storage.code()))
+    {
+        return Err((
+            "storage's decision does not admit the storage role",
+            id_codes::ID_ROLE_MISMATCH,
+        ));
+    }
+    Ok((spki, v))
+}
+
+/// SEAM-13 §3.15 checks 1 and 5 (with §3.15a's bed context) on storage's HELLO_ACK, first failure wins.
+fn verify_storage(
+    ack: &ValidHelloAck,
+    me: &Identity,
+    anchors: &[TrustAnchor<'_>],
+    now: (u64, UnixTime),
+) -> Result<VerifiedStorage, IdRefusal> {
+    let h = &ack.hello;
+    // SEAM-13 INV-ID-56: both sides of a session run on one bundle generation (the bed's 1, or the product bundle's);
+    // the chain below is judged against that bundle only, so another generation is refused, never taken from the
+    // message
+    if h.trust_bundle_generation.get() != me.bundle_generation {
+        return Err((
+            "storage's trust_bundle_generation is not the lb's",
+            registered(IdCode::CertChainInvalid),
+        ));
+    }
+    let (spki, v) =
+        verify_storage_credentials(me, anchors, &h.service_cert_chain, &h.admission_result, now)?;
     let svc = v.decision.service.as_ref().ok_or((
         "storage's decision is not a service decision",
         registered(IdCode::AdmissionMissing),
@@ -1726,7 +1873,7 @@ fn own_cred() -> Result<(u32, u32, u32), SessionError> {
 /// # Errors
 /// The first [`SessionError`].
 pub(crate) async fn establish(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     p: &StartParams,
 ) -> Result<Ready, SessionError> {
@@ -1738,7 +1885,7 @@ pub(crate) async fn establish(
 /// # Errors
 /// The first [`SessionError`].
 pub(crate) async fn establish_as(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     p: &StartParams,
     kind: SessionKind,
@@ -1907,7 +2054,7 @@ async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, Sessio
 
 /// The lb's HELLO body.
 fn build_hello(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     ours: &LocalHello,
     nonce: [u8; hello::NONCE_LEN],
@@ -1956,7 +2103,7 @@ fn build_hello(
         nonce: nonce.to_vec(),
         // SEAM-08 INV-RPC-18: the initiator's proof travels in HELLO_FINISH, never in HELLO (0.9, §3.6 rule 15)
         channel_binding_proof: Vec::new(),
-        trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+        trust_bundle_generation: me.bundle_generation,
         service_cert_chain: me
             .service_cert_chain
             .iter()
@@ -1971,7 +2118,7 @@ fn build_hello(
 /// HELLO → HELLO_ACK → HELLO_FINISH (module documentation, steps 3-5).
 async fn handshake(
     conn: &mut Conn,
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     cred: PeerCred,
     peer_pid: u32,
@@ -2023,7 +2170,7 @@ async fn handshake(
         Ok(a) => a,
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
-    let now = bed_clock()?;
+    let now = identity_clock(me)?;
     let storage = match verify_storage(&ack, me, &inputs.anchors, now) {
         Ok(s) => s,
         Err(r) => return Err(conn.refuse_identity(r).await),
@@ -2062,7 +2209,7 @@ async fn handshake(
         &storage.spki,
         &storage_fields,
         SignerSide::Acceptor,
-        BED_TRUST_BUNDLE_GENERATION,
+        me.bundle_generation,
         &ack.hello.channel_binding_proof,
     )
     .is_err()
@@ -2080,7 +2227,7 @@ async fn handshake(
         storage_node_id = %hex(&storage.endpoint.node_id),
         not_after_ms = storage.not_after_ms,
         now_ms = now.0,
-        clock = CLOCK_SOURCE,
+        clock = me.clock_label,
         "storage's identity verified at HELLO_ACK (chain, decision, proof)"
     );
     let negotiated = match hello::negotiate_hello(&ours, &ack.hello) {
@@ -2114,11 +2261,11 @@ async fn handshake(
         ..storage_fields
     };
     let proof = peer_binding::sign_proof(
-        &me.service_key,
+        &*me.service_key,
         SERVICE_KEY_NAME,
         &own_fields,
         SignerSide::Initiator,
-        BED_TRUST_BUNDLE_GENERATION,
+        me.bundle_generation,
     )
     .map_err(|_| SessionError::Local("the lb's own proof"))?;
     let finish = conn
@@ -2209,3 +2356,7 @@ pub(crate) mod streams;
 // The META client's tests (`meta/tests.rs`) run on this module's harness and acceptor.
 #[cfg(test)]
 pub(crate) mod tests;
+
+// P3a: storage's credentials checked on a product identity (the signed bundle), at an injected clock
+#[cfg(test)]
+mod product_tests;
