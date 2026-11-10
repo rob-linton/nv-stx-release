@@ -4,8 +4,10 @@
 //! The registry is validated before anything is rendered: IDs are non-zero and unique, names are dotted lowercase
 //! segments and unique, and `service`, `plane`, `transport`, `tls_policy`, `preauth` and `enabled_when` come from
 //! closed forms. A TLS or QUIC transport needs ALPN tokens, a port and a TLS policy; a unix transport needs a plain
-//! relative socket path on the `local` plane and no port; `socket_mode` is only for unix rows. A violation fails
-//! `cargo xtask codegen` and `--check`.
+//! relative socket path on the `local` plane and no port; `socket_mode` is only for unix rows. A socket path may carry
+//! one template component, exactly `<role>`, and only in a `role-service` row (0x0005 `svc.supervisor`: each role
+//! service binds its own, the unix Binder resolves it from the process's role). A violation fails `cargo xtask
+//! codegen` and `--check`.
 
 use crate::codegen::header_for;
 use crate::util::{read, sha256_hex};
@@ -26,13 +28,14 @@ pub const OUT_DIR: &str = "crates/nv-stx-net/src/generated";
 pub const SOURCE: &str = "schemas/config/net-listeners.v1.toml";
 
 /// `crate::registry::ServiceKind` variants without a payload.
-const SERVICES: [(&str, &str); 9] = [
+const SERVICES: [(&str, &str); 10] = [
     ("agent", "Agent"),
     ("lb", "Lb"),
     ("storage", "Storage"),
     ("kms", "Kms"),
     ("console", "Console"),
     ("verifier", "Verifier"),
+    ("role-service", "RoleService"),
     ("extension-host", "ExtensionHost"),
     ("frontend", "Frontend"),
     ("os", "Os"),
@@ -140,6 +143,9 @@ pub struct Listener {
     pub enabled_when: String,
 }
 
+/// The per-role template component (`nv_stx_net::registry::ROLE_PLACEHOLDER`).
+const ROLE_PLACEHOLDER: &str = "<role>";
+
 /// Text rendered into a generated string literal: printable, no `"`, `\` or `*/`.
 fn literal_safe(s: &str) -> bool {
     !s.chars().any(char::is_control) && !s.contains(['"', '\\']) && !s.contains("*/")
@@ -174,6 +180,7 @@ fn enabled_expr(s: &str) -> Option<String> {
         None => match s {
             "host-enabled" => Some(format!("{e}::HostEnabled")),
             "assignment-installed" => Some(format!("{e}::AssignmentInstalled")),
+            "role-service-installed" => Some(format!("{e}::RoleServiceInstalled")),
             "reserved" => Some(format!("{e}::Reserved")),
             _ => None,
         },
@@ -290,6 +297,25 @@ pub fn validate(r: &Registry) -> Vec<String> {
             if !l.default_socket.as_deref().is_some_and(plain_relative) {
                 err(format!(
                     "{what}: a unix transport needs a plain relative default_socket"
+                ));
+            }
+            // the one template: `<role>`, whole component, only where each role service binds its own instance
+            let comps: Vec<&str> = l
+                .default_socket
+                .as_deref()
+                .map(|p| p.split('/').collect())
+                .unwrap_or_default();
+            if comps
+                .iter()
+                .any(|c| c.contains(['<', '>']) && *c != ROLE_PLACEHOLDER)
+            {
+                err(format!(
+                    "{what}: the only template component is a whole `{ROLE_PLACEHOLDER}`"
+                ));
+            }
+            if comps.contains(&ROLE_PLACEHOLDER) && l.service != "role-service" {
+                err(format!(
+                    "{what}: `{ROLE_PLACEHOLDER}` is only for a role-service row"
                 ));
             }
             if l.plane != "local" {
@@ -479,6 +505,56 @@ mod tests {
         assert!(body.contains("socket_mode: None,"));
         // deterministic: the same text renders the same bytes
         assert_eq!(generate_from(&text).expect("valid"), out);
+    }
+
+    /// The per-role row (0x0005 `svc.supervisor`): PRESERVE the `<role>` template in a role-service row; DENY any
+    /// other bracketed component, a partial one, and `<role>` in a row of one service.
+    #[test]
+    fn role_template_only_whole_and_only_for_role_services() {
+        let sup = "[[listener]]\nid = 0x0005\nname = \"svc.supervisor\"\nservice = \"role-service\"\n\
+                   plane = \"local\"\ntransport = \"unix-seqpacket\"\n\
+                   default_socket = \"supervisor/<role>/supervisor.sock\"\nsocket_mode = 0o660\n\
+                   preauth = \"local\"\nenabled_when = \"role-service-installed\"\n";
+        let out = generate_from(&format!("{HEAD}{sup}")).expect("valid");
+        assert!(
+            out[0]
+                .1
+                .contains("service: crate::registry::ServiceKind::RoleService,")
+        );
+        assert!(
+            out[0]
+                .1
+                .contains("default_socket: Some(\"supervisor/<role>/supervisor.sock\"),")
+        );
+        assert!(
+            out[0]
+                .1
+                .contains("enabled_when: crate::registry::EnableCondition::RoleServiceInstalled,")
+        );
+        for bad in [
+            "supervisor/<node>/supervisor.sock",
+            "supervisor/x<role>/supervisor.sock",
+            "supervisor/<role/supervisor.sock",
+        ] {
+            refused(
+                &format!(
+                    "{HEAD}{}",
+                    sup.replace("supervisor/<role>/supervisor.sock", bad)
+                ),
+                "only template component",
+            );
+        }
+        refused(
+            &format!("{HEAD}{}", sup.replace("\"role-service\"", "\"kms\"")),
+            "only for a role-service row",
+        );
+        refused(
+            &format!(
+                "{HEAD}{}",
+                unix("").replace("storage/rpc.sock", "storage/<role>/rpc.sock")
+            ),
+            "only for a role-service row",
+        );
     }
 
     #[test]

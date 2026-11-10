@@ -1,0 +1,600 @@
+//! `POST /v1/system/plugin-packages`, import by reference (WP-D3-29 task 2 slice 2; SEAM-23 §3.16.2 and the §11 row
+//! `S/plugin-packages` under `console:packages.import`; nv-stx3's owner rulings D329f-R1..R10 of 8 November 2026, R5
+//! the SEAM-12 owner's): the console fetches one `.nvx` from a registered `https_directory` source, checks its size and
+//! identity, and stages it. Nothing else reads a staged file yet; slice 3 moves it into the package cache.
+//!
+//! - Body (`deny_unknown_fields`): `source_id` (`po_…`), `reference` (a file name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`
+//!   without `..`), `expected_artifact_digest` (`sha256:` + 64 lowercase hex) and an optional `expected_size`. A
+//!   malformed body is `ERR_MALFORMED_MESSAGE`; an unknown or deleted source the concealed 404.
+//! - `grants::admit` runs before any lookup. An `oci_registry` source and a `"system"`-trust source are
+//!   `ERR_FEATURE_DISABLED` (no OS trust store, SEAM-01 INV-WS-53), with no dial.
+//! - Use-time checks, each refusing with no dial: the base URL's host rules again; the source's concurrent-download
+//!   budget; the CA file through the slice-1 walk, parsed as PEM certificates; the credential file through the same
+//!   walk, read through the walked fd (at most 4 KiB, its first line trimmed, an empty line refused). The credential
+//!   goes out only as `Authorization: Bearer <line>` (interim, OD-CON-13 open) and is never logged, echoed or written.
+//! - The dial is `nv_stx_net::egress::connect` under an E-18 grant for the URL's host and port, judged by the console's
+//!   `EgressPolicy` (production in `main`, always); TLS is `nv_stx_net::tls::client_config(tls.external, ca)`.
+//! - [`http`] sends one `GET` and streams exactly `Content-Length` bytes into `<state>/sources/staging/<random>.part`
+//!   (0600 in a 0700 directory) while hashing them. Then the artifact digest is computed from the staged container's
+//!   `manifest.json` entry with `nv_stx_package::artifact_digest` and compared; a match is renamed to `<hex>.nvx` and the
+//!   directory fsynced. Any failure removes the part file, and console start removes leftover `*.part` files.
+//! - Refusal codes (existing only): egress, host, redirect, size, budget and source or trust policy
+//!   `CON_IMPORT_SOURCE_POLICY`; a network, TLS transport or HTTP failure `CON_IMPORT_UNAVAILABLE`; a manifest digest
+//!   that is not the expected one `DEP_ARTIFACT_DIGEST_MISMATCH`, a container whose first two entries are malformed
+//!   `DEP_ARTIFACT_LAYOUT_INVALID` (SEAM-19 §3.15 step 2 and step 4's codes).
+//! - One audit record per request that reached the dial step: `con.package.imported`, `staged:<digest>` or
+//!   `failed:<code>`. Never the credential, the URL path's secret or the CA contents.
+//! - Synchronous in this slice: the answer is 200 `{source_id, reference, state: "staged", artifact_digest, size,
+//!   stream_sha256}`. The fetch runs in its own task, so cleanup and audit complete even if the connection's request
+//!   deadline drops the answer (the client then reports `outcome_unknown`).
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_auth::session::VerifiedSession;
+use nv_stx_errors::{ErrorCode, auz, con, dep, err};
+use nv_stx_net::egress::{
+    Destination, EgressGrant, EgressOwner, EgressPurpose, ServerIdentity, Target, connect,
+};
+use nv_stx_net::error::NetError;
+use nv_stx_net::plane::NetworkPlane;
+use nv_stx_net::tls::{ClientTlsPolicy, client_config};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::generation::ConfigGeneration;
+use nv_stx_types::id::PackageSourceId;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use serde::{Deserialize, Serialize};
+
+use super::enroll::{json, now_ms, parse};
+use super::grants::admit;
+use super::sources::{SOURCES_DIR, base_url_host, open_credential, open_trust};
+use super::{Answer, Console};
+use crate::store::sources::{PackageSource, SourceKind, ca_file};
+use crate::store::{AuditRecord, Enrollment, Rec};
+
+pub(crate) mod http;
+
+/// The collection (SEAM-23 §11 `S/plugin-packages`).
+pub(crate) const PLUGIN_PACKAGES_PATH: &str = "/v1/system/plugin-packages";
+/// The audit kind of an import that reached the dial step. Interim: written through the console store's `0xC00C`
+/// audit family until the console's SEAM-18 C1 path exists; reserved as kind 0x000B0016 for that move, with no
+/// `audit-kinds.v1.yaml` row yet (R9).
+pub(crate) const AUDIT_PACKAGE_IMPORTED: &str = "con.package.imported";
+/// Its shared audit action code.
+pub(crate) const AUDIT_PACKAGE_IMPORTED_ACTION: u16 = 37;
+/// `<state>/sources/staging`, where fetched artifacts wait for slice 3's cache.
+pub(crate) const STAGING_DIR: &str = "staging";
+/// The most credential bytes read (R4).
+const MAX_CREDENTIAL_BYTES: u64 = 4096;
+/// The most CA file bytes read.
+const MAX_TRUST_BYTES: u64 = 64 * 1024;
+
+/// The request body (R1).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRequest {
+    source_id: String,
+    reference: String,
+    expected_artifact_digest: String,
+    #[serde(default)]
+    expected_size: Option<u64>,
+}
+
+/// The 200 answer.
+#[derive(Serialize)]
+struct Imported {
+    source_id: String,
+    reference: String,
+    state: &'static str,
+    artifact_digest: String,
+    size: u64,
+    stream_sha256: String,
+}
+
+/// R2: a reference is one file name, never a path.
+pub(crate) fn reference_ok(r: &str) -> bool {
+    let b = r.as_bytes();
+    (1..=128).contains(&b.len())
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && !r.contains("..")
+}
+
+/// The live downloads per source (R7's in-memory semaphore, a try-acquire: one over the budget is refused).
+static ACTIVE: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One held download slot of a source, released on drop.
+struct Slot(String);
+
+impl Slot {
+    fn take(po: &str, max: u8) -> Option<Self> {
+        let mut m = ACTIVE.lock().ok()?;
+        let n = m.entry(po.to_owned()).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n = n.saturating_add(1);
+        Some(Self(po.to_owned()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut m) = ACTIVE.lock()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// The host, port and request path of `<base_url>/<reference>`; `None` when the base URL fails the host rules now.
+fn target_of<'a>(s: &'a PackageSource, reference: &str) -> Option<(&'a str, u16, String)> {
+    let host = base_url_host(&s.base_url)?;
+    // R2: the host rules again at use time: the host is still one of the source's own
+    if !s.allowed_hosts.iter().any(|h| h == host) {
+        return None;
+    }
+    let rest = s.base_url.strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    let port = match authority.rsplit_once(':') {
+        Some((_, p)) => p.parse::<u16>().ok()?,
+        None => 443,
+    };
+    let base = path.trim_end_matches('/');
+    let path = if base.is_empty() {
+        format!("/{reference}")
+    } else {
+        format!("/{base}/{reference}")
+    };
+    Some((host, port, path))
+}
+
+/// Reads at most `max` bytes of `f`; `None` when it holds more.
+fn read_bounded(f: std::fs::File, max: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    (u64::try_from(buf.len()).ok()? <= max).then_some(buf)
+}
+
+/// The CA file's certificates, through the walk; `None` when the walk refuses or no certificate parses.
+fn trust_roots(state_dir: &Path, name: &str) -> Option<Vec<CertificateDer<'static>>> {
+    let pem = read_bounded(open_trust(state_dir, name)?, MAX_TRUST_BYTES)?;
+    let roots: Vec<_> = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (!roots.is_empty()).then_some(roots)
+}
+
+/// R4: the credential's first line, trimmed, read through the walked fd; `None` when the walk refuses, the file is
+/// larger than 4 KiB or the line is empty.
+fn bearer(state_dir: &Path, name: &str) -> Option<String> {
+    let bytes = read_bounded(open_credential(state_dir, name)?, MAX_CREDENTIAL_BYTES)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let line = text.lines().next()?.trim();
+    // a header value is printable ASCII without CR or LF, so the line can never add a header
+    (!line.is_empty() && line.bytes().all(|c| c.is_ascii_graphic() || c == b' '))
+        .then(|| line.to_owned())
+}
+
+/// What the request check produced: everything the fetch needs, with no dial made yet.
+struct Planned {
+    source: PackageSource,
+    reference: String,
+    expected: ArtifactDigest,
+    expected_size: Option<u64>,
+    host: String,
+    port: u16,
+    path: String,
+    roots: Vec<CertificateDer<'static>>,
+    bearer: Option<String>,
+}
+
+/// The checks before the dial step, in order (R1-R4); a refusal here writes and dials nothing.
+fn plan(req: ImportRequest, console: &Console) -> Result<Planned, ErrorCode> {
+    if !reference_ok(&req.reference) {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    let expected = req
+        .expected_artifact_digest
+        .parse::<ArtifactDigest>()
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    if req.expected_size == Some(0) {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // an ID that is not a package source's is as unknown as a deleted one
+    PackageSourceId::parse_text(&req.source_id).map_err(|_| err::ERR_CONCEALED_NOT_FOUND)?;
+    let source = console
+        .store
+        .read(|e: &Enrollment| e.package_source(&req.source_id).cloned())
+        .map_err(|_| auz::AUZ_DEPENDENCY_UNAVAILABLE)?
+        .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    if source.kind == SourceKind::OciRegistry {
+        return Err(err::ERR_FEATURE_DISABLED);
+    }
+    // SEAM-01 INV-WS-53: a "system" source would need the OS trust store, which nv-stx never uses
+    let Some(ca) = ca_file(&source.tls_trust) else {
+        return Err(err::ERR_FEATURE_DISABLED);
+    };
+    let (host, port, path) =
+        target_of(&source, &req.reference).ok_or(con::CON_IMPORT_SOURCE_POLICY)?;
+    if req
+        .expected_size
+        .is_some_and(|n| n > source.max_artifact_bytes)
+    {
+        return Err(con::CON_IMPORT_SOURCE_POLICY);
+    }
+    let roots = trust_roots(&console.state_dir, ca).ok_or(con::CON_IMPORT_SOURCE_POLICY)?;
+    // SEAM-17 INV-MGT-13: the credential is read at use time through the walked fd only, and a refused walk is no dial
+    let bearer = match &source.credential_ref {
+        Some(c) => Some(bearer(&console.state_dir, &c.file).ok_or(con::CON_IMPORT_SOURCE_POLICY)?),
+        None => None,
+    };
+    let (host, path) = (host.to_owned(), path);
+    Ok(Planned {
+        source,
+        reference: req.reference,
+        expected,
+        expected_size: req.expected_size,
+        host,
+        port,
+        path,
+        roots,
+        bearer,
+    })
+}
+
+/// A `.part` file removed on drop unless it was renamed into place.
+struct Part {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// `<state>/sources/staging`, created 0700 when absent; `None` when it is not a 0700 directory of this process.
+fn staging_dir(state_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = state_dir.join(SOURCES_DIR).join(STAGING_DIR);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir);
+    let m = std::fs::symlink_metadata(&dir).ok()?;
+    (m.is_dir()
+        && m.permissions().mode() & 0o777 == 0o700
+        && m.uid() == rustix::process::geteuid().as_raw())
+    .then_some(dir)
+}
+
+/// R8: removes leftover `*.part` files in staging (console start).
+pub(crate) fn clean_staging(state_dir: &Path) {
+    let dir = state_dir.join(SOURCES_DIR).join(STAGING_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().to_str().is_some_and(|n| n.ends_with(".part")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The fetch from the dial on: connect, exchange, stage, check. The error is the refusal's code.
+async fn fetch(p: &Planned, console: &Console) -> Result<Imported, ErrorCode> {
+    let grant = EgressGrant::new(
+        None,
+        EgressOwner::Console,
+        EgressPurpose::E18,
+        NetworkPlane::External,
+        Destination::Host {
+            name: p.host.clone(),
+            port: p.port,
+        },
+        ServerIdentity {
+            dns_name: p.host.clone(),
+            trust_anchor: p.source.tls_trust.clone(),
+        },
+        ConfigGeneration::new(p.source.revision).unwrap_or(ConfigGeneration::FIRST),
+    );
+    let server_name = grant
+        .server_identity
+        .server_name()
+        .map_err(|_| con::CON_IMPORT_SOURCE_POLICY)?;
+    let tls = client_config(ClientTlsPolicy::External, &p.roots)
+        .map_err(|_| con::CON_IMPORT_SOURCE_POLICY)?;
+    let target = Target::Host {
+        name: p.host.clone(),
+        port: p.port,
+    };
+    let (policy, resolver) = (
+        Arc::clone(&console.egress_policy),
+        Arc::clone(&console.resolver),
+    );
+    let g = grant.clone();
+    let now = now_ms();
+    // SEAM-12 INV-NET-28: the only dial is egress::connect under the grant, every resolved address judged first
+    let dialled = tokio::task::spawn_blocking(move || {
+        connect(&g, &target, policy.as_ref(), resolver.as_ref(), now)
+    })
+    .await
+    .map_err(|_| con::CON_IMPORT_UNAVAILABLE)?;
+    let (std_stream, _permit) = dialled.map_err(|e| match e {
+        NetError::EgressUnreachable => con::CON_IMPORT_UNAVAILABLE,
+        _ => con::CON_IMPORT_SOURCE_POLICY,
+    })?;
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|_| con::CON_IMPORT_UNAVAILABLE)?;
+    let tcp =
+        tokio::net::TcpStream::from_std(std_stream).map_err(|_| con::CON_IMPORT_UNAVAILABLE)?;
+
+    let dir = staging_dir(&console.state_dir).ok_or(err::ERR_INTERNAL)?;
+    let mut name = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut name)
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let mut part = Part {
+        path: dir.join(format!("{}.part", hex(&name))),
+        kept: false,
+    };
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(&part.path)
+            .map_err(|_| err::ERR_INTERNAL)?
+    };
+    let req = http::Request {
+        host: &p.host,
+        port: p.port,
+        path: &p.path,
+        bearer: p.bearer.as_deref(),
+        max_bytes: p.source.max_artifact_bytes,
+        expected_size: p.expected_size,
+        bytes_per_s: p.source.bandwidth_limit_bytes_per_s,
+    };
+    let got = http::get(tcp, Arc::new(tls), server_name, &req, &mut file).await;
+    let (size, stream_sha256) = match got {
+        Ok(v) => v,
+        Err(http::Failure::Redirect) => {
+            // SEAM-12 INV-NET-28: redirects are Deny; a 3xx is refused, never followed
+            return Err(match grant.redirect() {
+                Err(_) => con::CON_IMPORT_SOURCE_POLICY,
+                Ok(()) => con::CON_IMPORT_UNAVAILABLE,
+            });
+        }
+        Err(http::Failure::Policy) => return Err(con::CON_IMPORT_SOURCE_POLICY),
+        Err(http::Failure::Unavailable) => return Err(con::CON_IMPORT_UNAVAILABLE),
+        Err(http::Failure::Local) => return Err(err::ERR_INTERNAL),
+    };
+    file.sync_all().map_err(|_| err::ERR_INTERNAL)?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let digest = manifest_digest(&mut file, size)?;
+    if digest != p.expected {
+        return Err(dep::DEP_ARTIFACT_DIGEST_MISMATCH);
+    }
+    let staged = dir.join(format!("{}.nvx", hex(&digest.0)));
+    std::fs::rename(&part.path, &staged).map_err(|_| err::ERR_INTERNAL)?;
+    part.kept = true;
+    std::fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| err::ERR_INTERNAL)?;
+    Ok(Imported {
+        source_id: p.source.id.clone(),
+        reference: p.reference.clone(),
+        state: "staged",
+        artifact_digest: digest.to_string(),
+        size,
+        stream_sha256,
+    })
+}
+
+const BLOCK: usize = 512;
+
+/// One ustar header of the container's first two entries: its name, size and type, checksum verified.
+fn header(b: &[u8; BLOCK]) -> Option<(&[u8], u64, u8)> {
+    let field = |from: usize, to: usize| b.get(from..to).unwrap_or(&[]);
+    let octal = |f: &[u8]| -> Option<u64> {
+        let digits: &[u8] = f
+            .split(|c| *c == 0 || *c == b' ')
+            .find(|s| !s.is_empty())
+            .unwrap_or(&[]);
+        if digits.is_empty() || !digits.iter().all(|c| (b'0'..=b'7').contains(c)) {
+            return None;
+        }
+        u64::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok()
+    };
+    let sum: u64 = b
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                u64::from(*c)
+            }
+        })
+        .sum();
+    if octal(field(148, 156))? != sum || field(257, 263) != b"ustar\0" {
+        return None;
+    }
+    // the first two entries are short names written without a prefix (artifact-container.v1 §2)
+    if field(345, 500).iter().any(|c| *c != 0) {
+        return None;
+    }
+    let name = field(0, 100);
+    let name = name.split(|c| *c == 0).next().unwrap_or(&[]);
+    Some((name, octal(field(124, 136))?, *b.get(156)?))
+}
+
+/// R8: the artifact digest of the staged container: entry 1 must be `nvx-layout` = `nvx 1\n`, entry 2 `manifest.json`
+/// (at most `nv_stx_package::verify::MAX_MANIFEST_BYTES` and within the staged size), and the digest is
+/// `nv_stx_package::artifact_digest` over that entry's bytes. Full verification is each card's (SEAM-23 INV-CON-20).
+fn manifest_digest(f: &mut std::fs::File, size: u64) -> Result<ArtifactDigest, ErrorCode> {
+    let layout = dep::DEP_ARTIFACT_LAYOUT_INVALID;
+    let mut r = f.take(size);
+    let mut block = [0u8; BLOCK];
+    r.read_exact(&mut block).map_err(|_| layout)?;
+    match header(&block) {
+        Some((b"nvx-layout", 6, b'0')) => {}
+        _ => return Err(layout),
+    }
+    r.read_exact(&mut block).map_err(|_| layout)?;
+    if block.get(..6) != Some(b"nvx 1\n".as_slice()) || block.iter().skip(6).any(|c| *c != 0) {
+        return Err(layout);
+    }
+    r.read_exact(&mut block).map_err(|_| layout)?;
+    let len = match header(&block) {
+        Some((b"manifest.json", n, b'0'))
+            if n <= nv_stx_package::verify::MAX_MANIFEST_BYTES && n <= size =>
+        {
+            usize::try_from(n).map_err(|_| layout)?
+        }
+        _ => return Err(layout),
+    };
+    let mut manifest = vec![0u8; len];
+    r.read_exact(&mut manifest).map_err(|_| layout)?;
+    Ok(nv_stx_package::artifact_digest(&manifest))
+}
+
+/// The interim audit record of an import that reached the dial step (R9): the actor and `staged:<digest>` or
+/// `failed:<code>`, never the credential, the path or the CA contents.
+fn audit(actor: &str, outcome: String, at_unix_ms: u64) -> Rec {
+    Rec::InterimAudit(AuditRecord {
+        kind: AUDIT_PACKAGE_IMPORTED.to_owned(),
+        at_unix_ms,
+        principal: Some(actor.to_owned()),
+        grant: None,
+        device_authorization: None,
+        node_id: None,
+        outcome,
+        target_principal: None,
+        action: Some(AUDIT_PACKAGE_IMPORTED_ACTION),
+    })
+}
+
+/// `POST /v1/system/plugin-packages`.
+pub(crate) async fn import(
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if let Err(code) = admit(session, console) {
+        return Answer::Problem(code, None);
+    }
+    let Some(req) = parse::<ImportRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let planned = match plan(req, console) {
+        Ok(p) => p,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // R7: one more download than the source's budget is refused before the dial
+    let Some(slot) = Slot::take(&planned.source.id, planned.source.max_concurrent_downloads) else {
+        return Answer::Problem(con::CON_IMPORT_SOURCE_POLICY, None);
+    };
+    let (c, actor) = (Arc::clone(console), session.principal_id.to_text());
+    // the fetch, its cleanup and its audit record run to the end even if this request's answer is dropped
+    let task = tokio::spawn(async move {
+        let _slot = slot;
+        let result = fetch(&planned, &c).await;
+        let outcome = match &result {
+            Ok(i) => format!("staged:{}", i.artifact_digest),
+            Err(code) => format!("failed:{}", code.name().unwrap_or("unknown")),
+        };
+        let po = planned.source.id.clone();
+        drop(planned);
+        let c2 = Arc::clone(&c);
+        let written = tokio::task::spawn_blocking(move || {
+            // SEAM-17 INV-MGT-07: the audit record is durable before the answer
+            c2.store.transact(|_: &Enrollment| {
+                Ok::<_, ErrorCode>((vec![audit(&actor, outcome, now_ms())], ()))
+            })
+        })
+        .await;
+        match (result, written) {
+            (Ok(i), Ok(Ok(()))) => {
+                tracing::info!(
+                    f.package_source_id = %po,
+                    f.artifact_digest = %i.artifact_digest,
+                    f.size = i.size,
+                    "console: package staged"
+                );
+                json(200, &i)
+            }
+            (Ok(i), _) => {
+                // staged but not audited: the staged file goes, so nothing unaudited remains
+                let staged = c
+                    .state_dir
+                    .join(SOURCES_DIR)
+                    .join(STAGING_DIR)
+                    .join(format!(
+                        "{}.nvx",
+                        i.artifact_digest.trim_start_matches("sha256:")
+                    ));
+                let _ = std::fs::remove_file(staged);
+                Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None)
+            }
+            (Err(code), _) => {
+                tracing::warn!(
+                    f.package_source_id = %po,
+                    f.code = code.name().unwrap_or("unknown"),
+                    "console: package import refused"
+                );
+                Answer::Problem(code, None)
+            }
+        }
+    });
+    task.await
+        .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference_ok;
+
+    #[test]
+    fn a_reference_is_one_file_name() {
+        for ok in ["pkg-1.0.nvx", "a", "A_b.c-d", &"a".repeat(128)] {
+            assert!(reference_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".nvx",
+            "-a",
+            "a/b",
+            "../a",
+            "a..b",
+            "a b",
+            "a?b",
+            "a%2fb",
+            &"a".repeat(129),
+        ] {
+            assert!(!reference_ok(bad), "{bad}");
+        }
+    }
+}

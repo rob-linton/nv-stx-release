@@ -1031,6 +1031,7 @@ fn trust_set_puts_the_file_with_the_generation_as_if_match() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_sessions;
 mod devices_desired;
 mod devices_set;
 
@@ -1237,6 +1238,7 @@ mod admins;
 mod devices_list;
 mod grant_writes;
 mod groups;
+mod import;
 mod jobs;
 mod sources;
 

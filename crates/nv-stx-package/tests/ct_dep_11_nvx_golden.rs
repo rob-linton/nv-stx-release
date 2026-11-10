@@ -25,7 +25,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 141; // operator ruling q78: the 2 debug-tool goldens replaced by 1 retired-kind golden; 1 ABI-basis golden in reference v12 (plugin-worker-rpc, ruling R2); 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
+const CASES: usize = 143; // 2 step-7 dependency goldens in reference v13 (dependency-supplied-plugin and -profile, PR/agent-supplied-deps); operator ruling q78: the 2 debug-tool goldens replaced by 1 retired-kind golden; 1 ABI-basis golden in reference v12 (plugin-worker-rpc, ruling R2); 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
 const POLICIES: usize = 3;
 /// The ceilings file a run names by default (reference v11): the interim node ceilings.
 const DEFAULT_CEILINGS: &str = "ceilings-node.json";

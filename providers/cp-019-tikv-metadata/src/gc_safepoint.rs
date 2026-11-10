@@ -210,7 +210,12 @@ fn pd_ns(ts: u64) -> i64 {
 struct Entry {
     floor: u64,
     ts: Option<u64>,
+    /// A guarded (writing) transaction, which can publish; a read-only snapshot never can.
+    writer: bool,
 }
+
+/// How often [`BrokerLease::drain_writers_before`] looks at the active set again.
+const DRAIN_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct ActiveInner {
@@ -218,6 +223,10 @@ struct ActiveInner {
     entries: BTreeMap<u64, Entry>,
     /// The newest timestamp this broker has received.
     last_seen: u64,
+    /// SEAM-05 OD-IO-05: writers whose commit was undetermined, by `CommitId`, at the timestamp they read at; each may
+    /// still commit until a reconcile settles it ([`BrokerLease::settled`]). Not GC protection (that ended with the
+    /// transaction): only what a policy writer's drain waits for.
+    undetermined: BTreeMap<[u8; 16], u64>,
 }
 
 /// The transactions and snapshots this broker has open (§3.14 broker instance lease).
@@ -247,6 +256,37 @@ impl ActiveSet {
             .fold(now_ts, u64::min)
     }
 
+    /// The open writing transactions that may read below `ts`: started at a timestamp below it, or not yet started
+    /// with a floor below it (its timestamp, once it arrives, may still be below `ts`).
+    fn writers_before(&self, ts: u64) -> Vec<u64> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.writer && e.ts.unwrap_or(e.floor) < ts)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The undetermined commits that read below `ts`.
+    fn undetermined_before(&self, ts: u64) -> Vec<[u8; 16]> {
+        self.lock()
+            .undetermined
+            .iter()
+            .filter(|(_, at)| **at < ts)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// How many of `ids` are still open and of `commits` still unsettled.
+    fn still_open(&self, ids: &[u64], commits: &[[u8; 16]]) -> usize {
+        let g = self.lock();
+        ids.iter().filter(|id| g.entries.contains_key(id)).count()
+            + commits
+                .iter()
+                .filter(|c| g.undetermined.contains_key(*c))
+                .count()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().entries.len()
@@ -267,6 +307,22 @@ impl ActiveGuard {
         if let Some(e) = g.entries.get_mut(&self.id) {
             e.ts = Some(ts);
         }
+    }
+
+    /// Marks the entry a guarded (writing) transaction, one a policy writer's drain waits for (SEAM-05 G2).
+    pub(crate) fn writes(&self) {
+        if let Some(e) = self.lease.active.lock().entries.get_mut(&self.id) {
+            e.writer = true;
+        }
+    }
+
+    /// The writer's commit `commit` was undetermined: it may still commit after this guard drops, so a policy
+    /// writer's drain keeps waiting for it until [`BrokerLease::settled`] (SEAM-05 G2, INV-MD-60).
+    pub(crate) fn undetermined(&self, commit: [u8; 16]) {
+        let mut g = self.lease.active.lock();
+        let at = g.entries.get(&self.id).map(|e| e.ts.unwrap_or(e.floor));
+        // an entry already gone cannot happen (the guard holds it); fail closed with the oldest timestamp
+        g.undetermined.insert(commit, at.unwrap_or(0));
     }
 }
 
@@ -408,7 +464,14 @@ impl BrokerLease {
         let id = g.next;
         g.next += 1;
         let floor = g.last_seen;
-        g.entries.insert(id, Entry { floor, ts: None });
+        g.entries.insert(
+            id,
+            Entry {
+                floor,
+                ts: None,
+                writer: false,
+            },
+        );
         drop(g);
         Ok(ActiveGuard {
             lease: self.clone(),
@@ -425,6 +488,55 @@ impl BrokerLease {
             return Err(too_old());
         }
         Ok(())
+    }
+
+    /// SEAM-05 G2, OD-IO-05 option 2 (the writer-side drain, XO ruling of 9 November 2026): returns once every
+    /// guarded transaction of this broker that may have read below `commit_ts` has ended (committed, refused or rolled
+    /// back) and every such transaction whose commit was undetermined is settled by its reconcile. A policy writer
+    /// calls it after its commit at `commit_ts` and answers only then: a publication that read the old generation at an
+    /// earlier start timestamp is durable or excluded before the change is acknowledged, and every transaction this
+    /// broker starts later reads the new one. Read-only snapshots are not waited for (they never publish). This process
+    /// only: another broker's transactions are not drained.
+    ///
+    /// # Errors
+    /// `MD_DEADLINE` with effect `committed` when one is still open or unsettled at `deadline`: the change is
+    /// committed and in effect for new work, but not acknowledged as drained; a retry bumps and drains again.
+    pub async fn drain_writers_before(
+        &self,
+        commit_ts: u64,
+        deadline: Instant,
+    ) -> Result<(), MdError> {
+        // a commit with no timestamp read back cannot be placed: wait for every writer (fail closed)
+        let below = if commit_ts == 0 { u64::MAX } else { commit_ts };
+        let ids = self.active.writers_before(below);
+        let commits = self.active.undetermined_before(below);
+        loop {
+            let open = self.active.still_open(&ids, &commits);
+            if open == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // SEAM-05 OD-IO-05: never acknowledge a policy change while an old-generation publication may commit;
+                // the change itself did commit, so the error says so (SEAM-20 effect `committed`, never `none`)
+                tracing::warn!(
+                    open,
+                    writers = ids.len(),
+                    undetermined = commits.len(),
+                    "cp-019: a policy change committed, but publications started before it are still open at its deadline"
+                );
+                return Err(NvStxError::builder(md::MD_DEADLINE)
+                    .effect(nv_stx_errors::Effect::Committed)
+                    .build());
+            }
+            tokio::time::sleep(DRAIN_POLL.min(deadline - now)).await;
+        }
+    }
+
+    /// SEAM-05 OD-IO-05: the undetermined commit `commit` is settled (its reconcile read or wrote its marker), so it
+    /// can no longer commit later; a policy writer's drain stops waiting for it.
+    pub fn settled(&self, commit: [u8; 16]) {
+        self.active.lock().undetermined.remove(&commit);
     }
 
     /// The SafePoint this broker last read (0 before the first renewal).
