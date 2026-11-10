@@ -16,6 +16,8 @@ pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
 pub(crate) mod identity;
+// WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
+pub(crate) mod installations;
 pub(crate) mod listener;
 pub(crate) mod local;
 pub(crate) mod operations;

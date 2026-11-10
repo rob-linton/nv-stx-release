@@ -796,6 +796,74 @@ fn delete_bucket_refuses_a_bucket_with_a_multipart_upload() {
     assert_eq!(mem.snapshot(), before);
 }
 
+/// q90 Q3 (XO ruling on review M2), two nodes: node X answered a one-sync PUT into the bucket after node B's barrier
+/// passed, so X's committed window row lists the bucket while no object head exists yet. DENY: B's fenced
+/// DeleteBucket refuses `MD_BUCKET_NOT_EMPTY` and writes nothing (the unfenced delete, today's path, frees the
+/// bucket here and X's acknowledged PUT is lost). ALLOW: a row of X listing only another bucket, an absent row and
+/// X's row in another namespace never block it.
+#[test]
+fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let absent = NodeId::from_bytes([0x59; 16]).unwrap();
+    let put_row = |s: &MetadataScope, b: u8| {
+        let key = NodeWindowKey { node: x }.encode(s).unwrap();
+        let row = NodeWindow {
+            node: x.as_bytes().to_vec(),
+            s: 200,
+            mark: 150,
+            buckets: vec![vec![b; 16]],
+            epoch: 1,
+            seen: 0,
+        };
+        let owner = nv_stx_types::NamespaceScope {
+            tenant: s.tenant_id().unwrap(),
+            namespace: s.namespace_id().unwrap(),
+        };
+        let bytes = crate::record_value::encode_owned(&owner, &key, &row).unwrap();
+        (key, bytes)
+    };
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let (k, v) = put_row(&d, 0x30);
+    mem.rows.lock().unwrap().insert(k.clone(), v);
+    let before = mem.snapshot();
+    // DENY: X lists the bucket; nothing changes
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            &[absent, x]
+        ))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: X's row in another namespace lists the same bucket ID, and X's row here lists only another bucket
+    let (kb, vb) = put_row(&scope(B, OWNER, None), 0x30);
+    mem.rows.lock().unwrap().insert(kb, vb);
+    let (k2, v2) = put_row(&d, 0x31);
+    mem.rows.lock().unwrap().insert(k2, v2);
+    block_on(delete_bucket_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        &[absent, x],
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
 #[test]
 fn delete_bucket_never_reaches_another_namespace() {
     let mem = Mem::default();

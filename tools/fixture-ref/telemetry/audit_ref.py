@@ -522,6 +522,15 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        code = m.get("code", "")
+        if name == "ext_installation_failed":
+            need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None, "details.code")
+        else:
+            need(code == "", "details.code")
     elif name == "con_binding_requested":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -707,6 +716,12 @@ K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
+# POST /v1/system/plugin-installations (SEAM-18 owner ruling; SEAM-16's ExtInstallationChange): the J1 records of the
+# Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
+K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
+PLUGIN_INSTALLATIONS_CREATE = 25
+INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
+ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
@@ -887,6 +902,25 @@ def goldens():
         ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=PACKAGE_UPLOAD,
                   outcome=outcome, request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
+        g[name] = ev
+    # a plugin installation's activation states, by the agent in the batch of its 0x8032 InstallationRecord; the
+    # node.admin principal as the actor, the installation as the target, RuntimeObserved, ExtInstallationChange
+    for n, kind, name, member, outcome, code in (
+            (62, K_INST_ACTIVATING, "kind-ext-installation-activating", "ext_installation_activating",
+             {"succeeded": {}}, ""),
+            (63, K_INST_ACTIVATED, "kind-ext-installation-activated", "ext_installation_activated",
+             {"succeeded": {}}, ""),
+            (64, K_INST_FAILED, "kind-ext-installation-failed", "ext_installation_failed",
+             {"failed": {"error_code": "DEP_HELPER_REFUSED"}}, "DEP_HELPER_REFUSED")):
+        ev = base(n, kind)
+        change = {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2}
+        if code:
+            change["code"] = code
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+                  action=PLUGIN_INSTALLATIONS_CREATE, outcome=outcome, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation",
+                          "resource_id": INSTALLATION},
+                  details={member: change})
         g[name] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
@@ -1285,6 +1319,21 @@ def refusals(g):
            lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    act, fail = "kind-ext-installation-activating", "kind-ext-installation-failed"
+    mutate("refuse-installation-instance-empty", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance=""))
+    mutate("refuse-installation-instance-uppercase", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance="CP-023"))
+    mutate("refuse-installation-artifact-31", act, "Invalid(details.artifact)",
+           lambda e: e["details"]["ext_installation_activating"].update(artifact=ARTIFACT[:31]))
+    mutate("refuse-installation-generation-zero", act, "Invalid(details.generation)",
+           lambda e: e["details"]["ext_installation_activating"].update(generation=0))
+    mutate("refuse-installation-code-on-activating", act, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
+    mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].pop("code"))
+    mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].update(code="dep_helper_refused"))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

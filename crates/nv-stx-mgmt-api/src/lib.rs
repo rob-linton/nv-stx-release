@@ -25,6 +25,8 @@ pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
+pub mod installation;
 pub mod meta;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;

@@ -30,7 +30,10 @@
 //! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
 //!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
 //! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
-//!   job, its wait reason or error code and the card's upload session, JSON.
+//!   job, its wait reason or error code and the card's upload session, JSON. WP-D1-02 task 6 adds optional members
+//!   (absent in older records, read as absent): `staged_unix_ms`, and for a `core_upgrade` job the card's
+//!   `upgrade_id`, `upgrade_started`, the `loaded_digest` it reported and `disconnected_unix_ms`; `0xC00E` gains
+//!   `drain` (a `core_upgrade` job only).
 //! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
 //!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
 //!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write

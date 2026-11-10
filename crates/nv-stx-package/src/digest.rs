@@ -22,19 +22,31 @@ fn finish(d: digest::Digest) -> Sha256Bytes {
     out
 }
 
-/// Incremental SHA-256 for streamed payloads.
-pub(crate) struct Hasher(digest::Context);
+/// Incremental SHA-256 for streamed payloads (public since S1.7: the helper's InstallRelease hashes each file in the
+/// one read pass that copies it).
+pub struct Hasher(digest::Context);
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Hasher {
-    pub(crate) fn new() -> Self {
+    /// A fresh SHA-256 context.
+    #[must_use]
+    pub fn new() -> Self {
         Hasher(digest::Context::new(&digest::SHA256))
     }
 
-    pub(crate) fn update(&mut self, data: &[u8]) {
+    /// Feeds `data`.
+    pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
 
-    pub(crate) fn finish(self) -> Sha256Bytes {
+    /// The digest of everything fed.
+    #[must_use]
+    pub fn finish(self) -> Sha256Bytes {
         finish(self.0.finish())
     }
 }
