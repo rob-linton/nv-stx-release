@@ -944,6 +944,52 @@
           "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}" }
         }
       },
+      "TelemetrySinksDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+              "properties": {
+                "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$", "description": "Unique in the document" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "endpoint": { "type": "string", "maxLength": 2048, "pattern": "^https://[^/?#@]+(/[^?#]*)?$", "description": "Class S3: never echoed. Lowercase https://, a host, an optional port 1-65535 and path; printable ASCII; no userinfo, query or fragment" },
+                "planes": { "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_ack": { "type": "string", "enum": ["durable", "none"], "description": "durable only for nvstx_cluster, worm_s3 and siem" }
+              }
+            }
+          }
+        }
+      },
+      "TelemetrySinksValidation": {
+        "type": "object",
+        "description": "A valid nv-stx.telemetry-sinks.v1 document as this node read it (nv-stx-mgmt-api observability::SinksValidationView): each sink's name, kind and planes in document order, never its endpoint. audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7, ruling S8), and null for any other",
+        "required": ["schema", "sinks"],
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "planes", "audit_copy"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
+        }
+      },
       "UpgradePlanRequest": {
         "type": "object",
         "additionalProperties": false,

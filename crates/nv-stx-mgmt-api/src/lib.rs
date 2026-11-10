@@ -27,9 +27,15 @@ pub mod generated;
 pub mod health;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+pub mod jcs;
 pub mod meta;
+/// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
+pub mod metrics;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;
+/// The node's observability configuration (SEAM-17 §3.12 Observability row; SEAM-18 §3.29):
+/// `POST /v1/system/observability/config/validate`.
+pub mod observability;
 /// The `0x0040` OperationRecord host-journal payload codec, its fold and the wire `Operation` (SEAM-17 operations).
 pub mod operation;
 /// The node's platform resource-ownership view (SEAM-17 §3.12; SEAM-26 §3.26):

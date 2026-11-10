@@ -974,6 +974,11 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     match r {
         Ok(()) => Ok(()),
         Err(TxnError::Refused(code)) => Err(code),
+        // the batch may be durable and carries no C1 record, so no reconcile identity exists on this wire: the caller
+        // closes with no answer, never a definite failure (SEAM-20 INV-ERR-13)
+        Err(TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
         Err(TxnError::Store(_)) => Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
     }
 }
@@ -1007,6 +1012,10 @@ async fn session(
     if let Err(code) =
         check_hello(&hello, a, console).and_then(|()| pin_binding(&hello, a, console))
     {
+        if code == err::ERR_OUTCOME_UNKNOWN {
+            tracing::error!(f.node_id = %a.record.node_id, "nvcc/1 HELLO: the binding write's outcome is unknown; the session closes with no answer");
+            return;
+        }
         tracing::warn!(
             f.node_id = %a.record.node_id,
             f.code = registry::lookup(code).map_or("unregistered", |e| e.name()),
@@ -1344,6 +1353,11 @@ async fn run(
                                     if send.send_data(f, false).is_err() {
                                         return;
                                     }
+                                }
+                                // an unknown outcome: no SESSION_ERROR (a definite failure), the session just closes
+                                Err(code) if code == err::ERR_OUTCOME_UNKNOWN => {
+                                    tracing::error!("nvcc/1 renewal: the batch's outcome is unknown; the session closes with no answer");
+                                    return;
                                 }
                                 Err(code) => return session_error(send, code),
                             }
@@ -2159,6 +2173,11 @@ fn renew(
             Ok(answer)
         }
         Err(TxnError::Refused(refusal)) => Err(refusal),
+        // the batch may be durable (RN-5 replays it by operation key) and the response codec carries no reconcile: the
+        // session closes with no answer, never a definite failure (SEAM-20 INV-ERR-13)
+        Err(TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+            Err(Violation(err::ERR_OUTCOME_UNKNOWN))
+        }
         Err(TxnError::Store(_)) => Err(Status(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
     }
 }
