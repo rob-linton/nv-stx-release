@@ -12,6 +12,7 @@ fn code(e: S3Error) -> nv_stx_errors::ErrorCode {
 
 fn row(key: &str) -> VersionRow {
     VersionRow {
+        version: None,
         key: key.as_bytes().to_vec(),
         size: 5,
         etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),
@@ -114,6 +115,74 @@ fn a_full_page_renders_every_version_as_the_null_latest_version() {
     );
     // no owner: no Owner element
     assert!(!doc(&args, &page, None).contains("<Owner>"));
+}
+
+/// S4.6 slice 3b: a versioned bucket's rows name their versions: a delete marker renders `<DeleteMarker>` with no
+/// ETag, size or storage class; each version's `VersionId` and `IsLatest` are its own; the next version marker is the
+/// last returned version's ID. DENY: a page mixing head rows with version rows, or a key that descends, is refused.
+#[test]
+fn a_versioned_page_names_each_version_and_its_delete_markers() {
+    let vid: PublicVersionId = VID.parse().unwrap();
+    let ver = |key: &str, id: PublicVersionId, latest: bool, delete_marker: bool| VersionRow {
+        version: Some(RowVersion {
+            id,
+            latest,
+            delete_marker,
+        }),
+        ..row(key)
+    };
+    let args = versions_query(b"versions&max-keys=3").unwrap();
+    let page = VersionsPage {
+        versions: vec![
+            VersionRow {
+                size: 0,
+                etag: Vec::new(),
+                ..ver("a", vid, true, true)
+            },
+            ver("a", PublicVersionId::Null, false, false),
+            ver("b", vid, true, false),
+        ],
+        common_prefixes: Vec::new(),
+        is_truncated: true,
+    };
+    let d = doc(&args, &page, Some("owner"));
+    assert!(
+        d.contains(&format!(
+            "<DeleteMarker><Key>a</Key><VersionId>{VID}</VersionId><IsLatest>true</IsLatest><LastModified>2025-11-07T00:00:00.000Z</LastModified><Owner><ID>owner</ID></Owner></DeleteMarker>"
+        )),
+        "{d}"
+    );
+    assert!(
+        d.contains("<Version><Key>a</Key><VersionId>null</VersionId><IsLatest>false</IsLatest>"),
+        "{d}"
+    );
+    assert!(
+        d.contains(&format!(
+            "<Version><Key>b</Key><VersionId>{VID}</VersionId><IsLatest>true</IsLatest>"
+        )),
+        "{d}"
+    );
+    assert!(
+        d.contains(&format!(
+            "<NextKeyMarker>b</NextKeyMarker><NextVersionIdMarker>{VID}</NextVersionIdMarker>"
+        )),
+        "{d}"
+    );
+    // DENY: head rows mixed into a versions page, and a key that descends
+    for bad in [
+        vec![ver("a", vid, true, false), row("b")],
+        vec![ver("b", vid, true, false), ver("a", vid, true, false)],
+    ] {
+        let p = VersionsPage {
+            versions: bad,
+            common_prefixes: Vec::new(),
+            is_truncated: false,
+        };
+        assert_eq!(
+            code(versions_document(b"bkt", &args, &p, None).unwrap_err()),
+            err::ERR_INTERNAL
+        );
+    }
 }
 
 #[test]

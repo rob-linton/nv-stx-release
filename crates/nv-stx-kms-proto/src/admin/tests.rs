@@ -99,9 +99,10 @@ fn a_request_a_result_and_every_body_round_trip() {
 
 #[test]
 fn an_unknown_op_or_version_is_refused() {
+    // 0x0223 (RetireKey) is an op of the §3.19 table this version does not carry
     let mut r = request();
-    r.op = 0x0222;
-    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x0222)));
+    r.op = 0x0223;
+    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x0223)));
     let mut r = request();
     r.op = 0x1_0225;
     assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x1_0225)));
@@ -210,6 +211,126 @@ fn a_non_canonical_truncated_or_oversized_frame_is_refused() {
             u32::try_from(MAX_REQUEST + 1).unwrap()
         ))
     );
+}
+
+/// Op 0x0222: a request carrying a `RevokeKeyBody` decodes, and the body round trips. The body is strict: a zero key
+/// or version, no reason, a reason past 7 and a billing or licensing reason are refused (SEAM-22 INV-KMS-21: billing
+/// or licence never revokes); every §3.11 reason 1..7 decodes.
+#[test]
+fn a_revoke_request_decodes_and_its_body_is_strict() {
+    let good = RevokeKeyBody {
+        key_id: vec![0x0d; 16],
+        version: 2,
+        reason: 2,
+    };
+    let mut r = request();
+    r.op = OP_REVOKE_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0222);
+    assert_eq!(RevokeKeyBody::decode_body(&back.op_body).unwrap(), good);
+    for reason in 1..=7 {
+        let b = RevokeKeyBody {
+            reason,
+            ..good.clone()
+        };
+        RevokeKeyBody::decode_body(&prost::Message::encode_to_vec(&b)).unwrap();
+    }
+    let cases: Vec<(RevokeKeyBody, &str)> = vec![
+        (
+            RevokeKeyBody {
+                key_id: vec![0; 16],
+                ..good.clone()
+            },
+            "key_id",
+        ),
+        (
+            RevokeKeyBody {
+                version: 0,
+                ..good.clone()
+            },
+            "version",
+        ),
+        (
+            RevokeKeyBody {
+                reason: 0,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: 8,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: REASON_BILLING,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: REASON_LICENSING,
+                ..good.clone()
+            },
+            "reason",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RevokeKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name))
+        );
+    }
+}
+
+/// Op 0x0220: a request carrying a `RotateKeyBody` decodes and the body round trips. Strict: a zero key ID, sub-op 0
+/// and sub-op 2 (`GenerateKey`, not carried) are refused.
+#[test]
+fn a_rotate_request_decodes_and_its_body_is_strict() {
+    let good = RotateKeyBody {
+        key_id: vec![0x0d; 16],
+        sub_op: ROTATE_SUB_OP_ROTATE,
+    };
+    let mut r = request();
+    r.op = OP_ROTATE_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0220);
+    assert_eq!(RotateKeyBody::decode_body(&back.op_body).unwrap(), good);
+    let cases: Vec<(RotateKeyBody, &str)> = vec![
+        (
+            RotateKeyBody {
+                key_id: vec![0; 16],
+                ..good.clone()
+            },
+            "key_id",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 0,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 2,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RotateKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name))
+        );
+    }
 }
 
 #[test]

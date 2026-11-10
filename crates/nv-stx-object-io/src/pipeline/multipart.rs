@@ -1155,6 +1155,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             payload_sha256: Vec::new(),
             // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
             metadata: &no_metadata,
+            // S4.6 slice 2: Complete still serves only an unversioned bucket (refused above), so the null row
+            version: super::versioning::PublicVersion::Null,
+            prior_null: Vec::new(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
         };
@@ -1644,6 +1647,10 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             metadata: &no_metadata,
             // q87 MP2 (H1): the parts belong to the upload (its completion set and holds), never to this version
             upload: Some(req.upload_id),
+            // S4.6 slice 2: as `complete_upload`, a Complete serves only an unversioned bucket (its ack checked it), so
+            // the null row
+            version: super::versioning::PublicVersion::Null,
+            prior_null: Vec::new(),
         };
         let set = version_rows(
             &facts,

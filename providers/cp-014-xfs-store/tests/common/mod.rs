@@ -66,6 +66,7 @@ pub(crate) fn segment_header(
     target: u64,
 ) -> SegmentHeaderV1 {
     SegmentHeaderV1 {
+        required_features: 0,
         optional_features: 0,
         record_alignment: ALIGN,
         check_block_size: CHECK_BLOCK,

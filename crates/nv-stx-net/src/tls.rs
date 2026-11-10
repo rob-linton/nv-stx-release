@@ -42,6 +42,8 @@ use rustls::{NoKeyLog, ServerConfig};
 
 #[cfg(all(feature = "bed-file-identity", unix))]
 pub mod bed_file;
+#[cfg(feature = "nts")]
+pub mod nts_ke;
 
 /// A listener TLS policy (SEAM-12 §3.6 policy table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
