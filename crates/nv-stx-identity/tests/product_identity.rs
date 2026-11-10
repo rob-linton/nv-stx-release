@@ -308,6 +308,32 @@ fn deny_a_chain_outside_the_svc_plane_or_domain() {
     );
 }
 
+/// DENY: a chain from a svc CA the bundle retires (SEAM-13 INV-ID-12), while another svc CA stays. ALLOW: the same
+/// two-CA bundle with nothing retired.
+#[test]
+fn deny_a_chain_under_a_retired_svc_ca() {
+    let w = World::new("retired-ca", "prod");
+    let src = w.provision(ServiceRole::Storage, "storage");
+    let other = w
+        .root
+        .issue_ca("svc-next", NOW_S - 3600, NOW_S + 86_400)
+        .unwrap();
+    let mut both = w.content();
+    both.planes = vec![(
+        Plane::Svc,
+        vec![w.svc_ca.cert_der().to_vec(), other.cert_der().to_vec()],
+    )];
+    fs::write(&src.trust_bundle, w.root.sign_bundle(&both).unwrap()).unwrap();
+    load(&src, ServiceRole::Storage, NOW_MS).unwrap();
+
+    both.retired = vec![cert_spki_sha256(w.svc_ca.cert_der()).unwrap()];
+    fs::write(&src.trust_bundle, w.root.sign_bundle(&both).unwrap()).unwrap();
+    assert_eq!(
+        code_of(&src, ServiceRole::Storage),
+        ("service_cert_chain", IdCode::CertChainInvalid)
+    );
+}
+
 /// DENY: the key store's key is not the leaf's key (A4). ALLOW is the provisioned store.
 #[test]
 fn deny_a_key_that_is_not_the_leafs() {
@@ -557,4 +583,77 @@ fn bundle_refuses_a_bad_header_or_x5chain() {
     assert_eq!(refused(&es256, Some(&p256)), TrustBundleError::WrongHeader);
 
     assert!(verify_trust_bundle(&raw(&w, &h, &p, None), &pin).is_ok());
+}
+
+/// S1.23 P6, the metadata catalog under the root. ALLOW: a catalog the root signed verifies under its pin (the pin the
+/// bundle keeps) and gives back its generation and the document byte for byte. DENY, each one input away: another
+/// root's pin, one flipped byte anywhere in the signed form, a trust bundle presented as a catalog and a catalog
+/// presented as a bundle (the content types separate them), a payload that is not `{1: generation, 2: document}`
+/// (a bare document, generation 0), and signing at generation 0.
+#[test]
+fn catalog_verifies_only_under_the_pinned_root_with_its_own_type() {
+    use nv_stx_dcbor::DValue;
+    use nv_stx_identity::trust::{CATALOG_CONTENT_TYPE, VerifiedCatalog, verify_catalog};
+    let w = World::new("catalog", "prod");
+    let pin = w.root.pin().unwrap();
+    let bundle = verify_trust_bundle(&w.root.sign_bundle(&w.content()).unwrap(), &pin).unwrap();
+    assert_eq!(
+        bundle.root_pin(),
+        &pin,
+        "the bundle keeps the pin it verified under"
+    );
+    let doc = br#"{"schema":"nv-stx.bed-metadata-source.v1"}"#;
+    let signed = w.root.sign_catalog(7, doc).unwrap();
+    assert_eq!(
+        verify_catalog(&signed, bundle.root_pin()).unwrap(),
+        VerifiedCatalog {
+            generation: 7,
+            document: doc.to_vec()
+        }
+    );
+    assert!(
+        w.root.sign_catalog(0, doc).is_err(),
+        "generation 0 never signs"
+    );
+
+    let other = pki::new_root(NOW_S - 3600, NOW_S + 3600).unwrap();
+    assert_eq!(
+        verify_catalog(&signed, &other.pin().unwrap()).unwrap_err(),
+        TrustBundleError::NotPinned
+    );
+    for i in 0..signed.len() {
+        let mut t = signed.clone();
+        t[i] ^= 0x01;
+        assert!(verify_catalog(&t, &pin).is_err(), "byte {i} flipped");
+    }
+    let bundle = w.root.sign_bundle(&w.content()).unwrap();
+    assert_eq!(
+        verify_catalog(&bundle, &pin).unwrap_err(),
+        TrustBundleError::WrongHeader
+    );
+    assert_eq!(
+        verify_trust_bundle(&signed, &pin).unwrap_err(),
+        TrustBundleError::WrongHeader
+    );
+    let (mut h, _) = parts(&w);
+    h.content_type = Some(CATALOG_CONTENT_TYPE.to_owned());
+    let map = |g: u64| {
+        DValue::Map(vec![
+            (DValue::Uint(1), DValue::Uint(g)),
+            (DValue::Uint(2), DValue::Bytes(doc.to_vec())),
+        ])
+    };
+    // PRESERVE pair: the hand-built well-formed payload verifies
+    assert!(verify_catalog(&raw(&w, &h, &map(1), None), &pin).is_ok());
+    for payload in [
+        DValue::Uint(1),
+        DValue::Bytes(doc.to_vec()),
+        map(0),
+        DValue::Map(vec![(DValue::Uint(2), DValue::Bytes(doc.to_vec()))]),
+    ] {
+        assert!(matches!(
+            verify_catalog(&raw(&w, &h, &payload, None), &pin).unwrap_err(),
+            TrustBundleError::Malformed(_)
+        ));
+    }
 }

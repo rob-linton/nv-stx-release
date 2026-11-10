@@ -1,0 +1,212 @@
+//! S1.23 P9 integration: what a product storage start checks before anything is written, with a product identity
+//! (`[identity.store]`):
+//! 1. Time. SEAM-06 OD-LK-25 widened to storage's start-up identity checks (XO ruling of 10 November 2026 under the
+//!    operator's standing order, which the operator may reverse): the kernel clock through `nv-stx-kernel-clock`, only
+//!    while the kernel calls it synchronised and its maximum error is at most [`SYNC_MAX_ERROR_US`]; the checks read the
+//!    interval's upper bound (an expiry is refused up to the error early, never late). Unsynchronised: the start is
+//!    refused with exit 75 (restartable, XO ruling of 10 November 2026, so a boot that beats NTP recovers), never
+//!    READY. It serves the certificate chain, the admission decision, the ring envelopes and the bootstrap statement's
+//!    validity windows: start-up ADMITS a product identity when those check against it. Retention, leases, locks and
+//!    publication never read it.
+//! 2. The product identity (`Identity::load_product_with_source`, P3a).
+//! 3. Ring delivery: both cluster rings (`s3-credential-seal`, `cp019-token-root`) installed from `identity.store.
+//!    secret_rings` with the ring-recipient key (`nv_stx_identity::service_identity::install_ring_file`: the envelope
+//!    verifies under the bundle's admission-sign members, is addressed to this leaf and never rolls back). No ring
+//!    configured, or any ring refused: the start is refused (78), fail closed.
+//! 4. The first-tenant bootstrap statement (`identity.store.bootstrap_statement`), when configured: verified under the
+//!    bundle's tenant-bootstrap members (`verify_bootstrap`) and held for the T1 writer (9b-2+); an unsigned, foreign
+//!    or expired statement refuses the start (78).
+use std::io::{self, Read};
+use std::path::Path;
+
+use nv_stx_identity::bootstrap::{BOOTSTRAP_CAP, VerifiedBootstrap, verify_bootstrap};
+use nv_stx_identity::cert::UnixTime;
+use nv_stx_identity::secrets::{RingInstall, RingPurpose, RingScope};
+use nv_stx_identity::service_identity::install_ring_file;
+use nv_stx_kernel_clock::KernelClockReading;
+
+use crate::acceptor::{Clock, Identity};
+use crate::config::IdentityStore;
+
+/// The largest kernel maximum error a product start accepts (P8's gate), in microseconds.
+pub(crate) const SYNC_MAX_ERROR_US: i64 = 5_000_000;
+
+/// The product identity's clock: the upper bound of the kernel clock's interval, or Unix time 0 when the kernel calls
+/// the clock unsynchronised, its error is out of range or the read fails, so that every validity check then refuses.
+pub(crate) fn synced_clock() -> (u64, UnixTime) {
+    gate(nv_stx_kernel_clock::read())
+        .unwrap_or((0, UnixTime::since_unix_epoch(core::time::Duration::ZERO)))
+}
+
+/// The upper bound, `ms + ceil(maxerror) + 1`, from one reading; `None` unless synchronised within the bound.
+fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
+    // SEAM-06 OD-LK-25: unauthenticated time, gated on the kernel's own sync state and bound (widened, storage start)
+    let r = r.ok()?;
+    if !r.synchronised() || !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) {
+        return None;
+    }
+    let ms = u64::try_from(r.realtime_ns.div_euclid(1_000_000)).ok()?;
+    let err_ms = u64::try_from(r.max_error_us).ok()?.div_ceil(1000);
+    let upper = ms.checked_add(err_ms)?.checked_add(1)?;
+    Some((
+        upper,
+        UnixTime::since_unix_epoch(core::time::Duration::from_millis(upper)),
+    ))
+}
+
+/// What a product start verified, held for the process's life.
+pub(crate) struct ProductStart {
+    /// Storage's product identity.
+    #[allow(
+        dead_code,
+        reason = "the product acceptor takes it (P3b); the generic build accepts and closes until then"
+    )]
+    pub(crate) identity: Identity,
+    /// The installed rings, `s3-credential-seal` then `cp019-token-root`.
+    #[allow(
+        dead_code,
+        reason = "CP-019's seal and token root take them with the product MetaHost"
+    )]
+    pub(crate) rings: Vec<RingInstall>,
+    /// The verified first-tenant statement, for the T1 writer (9b-2+).
+    pub(crate) bootstrap: Option<VerifiedBootstrap>,
+}
+
+/// Why a product start was refused; it reads as its reason.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// Step 1: no synchronised time yet. Exit 75: the unit is restarted until the clock syncs.
+    Unsynced(String),
+    /// Steps 2-4: exit 78, never restarted.
+    Config(String),
+}
+
+impl core::ops::Deref for Refused {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Refused::Unsynced(s) | Refused::Config(s) => s,
+        }
+    }
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+/// Runs steps 1-4 at `clock` (the product's [`synced_clock`]; tests inject one).
+pub(crate) fn check(store: &IdentityStore, clock: Clock) -> Result<ProductStart, Refused> {
+    let (now_ms, _) = clock();
+    if now_ms == 0 {
+        return Err(Refused::Unsynced(
+            "identity.store: the kernel clock is unsynchronised or its maximum error is over 5 s \
+             (SEAM-06 OD-LK-25 widened); storage is not started"
+                .into(),
+        ));
+    }
+    check_at(store, clock, now_ms).map_err(Refused::Config)
+}
+
+/// Steps 2-4 at a synchronised `now_ms`.
+fn check_at(store: &IdentityStore, clock: Clock, now_ms: u64) -> Result<ProductStart, String> {
+    let (identity, si) = Identity::load_product_with_source(store, clock, "kernel-synced")
+        .map_err(|e| format!("product identity refused: {e}"))?;
+    let Some(paths) = &store.secret_rings else {
+        return Err(
+            "identity.store.secret_rings: required with a product identity (P9 ring delivery)"
+                .into(),
+        );
+    };
+    let mut rings = Vec::with_capacity(2);
+    for (purpose, path, key) in [
+        (
+            RingPurpose::S3CredentialSeal,
+            &paths.s3_credential_seal,
+            "identity.store.secret_rings.s3_credential_seal",
+        ),
+        (
+            RingPurpose::Cp019TokenRoot,
+            &paths.cp019_token_root,
+            "identity.store.secret_rings.cp019_token_root",
+        ),
+    ] {
+        // SEAM-13 INV-ID-50: the ring-recipient key opens ring envelopes only; install_ring_file refuses the svc key
+        let r = install_ring_file(
+            &si,
+            path,
+            &store.ring_key,
+            purpose,
+            RingScope::Cluster,
+            now_ms,
+        )
+        .map_err(|e| format!("{key}: {e}"))?;
+        rings.push(r);
+    }
+    let bootstrap = match &store.bootstrap_statement {
+        None => None,
+        Some(p) => {
+            let bytes = read_capped(p, BOOTSTRAP_CAP)
+                .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))?;
+            Some(
+                verify_bootstrap(&bytes, si.bundle(), now_ms)
+                    .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))?,
+            )
+        }
+    };
+    Ok(ProductStart {
+        identity,
+        rings,
+        bootstrap,
+    })
+}
+
+/// A regular file (never a symlink) of at most `cap` bytes.
+fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX);
+    let mut out = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() > cap {
+        return Err(format!("larger than {cap} bytes"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(state: i32, status: i32, max_error_us: i64) -> io::Result<KernelClockReading> {
+        Ok(KernelClockReading {
+            realtime_ns: 1_800_000_000_000_000_123,
+            state,
+            status,
+            max_error_us,
+            est_error_us: 0,
+        })
+    }
+
+    /// The gate: unsynchronised (either sign), an error over 5 s, a negative error or a failed read give no time; a
+    /// synchronised reading gives `ms + ceil(err) + 1`.
+    #[test]
+    fn the_start_clock_is_the_upper_bound_only_while_synchronised() {
+        assert!(gate(reading(nv_stx_kernel_clock::TIME_ERROR, 0, 1000)).is_none());
+        assert!(gate(reading(0, nv_stx_kernel_clock::STA_UNSYNC, 1000)).is_none());
+        assert!(gate(reading(0, 0, SYNC_MAX_ERROR_US + 1)).is_none());
+        assert!(gate(reading(0, 0, -1)).is_none());
+        assert!(gate(Err(io::Error::other("no"))).is_none());
+        let (ms, _) = gate(reading(0, 0, 1500)).unwrap();
+        assert_eq!(ms, 1_800_000_000_000 + 2 + 1);
+        let (ms, _) = gate(reading(0, 0, SYNC_MAX_ERROR_US)).unwrap();
+        assert_eq!(ms, 1_800_000_000_000 + 5000 + 1);
+    }
+}
