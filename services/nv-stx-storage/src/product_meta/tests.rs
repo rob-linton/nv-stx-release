@@ -4,6 +4,11 @@
 //! (test-doubles, dev edge only) holding namespace A's policy stripe 0, so the adapter's acceptance rule, stand-ins and
 //! snapshot run unchanged and the snapshot count is the independent oracle of "no read". Every DENY departs from the
 //! ALLOW by one input.
+//!
+//! P3b-2 S3: the delivered rings and the R-A clock. `LookupCredential` runs through the same product adapter over the
+//! signed catalog, with a credential record sealed under the `s3-credential-seal` member and an injected kernel clock
+//! reading; its independent oracle is SEAM-14's SigV4 derivation of the secret. The ring tests drive the product
+//! rings directly against nv-stx-auth's seal and CP-019's `TokenSealer`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -47,12 +52,32 @@ use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::{
-    EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+    BucketId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
+    TenantId,
 };
-use nv_stx_types::{CredentialRef, PolicyGuardKey, ServiceInstanceRef};
+use nv_stx_types::{CredentialRef, NamespaceScope, PolicyGuardKey, ServiceInstanceRef};
+
+use nv_stx_auth::AuthError;
+use nv_stx_auth::s3cred::seal::seal_secret;
+use nv_stx_auth::s3cred::{
+    CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, SecretOpener, SecretSealer,
+    date_start_ms, sigv4_signing_key,
+};
+use nv_stx_cp_019_tikv_metadata::record_value::credential_rows;
+use nv_stx_cp_019_tikv_metadata::token_seal::{Expect, TokenRootRing, TokenSealer};
+use nv_stx_identity::secrets::{
+    RingInstall, RingKey as IdRingKey, RingKeyState as IdState, RingPurpose as IdPurpose,
+    RingScope as IdScope, ServiceSecretRing,
+};
+use nv_stx_kernel_clock::KernelClockReading;
+use nv_stx_metadata::lb_adapter::LookupCredential;
+use nv_stx_metadata::lb_adapter::wire::{decode_credential_answer, encode_lookup_credential};
+use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::token::{TokenHeader, TokenKind};
 
 use super::*;
-use crate::config::{CatalogConfig, MetaStore};
+use crate::acceptor::KEY_NAME;
+use crate::config::{CatalogConfig, IdentityStore, MetaStore};
 
 const NOW_S: u64 = 1_800_000_000;
 const NOW_MS: u64 = NOW_S * 1000;
@@ -206,14 +231,14 @@ impl World {
             service_cert_chain: self.dir.join(format!("chain-{tag}.pem")),
             key_store,
             admission_result: self.dir.join(format!("decision-{tag}")),
+            secret_rings: None,
+            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
+            bootstrap_statement: None,
             meta: Some(MetaStore {
                 ca: self.dir.join(format!("meta-ca-{tag}.pem")),
                 cert_chain: self.dir.join(format!("meta-chain-{tag}.pem")),
                 key: self.dir.join(format!("meta-key-{tag}.pem")),
             }),
-            secret_rings: None,
-            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
-            bootstrap_statement: None,
         };
         fs::write(
             &s.trust_bundle,
@@ -271,10 +296,30 @@ impl World {
 }
 
 /// A v1 catalog of the bundle's domain and cluster: endpoint 0x45 at generation 7 is namespace A, the lb on node 0x4C
-/// is assigned to it, and A's namespace authority names profile 0x60.
+/// is assigned to it, and A's namespace authority names profile 0x60. P3b-2 S5: storage's node holds records as
+/// instance [`HOLDER_INSTANCE`] (its `holders[]` row, the product exec server's instance).
 fn doc() -> Vec<u8> {
+    doc_holding(Some(NODE))
+}
+
+/// The instance the catalog's `holders[]` row names for storage's node.
+const HOLDER_INSTANCE: [u8; 16] = [0x49; 16];
+
+/// [`doc`] whose one `holders[]` row names `holder` (none: no row).
+fn doc_holding(holder: Option<[u8; 16]>) -> Vec<u8> {
     let s = scope();
+    let holders: Vec<serde_json::Value> = holder
+        .iter()
+        .map(|n| {
+            serde_json::json!({
+                "node": NodeId::from_bytes(*n).unwrap().to_text(),
+                "instance": nv_stx_types::id::InstanceId::from_bytes(HOLDER_INSTANCE).unwrap().to_text(),
+                "instance_generation": 3,
+            })
+        })
+        .collect();
     serde_json::to_vec(&serde_json::json!({
+        "holders": holders,
         "schema": SCHEMA,
         "trust_domain": TD,
         "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
@@ -293,6 +338,14 @@ fn doc() -> Vec<u8> {
             "tenant": s.tenant.to_text(),
             "namespace": s.namespace.to_text(),
             "tenant_mirror": 2,
+            // P3b-2 S3: the credential's principal, whose facts LookupCredential answers
+            "principal_mirrors": [{
+                "principal": principal().to_text(),
+                "generation": 4,
+                "kind": "local-user",
+                "home": format!("tenant:{}", s.tenant.to_text()),
+                "membership": "active",
+            }],
             "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
             "default_bucket_profile": "none",
             "namespace_authority": {
@@ -373,7 +426,25 @@ fn source(
     store: &IdentityStore,
     now_ms: u64,
 ) -> Result<ProductSource, ProductRefused> {
-    let id = identity(store, now_ms)?;
+    // the start's step 2 (`product_start::check`): the one ServiceIdentity, whose refusal names its key
+    let at = || {
+        (
+            NOW_MS,
+            nv_stx_identity::cert::UnixTime::since_unix_epoch(core::time::Duration::from_millis(
+                NOW_MS,
+            )),
+        )
+    };
+    let (_, service) = crate::acceptor::Identity::load_product_with_source(store, at, "test")
+        .map_err(|e| ProductRefused::Config(e.0))?;
+    // step 6 needs the credential; a store without one builds no host
+    let meta = store.meta.as_ref().ok_or_else(|| {
+        ProductRefused::Config(
+            "identity.store.metadata_trust_bundle: no meta-plane credential, so no META host"
+                .to_owned(),
+        )
+    })?;
+    let id = identity(service, meta, now_ms)?;
     let stand_ins = crate::catalog_source::stand_ins(cfg.catalog.as_ref(), id.service.bundle());
     Ok(ProductSource {
         meta: id.meta,
@@ -384,7 +455,13 @@ fn source(
 
 /// One `ReadPolicyState` through the product adapter of `s` over namespace A's store, and the store's snapshot count.
 fn read_policy_state(s: ProductSource) -> (Result<Vec<u8>, nv_stx_errors::NvStxError>, usize) {
-    let a = adapter(s.stand_ins, store_of_a(), s.cluster);
+    let a = adapter(
+        s.stand_ins,
+        store_of_a(),
+        s.cluster,
+        std::sync::Arc::new(delivered()),
+        SyncedUpper::new(synced),
+    );
     let bytes = encode_read_policy_state(&request()).unwrap();
     let r = block(a.read_policy_state(&lb(), &bytes));
     (r, a.ports().store.snapshots())
@@ -478,4 +555,577 @@ fn deny_a_wrong_meta_plane() {
     // PRESERVE pair: the same world's own meta plane loads
     assert!(source(&cfg, &w.store("ok", true, &w.meta_ca), NOW_MS).is_ok());
     let _ = fs::remove_dir_all(&w.dir);
+}
+
+// ---- P3b-2 S3: the delivered rings and the R-A clock ------------------------------------------------------------------
+
+const DATE: [u8; 8] = *b"20261103";
+const REGION: &str = "us-east-1";
+const AKID: &str = "NXAAAAAAAAAAAAAAAAAA";
+/// The `s3-credential-seal` member 1's key, the `cp019-token-root` member 1's, and any second member's.
+const SEAL_KEY: [u8; 32] = [0x6B; 32];
+const TOKEN_KEY: [u8; 32] = [0x7C; 32];
+const OTHER_KEY: [u8; 32] = [0x2D; 32];
+
+fn principal() -> PrincipalId {
+    PrincipalId::from_bytes([0x50; 16]).unwrap()
+}
+
+fn credential_id() -> CredentialId {
+    CredentialId::from_bytes([0x43; 16]).unwrap()
+}
+
+fn secret() -> [u8; SECRET_LEN] {
+    [0x5A; SECRET_LEN]
+}
+
+/// One hour into `DATE`, in Unix nanoseconds.
+fn at_date_ns() -> i128 {
+    i128::from(date_start_ms(DATE).unwrap() + 3_600_000) * 1_000_000
+}
+
+/// An injected kernel clock reading at one hour into `DATE`: synchronised with a 2 ms error.
+fn synced() -> std::io::Result<KernelClockReading> {
+    Ok(KernelClockReading {
+        realtime_ns: at_date_ns(),
+        state: 0,
+        status: 0,
+        max_error_us: 2_000,
+        est_error_us: 0,
+    })
+}
+
+/// The same reading with the kernel's unsynchronised flag set.
+fn unsynced() -> std::io::Result<KernelClockReading> {
+    let mut r = synced()?;
+    r.status = nv_stx_kernel_clock::STA_UNSYNC;
+    Ok(r)
+}
+
+/// The same reading with a maximum error just over the 5 s bound.
+fn wide_error() -> std::io::Result<KernelClockReading> {
+    let mut r = synced()?;
+    r.max_error_us = crate::product_start::SYNC_MAX_ERROR_US + 1;
+    Ok(r)
+}
+
+fn member(key_id: u32, state: IdState, key: [u8; 32]) -> IdRingKey {
+    IdRingKey {
+        key_id,
+        state,
+        not_after_ms: u64::MAX,
+        secret: zeroize::Zeroizing::new(key),
+    }
+}
+
+/// The product rings of a P9 delivery whose `s3-credential-seal` holds `seal` and `cp019-token-root` holds `token`.
+fn rings(seal: Vec<IdRingKey>, token: Vec<IdRingKey>) -> ProductRings {
+    let ring = |purpose, keys| {
+        RingInstall::Advanced(ServiceSecretRing {
+            purpose,
+            scope: IdScope::Cluster,
+            generation: 1,
+            keys,
+        })
+    };
+    ProductRings::from_installed(vec![
+        ring(IdPurpose::S3CredentialSeal, seal),
+        ring(IdPurpose::Cp019TokenRoot, token),
+    ])
+    .unwrap()
+}
+
+/// A delivery with one Active member in each ring (key ID 1).
+fn delivered() -> ProductRings {
+    rings(
+        vec![member(1, IdState::Active, SEAL_KEY)],
+        vec![member(1, IdState::Active, TOKEN_KEY)],
+    )
+}
+
+/// Namespace A's store plus the credential's two rows (`0x08` and its `0x45` index), its secret sealed under
+/// `s3-credential-seal` member 1.
+fn store_with_credential() -> MemPolicyStore {
+    let mut m = store_of_a();
+    let rec = S3CredentialRecord {
+        credential_id: credential_id(),
+        access_key_id: AKID.to_owned(),
+        scope: scope(),
+        principal_id: principal(),
+        kind: CredentialKind::Permanent,
+        restriction: None,
+        sealed_secret: seal_secret(
+            &SEAL_KEY,
+            1,
+            scope(),
+            credential_id(),
+            &secret(),
+            &SystemRandom::new(),
+        )
+        .unwrap(),
+        state: CredentialState::Active,
+        credential_generation: CredentialGeneration::new(3).unwrap(),
+        created_at_ms: 1,
+        expires_at_ms: None,
+    };
+    for (k, v) in credential_rows(&rec).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
+/// One `LookupCredential` for `AKID` on endpoint 0x45 at generation 7 through the product adapter over the signed
+/// catalog of world `tag`, with the delivered rings, on the kernel clock reading `read`.
+fn lookup(
+    tag: &str,
+    read: crate::stamp::ReadKernelClock,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, nv_stx_errors::NvStxError> {
+    let w = World::new(tag);
+    let store = w.store(tag, true, &w.meta_ca);
+    let cfg = w.config(tag, Some(w.root.sign_catalog(1, &doc()).unwrap()));
+    let s = source(&cfg, &store, NOW_MS).unwrap();
+    let a = adapter(
+        s.stand_ins,
+        store_with_credential(),
+        s.cluster,
+        std::sync::Arc::new(delivered()),
+        SyncedUpper::new(read),
+    );
+    let req = encode_lookup_credential(&LookupCredential {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        access_key_id: AKID.as_bytes().to_vec(),
+        date: DATE,
+        region: REGION.to_owned(),
+    })
+    .unwrap();
+    let r = block(a.lookup_credential(&lb(), &req));
+    let _ = fs::remove_dir_all(&w.dir);
+    r
+}
+
+/// A read-plan token header of namespace A, valid 30 s past `now_ms`.
+fn plan_header(now_ms: u64) -> TokenHeader {
+    TokenHeader {
+        kind: TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap()),
+        scope: scope(),
+        bucket: Some(BucketId::from_bytes([0x42; 16]).unwrap()),
+        scope_generation: 7,
+        expires_at_ms: NonZeroU64::new(now_ms + 30_000).unwrap(),
+        sealing_key_id: 0,
+    }
+}
+
+fn plan_expect(now_ms: u64) -> Expect {
+    let h = plan_header(now_ms);
+    Expect {
+        kind: h.kind,
+        authority: h.authority,
+        scope: h.scope,
+        bucket: h.bucket,
+        scope_generation: h.scope_generation,
+        now_ms,
+    }
+}
+
+/// ALLOW (SEAM-14 §3.8, R-A): with the delivered `s3-credential-seal` ring and a synchronised kernel clock, the product
+/// adapter derives the date-scoped key: it equals SEAM-14's SigV4 derivation of the secret, for the catalog's principal.
+#[test]
+fn product_meta_lookup_derives_with_the_delivered_seal_ring() {
+    let bytes = lookup("lookup-allow", synced).expect("derived");
+    let ans = decode_credential_answer(&bytes, &scope().namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(ans.principal, principal());
+    assert_eq!(ans.credential.id, credential_id());
+}
+
+/// DENY (SEAM-14 OD-AUZ-05, R-A): the same lookup on an unsynchronised kernel clock, or one whose maximum error is over
+/// 5 s, has no trusted time: `AUZ_TIME_UNTRUSTED`, no key. Never the system clock.
+#[test]
+fn product_meta_lookup_refuses_time_untrusted_when_unsynced() {
+    for (what, read) in [
+        ("unsynced", unsynced as crate::stamp::ReadKernelClock),
+        ("wide error", wide_error),
+    ] {
+        assert_eq!(SyncedUpper::new(read).now_ms(), None, "{what}");
+        let r = lookup(&format!("lookup-{}", what.replace(' ', "-")), read);
+        assert_eq!(
+            r.expect_err(what).code(),
+            nv_stx_errors::auz::AUZ_TIME_UNTRUSTED,
+            "{what}"
+        );
+    }
+    // the R-A reading is the upper bound: point + ceil(2 ms) + 1 ms
+    assert_eq!(
+        SyncedUpper::new(synced).now_ms(),
+        Some(u64::try_from(at_date_ns() / 1_000_000).unwrap() + 3)
+    );
+}
+
+/// DENY (SEAM-14 INV-AUZ-42, SEAM-03 §3.10): with no Active member, nothing is sealed: the credential sealer refuses
+/// and the token root names no sealing member, so CP-019's `TokenSealer` refuses, though the VerifyOnly members still
+/// open. PRESERVE pair: with member 2 Active beside them, both seal under member 2 and the results open.
+#[test]
+fn product_rings_seal_only_with_the_active_member() {
+    let now = NOW_MS;
+    let tokens = TokenSealer::new();
+    let none = rings(
+        vec![member(1, IdState::VerifyOnly, SEAL_KEY)],
+        vec![member(1, IdState::VerifyOnly, TOKEN_KEY)],
+    );
+    assert!(none.seal.holds_ring(scope()), "VerifyOnly still opens");
+    assert_eq!(
+        none.seal
+            .seal_active(scope(), credential_id(), &secret())
+            .unwrap_err(),
+        AuthError::DependencyUnavailable
+    );
+    assert_eq!(none.token_root.active(), None);
+    assert_eq!(
+        tokens
+            .seal(&none.token_root, &plan_header(now), b"plan", now)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::err::ERR_INTERNAL
+    );
+    // PRESERVE
+    let two = rings(
+        vec![
+            member(1, IdState::VerifyOnly, SEAL_KEY),
+            member(2, IdState::Active, OTHER_KEY),
+        ],
+        vec![
+            member(1, IdState::VerifyOnly, TOKEN_KEY),
+            member(2, IdState::Active, OTHER_KEY),
+        ],
+    );
+    let sealed = two
+        .seal
+        .seal_active(scope(), credential_id(), &secret())
+        .unwrap();
+    assert_eq!(sealed.key_id, 2);
+    assert_eq!(
+        *two.seal.open(scope(), credential_id(), &sealed).unwrap(),
+        secret()
+    );
+    assert_eq!(two.token_root.active(), Some(2));
+    let t = tokens
+        .seal(&two.token_root, &plan_header(now), b"plan", now)
+        .unwrap();
+    assert_eq!(
+        nv_stx_types::token::split(&t)
+            .unwrap()
+            .header
+            .sealing_key_id,
+        2
+    );
+    assert_eq!(
+        tokens
+            .open(&two.token_root, &t, &plan_expect(now))
+            .unwrap()
+            .as_slice(),
+        b"plan"
+    );
+}
+
+/// DENY (SEAM-13 §3.19): a Retired member opens nothing: a credential secret sealed under member 1 is refused once
+/// member 1 is Retired (and a ring of Retired members only holds no ring, so every key answers 503 alike), and a plan
+/// token sealed under member 1 no longer opens (`MD_TOKEN_INVALID`). PRESERVE pair: member 1 VerifyOnly opens both.
+#[test]
+fn a_retired_member_opens_nothing() {
+    let now = NOW_MS;
+    let tokens = TokenSealer::new();
+    let sealed = seal_secret(
+        &SEAL_KEY,
+        1,
+        scope(),
+        credential_id(),
+        &secret(),
+        &SystemRandom::new(),
+    )
+    .unwrap();
+    let t = tokens
+        .seal(&delivered().token_root, &plan_header(now), b"plan", now)
+        .unwrap();
+    let with_1 = |state| {
+        rings(
+            vec![
+                member(1, state, SEAL_KEY),
+                member(2, IdState::Active, OTHER_KEY),
+            ],
+            vec![
+                member(1, state, TOKEN_KEY),
+                member(2, IdState::Active, OTHER_KEY),
+            ],
+        )
+    };
+    let retired = with_1(IdState::Retired);
+    assert!(
+        retired
+            .seal
+            .open(scope(), credential_id(), &sealed)
+            .is_err(),
+        "a Retired member opened a secret"
+    );
+    assert_eq!(
+        tokens
+            .open(&retired.token_root, &t, &plan_expect(now))
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_TOKEN_INVALID
+    );
+    let only_retired = rings(
+        vec![member(1, IdState::Retired, SEAL_KEY)],
+        vec![member(1, IdState::Active, TOKEN_KEY)],
+    );
+    assert!(!only_retired.seal.holds_ring(scope()));
+    // PRESERVE
+    let verify = with_1(IdState::VerifyOnly);
+    assert_eq!(
+        *verify.seal.open(scope(), credential_id(), &sealed).unwrap(),
+        secret()
+    );
+    assert_eq!(
+        tokens
+            .open(&verify.token_root, &t, &plan_expect(now))
+            .unwrap()
+            .as_slice(),
+        b"plan"
+    );
+}
+
+// ---- S1.23 P3b: the product start's order (`serve::product_prestart`) -------------------------------------------------
+
+#[cfg(not(feature = "bed-file-identity"))]
+mod start_order {
+    use super::*;
+    use crate::serve::{StartError, product_prestart};
+    use nv_stx_identity::keystore::Zeroizing;
+    use nv_stx_identity::secrets::{
+        RingKey, RingKeyState, RingPurpose, RingScope, ServiceSecretRing, seal_ring,
+    };
+
+    fn at_now() -> (u64, nv_stx_identity::cert::UnixTime) {
+        (
+            NOW_MS,
+            nv_stx_identity::cert::UnixTime::since_unix_epoch(core::time::Duration::from_millis(
+                NOW_MS,
+            )),
+        )
+    }
+
+    /// An lb account uid that is never this process's own.
+    fn lb_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Ok(u32::MAX - 7)
+    }
+
+    fn no_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Err(nv_stx_net::proc_ids::AccountRefusal::Absent)
+    }
+
+    /// This process's own uid as the lb account's (the distinct-uid rule refuses it).
+    fn own_account(_: &str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal> {
+        Ok(nv_stx_net::proc_ids::current().unwrap().euid)
+    }
+
+    /// `store` with both cluster rings sealed to its ring-recipient key by the admission member (P9's step 3).
+    fn with_rings(w: &World, mut s: IdentityStore, tag: &str) -> IdentityStore {
+        let spki = FileKeyStore::open(&s.key_store)
+            .unwrap()
+            .generate(crate::config::DEFAULT_RING_KEY)
+            .unwrap();
+        let (_, si) =
+            crate::acceptor::Identity::load_product_with_source(&s, at_now, "test").unwrap();
+        let serial = si.leaf_serial().to_vec();
+        let mut paths = Vec::new();
+        for (purpose, name) in [
+            (RingPurpose::S3CredentialSeal, "ring-s3"),
+            (RingPurpose::Cp019TokenRoot, "ring-cp019"),
+        ] {
+            let ring = ServiceSecretRing {
+                purpose,
+                scope: RingScope::Cluster,
+                generation: 1,
+                keys: vec![RingKey {
+                    key_id: 1,
+                    state: RingKeyState::Active,
+                    not_after_ms: NOW_MS + 7 * 86_400_000,
+                    secret: Zeroizing::new([0x11; 32]),
+                }],
+            };
+            let p = w.dir.join(format!("{name}-{tag}"));
+            let sealed = seal_ring(&ring, &spki, &serial, |tbs: &[u8]| {
+                w.member
+                    .sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            })
+            .unwrap();
+            fs::write(&p, sealed).unwrap();
+            paths.push(p);
+        }
+        s.secret_rings = Some(crate::config::SecretRings {
+            s3_credential_seal: paths[0].clone(),
+            cp019_token_root: paths[1].clone(),
+        });
+        s
+    }
+
+    /// A start configuration of `w` whose runtime directory is its own scratch (it must stay empty), with topology
+    /// labels, a signed catalog, and PD on a loopback port where nothing listens.
+    fn start_cfg(w: &World, tag: &str) -> StorageConfig {
+        start_cfg_of(w, tag, &doc())
+    }
+
+    /// [`start_cfg`] over the catalog document `catalog`.
+    fn start_cfg_of(w: &World, tag: &str, catalog: &[u8]) -> StorageConfig {
+        let mut cfg = w.config(tag, Some(w.root.sign_catalog(1, catalog).unwrap()));
+        cfg.runtime_dir = w.dir.join(format!("run-{tag}"));
+        fs::create_dir_all(&cfg.runtime_dir).unwrap();
+        cfg.topology = Some(crate::config::TopologyValues {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "storage-0".into(),
+        });
+        // 127.0.0.1 port 9 (discard): nothing listens on a CI host; plaintext is allowed for a loopback PD only
+        cfg.pd_endpoints = vec!["127.0.0.1:9".parse().unwrap()];
+        cfg.tikv_loopback_plaintext = true;
+        cfg
+    }
+
+    fn prestart(
+        cfg: &StorageConfig,
+        store: &IdentityStore,
+        account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    ) -> Result<crate::serve::ProductReady, StartError> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(product_prestart(cfg, store, at_now, account))
+    }
+
+    fn empty(dir: &std::path::Path) -> bool {
+        fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// S1.23 P3b, DENY: an identity refusal is 78 and writes nothing: storage's admission decision replaced by garbage
+    /// refuses at `product_start::check` step 2, before the catalog (its floor file is never created) and before any
+    /// socket file (the runtime directory stays empty); a refused start never reaches READY, which follows the bind.
+    /// The same holds for a missing `[topology]`, a missing lb account and an lb account that is storage's own uid,
+    /// each refused (78) after the identity check and before the META host is dialled.
+    #[test]
+    fn p3b_an_identity_refusal_is_78_and_writes_nothing() {
+        let w = World::new("p3b-id");
+        let store = with_rings(&w, w.store("id", true, &w.meta_ca), "id");
+        let cfg = start_cfg(&w, "id");
+        let floor = cfg.catalog.as_ref().unwrap().floor.clone();
+        let mut bad = store.clone();
+        bad.admission_result = w.dir.join("garbage-decision");
+        fs::write(&bad.admission_result, b"not a decision").unwrap();
+        let e = prestart(&cfg, &bad, lb_account).err().expect("refused");
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(e.to_string().contains("product identity refused"), "{e}");
+        assert!(!floor.exists(), "the catalog floor was written");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        let mut no_topology = cfg.clone();
+        no_topology.topology = None;
+        for (what, c, account) in [
+            ("topology", &no_topology, lb_account as fn(&str) -> _),
+            ("no account", &cfg, no_account),
+            ("own uid", &cfg, own_account),
+        ] {
+            let e = prestart(c, &store, account).err().expect(what);
+            assert_eq!(e.exit_code(), 78, "{what}: {e}");
+            assert!(empty(&c.runtime_dir), "{what}: something was written");
+        }
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b: an unreachable PD is 70 (a restart may fix it), never READY: the identity, rings, catalog, META
+    /// identity, topology and lb account all pass, and the META host's dial to a loopback port where nothing listens
+    /// fails within the connect bound; nothing is bound, so the runtime directory stays empty. PRESERVE pair: the same
+    /// store's identity half passes `product_start::check` (step 6 holds the META identity).
+    #[test]
+    fn p3b_an_unreachable_pd_is_70_and_never_ready() {
+        let w = World::new("p3b-pd");
+        let store = with_rings(&w, w.store("pd", true, &w.meta_ca), "pd");
+        let cfg = start_cfg(&w, "pd");
+        let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
+        assert!(p.meta.is_some(), "step 6 holds the META identity");
+        let e = prestart(&cfg, &store, lb_account).err().expect("refused");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b, #1845 review MED-3: the META credential is checked again immediately before the dial. DENY: a CA file
+    /// that gained a second CA after step 6 refuses (78), never a dial. PRESERVE pair: `p3b_an_unreachable_pd_...`, where
+    /// the unchanged file passes the re-check and the dial is reached (70).
+    #[test]
+    fn p3b_a_meta_ca_file_changed_after_the_check_refuses_before_the_dial() {
+        let w = World::new("p3b-med3");
+        let store = with_rings(&w, w.store("m3", true, &w.meta_ca), "m3");
+        let cfg = start_cfg(&w, "m3");
+        let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
+        let id = p.meta.expect("META identity");
+        let m = store.meta.as_ref().unwrap();
+        let extra = pki::new_root(NOW_S - 3600, NOW_S + 86_400).unwrap();
+        let mut pem = fs::read_to_string(&m.ca).unwrap();
+        pem.push_str(&pki::cert_pem(extra.cert_der()));
+        fs::write(&m.ca, pem).unwrap();
+        let rings = ProductRings::from_installed(p.rings).unwrap();
+        let r = block(build(&cfg, &id, p.catalog, std::sync::Arc::new(rings)));
+        match r {
+            Err(ProductRefused::Config(why)) => {
+                assert!(why.starts_with("identity.store.metadata"), "{why}");
+            }
+            Err(other) => panic!("not the re-check's refusal: {other}"),
+            Ok(_) => panic!("built over a changed CA file"),
+        }
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b-2 S5, DENY: a product start whose signed catalog has no `holders[]` row for storage's own verified
+    /// node has no instance for its exec server (ResolveRead's candidate could never reach it), so it is refused 78
+    /// before the META host is dialled, and nothing is written. One input each: a catalog with no `holders[]` row, one
+    /// whose row names another node, and no catalog at all. ALLOW pair: the same start whose catalog names this node
+    /// passes the check and reaches the dial (70 on the loopback port where nothing listens), as
+    /// `p3b_an_unreachable_pd_is_70_and_never_ready`.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn product_start_without_a_holders_row_refuses_78() {
+        let w = World::new("s5-holders");
+        let store = with_rings(&w, w.store("h", true, &w.meta_ca), "h");
+        let mut no_catalog = start_cfg(&w, "h-none");
+        no_catalog.catalog = None;
+        for (what, cfg) in [
+            (
+                "no holders row",
+                start_cfg_of(&w, "h-empty", &doc_holding(None)),
+            ),
+            (
+                "another node's row",
+                start_cfg_of(&w, "h-other", &doc_holding(Some([0x3C; 16]))),
+            ),
+            ("no catalog", no_catalog),
+        ] {
+            let e = prestart(&cfg, &store, lb_account).err().expect(what);
+            assert_eq!(e.exit_code(), 78, "{what}: {e}");
+            assert!(e.to_string().contains("holders[]"), "{what}: {e}");
+            assert!(empty(&cfg.runtime_dir), "{what}: something was written");
+        }
+        // ALLOW: this node's row passes the check; the start goes on to the dial
+        let cfg = start_cfg(&w, "h-row");
+        let e = prestart(&cfg, &store, lb_account).err().expect("no PD");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
+        let _ = fs::remove_dir_all(&w.dir);
+    }
 }
