@@ -29,6 +29,7 @@ use nv_stx_metadata::lb_adapter::{
     MembershipFact, NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit,
     ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
 };
+use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
     BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch,
@@ -255,6 +256,8 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         bucket_owner: bucket_ctx
             .as_ref()
             .map(|_| PrincipalId::from_bytes(b16(0x5A)).unwrap()),
+        // S4.6 slice 2: an answered bucket carries its versioning (the reference's default, 1 Unversioned)
+        bucket_versioning: bucket_ctx.as_ref().map(|_| Versioning::Unversioned),
         bucket: bucket_ctx,
         namespace_owner: None,
         // 0.25: the view's policy generation is the NsPolicy stripe 3 answer above (11)
@@ -271,6 +274,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         bucket_owner: None,
         namespace_owner: None,
         namespace_authority: view(pg),
+        bucket_versioning: None,
     }
 }
 
@@ -526,6 +530,22 @@ fn run(c: &Case) -> Result<(), String> {
                     namespace_authority: provider_view(),
                     ..policy_answer(Some(bucket_context(false)))
                 },
+                // S4.6 slice 2: field 7, Enabled (2) and Suspended (3)
+                "policy-state-answer-versioning-enabled"
+                | "policy-state-answer-versioning-suspended" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    bucket_versioning: Some(if c.name.ends_with("enabled") {
+                        Versioning::Enabled
+                    } else {
+                        Versioning::Suspended
+                    }),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 other => panic!("no expected value for {other}"),
             };
             assert_eq!(v, want, "{}", c.name);
@@ -596,8 +616,11 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*), and §12 four more
     // (ca-gen-absent, ca-gen-0, ca-membership-2pow32plus1, ca-kind-trailing); ListBuckets (C2 method 11) adds three ok
     // cases (a request, a two-bucket and an empty answer) and 18 rejects (lb-*, lba-*, lba-zero-policy-generation
-    // included)
-    assert_eq!((ok.len(), bad.len()), (24, 124), "case set changed");
+    // included); S4.6 slice 2 (field 7) adds two ok answers (Enabled, Suspended) and four rejects (pa-versioning-*,
+    // pa-bucket-without-versioning)
+    assert_eq!((ok.len(), bad.len()), (26, 128), "case set changed");
+    let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
+    assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()
@@ -975,7 +998,9 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
         decode_list_objects, decode_list_objects_answer, encode_list_objects,
         encode_list_objects_answer,
     };
-    use nv_stx_metadata::lb_adapter::{ListEntry, ListObjects, ListObjectsAnswer};
+    use nv_stx_metadata::lb_adapter::{
+        EntryVersion, ListEntry, ListObjects, ListObjectsAnswer, VersionListing, VersionMarker,
+    };
     let req = ListObjects {
         ctx: ctx(),
         bucket: bucket(),
@@ -985,9 +1010,38 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
         continuation: Some(vec![7; 40]),
         max_keys: 1_000,
         encoding_url: true,
+        versions: None,
     };
     let bytes = encode_list_objects(&req).unwrap();
     assert_eq!(decode_list_objects(&bytes).unwrap(), req);
+    // S4.6 slice 3b: the versions mode round-trips with no marker, `null` and a generation
+    for after in [
+        None,
+        Some(VersionMarker::Null),
+        Some(VersionMarker::Generation(
+            nv_stx_types::id::InternalGenerationId::from_bytes(b16(0x42)).unwrap(),
+        )),
+    ] {
+        let v = ListObjects {
+            versions: Some(VersionListing { after }),
+            ..req.clone()
+        };
+        assert_eq!(
+            decode_list_objects(&encode_list_objects(&v).unwrap()).unwrap(),
+            v
+        );
+    }
+    // DENY: a version marker without a key marker
+    assert!(
+        encode_list_objects(&ListObjects {
+            start_after: Vec::new(),
+            versions: Some(VersionListing {
+                after: Some(VersionMarker::Null)
+            }),
+            ..req.clone()
+        })
+        .is_err()
+    );
     // the key bytes are customer data: never in Debug
     assert!(!format!("{req:?}").contains("photos"));
     // DENY: max_keys above 1,000, an empty token, a prefix that is not UTF-8
@@ -1013,6 +1067,7 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
             logical_length: 5,
             etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),
             last_modified_ms: 1_700_000_000_000,
+            version: None,
         }],
         common_prefixes: vec![b"photos/2026/".to_vec()],
         is_truncated: true,
@@ -1020,6 +1075,49 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
     };
     let bytes = encode_list_objects_answer(&ans).unwrap();
     assert_eq!(decode_list_objects_answer(&bytes).unwrap(), ans);
+    // S4.6 slice 3b: a versions page's entries carry their version, and a delete marker has no length or ETag
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes(b16(0x42)).unwrap();
+    let marker = ListEntry {
+        key: b"photos/a.jpg".to_vec(),
+        logical_length: 0,
+        etag: Vec::new(),
+        last_modified_ms: 1_700_000_000_001,
+        version: Some(EntryVersion {
+            generation: g,
+            null: false,
+            latest: true,
+            delete_marker: true,
+        }),
+    };
+    let versioned = ListObjectsAnswer {
+        entries: vec![
+            marker.clone(),
+            ListEntry {
+                version: Some(EntryVersion {
+                    generation: nv_stx_types::id::InternalGenerationId::from_bytes(b16(0x41))
+                        .unwrap(),
+                    null: true,
+                    latest: false,
+                    delete_marker: false,
+                }),
+                ..ans.entries[0].clone()
+            },
+        ],
+        ..ans.clone()
+    };
+    let bytes = encode_list_objects_answer(&versioned).unwrap();
+    assert_eq!(decode_list_objects_answer(&bytes).unwrap(), versioned);
+    // DENY: a delete marker with a length
+    assert!(
+        encode_list_objects_answer(&ListObjectsAnswer {
+            entries: vec![ListEntry {
+                logical_length: 1,
+                ..marker
+            }],
+            ..ans.clone()
+        })
+        .is_err()
+    );
     // DENY: a token without truncation, truncation without a token
     for bad in [
         ListObjectsAnswer {

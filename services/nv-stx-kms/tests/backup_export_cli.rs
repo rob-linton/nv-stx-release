@@ -252,8 +252,11 @@ fn genesis(tag: &str) -> Authority {
         signer_key_id: ausk_key_id,
         public_key: &ausk_public,
     }];
+    // serve's layout: the store below <state>/state
+    let store_dir = state.0.join("state");
+    fs::create_dir(&store_dir).unwrap();
     let store = Store::genesis(
-        &state.0,
+        &store_dir,
         &OpenOptions::new(authority, software()),
         &pinned,
         Arc::new(TestSek(*sek)),
@@ -868,4 +871,140 @@ fn verify_refuses_a_bundle_whose_header_floor_is_below_its_manifest() {
         stdout(&v),
         "backup verify verdict=REFUSED reason=min-software-below-floor\n"
     );
+}
+
+/// Runs `backup restore` with each share file opened by the shell onto descriptor 3, 4, ... (S4.14 slice 3).
+fn restore(bundle: &Path, public: &Path, state: &Path, out: &Path, shares: &[&Path]) -> Output {
+    assert!(shares.len() <= 5, "descriptors 3..=7");
+    let mut script = String::from(
+        r#"exec "$0" backup restore --in "$1" --ausk-public "$2" --state "$3" --ausk-public-out "$4""#,
+    );
+    for i in 0..shares.len() {
+        script.push_str(&format!(" --share-fd {}", 3 + i));
+    }
+    for i in 0..shares.len() {
+        script.push_str(&format!(r#" {}<"${{{}}}""#, 3 + i, 5 + i));
+    }
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg(BIN)
+        .arg(bundle)
+        .arg(public)
+        .arg(state)
+        .arg(out)
+        .args(shares)
+        .output()
+        .unwrap()
+}
+
+/// S4.14 slice 3 (SEAM-22 §3.21 R3), the user's whole loop through the binary. ALLOW: export with two shares, restore
+/// into a fresh state directory with two other shares of the same officers (epoch + 1, a new member and AuSK, every
+/// version reported lost), then export the restored member and `backup verify` that bundle under the new AuSK file.
+/// DENY (keys): a restore onto the restored member (`existing-state`), with one share (`too-few-shares`) and with a
+/// share of another authority's officer (`arr-mismatch`); none of them writes a state file or an AuSK file.
+#[test]
+fn restore_rebuilds_the_member_and_its_bundle_verifies_under_the_new_ausk() {
+    let a = genesis("restore");
+    let b = genesis("restore-foreign");
+    let out_dir = Tmp::new("restore-out");
+    let bundle = out_dir.0.join("bundle.v1");
+    let o = export(&a.state.0, &bundle, &[&a.share_files[0], &a.share_files[1]]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    let card = Tmp::new("restore-card");
+    let keys = Tmp::new("restore-keys");
+    let public = keys.0.join("ausk.pub");
+    let o = restore(
+        &bundle,
+        &a.ausk_public_file,
+        &card.0,
+        &public,
+        &[&a.share_files[2], &a.share_files[1]],
+    );
+    let line = stdout(&o);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{line} {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(field(&line, "verdict"), "RESTORED\n");
+    assert_eq!(field(&line, "authority"), hex(&a.m.authority_id.0));
+    assert_eq!(field(&line, "epoch"), (a.m.epoch + 1).to_string());
+    // S4.14 slice 4: the export writes layout 2, whose records restore every version
+    assert_eq!(field(&line, "lost_versions"), "0");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(stderr.matches("lost_version tenant=").count(), 0);
+    let new_public = fs::read(&public).unwrap();
+    assert_eq!(new_public.len(), 97);
+    assert_ne!(new_public, a.ausk_public);
+    let mut names = card.entries();
+    names.sort();
+    assert_eq!(names, ["state", "unseal"]);
+
+    let again = out_dir.0.join("restored.v1");
+    let o = export(&card.0, &again, &[&a.share_files[0], &a.share_files[2]]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = verify(&again, &public);
+    assert_eq!(v.status.code(), Some(0), "{}", stdout(&v));
+    // the old AuSK no longer verifies the restored member's bundle
+    assert_eq!(verify(&again, &a.ausk_public_file).status.code(), Some(1));
+
+    for (shares, reason) in [
+        (vec![&a.share_files[0]], "too-few-shares"),
+        (vec![&a.share_files[0], &b.share_files[1]], "arr-mismatch"),
+    ] {
+        let fresh = Tmp::new("restore-deny");
+        let keys = Tmp::new("restore-deny-keys");
+        let shares: Vec<&Path> = shares.iter().map(|p| p.as_path()).collect();
+        let o = restore(
+            &bundle,
+            &a.ausk_public_file,
+            &fresh.0,
+            &keys.0.join("ausk.pub"),
+            &shares,
+        );
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            stdout(&o),
+            format!("backup restore verdict=REFUSED reason={reason}\n")
+        );
+        assert!(
+            fresh.entries().is_empty(),
+            "{reason}: {:?}",
+            fresh.entries()
+        );
+        assert!(keys.entries().is_empty(), "{reason}: {:?}", keys.entries());
+    }
+    let keys2 = Tmp::new("restore-twice-keys");
+    let o = restore(
+        &bundle,
+        &a.ausk_public_file,
+        &card.0,
+        &keys2.0.join("ausk.pub"),
+        &[&a.share_files[0], &a.share_files[1]],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        stdout(&o),
+        "backup restore verdict=REFUSED reason=existing-state\n"
+    );
+    assert!(keys2.entries().is_empty());
+    assert_eq!(fs::read(&public).unwrap(), new_public);
 }

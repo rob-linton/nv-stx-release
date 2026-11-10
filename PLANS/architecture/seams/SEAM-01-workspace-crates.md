@@ -147,7 +147,7 @@ providers/ cp-005-backup/  cp-006-telemetry-export/  cp-009-dedup/  cp-010-compr
            cp-018-authz/  cp-019-tikv-metadata/  cp-020-rack-telemetry/  cp-021-s3/  cp-022-kms-adapters/
            cp-023-admin/  authn-reference/                                                               (L5)
 plugins/   Cargo.toml (nested workspace, OD-WS-05)  cp-001-notifications/  cp-002-inventory/  cp-003-bulk-jobs/
-           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/                                  (L6)
+           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/  pdk-probe/                      (L6)
 native/nvidia-shim/         C/C++ noexcept wrappers + C header (SEAM-10)
 native/include/             header-only shared FFI declarations, *.h only (SEAM-10; INV-WS-02, 0.40)
 packaging/  systemd units, sysusers.d/tmpfiles.d, core-only .deb recipe (SEAM-19) (proposed here)
@@ -261,7 +261,13 @@ these slugs [PROPOSED]: `framework` (framework and developer tooling), `processi
 `identity-metadata` (CP-018, CP-019), `protocol-key` (CP-021, CP-022) and `admin-billing` (CP-023). The 23 CP
 identifiers are required first-party deliverables, one package/provider crate each [ARCH] (CPD L5); CP-005,
 CP-006 and CP-009..CP-023 are privileged product providers under `providers/`, CP-001..CP-004, CP-007 and
-CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129).
+CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129). `plugins/pdk-probe/` (package
+`nv-stx-pdk-probe`, layer L6, no `cp` key) is the small first-party plugin that exercises the PDK tools during
+construction [ARCH] (MVP §21 L1561), kept as a permanent PDK conformance consumer and separate from CP-007
+[PROPOSED] (DEV-1 WP-D1-08, OQ-D1-06; registered on main by #1790 at cdde2a6f5, which carries #1672's commit). Every
+L6 rule applies to it unchanged: only the SDK crates (INV-WS-17), no `unsafe` (INV-WS-03), never linked by another
+package (INV-WS-60 R3). Its `put.admit` continues only for a PUT with non-empty `probe-id` user metadata, and storage's
+`[dev_worker]` gate runs it through the worker supervisor (a local development launch, never isolation evidence).
 
 ### 3.3 Layering DAG
 
@@ -622,6 +628,17 @@ the kernel's own code calls no crypto, and no normal graph gains an `aws-lc-rs` 
 enables the feature since WP-D0-16 P5-3d-3a (0.78) for `accept_decision`, with no `issue()` call before P5-3d-3b, which
 wires the issuer (the lb unit test `p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b` scans its sources for one);
 `[kernel-features]` grants it first.
+[PROPOSED] (P9 9b-2a, nv-stx's SEAM-02 Q3 ruling; on main through #1848 at 3c1ff9d3c) The kernel feature
+`bootstrap-mint` (implies `object`) is granted by `[kernel-features]` to `nv-stx-storage` alone, which enables it only
+through its `first-tenant` feature. Under it the storage marker admits `TenantId` 0x0001 and `NamespaceId` 0x0002
+(`ids::STORAGE_BOOTSTRAP_ISSUED`), drawn only by `nv_stx_kernel::bootstrap::draw_first_tenant_ids`. `check-layers`
+refuses any other enabler (INV-WS-40; also a package with no `[kernel-features]` row, and a kernel feature implying
+it), an `ids::mint` turbofish naming `TenantKind`/`NamespaceKind` outside the kernel's `src/bootstrap.rs` in every
+target, and a product call of `draw_first_tenant_ids` outside `BOOTSTRAP_CALLERS` (today only nv-stx-storage's
+`src/first_tenant.rs`). Test: `p9_bootstrap_mint_is_storage_only_and_drawn_in_one_place`.
+[PROPOSED] (S6.25 (F); on main through #1745 at ab7a80547) The kernel feature `outbox-scan-mint` is likewise granted to
+`nv-stx-storage` alone, which enables it only through `bed-config-source` (its one caller, the committed feed, is
+bed-only): it mints SEAM-14 §3.16.1's `OutboxScanGrant`.
 The sealed kernel feature `test-doubles` (0.39) is not a product feature and is not listed there: `[mint.dev-only]`
 governs it instead, and its rule is stricter. `nv-stx-object-io` is the object
 engine that sequences staging, protection and commit and calls `kernel::publication` for every

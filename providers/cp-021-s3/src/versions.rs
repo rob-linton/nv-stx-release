@@ -7,6 +7,12 @@
 //! (`0x19`) is not read, because an unversioned overwrite leaves the old generation's row, which S3 must never show as
 //! a historical version ([ARCH] MVP §6 L494, §3.12). Versioned buckets read it when they exist.
 //!
+//! S4.6 slice 3b: a versioned (Enabled or Suspended) bucket's page comes from CP-019's versions mode instead: each
+//! row carries its [`RowVersion`] (public ID, `IsLatest`, delete marker), a key's versions newest first, a delete
+//! marker rendered as `<DeleteMarker>` with no ETag or size, and `NextVersionIdMarker` naming the last returned
+//! version. nv-stx-lb passes `version-id-marker` to CP-019, which resumes after that version of the `key-marker`'s
+//! key. What follows describes the unversioned page.
+//!
 //! Markers are client-visible keys (§3.13): `key-marker` resumes after that key; `version-id-marker` needs a
 //! `key-marker` and must be a canonical `versionId` (SEAM-02 OD-DM-02 (a)). With only `null` versions, every version of
 //! the marker's key is at or before the marker, so the page resumes after the key whichever version it names. A
@@ -133,9 +139,23 @@ pub fn versions_query(raw: &[u8]) -> Result<VersionsArgs, S3Error> {
     Ok(a)
 }
 
-/// One listed object: its `null` version, the latest.
+/// (S4.6 slice 3b) What a versioned bucket's row says of its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowVersion {
+    /// The public version ID (SEAM-02 OD-DM-02 (a)): `null`, or `1` + the 26-character base32 of the generation.
+    pub id: PublicVersionId,
+    /// The key's current version (`IsLatest`).
+    pub latest: bool,
+    /// A delete marker: rendered as `<DeleteMarker>`, with no ETag or size.
+    pub delete_marker: bool,
+}
+
+/// One listed version: an unversioned bucket's object (its `null` version, the latest; `version` `None`), or (S4.6
+/// slice 3b) one version of a versioned bucket's key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VersionRow {
+    /// `None`: the key's `null` version and the latest (an unversioned bucket's head).
+    pub version: Option<RowVersion>,
     /// The exact key.
     pub key: Vec<u8>,
     /// The logical length.
@@ -207,18 +227,33 @@ pub fn versions_document(
     if count > usize::from(args.max_keys) {
         return Err(internal("count"));
     }
-    if !ascending(page.versions.iter().map(|v| v.key.as_slice()))
-        || !ascending(page.common_prefixes.iter().map(Vec::as_slice))
-    {
+    // S4.6 slice 3b: a versioned bucket lists each key's versions together (newest first), so its keys only never
+    // descend; an unversioned bucket's rows are one per key
+    let versioned = page.versions.iter().any(|v| v.version.is_some());
+    if versioned && page.versions.iter().any(|v| v.version.is_none()) {
+        return Err(internal("mixed rows"));
+    }
+    let keys_in_order = if versioned {
+        page.versions.windows(2).all(|w| match w {
+            [a, b] => a.key <= b.key,
+            _ => true,
+        })
+    } else {
+        ascending(page.versions.iter().map(|v| v.key.as_slice()))
+    };
+    if !keys_in_order || !ascending(page.common_prefixes.iter().map(Vec::as_slice)) {
         return Err(internal("order"));
     }
     // Per SEAM-07 §3.13, the next marker is the last *returned* key or common prefix, never a scanned hidden key
-    let last_version = page.versions.last().map(|v| v.key.as_slice());
+    let last_version = page.versions.last();
     let last_prefix = page.common_prefixes.last().map(Vec::as_slice);
     let next = match (last_version, last_prefix) {
-        (Some(v), Some(p)) if p > v => Some((p, false)),
-        (Some(v), _) => Some((v, true)),
-        (None, Some(p)) => Some((p, false)),
+        (Some(v), Some(p)) if p > v.key.as_slice() => Some((p, None)),
+        (Some(v), _) => Some((
+            v.key.as_slice(),
+            Some(v.version.map_or(PublicVersionId::Null, |r| r.id)),
+        )),
+        (None, Some(p)) => Some((p, None)),
         (None, None) => None,
     };
     if page.is_truncated && next.is_none() {
@@ -240,13 +275,13 @@ pub fn versions_document(
     }
     b.push_str("</VersionIdMarker>");
     if page.is_truncated
-        && let Some((name, is_version)) = next
+        && let Some((name, version)) = next
     {
         b.push_str("<NextKeyMarker>");
         name_text(name, url, &mut b)?;
         b.push_str("</NextKeyMarker>");
-        if is_version {
-            b.push_str("<NextVersionIdMarker>null</NextVersionIdMarker>");
+        if let Some(id) = version {
+            b.push_str(&format!("<NextVersionIdMarker>{id}</NextVersionIdMarker>"));
         }
     }
     b.push_str(&format!("<MaxKeys>{}</MaxKeys>", args.max_keys));
@@ -264,22 +299,42 @@ pub fn versions_document(
         "<IsTruncated>false</IsTruncated>"
     });
     for v in &page.versions {
-        let etag = core::str::from_utf8(&v.etag).map_err(|_| internal("etag"))?;
         let time = iso8601_ms(v.last_modified_ms).ok_or_else(|| internal("time"))?;
-        b.push_str("<Version><Key>");
-        name_text(&v.key, url, &mut b)?;
         // Per SEAM-07 §3.12, an unversioned bucket's only version is `null`, and it is the latest
-        b.push_str("</Key><VersionId>null</VersionId><IsLatest>true</IsLatest><LastModified>");
+        let r = v.version.unwrap_or(RowVersion {
+            id: PublicVersionId::Null,
+            latest: true,
+            delete_marker: false,
+        });
+        let element = if r.delete_marker {
+            "DeleteMarker"
+        } else {
+            "Version"
+        };
+        b.push_str(&format!("<{element}><Key>"));
+        name_text(&v.key, url, &mut b)?;
+        b.push_str(&format!(
+            "</Key><VersionId>{}</VersionId><IsLatest>{}</IsLatest><LastModified>",
+            r.id, r.latest
+        ));
         b.push_str(&time);
-        b.push_str("</LastModified><ETag>");
-        crate::adapter::xml_text(etag, &mut b);
-        b.push_str(&format!("</ETag><Size>{}</Size>", v.size));
+        b.push_str("</LastModified>");
+        // a delete marker has no bytes: no ETag, size or storage class (S3's DeleteMarkerEntry)
+        if !r.delete_marker {
+            let etag = core::str::from_utf8(&v.etag).map_err(|_| internal("etag"))?;
+            b.push_str("<ETag>");
+            crate::adapter::xml_text(etag, &mut b);
+            b.push_str(&format!("</ETag><Size>{}</Size>", v.size));
+        }
         if let Some(id) = owner_id.filter(|id| !id.is_empty()) {
             b.push_str("<Owner><ID>");
             crate::adapter::xml_text(id, &mut b);
             b.push_str("</ID></Owner>");
         }
-        b.push_str("<StorageClass>STANDARD</StorageClass></Version>");
+        if !r.delete_marker {
+            b.push_str("<StorageClass>STANDARD</StorageClass>");
+        }
+        b.push_str(&format!("</{element}>"));
     }
     for p in &page.common_prefixes {
         b.push_str("<CommonPrefixes><Prefix>");

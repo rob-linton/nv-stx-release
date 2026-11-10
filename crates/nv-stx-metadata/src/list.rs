@@ -15,12 +15,13 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, UploadId};
 
 use crate::authority::{
-    FAMILY_MULTIPART_PART, FAMILY_MULTIPART_UPLOAD, FAMILY_OBJECT_HEAD, MdError,
+    FAMILY_MULTIPART_PART, FAMILY_MULTIPART_UPLOAD, FAMILY_OBJECT_HEAD,
+    FAMILY_OBJECT_VERSION_ORDER, MdError,
 };
 use crate::key::{self, KeyBuf, KeyRange, esc_into};
 use crate::lb_adapter::{
-    LIST_TOKEN_MAX, ListEntry, ListPartsAnswer, ListUploads, ListUploadsAnswer, PartEntry,
-    UploadEntry, after_upload_markers,
+    EntryVersion, LIST_TOKEN_MAX, ListEntry, ListPartsAnswer, ListUploads, ListUploadsAnswer,
+    PartEntry, UploadEntry, after_upload_markers,
 };
 use crate::records::publication::{EntryKind, ObjectHead};
 use crate::token::{ListSubKind, ResumeFlags};
@@ -36,6 +37,8 @@ pub const ANSWER_MAX: usize = 48 * 1024;
 pub const ITEMS_BUDGET: usize = ANSWER_MAX - LIST_TOKEN_MAX - 64;
 /// The proto overhead of one encoded entry beyond its key and ETag bytes (tags, lengths, two varints).
 const ENTRY_OVERHEAD: usize = 40;
+/// (S4.6 slice 3b) What a versions-page entry adds: the 16-byte generation and three flags, with their tags.
+const VERSION_OVERHEAD: usize = 24;
 /// The proto overhead of one encoded common prefix beyond its bytes.
 const PREFIX_OVERHEAD: usize = 4;
 
@@ -56,9 +59,207 @@ pub struct HeadScan {
     family: Vec<u8>,
     /// `H`: the family header + the bucket.
     h: Vec<u8>,
+    /// (S4.6 slice 3b) A versions page: its positions are `(bucket, key, inv_u64(version_seq))` under a `0x19` header
+    /// (each key's versions newest first), never a store key; the store is read through the bucket's heads and each
+    /// key's object-grouped ObjectVersionOrder rows ([`HeadScan::heads`], [`HeadScan::order_range`]).
+    order: Option<OrderSpace>,
+}
+
+/// (S4.6 slice 3b) What a versions page reads the store with: the scope's IDs and the bucket, and the head scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrderSpace {
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    bucket: [u8; 16],
+    heads: Box<HeadScan>,
+}
+
+/// (S4.6 slice 3b) Where a versions page starts reading the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionsStart {
+    /// The head scan from this head-space position: each head's versions from its newest.
+    Heads(Vec<u8>),
+    /// Within `key`'s versions from this ObjectVersionOrder position, then the heads after `key`.
+    InKey { key: Vec<u8>, from: Vec<u8> },
 }
 
 impl HeadScan {
+    /// (S4.6 slice 3b) A versions page of `bucket` under `ns`: every version of each key, newest first. The key is the
+    /// first component after the bucket, as in a head key, so every prefix, delimiter and resume position is the head
+    /// scan's with the version sequence after the key.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero ID.
+    pub fn versions(ns: &NamespaceScope, bucket: &BucketId) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
+        let mut k = KeyBuf::namespace(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            FAMILY_OBJECT_VERSION_ORDER,
+        )?;
+        let family = k.as_bytes().to_vec();
+        k.id(bucket.as_bytes())?;
+        Ok(Self {
+            family,
+            h: k.as_bytes().to_vec(),
+            order: Some(OrderSpace {
+                tenant: *ns.tenant.as_bytes(),
+                namespace: *ns.namespace.as_bytes(),
+                bucket: *bucket.as_bytes(),
+                heads: Box::new(Self::new(ns, bucket)?),
+            }),
+        })
+    }
+
+    /// (S4.6 slice 3b) The bucket's head scan, which a versions page reads its keys with.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on a head scan.
+    pub fn heads(&self) -> Result<&Self, MdError> {
+        self.order
+            .as_ref()
+            .map(|o| o.heads.as_ref())
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())
+    }
+
+    /// (S4.6 slice 3b) Key `k`'s ObjectVersionOrder rows in its object group (§3.4.4 `(bucket, key, version_seq)`),
+    /// from `from` (an [`VersionsStart::InKey`] position) or the newest.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec; `ERR_INTERNAL` on a head scan.
+    pub fn order_range(&self, k: &[u8], from: Option<&[u8]>) -> Result<KeyRange, MdError> {
+        let o = self
+            .order
+            .as_ref()
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())?;
+        // SEAM-03 INV-MD-07: both bounds extend this key's group header in the request's bucket and namespace
+        let start = KeyBuf::object_group(
+            &o.tenant,
+            &o.namespace,
+            &o.bucket,
+            k,
+            FAMILY_OBJECT_VERSION_ORDER,
+        )?
+        .finish()?;
+        let end = key::strinc(&start)?;
+        let start = match from {
+            Some(f) if f.starts_with(&start) => f.to_vec(),
+            Some(_) => return Err(MdError::builder(err::ERR_INTERNAL).build()),
+            None => start,
+        };
+        Ok(KeyRange { start, end })
+    }
+
+    /// (S4.6 slice 3b) The version sequence of stored ObjectVersionOrder row `raw` of key `k`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a row outside `k`'s order rows in this bucket (a scan never returns one: a store fault).
+    pub fn order_row_seq(&self, k: &[u8], raw: &[u8]) -> Result<u64, MdError> {
+        let r = self.order_range(k, None)?;
+        // SEAM-03 INV-MD-07: a scanned row outside the requested key's group is a fault, never listed
+        let tail = raw.strip_prefix(r.start.as_slice()).ok_or_else(malformed)?;
+        let b: [u8; 8] = tail.try_into().map_err(|_| malformed())?;
+        Ok(!u64::from_be_bytes(b))
+    }
+
+    /// (S4.6 slice 3b) The page position of version `version_seq` of key `k`.
+    #[must_use]
+    pub fn version_position(&self, k: &[u8], version_seq: u64) -> Vec<u8> {
+        let mut pos = self.h.clone();
+        esc_into(&mut pos, k, true);
+        pos.extend_from_slice(&(!version_seq).to_be_bytes());
+        pos
+    }
+
+    /// (S4.6 slice 3b) Where the store is read from for page position `pos`: inside a key's versions when `pos` names
+    /// a version of a key (exclusive with its trailing `0x00`), else the head scan from the same position in head
+    /// space (a prefix start, a delimiter skip, or past every version of a key).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec; `ERR_INTERNAL` on a head scan or a position outside the bucket.
+    pub fn versions_start(&self, pos: &[u8]) -> Result<VersionsStart, MdError> {
+        let o = self
+            .order
+            .as_ref()
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())?;
+        // relative to the family header: a whole-bucket range ends at strinc(H), past the bucket ID itself
+        let rest = pos
+            .strip_prefix(self.family.as_slice())
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())?;
+        let inside = pos.starts_with(self.h.as_slice()) && pos.len() > self.h.len();
+        let in_key = inside
+            .then(|| key::read_header(pos).ok())
+            .flatten()
+            .and_then(|(_, mut r)| {
+                r.id().ok()?;
+                let k = r.esc().ok()?;
+                let seq = r.inv_u64().ok()?;
+                let exclusive = match r.byte() {
+                    Ok(0x00) => r.finish().is_ok().then_some(true)?,
+                    Ok(_) => return None,
+                    Err(_) => false,
+                };
+                Some((k, seq, exclusive))
+            });
+        if let Some((k, seq, exclusive)) = in_key
+            && !k.is_empty()
+        {
+            let mut from = KeyBuf::object_group(
+                &o.tenant,
+                &o.namespace,
+                &o.bucket,
+                &k,
+                FAMILY_OBJECT_VERSION_ORDER,
+            )?;
+            from.inv_u64(seq);
+            let mut from = from.finish()?;
+            if exclusive {
+                from.push(0x00);
+            }
+            return Ok(VersionsStart::InKey { key: k, from });
+        }
+        let mut heads = o.heads.family.clone();
+        heads.extend_from_slice(rest);
+        Ok(VersionsStart::Heads(heads))
+    }
+
+    /// (S4.6 slice 3b) The first position after every version of key `k` (a `key-marker` with no version marker).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec.
+    pub fn after_all_versions(&self, k: &[u8]) -> Result<Vec<u8>, MdError> {
+        Ok(key::skip_key(&self.h, k)?)
+    }
+
+    /// (S4.6 slice 3b) The first position after version `version_seq` of key `k`: its older versions, then the next
+    /// keys.
+    #[must_use]
+    pub fn after_version(&self, k: &[u8], version_seq: u64) -> Vec<u8> {
+        let mut pos = self.version_position(k, version_seq);
+        pos.push(0x00);
+        pos
+    }
+
+    /// (S4.6 slice 3b) The object key and version sequence of page position `raw` ([`HeadScan::version_position`]).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a position outside `H` or not a version's.
+    pub fn version_of(&self, raw: &[u8]) -> Result<(Vec<u8>, u64), MdError> {
+        if self.order.is_none() || !raw.starts_with(self.h.as_slice()) || raw.len() <= self.h.len()
+        {
+            return Err(malformed());
+        }
+        let (_, mut r) = key::read_header(raw).map_err(|_| malformed())?;
+        r.id().map_err(|_| malformed())?;
+        let k = r.esc().map_err(|_| malformed())?;
+        let seq = r.inv_u64().map_err(|_| malformed())?;
+        r.finish().map_err(|_| malformed())?;
+        if k.is_empty() {
+            return Err(malformed());
+        }
+        Ok((k, seq))
+    }
+
     /// The heads of `bucket` under `ns`.
     ///
     /// # Errors
@@ -75,6 +276,7 @@ impl HeadScan {
         Ok(Self {
             family,
             h: k.as_bytes().to_vec(),
+            order: None,
         })
     }
 
@@ -97,6 +299,9 @@ impl HeadScan {
     /// # Errors
     /// `MD_VALUE_MALFORMED` for a key outside `H` or not a head key (a scan never returns one: a store fault).
     pub fn key_of(&self, raw: &[u8]) -> Result<Vec<u8>, MdError> {
+        if self.order.is_some() {
+            return self.version_of(raw).map(|(k, _)| k);
+        }
         // SEAM-03 INV-MD-07: a scanned key outside the requested bucket's header is a fault, never listed
         let rest = raw.strip_prefix(self.h.as_slice()).ok_or_else(malformed)?;
         let (_, mut r) = key::read_header(raw).map_err(|_| malformed())?;
@@ -151,13 +356,25 @@ impl HeadScan {
 /// excluded (SEAM-07 §3.13).
 #[must_use]
 pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8], encoding_url: bool) -> Vec<u8> {
+    list_fingerprint_input(ListSubKind::ListObjectsV2, prefix, delimiter, encoding_url)
+}
+
+/// [`query_fingerprint_input`] for list kind `kind` (S4.6 slice 3b: `ListVersions` for a versions page, so a token
+/// never crosses between a head page and a versions page).
+#[must_use]
+pub fn list_fingerprint_input(
+    kind: ListSubKind,
+    prefix: &[u8],
+    delimiter: &[u8],
+    encoding_url: bool,
+) -> Vec<u8> {
     let mut v = Vec::with_capacity(
         prefix
             .len()
             .saturating_add(delimiter.len())
             .saturating_add(6),
     );
-    v.push(ListSubKind::ListObjectsV2 as u8);
+    v.push(kind as u8);
     v.push(u8::from(encoding_url));
     for part in [prefix, delimiter] {
         // both are at most 1,024 bytes (the request's shape check)
@@ -428,9 +645,22 @@ impl<'a> PageBuilder<'a> {
         raw: &[u8],
         head: Option<(u64, Vec<u8>, u64)>,
     ) -> Result<Step, MdError> {
+        self.offer_version(raw, head.map(|(l, e, m)| (l, e, m, None)))
+    }
+
+    /// (S4.6 slice 3b) [`PageBuilder::offer`] for one scanned order row of a versions page: `raw` its key, `version`
+    /// its summary and version, or `None` when it is not a listed version.
+    ///
+    /// # Errors
+    /// As [`PageBuilder::offer`].
+    pub fn offer_version(
+        &mut self,
+        raw: &[u8],
+        version: Option<(u64, Vec<u8>, u64, Option<EntryVersion>)>,
+    ) -> Result<Step, MdError> {
         self.examined = self.examined.saturating_add(1);
         let spent = self.examined >= self.scan_budget;
-        let Some((logical_length, etag, last_modified_ms)) = head else {
+        let Some((logical_length, etag, last_modified_ms, version)) = version else {
             self.last_examined = Some((self.scan.resume_of(raw)?, EXCLUSIVE));
             return Ok(if spent { Step::Budget } else { Step::Next });
         };
@@ -459,7 +689,12 @@ impl<'a> PageBuilder<'a> {
         let cost = key
             .len()
             .saturating_add(etag.len())
-            .saturating_add(ENTRY_OVERHEAD);
+            .saturating_add(ENTRY_OVERHEAD)
+            .saturating_add(if version.is_some() {
+                VERSION_OVERHEAD
+            } else {
+                0
+            });
         if self.full(cost) {
             return Ok(Step::Full);
         }
@@ -470,6 +705,7 @@ impl<'a> PageBuilder<'a> {
             logical_length,
             etag,
             last_modified_ms,
+            version,
         });
         self.last_emitted = Some(at.clone());
         self.last_examined = Some(at);

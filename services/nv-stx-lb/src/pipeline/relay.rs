@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -69,6 +69,10 @@ use crate::session::ExecPeer;
 pub(super) const BODY_PROGRESS: std::time::Duration = BODY_IDLE;
 /// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// S4.6 slice 2: the origin of the `IO_NOT_FOUND` a current delete marker answers; the response adds
+/// `x-amz-delete-marker: true` for it, and for no other refusal.
+pub(crate) const DELETE_MARKER_ORIGIN: &str = "nv-stx-lb/relay.delete-marker";
 
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
 pub(super) const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
@@ -155,6 +159,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketPolicy
             | S3OperationId::PutBucketVersioning
             | S3OperationId::PutObjectTagging
+            | S3OperationId::PutObjectLegalHold
     )
 }
 
@@ -344,6 +349,71 @@ pub(super) fn issue_object(
     range: ByteRange,
     kind: CapKind,
 ) -> Result<capability::IssuedCapability, S3Error> {
+    issue_object_io(
+        ctx,
+        decided,
+        authority,
+        peer,
+        capability_id,
+        (write, read),
+        range,
+        kind,
+        None,
+    )
+}
+
+/// [`put_lock`]'s answer: the token bytes `PutTarget.lock_token` forwards (wiped on drop) and the capability's io bytes.
+pub(super) type PutLock = (Option<Zeroizing<Vec<u8>>>, Option<Vec<u8>>);
+
+/// S4.6 slice 3: a whole PutObject's presented writer-lock token `text` (`None`: none), as the lb forwards it in
+/// `PutTarget.lock_token`, and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
+/// `lock_token_fp` over exactly the forwarded bytes. SEAM-06 §3.8 steps 2-3 (`check_plaintext`, against `cluster` and
+/// the endpoint's namespace `scope`) run first; the lb holds no ring and never opens the token (INV-LK-15). No token:
+/// `(None, None)`, so the capability's io stays `None`.
+///
+/// # Errors
+/// `LK_TOKEN_INVALID` for every step 2-3 failure, a foreign namespace's or cluster's token included (INV-LK-17).
+pub(super) fn put_lock(
+    text: Option<&str>,
+    cluster: nv_stx_types::id::ClusterId,
+    scope: &NamespaceScope,
+) -> Result<PutLock, S3Error> {
+    let Some(text) = text else {
+        return Ok((None, None));
+    };
+    // SEAM-06 INV-LK-17: one refusal for every cause, before any capability exists
+    let checked = nv_stx_locks::token::check_plaintext(text, cluster, scope)
+        .map_err(|_| code(nv_stx_errors::lk::LK_TOKEN_INVALID))?;
+    let bytes = Zeroizing::new(checked.token().as_bytes().to_vec());
+    // the one fingerprint function, over the bytes forwarded (SEAM-14 owner's condition (a), as the lock operations)
+    let io = nv_stx_types::io_capability::IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(&bytes)),
+    }
+    .to_cbe_vec();
+    Ok((Some(bytes), Some(io)))
+}
+
+/// [`issue_object`] with the SEAM-05 `io` slot (S4.6 slice 3): the encoded `IoCapabilityFields` (0x0501) a whole
+/// PutObject's token carries when the request presents a writer-lock token, `None` for every other token. The kernel
+/// issuer takes the bytes as they are and binds them under the MAC; storage decodes them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object_io(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+    io: Option<&[u8]>,
+) -> Result<capability::IssuedCapability, S3Error> {
     // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
     let ops = capability::issue_row(kind, ctx.operation())
         .map(|row| row.ops)
@@ -368,7 +438,7 @@ pub(super) fn issue_object(
             // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
             // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
             ttl_ms: Some(DATA_TOKEN_TTL_MS),
-            io: None,
+            io,
         },
         capability_id,
         &peer.cap_key,
@@ -392,9 +462,9 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// The C2 `ResolveRead` of the key's `version` (`Current`, or a GET's or HEAD's `Null`), in the accepted decision's
-    /// context.
-    fn resolve_request(
+    /// The C2 `ResolveRead` of the version `version` selects (`Current`, or S4.6 slice 3a: a GET's or HEAD's
+    /// `versionId`), in the accepted decision's context.
+    fn resolve_request_of(
         r: &Relay<'_, '_>,
         scope: NamespaceScope,
         key_bytes: &[u8],
@@ -430,15 +500,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         scope: NamespaceScope,
         key_bytes: &[u8],
     ) -> Result<LbReadPlan, S3Error> {
-        self.resolve_selected(r, eh, scope, key_bytes, PublicVersionSelector::Current)
+        self.resolve_version(r, eh, scope, key_bytes, PublicVersionSelector::Current)
             .await
     }
 
-    /// [`Self::resolve_current`] for a GET's or HEAD's selector. `Null` (`versionId=null`) resolves the current version
-    /// only on a never-versioned bucket, decided by CP-019 in the snapshot the decision is checked in; on a versioned
-    /// or suspended bucket it is `501 S3_OPERATION_UNSUPPORTED`, as before this fix, never a 404 that would say whether
-    /// a null version exists (SEAM-07 owner's condition 3, 10 November 2026).
-    pub(super) async fn resolve_selected(
+    /// [`Self::resolve_current`] of the version `version` selects (S4.6 slice 3a). CP-019 looks a named version up under
+    /// this exact key, so a version ID copied from another key, bucket or namespace misses (SEAM-02 INV-DM-06). A miss
+    /// renders `404 NoSuchVersion` (the error target knows a version was named). A named delete marker is the same
+    /// refusal marked with `x-amz-delete-marker: true`: S3's `405 MethodNotAllowed` needs a §3.23 code that the docs PR
+    /// owes, so until then it fails closed as a version with nothing to read.
+    pub(super) async fn resolve_version(
         &self,
         r: &Relay<'_, '_>,
         eh: &MetaHeader,
@@ -446,7 +517,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         key_bytes: &[u8],
         version: PublicVersionSelector,
     ) -> Result<LbReadPlan, S3Error> {
-        let resolve = Self::resolve_request(r, scope, key_bytes, version);
+        let resolve = Self::resolve_request_of(r, scope, key_bytes, version);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
             let c = null_refusal(version, e.resolve_code());
@@ -460,8 +531,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             code(c)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
-            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
-            return Err(code(io::IO_NOT_FOUND));
+            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19), marked so the
+            // response carries `x-amz-delete-marker: true` (S4.6 slice 2)
+            return Err(S3Error::new(
+                NvStxError::builder(io::IO_NOT_FOUND)
+                    .origin(DELETE_MARKER_ORIGIN)
+                    .build(),
+            ));
         }
         if plan.release_state != ReleaseState::Released {
             // SEAM-07 INV-S3-35: a version not released is never readable
@@ -487,10 +563,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds
         let plan = self
-            .resolve_selected(&r, &eh, scope, key_bytes, normalized.version)
+            .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
             .await?;
         precondition(&normalized.conditions, &plan)?;
-        let version = plan.public_version.map(|v| v.to_string());
+        let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
         let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
         Ok(self.adapter.render_success(
@@ -598,7 +674,6 @@ impl<C: MonotonicClock> Pipeline<C> {
         let peer = exec.peer();
         // checked below against the version this GET pins, then never sent (the v1 wire has no conditions)
         let conditions = core::mem::take(&mut normalized.conditions);
-        let selector = normalized.version;
         let scope = *r.authority.scope();
         let eh = MetaHeader {
             scope: envelope_scope(&scope, &r.decided.view),
@@ -644,12 +719,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
-                    // the current version, also for a GET of `versionId=null`: CP-019 resolves `Null` to the current
-                    // version only on a never-versioned bucket (`resolve_selected` below), and the token binds the
-                    // generation it named (SEAM-07 INV-S3-32). The kernel mints a read for a resolved generation only
-                    // under `Current` (SEAM-14 `read_from_unresolved`), so `Null` here refused every such GET (pilot
-                    // review HIGH-1)
-                    selector: PublicVersionSelector::Current,
+                    // S4.6 slice 3a: the version the request names (`versionId=null` included: CP-019 resolves `Null`
+                    // to the key's null version and the token binds the generation it named, SEAM-07 INV-S3-32), so
+                    // the kernel's resolution check (SEAM-02 0.33, `with_resolved`) holds the bound generation to it;
+                    // the kernel's `read_from_unresolved` binds a named version's resolved generation under the
+                    // same selector
+                    selector: normalized.version,
                 }),
                 authorized_range: None,
                 writer: None,
@@ -704,10 +779,66 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
                 .map(Relayed::Response);
         }
+        if delete && normalized.version != PublicVersionSelector::Current {
+            // S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"): a DELETE naming a version removes exactly it.
+            // An older storage would run it as a key DELETE (a marker, or a conflict), so it goes only to one that
+            // negotiated bit 22; otherwise 501 before any read, never a key DELETE in its place
+            if !exec.negotiated(nv_stx_rpc::features::Feature::EXEC_DELETE_VERSION) {
+                return Err(code(err::ERR_FEATURE_NOT_INSTALLED));
+            }
+            let selected = normalized.version;
+            // SEAM-05 INV-IO-29: resolved (C2) under this exact key before a delete capability exists; a version CP-019
+            // does not find is 404 NoSuchVersion (the error target knows a version was named). A delete marker is a
+            // version too, and removable
+            let resolve = Self::resolve_request_of(&r, scope, key_bytes, selected);
+            let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
+                tracing::debug!(class = e.class(), "ResolveRead refused");
+                let c = e.resolve_code();
+                // SEAM-14 INV-AUZ-29: as `resolve_version`
+                if c == auz::AUZ_POLICY_CHANGED {
+                    self.policy_cache
+                        .evict(&r.ev.credential, &r.decided.bucket.bucket);
+                }
+                code(c)
+            })?;
+            let version_id = match selected {
+                PublicVersionSelector::Id(t) => PublicVersionId::Versioned(t),
+                _ => PublicVersionId::Null,
+            }
+            .to_string();
+            // SEAM-14 INV-AUZ-68: the token binds the generation just resolved for the named version (K1: `Id(t)` only
+            // `t`'s own); storage removes that version only while it still exists, as named, under this key
+            let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::DeleteTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                generation: plan.generation.as_bytes().to_vec(),
+            };
+            return match exec.delete(&eh, parts, target).await {
+                // a version's kind never changes, so the resolved plan says whether it was a delete marker
+                Ok(None) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteVersion {
+                        version_id: version_id.as_bytes(),
+                        delete_marker: plan.kind == VersionKind::DeleteMarker,
+                    },
+                    &r.header.request_id,
+                ))),
+                // a storage that negotiated bit 22 never writes a marker for a version DELETE
+                Ok(Some(_)) => {
+                    tracing::error!("a version DELETE was answered with a delete marker");
+                    Err(code(err::ERR_INTERNAL))
+                }
+                // removed by a concurrent DELETE, or not a version the client can see: NoSuchVersion
+                Err(e) if e.code == io::IO_NOT_FOUND => Err(code(err::ERR_CONCEALED_NOT_FOUND)),
+                Err(e) => Err(exec_err(e)),
+            };
+        }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
             let resolve =
-                Self::resolve_request(&r, scope, key_bytes, PublicVersionSelector::Current);
+                Self::resolve_request_of(&r, scope, key_bytes, PublicVersionSelector::Current);
             let deleted = || {
                 Relayed::Response(
                     self.adapter
@@ -726,7 +857,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             };
             if plan.kind == VersionKind::DeleteMarker {
-                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                // a current marker has no object to remove, and storage writes no second marker over one (S4.6 slice 2)
                 return Ok(deleted());
             }
             // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
@@ -740,7 +871,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 generation: plan.generation.as_bytes().to_vec(),
             };
             return match exec.delete(&eh, parts, target).await {
-                Ok(()) => Ok(deleted()),
+                Ok(None) => Ok(deleted()),
+                // S4.6 slice 2: the provider made a delete marker current; the exec machine checked its version is
+                // text of the SEAM-02 form, so it is rendered, never raw bytes of another form
+                Ok(Some(version_id)) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteMarker {
+                        version_id: &version_id,
+                    },
+                    &r.header.request_id,
+                ))),
                 // removed between the resolution and the commit: the key is gone, as the client asked
                 Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
                 Err(e) => Err(exec_err(e)),
@@ -748,8 +887,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         // B3: one metadata snapshot per GET. Unless If-Match lists more than one tag (or one too long for the wire), the
         // lb resolves nothing: the worker resolves the current version once, in the snapshot it admits from, checks
-        // the range and If-Match against it and confirms the head the response is rendered from
+        // the range and If-Match against it and confirms the head the response is rendered from. A named version (S4.6
+        // slice 3a) is never the unresolved current one: the lb resolves it under this key and pins its generation
+        let selected = normalized.version;
         let unresolved_if_match = match &conditions.if_match {
+            _ if selected != PublicVersionSelector::Current => None,
             None | Some(IfMatch::Any) => Some(Vec::new()),
             Some(IfMatch::Tags(t)) => match t.as_slice() {
                 [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),
@@ -760,10 +902,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         // which checks the client's region against the resolved length before any transfer and writes the body there;
         // the unresolved read would serve it inline over the connection, a transport the client did not ask for
         let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
-        // SEAM-07 INV-S3-32: a GET of `versionId=null` keeps the resolved path too: CP-019 decides in its snapshot that
-        // the bucket was never versioned and names the generation, which the capability below binds before any read
-        let current = selector == PublicVersionSelector::Current;
-        if let (true, false, true, Some(if_match)) = (get, cuobject, current, unresolved_if_match) {
+        // S4.6 slice 2 (XO): in an Enabled or Suspended bucket the current version may be a delete marker, whose GET is
+        // 404 with `x-amz-delete-marker: true`; storage answers a marker exactly as an absent key (SEAM-20 INV-ERR-06),
+        // so the lb resolves first there (one C2 read, versioned buckets only) and `resolve_current` refuses a marker
+        let versioned_bucket = r
+            .decided
+            .bucket_versioning
+            .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
+        if get && versioned_bucket && unresolved_if_match.is_some() {
+            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        }
+        // SEAM-07 INV-S3-32: a GET of `versionId=null` (or of a named version) takes the resolved path below, never this
+        // unresolved one (`unresolved_if_match` is `None` unless the selector is `Current`): CP-019 names the generation,
+        // which the capability binds before any read
+        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -910,7 +1062,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             };
             let plan = self
-                .resolve_selected(&r, &eh, scope, key_bytes, selector)
+                .resolve_version(&r, &eh, scope, key_bytes, selected)
                 .await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
@@ -927,7 +1079,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .resolve(total)
                     .ok_or_else(|| code(dm::DM_RANGE_INVALID))?,
             };
-            let version = plan.public_version.map(|v| v.to_string());
+            let version = version_header(&plan, selected);
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
             // the bytes read must fit the client's region, else 416 before any transfer (the SEAM-07 §3.20 "Ranges" row)
@@ -1041,12 +1193,32 @@ impl<C: MonotonicClock> Pipeline<C> {
             Some((_, _, n, _)) => *n,
             None => declared_len(r.p, r.ev)?,
         };
+        // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
+        // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
+        // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
+        // io slot (SEAM-05) then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
+        // PutTarget.lock_token. A PUT with no token keeps io None
+        let presented = match normalized.op {
+            S3OperationId::PutObject => nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?,
+            _ => None,
+        };
+        let (lock_token, io_fields) = put_lock(presented.as_deref(), self.cluster, &scope)?;
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
         let timer = crate::spans::Timer::start();
-        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage);
+        let token = issue_object_io(
+            &ctx,
+            r.decided,
+            r.authority,
+            peer,
+            capability_id,
+            (Some(generation), None),
+            range,
+            CapKind::ObjectStage,
+            io_fields.as_deref(),
+        );
         timer.end("lb.capability", token.is_ok());
         let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
@@ -1082,7 +1254,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                 PutMetadata::from_args(p).with_tags(nv_stx_cp_021_s3::tagging::put_tagging(r.p)?)
             }
             _ => PutMetadata::default(),
-        };
+        }
+        // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
+        .with_lock_token(lock_token);
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
+        // byte; a refusal is the final answer and storage sees nothing of the PUT
+        if normalized.op == S3OperationId::PutObject {
+            super::put_admit::admit(self.gate.as_ref(), &ctx, &metadata)
+                .await
+                .map_err(code)?;
+        }
         let begun = exec
             .begin_put(
                 &eh,
@@ -1507,6 +1688,18 @@ pub(super) fn empty_object(
 /// `LbReadPlan` field 16's tag count (S4.6), at most 10 by the plan's shape check: what `x-amz-tagging-count` renders.
 fn tag_count(plan: &LbReadPlan) -> u32 {
     u32::try_from(plan.tags.len()).unwrap_or(u32::MAX)
+}
+
+/// The `x-amz-version-id` of a resolved read: the version's own ID, or (S4.6 slice 3a) `null` for a null version the
+/// request named, as S3 answers `versionId=null`. A current null version read without a `versionId` names none.
+fn version_header(plan: &LbReadPlan, selected: PublicVersionSelector) -> Option<String> {
+    match plan.public_version {
+        Some(v) => Some(v.to_string()),
+        None if selected != PublicVersionSelector::Current => {
+            Some(nv_stx_types::version::PublicVersionId::Null.to_string())
+        }
+        None => None,
+    }
 }
 
 /// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.

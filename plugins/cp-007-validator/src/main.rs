@@ -1,18 +1,22 @@
-//! A bucket plugin worker from the `rust-multi-hook` template (SEAM-16 §3.13).
+//! CP-007, the multi-hook metadata validator (WP-D2-08; generated from the `rust-multi-hook` template, SEAM-16
+//! §3.13).
 //!
 //! Each `#[hook("…")]` function handles one catalogued metadata gate and returns a `Decision`. `Continue` means "no
 //! additional veto"; it never grants anything. The worker sees request metadata only, never object bytes.
 //! `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
 
+mod schema;
+
 use nv_stx_plugin_sdk::prelude::*;
 
-/// Admits a PUT only when it carries `dataset-id` user metadata.
+/// Admits a PUT only when its user metadata matches CP-007's schema ([`schema::DEFAULT`]: required keys, their
+/// types and an enum). A mismatch is a veto whose reason names the key and the constraint, never the value.
 #[hook("put.admit")]
-fn require_dataset_id(ctx: &MetadataContext) -> Decision {
-    match ctx.user_metadata("dataset-id") {
-        Some(id) if !id.is_empty() => Decision::Continue,
-        _ => Decision::deny("dataset-id metadata is required"),
+fn validate_metadata(ctx: &MetadataContext) -> Decision {
+    match schema::check(schema::DEFAULT, |key| ctx.user_metadata(key)) {
+        Ok(()) => Decision::Continue,
+        Err(violation) => Decision::deny(&violation.to_string()),
     }
 }
 
@@ -26,7 +30,7 @@ fn hide_embargoed(ctx: &MetadataContext) -> Decision {
     }
 }
 
-nv_stx_plugin_sdk::plugin!("nv-stx-cp-007-validator", require_dataset_id, hide_embargoed);
+nv_stx_plugin_sdk::plugin!("nv-stx-cp-007-validator", validate_metadata, hide_embargoed);
 
 /// Unit tests of this worker's own decision logic: each declared hook has at least one case that continues and one
 /// that does not, built with `MetadataContext::new` and nothing beyond the SDK (SEAM-16 INV-EXT-58). They are never
@@ -46,26 +50,52 @@ mod author_unit_tests {
     }
 
     #[test]
-    fn unit_put_admit_continue_with_dataset_id() {
-        let c = ctx("put.admit", &[("dataset-id", "ds-7")]);
-        assert_eq!(require_dataset_id(&c), Decision::Continue);
+    fn unit_put_admit_continue_with_valid_metadata() {
+        let c = ctx(
+            "put.admit",
+            &[
+                ("dataset-id", "ds-7"),
+                ("classification", "internal"),
+                ("record-count", "42"),
+            ],
+        );
+        assert_eq!(validate_metadata(&c), Decision::Continue);
     }
 
     #[test]
-    fn unit_put_admit_deny_without_dataset_id() {
-        let c = ctx("put.admit", &[("owner", "team-a")]);
+    fn unit_put_admit_deny_without_a_required_key() {
+        let c = ctx("put.admit", &[("classification", "public")]);
         assert_eq!(
-            require_dataset_id(&c),
-            Decision::deny("dataset-id metadata is required")
+            validate_metadata(&c),
+            Decision::deny("dataset-id: required")
         );
     }
 
     #[test]
-    fn unit_put_admit_deny_with_empty_dataset_id() {
-        let c = ctx("put.admit", &[("dataset-id", "")]);
+    fn unit_put_admit_deny_with_a_wrong_type() {
+        let c = ctx(
+            "put.admit",
+            &[
+                ("dataset-id", "ds-7"),
+                ("classification", "public"),
+                ("record-count", "many"),
+            ],
+        );
         assert_eq!(
-            require_dataset_id(&c),
-            Decision::deny("dataset-id metadata is required")
+            validate_metadata(&c),
+            Decision::deny("record-count: must be a non-negative decimal integer")
+        );
+    }
+
+    #[test]
+    fn unit_put_admit_deny_outside_the_enum() {
+        let c = ctx(
+            "put.admit",
+            &[("dataset-id", "ds-7"), ("classification", "secret")],
+        );
+        assert_eq!(
+            validate_metadata(&c),
+            Decision::deny("classification: must be one of public, internal, restricted")
         );
     }
 
