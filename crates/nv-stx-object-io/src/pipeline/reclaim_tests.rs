@@ -1604,6 +1604,28 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
     .unwrap();
     // two audit events, the Superseded handoff and the Deleted handoff
     assert_eq!((c.events, c.retired_rows, c.stopped), (4, 2, false));
+    // outbox byte budget (PR-1): the cursor copies the running byte count of the last event it passed (an audit
+    // event, not a handoff), which is the head's whole count, since it passed every event
+    let cursor = read::<OutboxConsumer>(
+        &md,
+        &ctx,
+        &OutboxConsumerKey {
+            consumer_id: crate::pipeline::reclaim::RECLAIM_CONSUMER.into(),
+            partition: p,
+        },
+    )
+    .unwrap()
+    .record;
+    let head = read::<nv_stx_metadata::records::outbox::OutboxPartitionHead>(
+        &md,
+        &ctx,
+        &nv_stx_metadata::authority::OutboxPartitionHeadKey { partition: p },
+    )
+    .unwrap()
+    .record;
+    assert!(cursor.mandatory);
+    assert!(head.bytes_emitted.is_some());
+    assert_eq!(cursor.bytes_acked, head.bytes_emitted);
     assert_eq!(state(&md, &ctx, record_of(0x61)), ProtectionState::Retiring);
     assert_eq!(state(&md, &ctx, record_of(0x62)), ProtectionState::Retiring);
     let again = block_on(consume_handoffs(

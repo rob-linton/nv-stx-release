@@ -854,6 +854,7 @@ impl CommittedFeed {
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
+                    bytes_acked: None,
                     consumer_id: CONSUMER.into(),
                     mandatory: false,
                     class_filter: vec![EventClass::ObjectCommitted.as_str().into()],

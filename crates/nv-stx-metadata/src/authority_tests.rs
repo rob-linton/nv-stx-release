@@ -1775,6 +1775,110 @@ fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
     assert_eq!(outbox_partition_from_digest(&d), 0x1234 % 256);
 }
 
+/// Outbox byte budget (PR-1): `emit_all` stamps each event with the head's running byte count through itself and
+/// stores the total on the head, from 0 on a fresh partition and from 0 at the first counted emit of a pre-PR head;
+/// the unit is `event_bytes`, which leaves out the counter's own field; a 0 count is refused on every body.
+#[test]
+fn t5b_emit_counts_bytes_through_each_event_and_on_the_head() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let emit_all = |evs: Vec<OutboxEventDraft>| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            t.emit_all(evs).await.unwrap();
+            t.commit(None).await.unwrap();
+        })
+    };
+    let get = |order: u64, ev: u8| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let e = t
+                .get::<outbox::OutboxEvent>(&OutboxEventKey {
+                    partition: 5,
+                    commit_order: order,
+                    event: id(ev),
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .record;
+            let h = t
+                .get::<outbox::OutboxPartitionHead>(&OutboxPartitionHeadKey { partition: 5 })
+                .await
+                .unwrap()
+                .unwrap()
+                .record;
+            t.rollback().await.unwrap();
+            (e, h)
+        })
+    };
+    let mut big = draft(0x72, 5);
+    big.data = vec![9; 300];
+    emit_all(vec![draft(0x71, 5), big]);
+    let (first, _) = get(1, 0x71);
+    let (second, head) = get(2, 0x72);
+    let (b1, b2) = (outbox::event_bytes(&first), outbox::event_bytes(&second));
+    assert!(b2 > b1 + 290, "the unit follows the body");
+    assert_eq!(first.bytes_through, Some(b1));
+    assert_eq!(second.bytes_through, Some(b1 + b2));
+    assert_eq!(head.bytes_emitted, Some(b1 + b2));
+    // the counter leaves its own field out: a cleared copy counts the same
+    let mut cleared = second.clone();
+    cleared.bytes_through = None;
+    assert_eq!(outbox::event_bytes(&cleared), b2);
+    // a later emit continues the head's count
+    emit_all(vec![draft(0x73, 5)]);
+    let (third, head) = get(3, 0x73);
+    assert_eq!(
+        third.bytes_through,
+        Some(b1 + b2 + outbox::event_bytes(&third))
+    );
+    assert_eq!(head.bytes_emitted, third.bytes_through);
+    // a pre-PR head (no count) starts counting at 0 with its next emit
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let k = OutboxPartitionHeadKey { partition: 5 };
+        let rev = t
+            .get_for_update::<outbox::OutboxPartitionHead>(&k)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        t.put_if_revision(
+            &k,
+            &outbox::OutboxPartitionHead {
+                next_order: 4,
+                last_event_id: id::<OutboxEventId>(0x73).as_bytes().to_vec(),
+                bytes_emitted: None,
+            },
+            Some(rev),
+        )
+        .unwrap();
+        t.commit(None).await.unwrap();
+    });
+    emit_all(vec![draft(0x74, 5)]);
+    let (fourth, head) = get(4, 0x74);
+    assert_eq!(fourth.bytes_through, Some(outbox::event_bytes(&fourth)));
+    assert_eq!(head.bytes_emitted, fourth.bytes_through);
+    // 0 is never a count: refused on every body
+    let mut zero = fourth.clone();
+    zero.bytes_through = Some(0);
+    let mut out = Vec::new();
+    assert!(zero.encode_body(&mut out).is_err());
+    let mut h0 = head.clone();
+    h0.bytes_emitted = Some(0);
+    assert!(h0.encode_body(&mut out).is_err());
+}
+
 /// WP-D0-11 (e) slice 2c: the OutboxConsumer `0x72` and AuditBatch `0x90` keys validate against the generated
 /// registry (the independent oracle: `families_table.rs` from `key-layout.v1.toml`), spelled byte for byte from §3.4.4;
 /// a scanned key parses back only under its own scope (DENY: another namespace's key, another family); zero components
@@ -1916,6 +2020,7 @@ fn t8_outbox_runs_are_gap_free_and_bodies_repeat_their_keys() {
                 policy_generation: 1,
                 trace_id: Vec::new(),
                 data: vec![1],
+                bytes_through: None,
             },
         )
     };
@@ -1963,6 +2068,7 @@ fn t9_consumer_and_audit_batch_bodies() {
         acked_order: 12,
         consumer_fence: 1,
         updated_ns: 5,
+        bytes_acked: Some(4_096),
     };
     let mut out = Vec::new();
     c.encode_body(&mut out).unwrap();
