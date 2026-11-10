@@ -203,6 +203,55 @@ pub(crate) fn requested(document: &[u8]) -> Option<Versioning> {
     }
 }
 
+/// S4.6 Object Lock slice 2: the SEAM-08 wire form of a bucket's configuration (`PUT_LOCK_CONFIG`'s document,
+/// `GET_LOCK_CONFIG`'s `BucketDone.object_lock`) as object-io's [`LockConfig`]; `None` for bytes `validate_target`
+/// refuses (`nv_stx_rpc::exec::lock_config_well_formed`). The bounds of a rule are the provider's to judge.
+pub(crate) fn config_from_wire(b: &[u8]) -> Option<LockConfig> {
+    use nv_stx_rpc::exec as wire;
+    if !wire::lock_config_well_formed(b) {
+        return None;
+    }
+    let [mode, unit, a, b2, c, d] = *b else {
+        return None;
+    };
+    let amount = u32::from_be_bytes([a, b2, c, d]);
+    let default_retention = match (mode, unit) {
+        (0, 0) => None,
+        (m, u) => Some(DefaultRetention {
+            mode: match m {
+                wire::LOCK_MODE_GOVERNANCE => RetentionMode::Governance,
+                wire::LOCK_MODE_COMPLIANCE => RetentionMode::Compliance,
+                _ => return None,
+            },
+            period: match u {
+                wire::LOCK_UNIT_DAYS => RetentionPeriod::Days(amount),
+                wire::LOCK_UNIT_YEARS => RetentionPeriod::Years(amount),
+                _ => return None,
+            },
+        }),
+    };
+    Some(LockConfig { default_retention })
+}
+
+/// The wire form of `c`, the inverse of [`config_from_wire`].
+pub(crate) fn config_to_wire(c: &LockConfig) -> Vec<u8> {
+    use nv_stx_rpc::exec as wire;
+    let Some(r) = c.default_retention else {
+        return vec![0; wire::LOCK_CONFIG_LEN];
+    };
+    let mode = match r.mode {
+        RetentionMode::Governance => wire::LOCK_MODE_GOVERNANCE,
+        RetentionMode::Compliance => wire::LOCK_MODE_COMPLIANCE,
+    };
+    let (unit, amount) = match r.period {
+        RetentionPeriod::Days(n) => (wire::LOCK_UNIT_DAYS, n),
+        RetentionPeriod::Years(n) => (wire::LOCK_UNIT_YEARS, n),
+    };
+    let mut out = vec![mode, unit];
+    out.extend_from_slice(&amount.to_be_bytes());
+    out
+}
+
 /// The provider's view of a stored state; `Unspecified` never reaches it (CP-019 and object-io refuse an unknown
 /// record state first).
 pub(crate) fn state_of(v: Versioning) -> VersioningState {
@@ -350,6 +399,47 @@ mod tests {
         }
         for c in all {
             assert_eq!(config_from_ext(&config_to_ext(&c)), c);
+        }
+    }
+
+    /// S4.6 Object Lock slice 2: the SEAM-08 wire form. ALLOW: no rule (six zero bytes), each mode and unit, and the
+    /// largest amount round-trip, with the documented bytes. DENY: every form `validate_target` refuses reads as `None`,
+    /// never as a default configuration.
+    #[test]
+    fn the_wire_configuration_maps_both_ways_and_refuses_the_rest() {
+        let none = LockConfig {
+            default_retention: None,
+        };
+        assert_eq!(config_to_wire(&none), vec![0; 6]);
+        assert_eq!(config_from_wire(&[0; 6]), Some(none));
+        let gov = LockConfig {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Governance,
+                period: RetentionPeriod::Days(30),
+            }),
+        };
+        assert_eq!(config_to_wire(&gov), vec![1, 1, 0, 0, 0, 30]);
+        for c in [
+            gov,
+            LockConfig {
+                default_retention: Some(DefaultRetention {
+                    mode: RetentionMode::Compliance,
+                    period: RetentionPeriod::Years(u32::MAX),
+                }),
+            },
+        ] {
+            assert_eq!(config_from_wire(&config_to_wire(&c)), Some(c));
+        }
+        for bad in [
+            &[][..],
+            &[0; 5],
+            &[0; 7],
+            &[1, 1, 0, 0, 0, 0],
+            &[3, 1, 0, 0, 0, 1],
+            &[1, 3, 0, 0, 0, 1],
+            &[0, 1, 0, 0, 0, 1],
+        ] {
+            assert_eq!(config_from_wire(bad), None, "{bad:?}");
         }
     }
 

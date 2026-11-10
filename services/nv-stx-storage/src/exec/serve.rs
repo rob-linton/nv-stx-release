@@ -2886,6 +2886,18 @@ impl<S: ExecSource> SessionExec<S> {
                             &t.document,
                             super::versioning::installed(),
                         ),
+                    // S4.6 Object Lock slice 2: the configuration's write and read, decided by the node's provider
+                    nv_stx_kernel::authority::op::PUT_OBJECT_LOCK_CONFIGURATION => self
+                        .put_lock_config(
+                            &md_scope,
+                            &admitted.ctx,
+                            *bucket,
+                            &t.document,
+                            super::versioning::object_policy(),
+                        ),
+                    nv_stx_kernel::authority::op::GET_OBJECT_LOCK_CONFIGURATION => {
+                        self.get_lock_config(&md_scope, *bucket, super::versioning::object_policy())
+                    }
                     // WP-D2-05 task 2 PR-2: the grant writes act on the verified token's bucket (the context's)
                     nv_stx_kernel::authority::op::CREATE_DESTINATION_GRANT => {
                         self.create_destination_grant(&md_scope, *bucket, t)
@@ -2913,6 +2925,37 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(created_at_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
         };
+        // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled create takes the provider's configuration
+        // (no default rule) on the same 0x03 put as the create; with no provider bound it is 501, with one unavailable
+        // 503, before anything is read: never a plain bucket in its place
+        let lock = if t.document.as_slice() == [nv_stx_rpc::exec::CREATE_OBJECT_LOCK_ENABLED] {
+            let field64 = match nv_stx_object_io::pipeline::versioning::lock_enabled_at_create(
+                super::versioning::object_policy(),
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::info!(code = %e.code(), "exec: lock-enabled CreateBucket refused (provider)");
+                    return failure(engine_status(&e), &e);
+                }
+            };
+            let Ok(event_id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()) else {
+                return code(RpcStatus::Internal, err::ERR_INTERNAL);
+            };
+            let payload = nv_stx_locks::ProtectionChangeEvent::object_lock_config(
+                bucket,
+                admitted.ctx.principal().principal,
+                Vec::new(),
+                field64.clone(),
+            )
+            .encode();
+            let Some(payload) = payload else {
+                tracing::error!("exec: a lock-enabled CreateBucket's event does not encode");
+                return code(RpcStatus::Internal, err::ERR_INTERNAL);
+            };
+            Some((field64, payload, event_id))
+        } else {
+            None
+        };
         let req = CreateBucketRequest {
             scope: &md_scope,
             bucket,
@@ -2921,6 +2964,15 @@ impl<S: ExecSource> SessionExec<S> {
             security_domain,
             created_at_ns,
             commit_id,
+            object_lock: lock.as_ref().map(|(attachment, payload, event_id)| {
+                nv_stx_cp_019_tikv_metadata::bucket_admin::LockConfigWrite {
+                    attachment,
+                    payload,
+                    event_id: *event_id,
+                    time_ns: created_at_ns,
+                    trace_id: Some(*admitted.ctx.request_id().as_bytes()),
+                }
+            }),
         };
         match self
             .host
@@ -2935,6 +2987,7 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            object_lock: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3388,6 +3441,7 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            object_lock: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3445,6 +3499,7 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            object_lock: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3568,6 +3623,149 @@ impl<S: ExecSource> SessionExec<S> {
         }
     }
 
+    /// S4.6 Object Lock slice 2: the unary PutObjectLockConfiguration of the admitted bucket. One CP-019 transaction
+    /// reads the BucketRecord for update; the node's version-lifecycle provider admits the change against its field 64
+    /// and versioning (object-io `with_lock_config`: a bucket whose versioning is not Enabled is
+    /// `LK_OBJECT_LOCK_NOT_ENABLED`; none installed `ERR_FEATURE_NOT_INSTALLED`, 501; unavailable
+    /// `ERR_PROVIDER_UNAVAILABLE`, 503) and gives the whole new bytes; the record is rewritten with them and the
+    /// `bucket.config-changed` event (SEAM-06 `ProtectionChangeEvent`) commits with it. Nothing is written on any
+    /// refusal. A default rule is stored and returned, never applied here (step 2d).
+    fn put_lock_config(
+        &self,
+        md_scope: &MetadataScope,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        document: &[u8],
+        policy: Option<&dyn nv_stx_object_io::pipeline::versioning::VersionPolicy>,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+            PutLockConfigRequest, put_bucket_lock_config,
+        };
+        // `validate_target` admitted only a well-formed configuration; anything else here is a structure fault
+        let Some(next) = super::versioning::config_from_wire(document) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let (Ok(commit_id), Ok(event_id)) = (
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let actor = ctx.principal().principal;
+        let req = PutLockConfigRequest {
+            scope: md_scope,
+            bucket,
+            commit_id,
+            event_id,
+            time_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+            trace_id: Some(*ctx.request_id().as_bytes()),
+        };
+        let decide =
+            |field64: &[u8], versioning: nv_stx_metadata::records::policy_state::Versioning| {
+                let new = nv_stx_object_io::pipeline::versioning::with_lock_config(
+                    policy,
+                    field64,
+                    versioning as i32,
+                    &next,
+                )?;
+                // the event's payload (SEAM-06 §3.18) names the old and new field 64, never interpreted by core
+                let payload = nv_stx_locks::ProtectionChangeEvent::object_lock_config(
+                    bucket,
+                    actor,
+                    field64.to_vec(),
+                    new.clone(),
+                )
+                .encode()
+                .ok_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build())?;
+                Ok((new, payload))
+            };
+        match self.host.rt.block_on(put_bucket_lock_config(
+            self.host.meta.authority(),
+            &req,
+            &decide,
+        )) {
+            Ok(_) => {
+                tracing::info!(
+                    rule = next.default_retention.is_some(),
+                    "exec: Object Lock configuration committed"
+                );
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
+                            object_lock: Vec::new(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: Object Lock configuration refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.6 Object Lock slice 2: the unary GetObjectLockConfiguration of the admitted bucket. CP-019 reads its field 64;
+    /// absent is `ERR_CONCEALED_NOT_FOUND`, which the lb renders as this operation's not-found, S3's
+    /// `ObjectLockConfigurationNotFoundError` (404); present, the provider reads it (object-io `lock_config_of`, fail
+    /// closed: no provider or another provider's attachment is refused, never read as "no lock") and `BucketDone`
+    /// carries its wire form. The `CommitId` answered is a fresh one: nothing commits.
+    fn get_lock_config(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        policy: Option<&dyn nv_stx_object_io::pipeline::versioning::VersionPolicy>,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_cp_019_tikv_metadata::bucket_admin::get_bucket_lock_config;
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let answer = self
+            .host
+            .rt
+            .block_on(get_bucket_lock_config(
+                self.host.meta.authority(),
+                md_scope,
+                bucket,
+            ))
+            .and_then(|field64| {
+                nv_stx_object_io::pipeline::versioning::lock_config_of(policy, &field64)
+            })
+            .and_then(|config| {
+                // S4.6 Object Lock slice 2 (SEAM-07 §3.17): a bucket that is not lock-enabled has no configuration;
+                // the not-found is concealed alike for an absent bucket and an absent configuration
+                config.ok_or_else(|| NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build())
+            });
+        match answer {
+            Ok(config) => ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome {
+                    kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                        bucket: bucket.as_bytes().to_vec(),
+                        commit_id: commit_id.as_bytes().to_vec(),
+                        grant_id: Vec::new(),
+                        object_lock: super::versioning::config_to_wire(&config),
+                    })),
+                }),
+                audit: Some(px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                }),
+            })),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: Object Lock configuration read refused");
+                failure(status, &e)
+            }
+        }
+    }
+
     /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
     /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
     /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
@@ -3599,7 +3797,11 @@ impl<S: ExecSource> SessionExec<S> {
             to,
             commit_id,
         };
-        let admit = |from, to| {
+        // S4.6 Object Lock slice 2 (owner ruling D3): a lock-enabled bucket (field 64 present, read for update in the
+        // transaction) stays Enabled; that refusal (LK_OBJECT_LOCK_IRREVERSIBLE) comes before the provider is asked and
+        // before any write, and CP-019's R14 rule stays the backstop
+        let admit = |from, to, lock_enabled: bool| {
+            nv_stx_object_io::pipeline::versioning::admit_versioning_change(lock_enabled, to)?;
             decider.admit_change(
                 super::versioning::state_of(from),
                 super::versioning::state_of(to),
@@ -3618,6 +3820,7 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            object_lock: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3948,7 +4151,9 @@ impl<S: ExecSource> SessionExec<S> {
     /// `ObjectRead` token). object-io's `put_legal_hold` rewrites only field 64 of the bound version (SEAM-03 R5) under a
     /// fresh storage-minted `CommitId`, answered `Committed` as a tag write is; `get_legal_hold` reads it, answered
     /// `LegalHoldDone`. The installed version-lifecycle provider owns the hold: none installed `ERR_FEATURE_NOT_INSTALLED`
-    /// (501), one refusing the bucket `LK_OBJECT_LOCK_NOT_ENABLED` (400). A retried write is idempotent.
+    /// (501), one refusing the bucket `LK_OBJECT_LOCK_NOT_ENABLED` (kind `state_conflict`: 409 on the management
+    /// surface; with no per-code `s3` override, S3 renders the kind default, 400 `InvalidRequest`). A retried write is
+    /// idempotent.
     fn legal_hold(
         &mut self,
         a: &Admitted,

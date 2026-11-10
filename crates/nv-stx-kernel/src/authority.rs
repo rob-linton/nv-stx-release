@@ -101,6 +101,13 @@ pub mod op {
     /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1: a kind 13 `BucketAdmin` token naming its bucket; the change
     /// is the versioning provider's to admit).
     pub const PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+    /// SEAM-07 §3.9 `PutObjectLockConfiguration` (S4.6 Object Lock slice 2): a kind 13 `BucketAdmin` token naming its
+    /// bucket; the version-lifecycle provider admits and encodes the configuration. Equal to nv-stx-metadata's
+    /// `OP_PUT_OBJECT_LOCK_CONFIGURATION`.
+    pub const PUT_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(40);
+    /// SEAM-07 §3.9 `GetObjectLockConfiguration` (S4.6 Object Lock slice 2): a kind 13 `BucketAdmin` token naming its
+    /// bucket, as the write's (storage reads BucketRecord field 64, which the lb never sees; nv-stx-8c condition 3).
+    pub const GET_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(41);
     /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `CreateTenantPrincipal` (55; SEAM-07 row owed in nv-stx's docs
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.

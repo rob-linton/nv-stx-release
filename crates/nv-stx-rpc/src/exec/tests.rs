@@ -1814,6 +1814,144 @@ fn bucket_versioning_target_both_halves() {
     );
 }
 
+/// S4.6 Object Lock slice 2: a PUT_LOCK_CONFIG names its bucket and carries one 6-byte configuration, a GET_LOCK_CONFIG
+/// its bucket only; their Dispatch's `op` is S3OperationId 40 or 41; a CREATE carries no document or the one flag byte;
+/// the answer's `object_lock` is a configuration when present. PRESERVE: no rule, each mode and unit, the read, both
+/// creates, an answer with and without a configuration. DENY: an empty, 5- or 7-byte document, an unknown mode or unit, a
+/// rule of amount 0, a half rule, a GET with a document, a name, a zero bucket, the other op's code, a CREATE with any
+/// other document, and a malformed answer.
+#[test]
+fn bucket_lock_config_targets_both_halves() {
+    // the contract's literals, never the constants under test
+    assert_eq!(
+        (
+            BUCKET_OP_PUT_LOCK_CONFIG,
+            BUCKET_OP_GET_LOCK_CONFIG,
+            BUCKET_OPERATION_PUT_LOCK_CONFIG,
+            BUCKET_OPERATION_GET_LOCK_CONFIG,
+            LOCK_CONFIG_LEN
+        ),
+        (8, 9, 40, 41, 6)
+    );
+    let target = |op: u32, code: u16, name: &[u8], bucket: Vec<u8>, doc: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: name.to_vec(),
+            bucket,
+            document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let put = |doc: Vec<u8>| target(BUCKET_OP_PUT_LOCK_CONFIG, 40, b"", vec![0x66; 16], doc);
+    for doc in [
+        vec![0, 0, 0, 0, 0, 0],
+        vec![1, 1, 0, 0, 0, 30],
+        vec![2, 2, 0, 0, 0, 1],
+        vec![1, 2, 0, 0, 0x8E, 0x94],
+    ] {
+        assert_eq!(
+            dispatched(&put(doc.clone())),
+            Ok(TargetKind::Bucket),
+            "{doc:?}"
+        );
+    }
+    for doc in [
+        vec![],
+        vec![0; 5],
+        vec![0; 7],
+        vec![3, 1, 0, 0, 0, 1],
+        vec![1, 3, 0, 0, 0, 1],
+        vec![1, 1, 0, 0, 0, 0],
+        vec![1, 0, 0, 0, 0, 0],
+        vec![0, 1, 0, 0, 0, 1],
+        vec![0, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(
+            dispatched(&put(doc.clone())),
+            Err("Inconsistent"),
+            "{doc:?}"
+        );
+    }
+    let get = |doc: Vec<u8>| target(BUCKET_OP_GET_LOCK_CONFIG, 41, b"", vec![0x66; 16], doc);
+    assert_eq!(dispatched(&get(vec![])), Ok(TargetKind::Bucket));
+    assert_eq!(dispatched(&get(vec![0; 6])), Err("Unexpected"));
+    for op in [BUCKET_OP_PUT_LOCK_CONFIG, BUCKET_OP_GET_LOCK_CONFIG] {
+        let code = if op == BUCKET_OP_PUT_LOCK_CONFIG {
+            40
+        } else {
+            41
+        };
+        let doc = || {
+            if op == BUCKET_OP_PUT_LOCK_CONFIG {
+                vec![0; 6]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(
+            dispatched(&target(op, code, b"abc", vec![0x66; 16], doc())),
+            Err("Unexpected")
+        );
+        assert_eq!(
+            dispatched(&target(op, code, b"", vec![0; 16], doc())),
+            Err("BadId")
+        );
+        // the other op's code, or PutBucketVersioning's
+        for wrong in [81 - code, 7] {
+            assert_eq!(
+                dispatched(&target(op, wrong, b"", vec![0x66; 16], doc())),
+                Err("Inconsistent"),
+                "op {op} code {wrong}"
+            );
+        }
+    }
+    // CREATE: no document, or exactly the flag byte
+    let create = |doc: Vec<u8>| target(BUCKET_OP_CREATE, 2, b"new-bucket", Vec::new(), doc);
+    for doc in [vec![], vec![CREATE_OBJECT_LOCK_ENABLED]] {
+        assert_eq!(
+            dispatched(&create(doc.clone())),
+            Ok(TargetKind::Bucket),
+            "{doc:?}"
+        );
+    }
+    for doc in [vec![0], vec![2], vec![1, 1], vec![0; 6]] {
+        assert_eq!(
+            dispatched(&create(doc.clone())),
+            Err("Inconsistent"),
+            "{doc:?}"
+        );
+    }
+    // the answer
+    let done = |lock: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: vec![0x66; 16],
+                commit_id: vec![0x77; 16],
+                grant_id: Vec::new(),
+                object_lock: lock,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    for lock in [vec![], vec![0; 6], vec![2, 2, 0, 0, 0, 5]] {
+        assert!(
+            validate_completed(&done(lock.clone()), TargetKind::Bucket, &[]).is_ok(),
+            "{lock:?}"
+        );
+    }
+    for lock in [vec![0; 5], vec![9, 1, 0, 0, 0, 1]] {
+        assert_eq!(
+            validate_completed(&done(lock.clone()), TargetKind::Bucket, &[])
+                .map_err(ExecError::name),
+            Err("Inconsistent"),
+            "{lock:?}"
+        );
+    }
+}
+
 /// WP-D2-05 task 2 PR-2: a CREATE_GRANT names its bucket and a 32-byte `release_digest`, a REVOKE_GRANT its bucket and
 /// a 16-byte `grant_id`; their Dispatch's `op` is S3OperationId 56 or 57. PRESERVE: both. DENY: CREATE_GRANT with no,
 /// a 31- or a 33-byte digest, or with a `grant_id`; REVOKE_GRANT with no, a zero or a 15-byte grant, or with a digest;
@@ -1928,6 +2066,7 @@ fn bucket_grant_targets_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: g,
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1977,8 +2116,8 @@ fn bucket_target_both_halves() {
         Ok(TargetKind::Bucket)
     );
     // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1; 6 and 7 the destination-grant
-    // writes since WP-D2-05 task 2 PR-2)
-    for op in [0, 8] {
+    // writes since WP-D2-05 task 2 PR-2; 8 and 9 the Object Lock configuration since S4.6 Object Lock slice 2)
+    for op in [0, 10] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -2020,6 +2159,7 @@ fn bucket_target_both_halves() {
                 bucket: id,
                 commit_id: commit,
                 grant_id: Vec::new(),
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -2167,6 +2307,7 @@ fn principal_target_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: Vec::new(),
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),

@@ -633,3 +633,46 @@ fn field_64_is_present_exactly_when_declared() {
     assert!(check_attachment(false, &[]).is_ok());
     assert!(check_attachment(true, &[1]).is_ok());
 }
+
+/// S4.6 Object Lock slice 2 step 2c, the lock-enabled CreateBucket's field 64. ALLOW: the provider's configuration with
+/// no rule, exactly `with_lock_config` over an Enabled bucket with no field 64. DENY: no provider, one keeping no lock
+/// state (`ERR_FEATURE_NOT_INSTALLED`) and an unavailable one (`ERR_PROVIDER_UNAVAILABLE`): never a plain bucket.
+#[test]
+fn a_lock_enabled_create_takes_the_providers_configuration_or_is_refused() {
+    assert_eq!(
+        lock_enabled_at_create(Some(&Locking)).unwrap(),
+        lock_enabled_field64()
+    );
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        assert_eq!(
+            lock_enabled_at_create(p).unwrap_err().code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+    }
+    assert_eq!(
+        lock_enabled_at_create(Some(&Down)).unwrap_err().code(),
+        err::ERR_PROVIDER_UNAVAILABLE
+    );
+}
+
+/// S4.6 Object Lock slice 2 step 2c (owner ruling D3). DENY: Suspended (or any state but Enabled) for a lock-enabled
+/// bucket is `LK_OBJECT_LOCK_IRREVERSIBLE`. ALLOW: Enabled → Enabled on a lock bucket, and every state on a bucket that
+/// is not lock-enabled (the provider then decides).
+#[test]
+fn a_lock_enabled_bucket_admits_only_enabled() {
+    for to in [
+        Versioning::Suspended,
+        Versioning::Unversioned,
+        Versioning::Unspecified,
+    ] {
+        assert_eq!(
+            admit_versioning_change(true, to).unwrap_err().code(),
+            nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE,
+            "{to:?}"
+        );
+    }
+    assert!(admit_versioning_change(true, Versioning::Enabled).is_ok());
+    for to in [Versioning::Enabled, Versioning::Suspended] {
+        assert!(admit_versioning_change(false, to).is_ok(), "{to:?}");
+    }
+}

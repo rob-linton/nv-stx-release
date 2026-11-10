@@ -350,7 +350,9 @@ pub struct BucketTarget {
     /// DELETE, PUT_POLICY and DELETE_POLICY: 16-byte `BucketId`; empty for CREATE.
     #[prost(bytes = "vec", tag = "3")]
     pub bucket: Vec<u8>,
-    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
+    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; PUT_VERSIONING: one
+    /// byte; PUT_LOCK_CONFIG (S4.6 Object Lock slice 2): the 6-byte configuration; CREATE: empty, or the one byte
+    /// `exec::CREATE_OBJECT_LOCK_ENABLED`; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
     /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
@@ -377,6 +379,12 @@ pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
 pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
 /// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
 pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
+/// `BucketTarget.op`: PutObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket and the 6-byte configuration
+/// `document` (`exec::LOCK_CONFIG_LEN`); storage's version-lifecycle provider admits and encodes it.
+pub const BUCKET_OP_PUT_LOCK_CONFIG: u32 = 8;
+/// `BucketTarget.op`: GetObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket only; `BucketDone.object_lock`
+/// answers the configuration.
+pub const BUCKET_OP_GET_LOCK_CONFIG: u32 = 9;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -950,6 +958,10 @@ pub struct BucketDone {
     /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
     #[prost(bytes = "vec", tag = "3")]
     pub grant_id: Vec<u8>,
+    /// (S4.6 Object Lock slice 2) GET_LOCK_CONFIG: the bucket's configuration, the 6-byte form of
+    /// `BucketTarget.document` (`exec::LOCK_CONFIG_LEN`); empty for every other op.
+    #[prost(bytes = "vec", tag = "4")]
+    pub object_lock: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).

@@ -127,6 +127,26 @@ status         = "active"
 since          = "1.0"
 source         = "[ARCH] MVP §7 L546; SEAM-06 §6.2 row 12 and §3.14 (legal hold On: deny, bypass irrelevant); SEAM-20 §3.6 LK row (retention_protected, no)"
 
+# S4.6 Object Lock slice 2 step 2c: at its §6.2 table position (row 14, held until now; the held rule above, never
+# the next free ordinal), with SEAM-20 §3.6's LK kind and retry. One per-code `s3` override, the lane's SEAM-07 call
+# (SEAM-07 §3.8 row 7: "Suspended rejected on a lock-enabled bucket with 409 InvalidBucketState"; §3.23's
+# InvalidBucketState row lists state_conflict), not the kind default 400 InvalidRequest that SEAM-06 §6.2 row 14 still
+# names: that §6.2 cell follows in the daily docs PR.
+
+[[code]]
+name           = "LK_OBJECT_LOCK_IRREVERSIBLE"
+ordinal        = 14
+kind           = "state_conflict"
+s3             = "InvalidBucketState"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.object_lock_irreversible"
+message        = "Object Lock is enabled on this bucket and cannot be turned off, nor its versioning suspended; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L548 (enabling Object Lock enables versioning, and neither can be reversed); SEAM-06 §6.2 row 14 and INV-LK-21; SEAM-20 §3.6 LK row (state_conflict, no); SEAM-07 §3.8 row 7 and §3.23 InvalidBucketState"
+
 [[code]]
 name           = "LK_OBJECT_LOCK_NOT_ENABLED"
 ordinal        = 15

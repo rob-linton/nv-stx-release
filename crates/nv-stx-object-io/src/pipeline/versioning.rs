@@ -423,6 +423,40 @@ pub fn with_lock_config(
     wrap(&owner, bytes)
 }
 
+/// Field 64 of a bucket CreateBucket makes Object Lock enabled (S3 `x-amz-bucket-object-lock-enabled: true`; S4.6
+/// Object Lock slice 2): the provider's configuration with no default rule, for a bucket born versioning Enabled
+/// (nv-stx-8c condition 6), exactly as [`with_lock_config`] gives it. No provider keeping lock state, or one unable to
+/// decide, refuses: a lock-enabled create is never served as a plain bucket.
+///
+/// # Errors
+/// As [`with_lock_config`]: `ERR_FEATURE_NOT_INSTALLED` (no provider, or one keeping no lock state),
+/// `ERR_PROVIDER_UNAVAILABLE`, the provider's refusal.
+pub fn lock_enabled_at_create(policy: Option<&dyn VersionPolicy>) -> Result<Vec<u8>, NvStxError> {
+    with_lock_config(
+        policy,
+        &[],
+        Versioning::Enabled as i32,
+        &LockConfig {
+            default_retention: None,
+        },
+    )
+}
+
+/// Whether a bucket whose field 64 is present (`lock_enabled`, presence only) may have its versioning set to `to`
+/// (S4.6 Object Lock slice 2; owner rulings D3 and nv-stx5 condition 2): a lock-enabled bucket stays Enabled, so only
+/// Enabled → Enabled is admitted there. Storage asks this before the provider's `admit_change` and before any write;
+/// CP-019's R14 rule on the 0x03 rewrite is the store's backstop.
+///
+/// # Errors
+/// `LK_OBJECT_LOCK_IRREVERSIBLE`: any state but Enabled for a lock-enabled bucket.
+pub fn admit_versioning_change(lock_enabled: bool, to: Versioning) -> Result<(), NvStxError> {
+    // SEAM-06 INV-LK-21: enabling Object Lock also enabled versioning, and neither can be reversed (MVP §7 L548)
+    if lock_enabled && to != Versioning::Enabled {
+        return Err(refuse(nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "versioning_tests.rs"]
 pub(crate) mod tests;
