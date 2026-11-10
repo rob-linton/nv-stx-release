@@ -39,17 +39,17 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
-#[cfg(feature = "object-meta")]
 use nv_stx_format::crc32c::crc32c_append;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::RECORD_MAGIC;
+#[cfg(feature = "object-meta")]
+use nv_stx_format::record::verify_payload;
 use nv_stx_format::record::{
     DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
     decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
     verify_blocks, verify_trailer,
 };
-#[cfg(feature = "object-meta")]
-use nv_stx_format::record::{RECORD_MAGIC, verify_payload};
 use nv_stx_format::segment::{
     SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header, encode_segment_header,
     first_record_offset,
@@ -1087,14 +1087,20 @@ pub fn scan_segment(
             // leaves the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is
             // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's. In a RECYCLED segment the
             // log ends at the first offset that is not a complete record of this life (plan item 5, nv-stx R1: a
-            // receipt covers only a synced prefix, so nothing after it was ever acknowledged)
-            clean = header.is_recycled() || zero_to_eof(seg.as_fd(), off, len)?;
+            // receipt covers only a synced prefix, so nothing after it was ever acknowledged). A CRC-valid prefix bound
+            // to this segment that this reader cannot decode (a later writer's feature) is this life's record, so the
+            // scan is not clean and the segment is never reclaimed past it (XO ruling on #1900)
+            clean = if header.is_recycled() {
+                !bound_to(&buf, &header.segment_id)
+            } else {
+                zero_to_eof(seg.as_fd(), off, len)?
+            };
             break;
         };
         let h = &d.header;
         // SEAM-04 INV-PF-09: this segment's owner and generation, and in a recycled one its binding (INV-PF-18)
         if !header.owns_record(h) {
-            clean = header.is_recycled();
+            clean = header.is_recycled() && !bound_to(&buf, &header.segment_id);
             break;
         }
         let span = u64::try_from(d.prefix_len)
@@ -1125,7 +1131,6 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
 }
 
 /// What the length evidence of the bytes at a record start locates ([`prefix_span`]).
-#[cfg(feature = "object-meta")]
 enum PrefixSpan {
     /// The magic matches as far as the bytes reach, which end before a length field needed to locate the prefix.
     Unreadable,
@@ -1139,7 +1144,6 @@ enum PrefixSpan {
 /// SEAM-04 §3.8 lets a reader use before the CRC (the one structure that locates the checksummed span): the record
 /// magic, `total_header_len` (u32 at 12) inside its bounds, `stored_length` (u64 at 136) and `check_block_size`
 /// (u32 at 152), which fix the block table. Never used to accept a record.
-#[cfg(feature = "object-meta")]
 fn prefix_span(bytes: &[u8]) -> PrefixSpan {
     use nv_stx_format::record::{FIXED_HEADER_LEN, MAX_TOTAL_HEADER_LEN};
     let u32_at = |at: usize| {
@@ -1206,7 +1210,6 @@ fn raw_span_end(bytes: &[u8], off: u64, len: u64, align: u32) -> Option<u64> {
 /// broke a field the codec checks before its CRC (`header_format_version`, `fixed_header_len`): the codec's answer
 /// for those is unsupported, but SEAM-04 §3.8 lets nothing but the span-locating length evidence precede the CRC, so
 /// bytes whose CRC does not verify are no record, whatever field failed first.
-#[cfg(feature = "object-meta")]
 fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     let PrefixSpan::End(end) = prefix_span(bytes) else {
         return false;
@@ -1218,6 +1221,46 @@ fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     };
     let crc = crc32c_append(crc32c_append(crc32c(head), &[0; 4]), rest);
     stored == crc.to_le_bytes()
+}
+
+/// The first SEAM-04 `SEGMENT_BINDING` value in the TLV area of the record prefix at the start of `bytes`, walked by
+/// the v1 layout (TLVs from byte 192 to `total_header_len`; each type u16, flags u16, length u32, value, zero pad to
+/// 8) without decoding anything else. Read only from a prefix whose CRC verified ([`bound_to`]), never to accept a
+/// record.
+fn raw_binding(bytes: &[u8]) -> Option<[u8; 16]> {
+    use nv_stx_format::record::{FIXED_HEADER_LEN, TLV_SEGMENT_BINDING};
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let total = usize::try_from(u32_at(12)?).ok()?;
+    let mut at = FIXED_HEADER_LEN;
+    while at < total {
+        let typ = bytes
+            .get(at..at.checked_add(2)?)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_le_bytes)?;
+        let len = usize::try_from(u32_at(at.checked_add(4)?)?).ok()?;
+        let value = at.checked_add(8)?;
+        let end = value.checked_add(len)?;
+        if typ == TLV_SEGMENT_BINDING {
+            return bytes
+                .get(value..end)
+                .and_then(|v| <[u8; 16]>::try_from(v).ok());
+        }
+        at = end.checked_add(7)? & !7;
+    }
+    None
+}
+
+/// Whether the record prefix at the start of `bytes` is bound to segment `segment_id`: its prefix CRC verifies over
+/// the span its length evidence locates, and its raw `SEGMENT_BINDING` is that ID. Such bytes are this life's record
+/// in a RECYCLED segment even when this reader cannot decode them (a later writer's feature): they never end the log
+/// (XO ruling on #1900: a recycled log ends only where the raw binding is not this segment's).
+fn bound_to(bytes: &[u8], segment_id: &[u8; 16]) -> bool {
+    prefix_crc_verifies(bytes) && raw_binding(bytes).as_ref() == Some(segment_id)
 }
 
 /// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
@@ -1371,7 +1414,12 @@ pub fn scan_segment_for_replay_quarantining(
         // or of another generation (the earlier life's bytes, or a forgery inside its payloads). Nothing is resynced
         // past it, so no earlier byte is ever read as a record, and no such byte refuses the start. A receipt covers
         // only a synced prefix, so nothing past the end was acknowledged
-        if header.is_recycled() && ends_recycled_log(&examined) {
+        // a CRC-valid prefix bound to this segment never ends the log, decodable or not: it is this life's record, and
+        // one this reader cannot accept stops the start with a report below (XO ruling on #1900)
+        if header.is_recycled()
+            && ends_recycled_log(&examined)
+            && !bound_to(&p.buf, &header.segment_id)
+        {
             end = ReplayEnd::RecycledEnd { offset: off };
             break;
         }
