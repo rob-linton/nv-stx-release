@@ -1,6 +1,7 @@
 //! `nv-stx-plugin dev --invoke <hook>` (WP-D1-07 slice 1): build the project for the host, start its worker under
 //! the local-development sandbox plan (`nv_stx_extension::sandbox::local_dev`, SEAM-16 §3.21 "Local development
-//! launch") and call one metadata gate on the real SDK loop.
+//! launch") and call one metadata gate on the real SDK loop. `dev --callback config.options` (WP-D2-02 task 3) asks
+//! the worker's `#[callback("config.options")]` for one page of a field's choices the same way.
 //!
 //! local development, never isolation evidence: the plan has seccomp, Landlock, rlimits, no-new-privs, fd hygiene
 //! and parent death, and no namespace, private mount, uid map or cgroup. The report says so in its `label`, and a
@@ -11,7 +12,7 @@
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError, OptionsQuery, QueryError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -39,23 +40,94 @@ pub(crate) struct DevArgs {
     pub(crate) content_type: String,
     /// `--invoke object.committed` only: the committed object's bucket, key and length.
     pub(crate) object: Option<(String, String, u64)>,
+    /// `--callback config.options` (WP-D2-02 task 3): the query, exclusive with `--invoke` and `--serve`.
+    pub(crate) callback: Option<CallbackArgs>,
 }
+
+/// The query of `dev --callback config.options`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CallbackArgs {
+    /// `--field`: the field whose choices are asked for.
+    pub(crate) field: String,
+    /// `--dep <field>=<json>`, in order.
+    pub(crate) deps: Vec<(String, String)>,
+    /// `--search`.
+    pub(crate) search: Option<String>,
+    /// `--cursor`.
+    pub(crate) cursor: Option<String>,
+    /// `--page-size`, default [`DEFAULT_PAGE_SIZE`].
+    pub(crate) page_size: u16,
+}
+
+/// The one callback `dev --callback` serves.
+const OPTIONS_CALLBACK: &str = "config.options";
+/// The page size when `--page-size` is not given.
+const DEFAULT_PAGE_SIZE: u16 = 50;
 
 /// The observer hook `--bucket`, `--key` and `--size` describe.
 const COMMITTED: &str = "object.committed";
 
 /// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]
 /// [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` only), or
+/// `dev --callback config.options --field <id> [--dir <project> | --worker <exe>] [--dep <field>=<json>]...
+/// [--search <text>] [--cursor <c>] [--page-size <n>]`, or
 /// `dev --serve <socket> [--dir <project> | --worker <exe>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
     let mut worker = None;
     let (mut bucket, mut key, mut size) = (None, None, None);
     let mut meta = BTreeMap::new();
+    let (mut callback, mut field, mut search, mut cursor, mut page_size) =
+        (None, None, None, None, None);
+    let mut deps: Vec<(String, String)> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
+            "--callback" => {
+                if callback.replace(value()?.clone()).is_some() {
+                    return Err("--callback given twice".into());
+                }
+            }
+            "--field" => {
+                if field.replace(value()?.clone()).is_some() {
+                    return Err("--field given twice".into());
+                }
+            }
+            "--search" => {
+                if search.replace(value()?.clone()).is_some() {
+                    return Err("--search given twice".into());
+                }
+            }
+            "--cursor" => {
+                if cursor.replace(value()?.clone()).is_some() {
+                    return Err("--cursor given twice".into());
+                }
+            }
+            "--page-size" => {
+                let v = value()?;
+                let n = v
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=200).contains(n))
+                    .ok_or_else(|| format!("--page-size {v:?} is not 1-200"))?;
+                if page_size.replace(n).is_some() {
+                    return Err("--page-size given twice".into());
+                }
+            }
+            "--dep" => {
+                let v = value()?;
+                let (f, json) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("--dep {v:?} is not <field>=<json>"))?;
+                if f.is_empty() {
+                    return Err(format!("--dep {v:?} has an empty field"));
+                }
+                if deps.iter().any(|(d, _)| d == f) {
+                    return Err(format!("--dep field {f:?} given twice"));
+                }
+                deps.push((f.to_owned(), json.to_owned()));
+            }
             "--dir" => {
                 if dir.replace(PathBuf::from(value()?)).is_some() {
                     return Err("--dir given twice".into());
@@ -115,15 +187,45 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             other => return Err(format!("unknown dev argument {other:?}")),
         }
     }
-    match (&hook, &serve) {
-        (None, None) => return Err("dev needs --invoke <hook> or --serve <socket>".into()),
-        (Some(_), Some(_)) => return Err("--invoke and --serve are exclusive".into()),
-        // the host sends each gate's metadata; a served worker takes none from the command line
-        (None, Some(_)) if !meta.is_empty() || content_type.is_some() => {
-            return Err("--meta and --content-type go with --invoke only".into());
+    let modes = [hook.is_some(), serve.is_some(), callback.is_some()];
+    match modes.iter().filter(|m| **m).count() {
+        0 => {
+            return Err(
+                "dev needs --invoke <hook>, --callback config.options or --serve <socket>".into(),
+            );
         }
-        _ => {}
+        1 => {}
+        _ => return Err("--invoke, --callback and --serve are exclusive".into()),
     }
+    // the host sends each gate's metadata; a served worker or a callback takes none from the command line
+    if hook.is_none() && (!meta.is_empty() || content_type.is_some()) {
+        return Err("--meta and --content-type go with --invoke only".into());
+    }
+    let callback = match callback {
+        Some(name) if name == OPTIONS_CALLBACK => Some(CallbackArgs {
+            field: field.ok_or("--callback config.options needs --field <id>")?,
+            deps,
+            search,
+            cursor,
+            page_size: page_size.unwrap_or(DEFAULT_PAGE_SIZE),
+        }),
+        Some(name) => {
+            return Err(format!(
+                "--callback {name:?}: this SDK serves only {OPTIONS_CALLBACK}"
+            ));
+        }
+        None if field.is_some()
+            || !deps.is_empty()
+            || search.is_some()
+            || cursor.is_some()
+            || page_size.is_some() =>
+        {
+            return Err(
+                "--field, --dep, --search, --cursor and --page-size go with --callback only".into(),
+            );
+        }
+        None => None,
+    };
     if dir.is_some() && worker.is_some() {
         return Err("--dir and --worker are exclusive".into());
     }
@@ -150,6 +252,7 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
         object,
+        callback,
     })
 }
 
@@ -259,13 +362,82 @@ fn make_scratch() -> Result<PathBuf, Failure> {
 
 /// Runs `dev --invoke` or `dev --serve`.
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
-    match (&a.hook, &a.serve) {
-        (Some(h), _) => run_invoke(a, h),
-        (None, Some(sock)) => run_serve(a, sock),
-        (None, None) => Err(Failure::usage(
-            "dev needs --invoke <hook> or --serve <socket>",
+    match (&a.hook, &a.serve, &a.callback) {
+        (Some(h), _, _) => run_invoke(a, h),
+        (None, Some(sock), _) => run_serve(a, sock),
+        (None, None, Some(c)) => run_callback(a, c),
+        (None, None, None) => Err(Failure::usage(
+            "dev needs --invoke <hook>, --callback config.options or --serve <socket>",
         )),
     }
+}
+
+/// A callback failure: the management route reports an unavailable resolver as `MGT_VALIDATION_UNAVAILABLE`
+/// (SEAM-17 §3.16.7, SEAM-16 §3.22.5), so the run takes that code's registered kind (`dependency_unavailable`), with the
+/// EXT code that caused it named in the detail; never an empty page.
+fn callback_failure(e: ExtError) -> Failure {
+    let kind = registry::lookup_name("MGT_VALIDATION_UNAVAILABLE")
+        .map_or(ErrorKind::DependencyUnavailable, |entry| entry.kind());
+    Failure::new(
+        kind,
+        format!(
+            "{OPTIONS_CALLBACK}: the callback is unavailable: {}",
+            e.code_name()
+        ),
+    )
+}
+
+/// Runs `dev --callback config.options`: builds (or takes) the worker, asks its `#[callback("config.options")]` for one
+/// page of the field's choices and reports the page, the worker's exit and the label. A page, even an empty one, is a
+/// successful run (exit 0); an author error, a non-page answer, a page out of bounds, a timeout or a crash is a failure.
+/// Local development, never isolation evidence: no scope, schema digest or policy generation is stated.
+fn run_callback(a: &DevArgs, c: &CallbackArgs) -> Result<Value, Failure> {
+    let usage = |e: QueryError| Failure::usage(format!("the query is out of bounds: {e:?}"));
+    let mut query = OptionsQuery::new(&c.field, c.page_size).map_err(usage)?;
+    for (f, json) in &c.deps {
+        query = query.dependency(f, json).map_err(usage)?;
+    }
+    if let Some(s) = &c.search {
+        query = query.search(s).map_err(usage)?;
+    }
+    if let Some(cur) = &c.cursor {
+        query = query.cursor(cur).map_err(usage)?;
+    }
+    let exe = worker_exe(a)?;
+    let scratch = make_scratch()?;
+    let run = (|| {
+        let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        let page = worker.config_options(&query, INVOKE_DEADLINE);
+        let exit = worker.finish(EXIT_GRACE);
+        let page = page.map_err(callback_failure)?;
+        let exit = exit.map_err(|e| Failure::internal(format!("waiting for the worker: {e}")))?;
+        let options: Vec<Value> = page
+            .options
+            .iter()
+            .map(|o| {
+                json!({
+                    "value": o.value,
+                    "label": o.label,
+                    "available": o.available,
+                    "reason": (!o.reason.is_empty()).then_some(o.reason.as_str()),
+                })
+            })
+            .collect();
+        Ok::<_, Failure>(json!({
+            "label": LOCAL_DEV_LABEL,
+            "callback": OPTIONS_CALLBACK,
+            "field": c.field,
+            "result": {
+                "options": options,
+                "next_cursor": page.next_cursor,
+                "options_revision": page.options_revision,
+            },
+            "worker": exe.display().to_string(),
+            "worker_exit": format!("{exit:?}"),
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    run
 }
 
 /// The worker to run: `--worker` as given (it must be an existing file), else the project's host build.
@@ -518,6 +690,119 @@ mod tests {
             &["--serve", "/s", "--content-type", "text/csv"][..],
             &["--serve", "/s", "--worker", "/w", "--dir", "p"][..],
             &["--serve", "/s", "--worker", "/w", "--worker", "/x"][..],
+        ] {
+            assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dev_callback_arguments() {
+        let c = parse_dev(&v(&[
+            "--callback",
+            "config.options",
+            "--field",
+            "compression",
+            "--dep",
+            "family=\"lossless\"",
+            "--dep",
+            "level=3",
+            "--search",
+            "z",
+            "--cursor",
+            "p2",
+            "--page-size",
+            "10",
+        ]))
+        .unwrap();
+        assert_eq!((c.hook, c.serve), (None, None));
+        assert_eq!(
+            c.callback,
+            Some(CallbackArgs {
+                field: "compression".into(),
+                deps: vec![
+                    ("family".into(), "\"lossless\"".into()),
+                    ("level".into(), "3".into())
+                ],
+                search: Some("z".into()),
+                cursor: Some("p2".into()),
+                page_size: 10,
+            })
+        );
+        let d = parse_dev(&v(&["--callback", "config.options", "--field", "f"])).unwrap();
+        assert_eq!(d.callback.map(|c| c.page_size), Some(DEFAULT_PAGE_SIZE));
+        for bad in [
+            &["--callback", "config.options"][..],
+            &["--callback", "config.validate", "--field", "f"][..],
+            &["--callback", "config.option", "--field", "f"][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--page-size",
+                "0",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--page-size",
+                "201",
+            ][..],
+            &["--callback", "config.options", "--field", "f", "--dep", "x"][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--dep",
+                "=1",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--dep",
+                "a=1",
+                "--dep",
+                "a=2",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--meta",
+                "k=v",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--invoke",
+                "put.admit",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--serve",
+                "/s",
+            ][..],
+            &[
+                "--callback",
+                "config.options",
+                "--field",
+                "f",
+                "--field",
+                "g",
+            ][..],
+            &["--invoke", "put.admit", "--field", "f"][..],
+            &["--serve", "/s", "--page-size", "5"][..],
         ] {
             assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
         }

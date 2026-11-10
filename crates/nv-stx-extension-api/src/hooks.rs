@@ -250,10 +250,48 @@ impl GateOutcome {
     }
 }
 
+/// Configuration callback codes (SEAM-16 §3.9 row 0x0100-0x01FF, §3.22.5; WP-D2-02 task 3). Callbacks are declared in
+/// `callbacks[]`, not as hooks, and are not in the catalogue, so they have no [`HookId`]; the broker puts the code in
+/// `InvocationContext.hook` of the callback's `INVOKE`. Management plane only, side-effect free (INV-EXT-47).
+pub mod callbacks {
+    /// `config.validate`: semantic validation of a candidate configuration (not served yet).
+    pub const CONFIG_VALIDATE: u16 = 0x0100;
+    /// `config.options`: one page of scoped dynamic choices for one field.
+    pub const CONFIG_OPTIONS: u16 = 0x0101;
+    /// Every callback name with its code.
+    pub const ALL: [(&str, u16); 2] = [
+        ("config.validate", CONFIG_VALIDATE),
+        ("config.options", CONFIG_OPTIONS),
+    ];
+
+    /// Whether `code` lies in the callback range 0x0100-0x01FF.
+    pub fn is_callback_code(code: u16) -> bool {
+        (0x0100..=0x01FF).contains(&code)
+    }
+
+    /// The code of the callback named `name`, if it is one.
+    pub fn from_name(name: &str) -> Option<u16> {
+        ALL.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn callback_codes_sit_in_their_range_outside_the_catalogue() {
+        for (name, code) in callbacks::ALL {
+            assert!(callbacks::is_callback_code(code), "{name}");
+            assert_eq!(callbacks::from_name(name), Some(code));
+            // callbacks are not hooks (SEAM-16 §3.9.1), so no catalogued hook has a callback code or name
+            assert_eq!(HookId::from_code(code), None, "{name}");
+            assert_eq!(HookId::from_name(name), None, "{name}");
+        }
+        assert!(!callbacks::is_callback_code(0x00FF) && !callbacks::is_callback_code(0x0200));
+        assert_eq!(callbacks::from_name("config.option"), None);
+    }
 
     #[test]
     fn catalogue_codes_contiguous_names_unique() {

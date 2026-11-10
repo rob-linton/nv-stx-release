@@ -27,11 +27,13 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod context;
 pub mod decision;
+pub mod options;
 pub mod prepublish;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext};
-pub use nv_stx_plugin_sdk_macros::hook;
+pub use nv_stx_plugin_sdk_macros::{callback, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
+pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
 
 use decision::{Decision, Reason};
@@ -46,6 +48,11 @@ pub type EventFn = fn(&CommittedEvent) -> Result<(), Reason>;
 /// The signature of an `object.pre-publish` gate: `Ok` is its answer (publish with a proposal, deny or
 /// indeterminate); `Err` is a typed author error with a bounded reason, which the broker never reads as success.
 pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
+
+/// The signature of a `config.options` callback (WP-D2-02 task 3): `Ok` is one page of choices for the queried
+/// field; `Err` is a typed author error, which the broker reports as an unavailable resolver, never as an empty list.
+/// The query is all it sees: no host handle, so it cannot cause an effect (SEAM-16 INV-EXT-47).
+pub type OptionsFn = fn(&OptionsQuery) -> Result<OptionsPage, Reason>;
 
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
@@ -63,15 +70,33 @@ macro_rules! plugin {
     };
 }
 
-/// Used by the code `#[hook]` generates; not part of the author API.
+/// Used by the code `#[hook]` and `#[callback]` generate; not part of the author API.
 #[doc(hidden)]
 pub mod __private {
-    use crate::{CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext};
+    use crate::{
+        CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext, OptionsFn,
+        OptionsQuery,
+    };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
-        CandidateInput, CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
+        CandidateInput, CommittedInput, ConfigCallbackRequest, Decision as WireDecision,
+        MetadataInput, WorkerError,
     };
+
+    /// Runs the typed `config.options` callback `f` on the broker's query: `Ok` becomes its checked wire page (a page
+    /// outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The parameter
+    /// type pins the callback signature, as for [`dispatch`].
+    pub fn dispatch_options(input: &ConfigCallbackRequest, f: OptionsFn) -> WireResult {
+        let query = OptionsQuery::from_wire(input);
+        match f(&query) {
+            Ok(page) => page.to_wire(&query),
+            Err(r) => WireResult::Error(WorkerError {
+                code: String::new(),
+                detail: r.as_str().to_owned(),
+            }),
+        }
+    }
 
     /// Runs the typed `object.pre-publish` gate `f` on a candidate input: `Ok` becomes its checked wire answer (a
     /// proposal outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The
@@ -105,6 +130,9 @@ pub mod __private {
 /// What plugin authors import.
 pub mod prelude {
     pub use crate::decision::{Decision, Reason};
-    pub use crate::hook;
-    pub use crate::{CandidateContext, CommittedEvent, HookEntry, MetadataContext, PrePublish};
+    pub use crate::{
+        CandidateContext, Choice, CommittedEvent, HookEntry, MetadataContext, OptionsPage,
+        OptionsQuery, PrePublish,
+    };
+    pub use crate::{callback, hook};
 }

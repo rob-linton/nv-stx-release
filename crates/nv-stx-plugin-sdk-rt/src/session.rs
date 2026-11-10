@@ -212,6 +212,15 @@ impl<T: Transport> WorkerSession<'_, T> {
                 Err(e) => proto::hook_result::Result::Error(e),
             },
             (Some(Handler::Candidate(f)), proto::hook_input::Input::Candidate(c)) => f(c),
+            // SEAM-16 INV-EXT-47: a configuration callback answers the broker's query alone; it gets no host handle
+            (Some(Handler::Options(f)), proto::hook_input::Input::ConfigCallback(r))
+                if r.kind == proto::CallbackKind::Options as i32 =>
+            {
+                f(r)
+            }
+            (Some(Handler::Options(_)), proto::hook_input::Input::ConfigCallback(_)) => {
+                refuse("the callback query is not of the options kind")
+            }
             // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
             // never treats as success.
             (None, _) => refuse("no handler registered for this hook"),

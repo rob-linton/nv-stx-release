@@ -18,9 +18,10 @@ use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId, callbacks};
 use prost::Message;
 
+use super::callback;
 use super::frame::{
     FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
 };
@@ -214,7 +215,33 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let input = proto::hook_input::Input::Metadata(input);
-        self.exchange(hook, context, input, deadline, gate_outcome)
+        self.exchange(hook.code(), context, input, deadline, |r, _| {
+            gate_outcome(r)
+        })
+    }
+
+    /// Runs the worker's `config.options` callback on `query` (WP-D2-02 task 3; SEAM-16 §3.22.5, SEAM-17 §3.16.7),
+    /// bound to the release the worker was launched from, within `deadline` cut to the 2 s callback wall time. `Ok` is a
+    /// page within the bounds and the query's `page_size`; every other answer is an error the caller reports as an
+    /// unavailable resolver (`EXT_HOOK_ERROR` for an author error, a non-page answer or a page out of bounds;
+    /// `EXT_HOOK_TIMEOUT`; `EXT_WORKER_CRASHED`), never as an empty page.
+    pub fn config_options(
+        &mut self,
+        context: proto::InvocationContext,
+        query: &callback::OptionsQuery,
+        release_digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<callback::OptionsPage, ExtError> {
+        // SEAM-16 INV-EXT-47: the callback receives the broker's query alone; no host handle travels with it
+        let input = proto::hook_input::Input::ConfigCallback(query.to_wire(release_digest));
+        let page_size = query.page_size();
+        self.exchange(
+            callbacks::CONFIG_OPTIONS,
+            context,
+            input,
+            deadline.min(callback::CALLBACK_WALL_TIME),
+            |r, body| callback::accept_page(r, body, page_size),
+        )
     }
 
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
@@ -228,24 +255,27 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<(), ExtError> {
         let input = proto::hook_input::Input::Committed(input);
-        self.exchange(hook, context, input, deadline, event_outcome)
+        self.exchange(hook.code(), context, input, deadline, |r, _| {
+            event_outcome(r)
+        })
     }
 
-    /// One `INVOKE` on a new odd stream and its `INVOKE_RESULT`, mapped by `map`.
+    /// One `INVOKE` of the hook or callback `code` on a new odd stream and its `INVOKE_RESULT`, mapped by `map` (which
+    /// gets the read result and the body it was read from).
     fn exchange<O>(
         &mut self,
-        hook: HookId,
+        code: u16,
         mut context: proto::InvocationContext,
         input: proto::hook_input::Input,
         deadline: Duration,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         if self.closed {
             return Err(ExtError::WorkerCrashed);
         }
         let stream = self.next_stream;
         self.next_stream = self.next_stream.saturating_add(2);
-        context.hook = u32::from(hook.code());
+        context.hook = u32::from(code);
         context.deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
         let inv = proto::Invoke {
             context: Some(context),
@@ -334,12 +364,11 @@ impl<T: Transport> BrokerSession<T> {
     fn outcome<O>(
         &mut self,
         n: usize,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
-        let read = read_checked(recv::read_invoke_result(self.body(n)), |r| {
-            r.unknown_critical
-        })
-        .map(|r| map(&r));
+        let body = self.body(n);
+        let read = read_checked(recv::read_invoke_result(body), |r| r.unknown_critical)
+            .map(|r| map(&r, body));
         match read {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -537,6 +566,10 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
         Some(recv::ResultView::PrePublish(_)) => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("a pre-publish proposal is no gate decision"),
         }),
+        // SEAM-16 INV-EXT-18: nor is a configuration callback's page of choices
+        Some(recv::ResultView::ConfigCallback(_)) => Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("a configuration callback page is no gate decision"),
+        }),
         Some(recv::ResultView::Error(_)) => Err(ExtError::HookError),
         None => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("empty hook result"),
@@ -551,6 +584,7 @@ fn event_outcome(r: &recv::InvokeResultView<'_>) -> Result<(), ExtError> {
         Some(
             recv::ResultView::Decision(_)
             | recv::ResultView::PrePublish(_)
+            | recv::ResultView::ConfigCallback(_)
             | recv::ResultView::Error(_),
         )
         | None => Err(ExtError::HookError),

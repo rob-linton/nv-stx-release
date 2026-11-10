@@ -189,6 +189,29 @@ fn ct_ext_21_message_golden_fixtures() {
                         );
                         assert_eq!(c.content_type, "text/csv");
                     }
+                    // WP-D2-02 task 3: a config.options query (SEAM-17 §3.16.7) under callback code 0x0101
+                    (
+                        "invoke-config-options.hex",
+                        Some(proto::hook_input::Input::ConfigCallback(q)),
+                    ) => {
+                        assert_eq!(ctx.hook, 0x0101);
+                        assert_eq!(q.kind, proto::CallbackKind::Options as i32);
+                        assert_eq!(q.release_digest, vec![0x22; 32]);
+                        assert_eq!(
+                            (q.field_id.as_str(), q.search.as_str(), q.page_size),
+                            ("compression", "z", 50)
+                        );
+                        let deps: Vec<_> = q
+                            .dependencies
+                            .iter()
+                            .map(|d| (d.field_id.as_str(), d.value_json.as_str()))
+                            .collect();
+                        assert_eq!(deps, [("family", "\"lossless\"")]);
+                        assert_eq!(
+                            (q.scope, q.schema_digest.len(), q.cursor.as_str()),
+                            (None, 0, "")
+                        );
+                    }
                     (n, other) => panic!("{n}: unexpected input {other:?}"),
                 }
                 (s, c)
@@ -212,6 +235,28 @@ fn ct_ext_21_message_golden_fixtures() {
                             .map(|m| (m.name.as_str(), m.value.as_str()))
                             .collect();
                         assert_eq!(got, [("schema-version", "3"), ("dataset", "ds-42")]);
+                    }
+                    ("invoke-result-config-options.hex", Some(R::ConfigCallback(p))) => {
+                        let got: Vec<_> = p
+                            .options
+                            .iter()
+                            .map(|o| {
+                                (
+                                    o.value.as_str(),
+                                    o.label.as_str(),
+                                    o.available,
+                                    o.reason.as_str(),
+                                )
+                            })
+                            .collect();
+                        assert_eq!(
+                            got,
+                            [
+                                ("zstd", "Zstandard", true, ""),
+                                ("lz4", "LZ4", false, "not qualified")
+                            ]
+                        );
+                        assert_eq!((p.next_cursor.as_str(), p.options_revision), ("p2", 3));
                     }
                     // the undefined field is skipped: no result at all, which the broker reads as Indeterminate
                     ("invoke-result-wrong-field.hex", None) => {}
@@ -310,6 +355,34 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     }
                     (Some(R::Prepublish(p)), Some(recv::ResultView::PrePublish(r))) => {
                         assert_eq!(p.metadata.len(), r.entries, "{}", f.name);
+                    }
+                    (Some(R::ConfigCallback(p)), Some(recv::ResultView::ConfigCallback(r))) => {
+                        assert_eq!(p.options.len(), r.options, "{}", f.name);
+                        assert_eq!(
+                            (p.next_cursor.as_str(), p.options_revision),
+                            (r.next_cursor, r.options_revision),
+                            "{}",
+                            f.name
+                        );
+                        // the in-place walk of the entries agrees with prost's, in order
+                        let mut walked = Vec::new();
+                        recv::read_config_options(&f.bytes, |o| {
+                            walked.push((o.value, o.label, o.available, o.reason))
+                        })
+                        .unwrap();
+                        let want: Vec<_> = p
+                            .options
+                            .iter()
+                            .map(|o| {
+                                (
+                                    o.value.as_str(),
+                                    o.label.as_str(),
+                                    o.available,
+                                    o.reason.as_str(),
+                                )
+                            })
+                            .collect();
+                        assert_eq!(walked, want, "{}", f.name);
                     }
                     (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),

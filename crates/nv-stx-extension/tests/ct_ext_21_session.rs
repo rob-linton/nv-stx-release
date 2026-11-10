@@ -15,6 +15,7 @@ use std::os::unix::net::UnixDatagram;
 use std::thread;
 use std::time::Duration;
 
+use nv_stx_extension::rpc::callback as cb;
 use nv_stx_extension::rpc::hello::{BrokerOffer, HelloRefusal};
 use nv_stx_extension::rpc::proto as bp;
 use nv_stx_extension::rpc::recv;
@@ -56,6 +57,33 @@ fn stamp_schema(c: &CandidateContext) -> Result<PrePublish, Reason> {
         ])),
         Some(_) => Ok(PrePublish::indeterminate("unexpected candidate")),
         None => Ok(PrePublish::deny("dataset-id metadata is required")),
+    }
+}
+
+/// WP-D2-02 task 3: a test plugin's `config.options` callback, written against the public SDK prelude only. It answers
+/// `compression` with a page, echoes the query's dependency and search on `echo`, offers one choice more than the page
+/// holds on `too-many`, and has no choices for any other field.
+#[callback("config.options")]
+fn choose(q: &OptionsQuery) -> Result<OptionsPage, Reason> {
+    match q.field_id() {
+        "compression" => Ok(OptionsPage::new([
+            Choice::new("zstd", "Zstandard"),
+            Choice::new("lz4", "LZ4").unavailable("not qualified"),
+        ])
+        .next_cursor("p2")
+        .revision(3)),
+        "echo" => Ok(OptionsPage::new([Choice::new(
+            q.dependency("family").unwrap_or("-"),
+            format!(
+                "{}|{}",
+                q.search().unwrap_or("-"),
+                q.cursor().unwrap_or("-")
+            ),
+        )])),
+        "too-many" => Ok(OptionsPage::new(
+            (0..=q.page_size()).map(|i| Choice::new(format!("v{i}"), "a value")),
+        )),
+        _ => Err(Reason::new("no choices for this field")),
     }
 }
 
@@ -820,4 +848,317 @@ fn wp_d2_02_pre_publish_gate_end_to_end() {
 
     drop(b);
     assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn options_query(field: &str, page_size: u16) -> cb::OptionsQuery {
+    cb::OptionsQuery::new(field, page_size).unwrap()
+}
+
+/// WP-D2-02 task 3 (SEAM-16 §3.22.5, SEAM-17 §3.16.7): a test plugin's `#[callback("config.options")]` served by the SDK
+/// worker loop over a real `SOCK_SEQPACKET` pair, asked by `BrokerSession::config_options`. Allow: a resolved field
+/// gets its page in order, and the query's dependency, search and cursor reach the callback. Deny (fail closed, never an
+/// empty page): a field the callback refuses, a page larger than `page_size` (refused by the SDK), and a worker with no
+/// callback. The callback adds no effect: the same worker still answers its gate.
+#[test]
+fn wp_d2_02_config_options_callback_end_to_end() {
+    assert_eq!(
+        choose::ENTRY.code,
+        nv_stx_extension_api::hooks::callbacks::CONFIG_OPTIONS
+    );
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            &w,
+            &[choose::ENTRY, sample::require_dataset_id::ENTRY],
+            &cfg(),
+        )
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let two_s = Duration::from_secs(2);
+
+    // allow: the page, in order, with its cursor and revision
+    let page = s
+        .config_options(ctx(), &options_query("compression", 5), DIGEST, two_s)
+        .unwrap();
+    assert_eq!(
+        page,
+        cb::OptionsPage {
+            options: vec![
+                cb::Choice {
+                    value: "zstd".into(),
+                    label: "Zstandard".into(),
+                    available: true,
+                    reason: String::new()
+                },
+                cb::Choice {
+                    value: "lz4".into(),
+                    label: "LZ4".into(),
+                    available: false,
+                    reason: "not qualified".into()
+                },
+            ],
+            next_cursor: Some("p2".into()),
+            options_revision: Some(3),
+        }
+    );
+    // allow: the dependency, search and cursor the broker sent are what the callback sees
+    let q = options_query("echo", 5)
+        .dependency("family", "\"lossless\"")
+        .unwrap()
+        .search("zs")
+        .unwrap()
+        .cursor("p2")
+        .unwrap();
+    let page = s.config_options(ctx(), &q, DIGEST, two_s).unwrap();
+    assert_eq!(
+        page.options
+            .iter()
+            .map(|c| (c.value.as_str(), c.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("\"lossless\"", "zs|p2")]
+    );
+
+    // deny: the callback has no choices for the field: an unavailable resolver, never an empty page
+    assert_eq!(
+        s.config_options(ctx(), &options_query("retention", 5), DIGEST, two_s),
+        Err(ExtError::HookError)
+    );
+    // deny: one choice more than the page holds is refused by the SDK before it leaves the worker
+    assert_eq!(
+        s.config_options(ctx(), &options_query("too-many", 2), DIGEST, two_s),
+        Err(ExtError::HookError)
+    );
+    // the session stays usable and the callback had no effect on the gate
+    assert_eq!(
+        s.invoke(
+            hook("put.admit"),
+            ctx(),
+            md(&[("dataset-id", "ds-1")]),
+            two_s
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(!s.is_closed());
+    s.goaway("test done");
+    assert_eq!(worker.join().unwrap(), Ok(Exit::GoAway));
+
+    // deny: a worker with no config.options callback answers a typed error, never an empty page
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(&w, &[sample::require_dataset_id::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    assert_eq!(
+        s.config_options(ctx(), &options_query("compression", 5), DIGEST, two_s),
+        Err(ExtError::HookError)
+    );
+    s.goaway("test done");
+    assert_eq!(worker.join().unwrap(), Ok(Exit::GoAway));
+}
+
+/// WP-D2-02 task 3: the worker side refuses a callback query on a hook handler and a hook input on the callback, and a
+/// query of another kind; the callback's own wire answer is read alike by prost and the broker's reader.
+#[test]
+fn wp_d2_02_config_options_runtime_refusals() {
+    use wp::hook_result::Result as R;
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            &w,
+            &[choose::ENTRY, sample::require_dataset_id::ENTRY],
+            &cfg(),
+        )
+    });
+    handshake(&b);
+    let request = |kind: wp::CallbackKind| wp::ConfigCallbackRequest {
+        kind: kind as i32,
+        field_id: "compression".to_owned(),
+        page_size: 5,
+        ..Default::default()
+    };
+    let input = |kind| wp::hook_input::Input::ConfigCallback(request(kind));
+
+    // the page, read alike by prost and the in-place reader
+    let (p, v) = call(&b, 1, 0x0101, input(wp::CallbackKind::Options));
+    let Some(R::ConfigCallback(page)) = p else {
+        panic!("a page, got {p:?}")
+    };
+    assert_eq!(page.options.len(), 2);
+    assert_eq!(
+        v,
+        Some(recv::ResultView::ConfigCallback(recv::ConfigCallbackView {
+            options: 2,
+            next_cursor: "p2",
+            options_revision: 3
+        }))
+    );
+    // a query of another kind, a callback query on a gate, and a gate input on the callback are refused
+    for (stream, code, inp) in [
+        (3, 0x0101, input(wp::CallbackKind::Validate)),
+        (5, 0x0101, input(wp::CallbackKind::Unspecified)),
+        (7, 0x0001, input(wp::CallbackKind::Options)),
+        (
+            9,
+            0x0101,
+            wp::hook_input::Input::Metadata(wp::MetadataInput::default()),
+        ),
+    ] {
+        let (p, _) = call(&b, stream, code, inp);
+        assert!(matches!(&p, Some(R::Error(_))), "{stream}: {p:?}");
+    }
+    drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// One `OptionItem`.
+fn item(value: &str, label: &str) -> wp::OptionItem {
+    wp::OptionItem {
+        value: value.to_owned(),
+        label: label.to_owned(),
+        available: true,
+        reason: String::new(),
+    }
+}
+
+fn page_of(items: Vec<wp::OptionItem>) -> wp::hook_result::Result {
+    wp::hook_result::Result::ConfigCallback(wp::ConfigCallbackResponse {
+        options: items,
+        next_cursor: String::new(),
+        options_revision: 0,
+    })
+}
+
+/// WP-D2-02 task 3, the broker's own check (SEAM-16 INV-EXT-18 spirit for callbacks: fail closed): a worker that
+/// bypasses the SDK cannot make the broker accept a page over `page_size`, a duplicate or out-of-bounds value or
+/// label, a bad cursor, or a non-page answer. Paired positive: a well-formed page from the same rogue worker is
+/// accepted, and a response replaced by another result and followed by a second response yields only the second.
+#[test]
+fn wp_d2_02_config_options_page_from_a_rogue_worker_is_checked() {
+    use wp::hook_result::Result as R;
+    let decision = R::Decision(wp::Decision {
+        kind: wp::decision::Kind::Continue as i32,
+        reason: String::new(),
+    });
+    let cursor = |c: &str| {
+        R::ConfigCallback(wp::ConfigCallbackResponse {
+            options: vec![item("a", "A")],
+            next_cursor: c.to_owned(),
+            options_revision: 0,
+        })
+    };
+    let refused: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "over page_size",
+            page_of(vec![item("a", "A"), item("b", "B"), item("c", "C")]).encode_body(),
+        ),
+        (
+            "duplicate value",
+            page_of(vec![item("a", "A"), item("a", "B")]).encode_body(),
+        ),
+        ("empty value", page_of(vec![item("", "A")]).encode_body()),
+        (
+            "long value",
+            page_of(vec![item(&"v".repeat(257), "A")]).encode_body(),
+        ),
+        (
+            "control label",
+            page_of(vec![item("a", "A\u{1b}[31m")]).encode_body(),
+        ),
+        ("empty label", page_of(vec![item("a", "")]).encode_body()),
+        ("bad cursor", cursor("tab\there").encode_body()),
+        ("long cursor", cursor(&"c".repeat(513)).encode_body()),
+        ("a decision", decision.clone().encode_body()),
+        ("an ack", R::Ack(wp::Ack {}).encode_body()),
+        (
+            "an error",
+            R::Error(wp::WorkerError {
+                code: String::new(),
+                detail: "x".into(),
+            })
+            .encode_body(),
+        ),
+    ];
+    let mut bodies: Vec<Vec<u8>> = refused.iter().map(|(_, b)| b.clone()).collect();
+    // paired positives: a good page; a response replaced by a decision and then a second response (prost keeps only
+    // the second), as the reader and the walk must too
+    bodies.push(page_of(vec![item("a", "A"), item("b", "B")]).encode_body());
+    let mut merged = page_of(vec![item("x", "X")]).encode_body();
+    merged.extend(decision.encode_body());
+    merged.extend(page_of(vec![item("y", "Y")]).encode_body());
+    merged.extend(page_of(vec![item("z", "Z")]).encode_body());
+    bodies.push(merged);
+
+    let (b, w) = pair();
+    let script = bodies.clone();
+    let fake = fake_worker(w, good_hello, move |s| {
+        consume_ack(s);
+        for body in script {
+            let (h, _) = read(s).unwrap();
+            assert_eq!(h.frame_type, FrameType::Invoke);
+            s.send(&frame(FrameType::InvokeResult, h.stream_id, &body))
+                .unwrap();
+        }
+        let _ = read(s);
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let ask = |s: &mut BrokerSession<UnixDatagram>| {
+        s.config_options(
+            ctx(),
+            &options_query("f", 2),
+            DIGEST,
+            Duration::from_secs(2),
+        )
+    };
+    for (why, _) in &refused {
+        assert_eq!(ask(&mut s), Err(ExtError::HookError), "{why}");
+    }
+    let good = ask(&mut s).unwrap();
+    assert_eq!(
+        good.options
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let last = ask(&mut s).unwrap();
+    assert_eq!(
+        last.options
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>(),
+        ["y", "z"]
+    );
+    s.goaway("test done");
+    fake.join().unwrap();
+}
+
+/// The `INVOKE_RESULT` body carrying one result.
+trait EncodeBody {
+    fn encode_body(self) -> Vec<u8>;
+}
+
+impl EncodeBody for wp::hook_result::Result {
+    fn encode_body(self) -> Vec<u8> {
+        wp::InvokeResult {
+            outcome: Some(wp::HookResult { result: Some(self) }),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+}
+
+/// The SDK's page bounds are the broker's: a page the SDK sends is one the broker accepts, and the reverse.
+#[test]
+fn wp_d2_02_sdk_and_broker_page_bounds_agree() {
+    use nv_stx_plugin_sdk::options as sdk;
+    assert_eq!(sdk::MAX_PAGE_SIZE, cb::MAX_PAGE_SIZE);
+    assert_eq!(sdk::MAX_VALUE_BYTES, cb::MAX_VALUE_BYTES);
+    assert_eq!(sdk::MAX_LABEL_BYTES, cb::MAX_LABEL_BYTES);
+    assert_eq!(sdk::MAX_CHOICE_REASON_BYTES, cb::MAX_CHOICE_REASON_BYTES);
+    assert_eq!(sdk::MAX_CURSOR_BYTES, cb::MAX_CURSOR_BYTES);
+    // the SDK's page budget fits the broker's default control body, inside SEAM-17's output budget (checked when this
+    // test compiles)
+    const {
+        let body = nv_stx_extension::rpc::session::DEFAULT_MAX_CONTROL_BODY as usize;
+        assert!(sdk::MAX_PAGE_BYTES < body && body <= cb::MAX_OUTPUT_BYTES);
+    }
 }

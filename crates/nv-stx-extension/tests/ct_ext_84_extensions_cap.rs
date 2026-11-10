@@ -439,6 +439,17 @@ fn same_as_prost_result(name: &str, b: &[u8]) {
                 (Some(Some(R::Prepublish(p))), Some(Some(recv::ResultView::PrePublish(x)))) => {
                     assert_eq!(p.metadata.len(), x.entries, "{name}");
                 }
+                (
+                    Some(Some(R::ConfigCallback(c))),
+                    Some(Some(recv::ResultView::ConfigCallback(x))),
+                ) => {
+                    assert_eq!(c.options.len(), x.options, "{name}");
+                    assert_eq!(
+                        (c.next_cursor.as_str(), c.options_revision),
+                        (x.next_cursor, x.options_revision),
+                        "{name}"
+                    );
+                }
                 (Some(Some(R::Error(e))), Some(Some(recv::ResultView::Error(x)))) => {
                     assert_eq!(
                         (e.code.as_str(), e.detail.as_str()),

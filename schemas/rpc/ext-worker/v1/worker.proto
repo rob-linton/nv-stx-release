@@ -13,6 +13,7 @@ syntax = "proto3";
 package nvstx.ext.worker.v1;
 
 import "hook.proto";  // include root: schemas/rpc/ext-worker/v1
+import "mgmt/v1/config-callback.proto";  // include root: schemas/rpc (SEAM-17 §3.16.7)
 
 message Extension {
   bool critical = 1;
@@ -100,6 +101,9 @@ message HookInput {
     MetadataInput metadata = 1;
     CommittedInput committed = 2;
     CandidateInput candidate = 3;
+    // A configuration callback (SEAM-16 §3.22.5, SEAM-17 §3.16.7; WP-D2-02 task 3): `InvocationContext.hook` is the
+    // callback code (0x0101 config.options). Side-effect free: no host handle (INV-EXT-47).
+    nvstx.mgmt.v1.ConfigCallbackRequest config_callback = 4;
   }
 }
 

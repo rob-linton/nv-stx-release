@@ -34,6 +34,11 @@ pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerErr
 /// or a typed error out. The author's bounds are checked by the generated adapter before this returns.
 pub type WireCandidateFn = fn(&proto::CandidateInput) -> proto::hook_result::Result;
 
+/// A `config.options` callback on the wire (WP-D2-02 task 3): the broker's query in, a checked
+/// `ConfigCallbackResponse` page or a typed error out. The query carries no host handle, so the callback has no way to
+/// cause an effect (SEAM-16 INV-EXT-47).
+pub type WireOptionsFn = fn(&proto::ConfigCallbackRequest) -> proto::hook_result::Result;
+
 /// The generated adapter around the author's handler, by hook kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Handler {
@@ -43,14 +48,16 @@ pub enum Handler {
     Event(WireEventFn),
     /// A synchronous candidate gate (`object.pre-publish`, WP-D2-02 slice 1).
     Candidate(WireCandidateFn),
+    /// A `config.options` configuration callback (`#[callback("config.options")]`, WP-D2-02 task 3).
+    Options(WireOptionsFn),
 }
 
-/// One registered hook, emitted by `#[hook("…")]`.
+/// One registered hook or configuration callback, emitted by `#[hook("…")]` or `#[callback("…")]`.
 #[derive(Clone, Copy, Debug)]
 pub struct HookEntry {
-    /// Catalogued hook name.
+    /// Catalogued hook name, or the callback name (`config.options`).
     pub hook: &'static str,
-    /// Catalogued hook code (SEAM-16 §3.9).
+    /// Catalogued hook code (SEAM-16 §3.9), or the callback code (0x0100-0x01FF).
     pub code: u16,
     /// The generated adapter around the author's handler.
     pub handler: Handler,

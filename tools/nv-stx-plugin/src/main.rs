@@ -9,7 +9,8 @@
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
 //! the physical suite separately (WP-D1-06 task 2, `run.rs`). `dev --invoke <hook>` builds the project for the host and
 //! calls one metadata gate on its worker under the local-development sandbox plan (WP-D1-07 slice 1, `dev.rs`; local
-//! development, never isolation evidence).
+//! development, never isolation evidence). `dev --callback config.options` asks the worker's `#[callback]` for one page
+//! of choices the same way (WP-D2-02 task 3).
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
@@ -46,6 +47,8 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-m
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
 nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... \
 [--content-type <type>] [--bucket <b> --key <k> --size <n>, object.committed only]\n       \
+nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
+[--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
 nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>]";
 
 /// Parsed `pack` arguments.
@@ -492,7 +495,9 @@ fn main() -> ExitCode {
         }
         _ => fail(
             "",
-            Failure::usage("the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --serve`"),
+            Failure::usage(
+                "the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --callback`/`dev --serve`",
+            ),
         ),
     }
 }

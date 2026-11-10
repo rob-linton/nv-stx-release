@@ -5,6 +5,8 @@
 /// literal here.
 pub use nv_stx_extension_api::nvwk::RPC_VERSION;
 
+// WP-D2-02 task 3: the bounded `config.options` query and the checked page (SEAM-16 §3.22.5, SEAM-17 §3.16.7)
+pub mod callback;
 pub mod frame;
 pub mod hello;
 pub mod proto;

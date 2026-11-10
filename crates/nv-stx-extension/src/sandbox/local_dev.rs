@@ -28,6 +28,8 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// What [`LocalDevWorker::config_options`] asks and accepts (WP-D2-02 task 3).
+pub use crate::rpc::callback::{Choice, OptionsPage, OptionsQuery, QueryError};
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
 pub use nv_stx_extension_api::errors::ExtError;
@@ -264,6 +266,27 @@ impl LocalDevWorker {
             deadline_ms: 0,
         };
         self.session.notify(hook, context, input, deadline)
+    }
+
+    /// Runs the worker's `config.options` callback on `query` within `deadline` (cut to the 2 s callback wall time;
+    /// WP-D2-02 task 3), bound to the digest the worker was executed from. `Ok` is a page within the bounds; an `Err`
+    /// (an author error, a non-page answer, a page out of bounds, a timeout or a crash) is an unavailable resolver,
+    /// never an empty page.
+    pub fn config_options(
+        &mut self,
+        query: &OptionsQuery,
+        deadline: Duration,
+    ) -> Result<OptionsPage, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        self.session
+            .config_options(context, query, self.digest, deadline)
     }
 
     /// Ends the session (`GOAWAY`) and waits for the worker; a worker still running after `grace` is killed.
