@@ -38,11 +38,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::digest::{ArtifactDigest, artifact_digest, hex, sha256};
+use crate::digest::{ArtifactDigest, hex, sha256};
 use crate::error::{DepCode, Rejection};
-use crate::json::{jcs, parse_strict};
 use crate::manifest::{ArtifactKind, ArtifactManifest, FileEntry};
-use crate::verify::{MAX_MANIFEST_BYTES, Verified};
+use crate::pinned::PinnedManifest;
+use crate::verify::Verified;
 
 /// Where the core package installs its executables (SEAM-19 §3.9; `tools/xtask` `package_core::BIN_DIR`).
 pub const CORE_BIN_DIR: &str = "/usr/lib/nv-stx/core/bin";
@@ -241,26 +241,10 @@ impl PinnedCoreManifest {
     /// `DEP_ARTIFACT_DIGEST_MISMATCH` when the bytes are not the pinned manifest; `DEP_ARTIFACT_LAYOUT_INVALID` or
     /// `DEP_MANIFEST_UNKNOWN_REQUIRED` when they do not parse as one.
     pub fn open(manifest: &[u8], pinned: &ArtifactDigest) -> Result<Self, Rejection> {
-        if u64::try_from(manifest.len()).map_or(true, |n| n > MAX_MANIFEST_BYTES) {
-            return Err(layout("the manifest is larger than the container allows"));
-        }
-        if artifact_digest(manifest) != *pinned {
-            return Err(mismatch(
-                "the manifest bytes are not the artifact the agent verified",
-            ));
-        }
-        let v = parse_strict(manifest, false)
-            .map_err(|e| layout(format!("manifest is not I-JSON: {e}")))?;
-        if jcs(&v).map_err(layout)? != manifest {
-            return Err(layout("manifest bytes are not JCS-canonical"));
-        }
-        let m: ArtifactManifest = serde_json::from_value(v)
-            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e.to_string()))?;
-        m.validate_schema()
-            .and_then(|()| m.validate_references())
-            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
+        // the checks live in `PinnedManifest::open` (S1.7), shared with the helper's InstallRelease; no change here
+        let m = PinnedManifest::open(manifest, pinned)?;
         Ok(Self {
-            manifest: m,
+            manifest: m.into_manifest(),
             digest: pinned.to_string(),
         })
     }
