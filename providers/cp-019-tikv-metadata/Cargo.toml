@@ -46,11 +46,10 @@ tokio         = { workspace = true, features = ["time"] }
 zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break record (no key material)
 # S1.23 P6 (SEAM-03 OD-MD-29): the metadata catalog (`catalog`) is in every build. SEAM-13 `trust::verify_catalog`
-# checks its root signature and `VerifiedTrustBundle` its trust domain and cluster; serde/serde_json parse the v1
-# document. The bed source's `names::VerifiedLeaf` gate uses the same edge (until P6 optional, bed only)
+# checks its root signature and `VerifiedTrustBundle` supplies its trust domain and cluster; since S1.23 P11 the v1
+# document's parser is nv-stx-metadata's `catalog` (so serde/serde_json left this list). The bed source's
+# `names::VerifiedLeaf` gate uses the same edge (until P6 optional, bed only)
 nv-stx-identity = { workspace = true }
-serde           = { workspace = true }
-serde_json      = { workspace = true }
 # SEAM-13 0.24 (INV-ID-58): the bed source's key-file owner check takes this process's ids only from SEAM-13's one
 # reader `nv_stx_net::proc_ids` (L5 -> L2, downward); optional, enabled only by `bed-config-source`
 nv-stx-net      = { workspace = true, optional = true }

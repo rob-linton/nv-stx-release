@@ -6,6 +6,7 @@ resolver = "3"
 members = [
   "cp-001-notifications", "cp-002-inventory", "cp-003-bulk-jobs", "cp-004-lifecycle",
   "cp-007-validator", "cp-008-derived-output",
+  "pdk-probe",   # WP-D1-08: the PDK probe plugin, a permanent conformance consumer apart from CP-007 (OQ-D1-06)
 ]
 
 [workspace.package]

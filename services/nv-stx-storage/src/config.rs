@@ -74,6 +74,9 @@ pub(crate) struct Values {
     metadata: Metadata,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
+    #[serde(default)]
+    placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -729,6 +732,8 @@ impl MetadataTrustBundle {
 pub(crate) struct StorageConfig {
     /// The CP-014 pool roots, absolute and normalized, none inside another (SEAM-04).
     pub(crate) pools: Vec<PathBuf>,
+    /// Quiet placement (SEAM-19 §3.10); `None` = off.
+    pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
     pub(crate) pd_endpoints: Vec<SocketAddr>,
     /// S6.12: CP-019's gRPC connections per TiKV store ([`TIKV_CONNECTIONS_KEY`]), 1-16. Read where storage connects
@@ -876,6 +881,23 @@ impl core::fmt::Display for StorageConfigError {
 
 fn field(key: &'static str, rule: &'static str) -> StorageConfigError {
     StorageConfigError::Field { key, rule }
+}
+
+/// A refused `placement` table as the field refusal it is (exit 78).
+fn placement_refused(e: nv_stx_config::placement::PlacementError) -> StorageConfigError {
+    use nv_stx_config::placement::PlacementError as P;
+    match e {
+        P::TunableWithoutCpus => field(
+            "placement",
+            "quiet_threshold_count and quiet_settle_ms need quiet_cpus",
+        ),
+        P::BadCpuList => field(
+            "placement.quiet_cpus",
+            "must be an ascending, non-overlapping CPU list (a-b,c) below 1024, at most 64 bytes",
+        ),
+        P::BadThreshold => field("placement.quiet_threshold_count", "must be 1-1024"),
+        P::BadSettle => field("placement.quiet_settle_ms", "must be 10-60000"),
+    }
 }
 
 /// An absolute path made only of the root and normal components: no `.`, no `..`, so two spellings of one directory
@@ -1214,8 +1236,10 @@ fn parse_inner(
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
+        placement,
         pd_endpoints,
         tikv_connections_per_store,
         tikv_loopback_plaintext,
