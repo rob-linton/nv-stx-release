@@ -1325,6 +1325,9 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
+    /// the answer, never before and never waited on). Nothing by default.
+    fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
 }
 
 /// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
@@ -2640,7 +2643,10 @@ fn answer_exec(
             body: None,
         },
     };
-    send_terminal(conn, stream_id, &resp)
+    let sent = send_terminal(conn, stream_id, &resp);
+    // SEAM-18 §3.7 "Integrity alarms", ruling 4: the refusal's record is handed over after the answer
+    exec.answered(env, &resp);
+    sent
 }
 
 /// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to

@@ -3572,6 +3572,10 @@ mod put_tests;
 #[path = "bucket_tests.rs"]
 mod bucket_tests;
 
+// SEAM-18 S1 slice: a real admission refusal read back from the node spool; the D1 bed names
+#[path = "audit_s1_tests.rs"]
+mod audit_s1_tests;
+
 #[cfg(test)]
 #[path = "principal_tests.rs"]
 mod principal_tests;

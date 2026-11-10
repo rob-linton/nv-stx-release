@@ -68,7 +68,9 @@ dev-failpoints = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
-nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
+# `audit-spool` (SEAM-01 0.77, [kernel-features]): the S1 node spool and its writer (SEAM-18 §3.7), the kernel's only
+# edge to nv-stx-journal; storage is the feature's one grantee (layers.toml INV-WS-61 `optional_via`)
+nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers", "audit-spool"] }
 nv-stx-object-io = { workspace = true }
 nv-stx-extension = { workspace = true, features = ["full"] }
 nv-stx-extension-api = { workspace = true }

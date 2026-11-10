@@ -728,6 +728,69 @@ pub fn check_test_tier_out_of_release(
     }
 }
 
+/// CT-WS-61 (SEAM-01 0.77), the resolved half of a `[[forbidden]]` row's admitted optional edge (`optional_via`): for
+/// every `[artifacts]` package of the row's `from` that is not a grantee, on every build `xtask dist` accepts, the
+/// resolved graph holds no `to` crate and does not activate the admitted feature (for INV-WS-61: no lb, kms or
+/// verifier build holds `nv-stx-journal` or the kernel's `audit-spool`). A resolution failure is a finding.
+pub fn check_optional_via_resolved(
+    ws: &Workspace,
+    layers: &Layers,
+    resolve: &mut crate::unsafe_check::Resolver<'_>,
+    f: &mut Findings,
+) {
+    for rule in &layers.forbidden {
+        let Some(v) = &rule.optional_via else {
+            continue;
+        };
+        let froms: BTreeSet<String> = rule
+            .from
+            .iter()
+            .flat_map(|s| layers.members(s))
+            .filter(|p| layers.artifacts.contains_key(p) && !v.grantees.contains(p))
+            .collect();
+        for pkg in &froms {
+            let Some(p) = ws.pkgs.get(pkg) else {
+                continue;
+            };
+            let matrix = crate::dist::build_matrix(p);
+            if matrix.is_empty() {
+                f.err(format!(
+                    "{}: release package {pkg} has no build dist accepts, so its graph cannot be checked",
+                    rule.rule
+                ));
+            }
+            for b in &matrix {
+                let what = format!(
+                    "{pkg} ({} {} {})",
+                    b.class,
+                    b.target,
+                    b.deployment_profile.as_deref().unwrap_or("default")
+                );
+                match resolve(pkg, b) {
+                    Err(e) => f.err(format!("{}: could not resolve release {what}: {e:#}", rule.rule)),
+                    Ok(nodes) if !nodes.iter().any(|n| n.name == *pkg) => f.err(format!(
+                        "{}: the resolved graph of release {what} lacks the package itself",
+                        rule.rule
+                    )),
+                    Ok(nodes) => {
+                        for n in &nodes {
+                            if rule.to.iter().any(|t| crate::layers::glob_match(t, &n.name)) {
+                                f.err(format!("{}: release {what} resolves {}", rule.rule, n.name));
+                            }
+                            if n.name == v.package && n.features.iter().any(|x| *x == v.feature) {
+                                f.err(format!(
+                                    "{}: release {what} resolves {}/{}, granted only to {:?}",
+                                    rule.rule, v.package, v.feature, v.grantees
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// CT-WS-14: a lockfile that changed against the base ref without any manifest change of its workspace is rejected
 /// (a lock-only `cargo update`, including a `--precise` change, must be pinned in the manifest that adopts the
 /// version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
@@ -1190,6 +1253,7 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     check_banned_calls(&sources, policy.banned_calls(), &mut f);
     let mut resolve = crate::unsafe_check::cargo_tree_resolver(root);
     check_test_tier_out_of_release(&ws, &layers, &mut resolve, &mut f);
+    check_optional_via_resolved(&ws, &layers, &mut resolve, &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
     let fuzz_deny = root.join(FUZZ_DENY);
@@ -2459,6 +2523,86 @@ mod tests {
             Workspace::load(&root).expect("workspace metadata loads (harness)"),
             Layers::load(&root).expect("layers.toml loads (harness)"),
         )
+    }
+
+    /// CT-WS-61 (SEAM-01 0.77, nv-stx's condition of 10 November 2026), resolved half, on synthetic graphs over the real
+    /// workspace metadata. DENY: an lb build whose kernel resolves `audit-spool`, and a kms build that holds
+    /// `nv-stx-journal`. PRESERVE: the same graphs without them pass; storage (the grantee) is never checked here;
+    /// every non-grantee artifact of the row is resolved. Fail-closed: a resolution error is a finding.
+    #[test]
+    fn ct_ws_61_resolved_lb_and_kms_hold_no_journal_and_no_audit_spool() {
+        let (ws, layers) = tt_real();
+        let mut leaky =
+            |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                let mut g = vec![tt_node(pkg, &[])];
+                match pkg {
+                    "nv-stx-lb" => g.push(tt_node("nv-stx-kernel", &["buffers", "audit-spool"])),
+                    "nv-stx-kms" => g.push(tt_node("nv-stx-journal", &[])),
+                    _ => g.push(tt_node("nv-stx-kernel", &["keys"])),
+                }
+                Ok(g)
+            };
+        let mut f = Findings::default();
+        check_optional_via_resolved(&ws, &layers, &mut leaky, &mut f);
+        assert!(f.has("INV-WS-61: release nv-stx-lb (card aarch64-unknown-linux-gnu default) resolves nv-stx-kernel/audit-spool"), "{f:?}");
+        assert!(f.has("INV-WS-61: release nv-stx-kms (card aarch64-unknown-linux-gnu default) resolves nv-stx-journal"), "{f:?}");
+
+        let mut calls = Vec::new();
+        let mut clean =
+            |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                calls.push(pkg.to_owned());
+                Ok(vec![tt_node(pkg, &[]), tt_node("nv-stx-kernel", &["buffers", "keys"])])
+            };
+        let mut f = Findings::default();
+        check_optional_via_resolved(&ws, &layers, &mut clean, &mut f);
+        assert!(!f.has("INV-WS-61"), "{f:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-kms", "nv-stx-verifier"] {
+            assert!(calls.iter().any(|p| p == pkg), "{pkg} not resolved: {calls:?}");
+        }
+        assert!(!calls.iter().any(|p| p == "nv-stx-storage"), "the grantee: {calls:?}");
+
+        let mut failing =
+            |_: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                anyhow::bail!("cargo tree failed")
+            };
+        let mut f = Findings::default();
+        check_optional_via_resolved(&ws, &layers, &mut failing, &mut f);
+        assert!(f.has("INV-WS-61: could not resolve release nv-stx-lb"), "{f:?}");
+    }
+
+    /// CT-WS-61 resolved half with real Cargo resolution. PRESERVE: today's lb, kms and verifier builds hold neither
+    /// `nv-stx-journal` nor the kernel's `audit-spool`. Positive control, so the check is not vacuous: the same
+    /// resolver shows storage's kernel with `audit-spool` and `nv-stx-journal` in storage's graph.
+    #[test]
+    fn ct_ws_61_real_release_graphs_keep_the_journal_to_its_grantee() {
+        let (ws, layers) = tt_real();
+        let root = crate::root();
+        let mut real = crate::unsafe_check::cargo_tree_resolver(&root);
+        let mut lb_kernel = 0usize;
+        let mut recording =
+            |pkg: &str, b: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                let g = real(pkg, b)?;
+                if pkg == "nv-stx-lb" {
+                    lb_kernel += g.iter().filter(|n| n.name == "nv-stx-kernel").count();
+                }
+                Ok(g)
+            };
+        let mut f = Findings::default();
+        check_optional_via_resolved(&ws, &layers, &mut recording, &mut f);
+        assert!(f.ok(), "{f:?}");
+        assert!(lb_kernel > 0, "harness: the lb graph has no kernel node");
+        let storage = ws.pkgs.get("nv-stx-storage").expect("storage (harness)");
+        let b = crate::dist::build_matrix(storage)
+            .into_iter()
+            .next()
+            .expect("a storage build (harness)");
+        let g = real("nv-stx-storage", &b).expect("storage resolves (harness)");
+        assert!(
+            g.iter()
+                .any(|n| n.name == "nv-stx-kernel" && n.features.iter().any(|x| x == "audit-spool")),
+            "positive control: storage's kernel resolves audit-spool"
+        );
+        assert!(g.iter().any(|n| n.name == "nv-stx-journal"), "positive control: storage holds the journal");
     }
 
     /// CT-WS-59 (SEAM-01 0.33, INV-WS-59) on synthetic graphs over the real workspace metadata. DENY: a release

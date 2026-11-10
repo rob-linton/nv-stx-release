@@ -1,6 +1,6 @@
 //! The S1 spool and writer, end to end on a real directory: every record is read back from the segment's bytes
 //! through the NVJ1 frame decoder and `nv_stx_telemetry::audit::decode` (SEAM-18 §3.7, §3.8, §3.9; nv-stx3's rulings
-//! 1-6 and D1-D4 of 10 November 2026). CT-TEL-63 (unit level).
+//! 1-6 and D1-D4 of 10 November 2026). CT-TEL-62 (segments), CT-TEL-63 (tiers), CT-TEL-64 (folding), unit level.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::fd::OwnedFd;
@@ -158,7 +158,7 @@ fn kinds(evs: &[AuditEvent]) -> Vec<u32> {
 }
 
 #[test]
-fn ct_tel_63_a_rejection_is_written_and_read_back_from_the_spool() {
+fn ct_tel_64_a_rejection_is_written_at_once_and_its_window_summarized_read_back() {
     let bed = Bed::new("readback");
     let spool = bed.open().unwrap();
     assert_eq!(spool.boot(), 1);
@@ -194,7 +194,7 @@ fn ct_tel_63_a_rejection_is_written_and_read_back_from_the_spool() {
 }
 
 #[test]
-fn ct_tel_63_superseded_is_deduped_by_commit_id() {
+fn superseded_is_deduped_by_commit_id() {
     let bed = Bed::new("dedupe");
     let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0)).unwrap();
     w.superseded(superseded(1));
@@ -212,7 +212,7 @@ fn ct_tel_63_superseded_is_deduped_by_commit_id() {
 }
 
 #[test]
-fn ct_tel_63_an_unavailable_spool_counts_and_writes_nothing() {
+fn an_unavailable_spool_counts_and_writes_nothing() {
     let w = S1Audit::start(None, NODE, Counter(0)).unwrap();
     w.rejected(rejection(0x11, 1));
     w.superseded(superseded(1));
@@ -260,7 +260,7 @@ fn ct_tel_63_refusals_stop_at_the_recovery_floor_counted_and_tier_changes_are_wr
 }
 
 #[test]
-fn ct_tel_63_open_removes_a_temporary_and_takes_the_next_boot() {
+fn ct_tel_62_open_removes_a_temporary_and_takes_the_next_boot() {
     let bed = Bed::new("boots");
     drop(bed.open().unwrap());
     let tmp = bed.spool_dir().join(s1::temp_name(2, 1));
@@ -280,7 +280,7 @@ fn ct_tel_63_open_removes_a_temporary_and_takes_the_next_boot() {
 }
 
 #[test]
-fn ct_tel_63_a_torn_tail_is_truncated_and_mid_file_damage_is_corrupt() {
+fn ct_tel_62_a_torn_tail_is_truncated_and_mid_file_damage_is_corrupt() {
     let bed = Bed::new("torn");
     let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0)).unwrap();
     w.superseded(superseded(1));
@@ -308,7 +308,7 @@ fn ct_tel_63_a_torn_tail_is_truncated_and_mid_file_damage_is_corrupt() {
 }
 
 #[test]
-fn ct_tel_63_a_boot_without_its_first_segment_is_corrupt() {
+fn ct_tel_62_a_boot_without_its_first_segment_is_corrupt() {
     let bed = Bed::new("gap");
     drop(bed.open().unwrap());
     std::fs::rename(bed.segment(1), bed.spool_dir().join(s1::segment_name(1, 5))).unwrap();
@@ -316,7 +316,7 @@ fn ct_tel_63_a_boot_without_its_first_segment_is_corrupt() {
 }
 
 #[test]
-fn ct_tel_63_names_product_refuses_bed_files_bed_skips_exactly_six() {
+fn ct_tel_62_names_product_refuses_bed_files_bed_skips_exactly_six() {
     let bed = Bed::new("names");
     for n in BED {
         std::fs::write(bed.spool_dir().join(n), b"{}\n").unwrap();
@@ -331,7 +331,7 @@ fn ct_tel_63_names_product_refuses_bed_files_bed_skips_exactly_six() {
 }
 
 #[test]
-fn ct_tel_63_a_segment_the_owner_rule_refuses_is_corrupt() {
+fn ct_tel_62_a_segment_the_owner_rule_refuses_is_corrupt() {
     let bed = Bed::new("owner");
     drop(bed.open().unwrap());
     assert!(matches!(bed.open_with(&[], &|_| false), Err(OpenError::Corrupt(_))));
@@ -339,7 +339,7 @@ fn ct_tel_63_a_segment_the_owner_rule_refuses_is_corrupt() {
 }
 
 #[test]
-fn ct_tel_63_another_nodes_segment_is_corrupt() {
+fn ct_tel_62_another_nodes_segment_is_corrupt() {
     let bed = Bed::new("node");
     drop(bed.open().unwrap());
     let cfg = SpoolConfig {

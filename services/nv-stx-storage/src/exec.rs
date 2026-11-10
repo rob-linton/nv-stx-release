@@ -65,6 +65,8 @@ use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
 // WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer, fed by the PUT arm after its commits
+// SEAM-18 S1 slice: the node spool and the after-the-answer hand-over of refused exec requests
+pub(crate) mod audit_s1;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod audit_sealer;
 #[cfg(feature = "bed-config-source")]
