@@ -547,6 +547,15 @@ impl Flat {
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
                 }
+                Some(Details::IoReplayRecordQuarantined(x)) => {
+                    let p = f.m("details.io_replay_record_quarantined");
+                    f.b(&format!("{p}segment_id"), &x.segment_id);
+                    f.u(&format!("{p}offset"), x.offset);
+                    f.u(&format!("{p}len"), x.len);
+                    f.u(&format!("{p}reason_code"), u64::from(x.reason_code));
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                }
                 Some(Details::ExtInstallationActivating(x)) => {
                     let p = f.m("details.ext_installation_activating");
                     f.s(&format!("{p}instance"), &x.instance);

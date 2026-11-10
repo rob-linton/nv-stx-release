@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -377,6 +378,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -968,6 +970,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoReplayRecordQuarantined(q) => {
+            ensure(id16(&q.segment_id), "details.segment_id")?;
+            ensure(q.reason_code != 0, "details.reason_code")?;
+            // both identities name the record's decoded OBJECT_META, or neither does (a scan-level quarantine)
+            ensure(
+                q.commit_id.is_empty() == q.internal_generation.is_empty()
+                    && opt_len(&q.commit_id, 16)
+                    && opt_len(&q.internal_generation, 16)
+                    && (q.commit_id.is_empty()
+                        || (id16(&q.commit_id) && id16(&q.internal_generation))),
+                "details.commit_id",
+            )
         }
         Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
             installation_change_ok(c)?;
