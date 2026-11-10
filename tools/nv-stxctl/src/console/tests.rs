@@ -1237,6 +1237,7 @@ mod admins;
 mod devices_list;
 mod grant_writes;
 mod groups;
+mod import;
 mod jobs;
 mod sources;
 
