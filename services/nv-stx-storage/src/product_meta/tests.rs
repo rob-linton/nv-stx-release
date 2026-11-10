@@ -215,9 +215,6 @@ impl World {
                 cert_chain: self.dir.join(format!("meta-chain-{tag}.pem")),
                 key: self.dir.join(format!("meta-key-{tag}.pem")),
             }),
-            secret_rings: None,
-            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
-            bootstrap_statement: None,
         };
         fs::write(
             &s.trust_bundle,
