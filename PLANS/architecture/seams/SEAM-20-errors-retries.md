@@ -1078,6 +1078,11 @@ pub struct RetryBudget { /* token bucket: deposit `ratio` per first attempt, spe
 impl RetryBudget { pub fn new(ratio_milli: u32, burst: u32) -> Self; pub fn on_first_attempt(&self); pub fn try_acquire(&self) -> bool; }
 ```
 
+As implemented (#1642, WP-D2-04 task 2) [PROPOSED]: `crates/nv-stx-errors/src/backoff.rs` has `BackoffPolicy {initial,
+multiplier, cap, max_attempts, jitter}`; `max_alternates` and `min_attempt_budget` are not there yet. `delay(attempts,
+draw: u64)` takes one uniform draw from the caller instead of a `rand_core` RNG (the L0 leaf has no dependency). The
+`EXT_JOB` const is the `ext.job` row below; its consumer is nv-stx-storage's `exec::jobs::Jobs::finish`.
+
 Profiles (`schemas/errors/backoff-profiles.v1.toml`; values configurable through SEAM-19 within the bounds). Where
 a neighbour seam owns the retrying component, the row mirrors that seam's values and cites it; changing a value
 changes both documents in one commit. Jitter is `Full` unless the Notes say otherwise:
@@ -1117,6 +1122,7 @@ partial outage cannot multiply load (MVP §18 L1237: admission control instead o
 | S3 `503 SlowDown` | Always | ADM's value (SEAM-21 §3.11, §6.1: `ceil(deficit / rate)` clamped to 1..30 s with ±20 % jitter, never encoding another scope's state); 1 s only when no ADM hint exists (OD-ERR-10) |
 | S3 `409 OperationAborted` (lock conflict) | Always (OD-S3-03) | 1 s default; never derived from another session's private lease data beyond "held" |
 | S3 `503 ServiceUnavailable` | When the hint is known (not ready, maintenance) | Hint |
+| S3 `503 ServiceUnavailable` from nv-stx-lb while a storage session is down (q81) | The code's rule is `WhenHintKnown`, the error carries no hint, no effect and no reconcile reference, and at least one of the lb's storage session places (exec or META) is marked lost | 1 s: the lb's first re-establish interval (`SESSION_RETRY`). It never encodes storage state beyond "a session is down". Cleared per place; held until the last lost place is re-established [PROPOSED] (#1666) |
 | Management `429`/`503` | Always for `overloaded`; when known otherwise | ADM's value for `ADM_*` codes (as for `SlowDown`, 1..30 s with jitter); otherwise the hint; 1 s only when no hint exists |
 
 Header value: integer seconds, `ceil(ms / 1000)`, minimum 1, maximum 3,600.
@@ -2003,6 +2009,8 @@ nv-stxctl exit codes (`schemas/errors/cli-exit-codes.v1.toml`) [PROPOSED] (OD-ER
 | A suite the caller did not request (`test --host-only` leaves out the physical suite) is reported as `not_requested` and does not count toward the exit; a host-only result is labelled `unit`, records the host triple, and is generic-host unit evidence (x86_64 or arm64; D35), never card or integration evidence (SEAM-16 INV-EXT-68). A physical suite with no `D/runs` client in the build is `ERR_NOT_AVAILABLE`, so unsupported (22) | [PROPOSED] |
 | A suite that executed no test is `NO DATA`, never `PASS` (SEAM-01 §3.20: `PASS` needs at least one assertion, and every assertion passed) | [PROPOSED] |
 | Planned PDK interfaces missing in the actual build are reported `NOT_AVAILABLE` (`ERR_NOT_AVAILABLE`) | [ARCH] (DIST §3 L94) |
+| `nv-stx-kms backup verify` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 verified, 1 refused, 64 usage (any other flag, share flags included), 78 input unreadable | [PROPOSED] (#1619) |
+| `nv-stx-kms backup export` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 exported, 1 refused (`verdict=REFUSED reason=<kind>`), 64 usage (any other flag, or a share-looking argument), 78 an unreadable state directory, manifest or share descriptor, or an `--out` that exists or cannot be written, 70 a local failure (no locked memory, the clock) | [PROPOSED] (#1641) |
 
 ### 3.27 Error telemetry
 
@@ -2014,7 +2022,7 @@ from this seam [PROPOSED].
 | Structured log fields on every error | The `nvstx.log.v1` object `err`: `err.code` (registered code name), `err.kind` (`ErrorKind` public code, the architecture's "error category"), `err.retry` (`RetryClass` name), `err.effect`, `err.guard` and `err.origin` (Operator-audience values: kept in the stored record, removed when a record is rendered to a tenant or namespace audience); `attempt.retry` and `attempt.route` (u32 counts, when retried or re-routed); `idem_fp` (8-byte idempotency-key fingerprint as 16 lowercase hex, never the key) | [ARCH] error category in logs (MVP §16 L1089); names [PROPOSED] (SEAM-18 §3.4) |
 | Audit | Every administrative mutation records idempotency/operation ID and outcome, including rejected privilege escalation | [ARCH] (ADMIN §3 L106) |
 | Traces | Retries, reconciliations and background work are linked through restart, distinguishing uncommitted work, ambiguous responses and confirmed publication | [ARCH] (PDE §5 L121) |
-| Metrics | Subsystem `err` (SEAM-18 §3.11), rows of `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-20`: `nvstx_err_errors_total{service,kind}`, `nvstx_err_retries_total{service,retry_class,profile}`, `nvstx_err_retry_budget_exhausted_total{service,profile}`, `nvstx_err_idempotent_replays_total{surface}`, `nvstx_err_reconciles_total{surface,result}`, `nvstx_err_deadline_exceeded_total{service,hop}`. `kind` is the closed 44-value `ErrorKind` registry (the row justifies more than 32 values, as `op` does); `retry_class` is the 7 `RetryClass` names (the registry-wide key `class` means `TrafficClass` and is not reused); `code` is never a label, per-code detail goes to logs; no namespace, key or object labels in shared metrics | [ARCH] bounded cardinality (MVP §16 L1195); no object names in shared feeds (MKT §12 L622); names [PROPOSED] |
+| Metrics | Subsystem `err` (SEAM-18 §3.11), rows of `schemas/telemetry/metrics.v1.toml` with `owner_seam = SEAM-20`: `nvstx_err_errors_total{service,kind}`, `nvstx_err_retries_total{service,retry_class,profile}`, `nvstx_err_retry_budget_exhausted_total{service,profile}`, `nvstx_err_idempotent_replays_total{surface}`, `nvstx_err_reconciles_total{surface,result}`, `nvstx_err_deadline_exceeded_total{service,hop}`. `kind` is the closed 44-value `ErrorKind` registry (the row justifies more than 32 values, as `op` does); `retry_class` is the 7 `RetryClass` names (the registry-wide key `class` means `TrafficClass` and is not reused); `code` is never a label, per-code detail goes to logs; no namespace, key or object labels in shared metrics | [ARCH] bounded cardinality (MVP §16 L1195); no object names in shared feeds (MKT §12 L622); names [PROPOSED] |
 | Transfer accounting | Completed retried transfer attempts count payload traffic again | [ARCH] (MVP §16 L1131) |
 | Redaction | Secrets, keys, raw RDMA/lock capabilities never logged | [ARCH] (MVP §16 L1089) |
 
