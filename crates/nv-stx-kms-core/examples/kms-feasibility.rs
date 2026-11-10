@@ -3683,19 +3683,22 @@ fn material_core(
     Ok((lineage.current_active.map_or(0, |v| v.get()), rows))
 }
 
-/// The verdict over `material_core`'s rows: every `Software` version opens, the KEKs are pairwise distinct, and the
-/// current `Active` version is one of them.
+/// The verdict over `material_core`'s rows: at least one `Software` version exists, every one opens, the KEKs are
+/// pairwise distinct, and when the lineage has a current `Active` version (`current` > 0) it is one of them. A lineage
+/// whose only version was revoked (`current` = 0) is judged on its material alone: the lifecycle is the lease's check.
 fn material_ok(current: u64, rows: &[MaterialRow]) -> bool {
     let opened: Vec<&[u8; 32]> = rows.iter().filter_map(|r| r.kek_digest.as_ref()).collect();
     let distinct = opened
         .iter()
         .enumerate()
         .all(|(i, a)| opened.iter().skip(i + 1).all(|b| a != b));
-    rows.iter().all(|r| !r.software || r.kek_digest.is_some())
+    !opened.is_empty()
+        && rows.iter().all(|r| !r.software || r.kek_digest.is_some())
         && distinct
-        && rows.iter().any(|r| {
-            r.version == current && r.state == KeyVersionState::Active && r.kek_digest.is_some()
-        })
+        && (current == 0
+            || rows.iter().any(|r| {
+                r.version == current && r.state == KeyVersionState::Active && r.kek_digest.is_some()
+            }))
 }
 
 fn cmd_material_check(args: &[String]) -> u8 {
@@ -5358,6 +5361,18 @@ mod tests {
             2,
             &[row(1, true, Some(1)), row(2, false, None)]
         ));
+        // DENY: no material at all is never OK
+        assert!(!material_ok(0, &[]));
+        assert!(!material_ok(0, &[row(1, false, None)]));
+        // ALLOW (the card run's order): after `key-revoke` of the only version there is no current `Active` version,
+        // and the revoked KEK still opens under the NRK
+        revoke_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1]), 1).unwrap();
+        let (current, rows) =
+            material_core(&a.state.0, &a.public, &shares_of(&a, &[1, 2])).unwrap();
+        assert_eq!(current, 0);
+        assert_eq!(rows[0].state, KeyVersionState::Revoked);
+        assert!(rows[0].kek_digest.is_some());
+        assert!(material_ok(current, &rows));
     }
 
     /// The key state codec: round trip; DENY a wrong header, versions out of order, an unknown state, no version and
