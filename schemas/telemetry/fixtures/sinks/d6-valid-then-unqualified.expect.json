@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"TEL_AUDIT_SINK_UNQUALIFIED","path":"sinks[1]","basis":"S3: one refusal refuses the whole document and nothing is built, so the valid OTLP metrics sink at index 0 is not built either"}

@@ -18,6 +18,10 @@
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
+//! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
+//! the persisted epoch ([`EpochSource`]; `DEP_MODE_EPOCH_STALE` when it differs, and production fails closed until
+//! the host-journal reader exists) and then run the writer in `install.rs`. Steps 1-3 and 6 are shared.
+//!
 //! systemctl is `/usr/bin/systemctl` with a fixed argv, a cleared environment, stdin `/dev/null` and no shell, behind
 //! the [`Systemctl`] port. Nothing in a drop-in comes from the request.
 
@@ -32,7 +36,9 @@ use nv_stx_config::bootstrap::{
 use nv_stx_config::core_layout::AGENT_HOME;
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
-use nv_stx_config::helper::{HelperAction, HelperRequest, HelperResult, Outcome, UnitOp};
+use nv_stx_config::helper::{
+    ActivationTarget, HelperAction, HelperRequest, HelperResult, Outcome, UnitOp,
+};
 use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
@@ -44,6 +50,7 @@ use rustix::io::Errno;
 
 use crate::accounts::{self, AgentIds};
 use crate::fsview::{self, Kind};
+use crate::install::{self, InstallPorts, NoFailpoints, Owners};
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
 use crate::queue::{self, HELPER_REL, Refusal, Taken, errno};
 use crate::release::{self, CARD_STATE, ReleaseRoot};
@@ -65,6 +72,9 @@ pub(crate) const DROPIN: &str = "50-nv-stx.conf";
 const NODE_TOML_REL: &str = "etc/nv-stx/node.toml";
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The code of a request bound to an epoch that is no longer the persisted one (InstallRelease, ActivateGeneration).
+pub(crate) const MODE_EPOCH_STALE: &str = "DEP_MODE_EPOCH_STALE";
 
 /// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +353,8 @@ pub(crate) struct Host {
     pub(crate) root: OwnedFd,
     pub(crate) root_path: PathBuf,
     pub(crate) root_uid: u32,
+    /// Root's group, the group every installed release file gets (0 on a card).
+    pub(crate) root_gid: u32,
     /// The agent's account, or why it could not be trusted: the queue is drained either way.
     pub(crate) agent: Result<AgentIds, Refusal>,
 }
@@ -361,6 +373,7 @@ impl Host {
             root,
             root_path: PathBuf::from("/"),
             root_uid: 0,
+            root_gid: 0,
             agent,
         })
     }
@@ -503,7 +516,12 @@ pub(crate) fn authorize(
         op,
         expected_release,
         instance_token,
-    } = &req.action;
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
     // INV-DEP-34 helper (interim): only a compiled row's socket, Start or Stop only, no instance token
     let Some(row) = interim_provider_unit(unit.as_str()) else {
         return Err(Refusal::refused(format!(
@@ -647,11 +665,70 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
     }
 }
 
+/// The epoch rule of `InstallRelease` and `ActivateGeneration`: the persisted epoch must equal the request's, else
+/// `DEP_MODE_EPOCH_STALE` (SEAM-19 §3.15 "activation re-checks the epoch"). An unreadable epoch is the source's own
+/// refusal: production fails closed until the host-journal reader exists (gap 1).
+fn epoch_current(req: &HelperRequest, epoch: &mut dyn EpochSource) -> Result<(), Refusal> {
+    // SEAM-19 INV-DEP-13: a stale-mode request is refused before anything is written
+    let persisted = epoch.persisted()?;
+    if persisted != req.expected_development_epoch {
+        return Err(Refusal::coded(
+            MODE_EPOCH_STALE,
+            format!(
+                "expected_development_epoch {} is not the persisted epoch {}",
+                req.expected_development_epoch.get(),
+                persisted.get()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// What the request does, by its verb.
+fn act(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    sys: &mut dyn Systemctl,
+    epoch: &mut dyn EpochSource,
+    ports: &mut dyn InstallPorts,
+) -> Result<String, Refusal> {
+    let owners = Owners {
+        root_uid: h.root_uid,
+        root_gid: h.root_gid,
+        agent_uid: agent.uid,
+    };
+    match &req.action {
+        HelperAction::UnitControl { .. } => {
+            authorize(h, agent, req, epoch).and_then(|plan| execute(h, &plan, sys))
+        }
+        HelperAction::InstallRelease { artifact } => epoch_current(req, epoch)
+            .and_then(|()| install::install_release(&h.root, &owners, artifact, ports)),
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Installation(instance),
+            artifact,
+            generation,
+        } => epoch_current(req, epoch).and_then(|()| {
+            install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
+        }),
+    }
+}
+
 /// One run (module doc).
 pub(crate) fn drain_queue(
     h: &Host,
     sys: &mut dyn Systemctl,
     epoch: &mut dyn EpochSource,
+) -> Result<Done, Refusal> {
+    drain_queue_with(h, sys, epoch, &mut NoFailpoints)
+}
+
+/// One run, with the writer's ports (tests inject failpoints; production uses [`NoFailpoints`]).
+pub(crate) fn drain_queue_with(
+    h: &Host,
+    sys: &mut dyn Systemctl,
+    epoch: &mut dyn EpochSource,
+    ports: &mut dyn InstallPorts,
 ) -> Result<Done, Refusal> {
     let helper = fsview::open_dir(&h.root, HELPER_REL).map_err(|e| errno(HELPER_REL, e))?;
     let Some(Taken { name, bytes }) = queue::take(&helper, h.root_uid, &h.agent)? else {
@@ -672,7 +749,7 @@ pub(crate) fn drain_queue(
         queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &recorded)?;
         return Ok(Done::Duplicate);
     }
-    let outcome = authorize(h, &agent, &req, epoch).and_then(|plan| execute(h, &plan, sys));
+    let outcome = act(h, &agent, &req, sys, epoch, ports);
     let result = match &outcome {
         Ok(detail) => HelperResult {
             request_id: req.request_id,

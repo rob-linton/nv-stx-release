@@ -71,14 +71,15 @@ pub(crate) const CP023: ProviderSpec = ProviderSpec {
 /// CP-020's management session (WP-D3-21 slice 3): nv-stx-lb is its data host; the agent connects only to
 /// `provider-mgmt/cp-020/mgmt.sock` (SEAM-12 0x0063, SEAM-19 §3.9) and never to `providers/cp-020/nvpv.sock`. Its
 /// admitted release follows CP-023's rule: `installations/cp-020/active -> ../../releases/<d>`, with
-/// `bin/nv-stx-cp-020-rack-telemetry` in it (SEAM-19 §3.9's generic `installations/<installation-id>/active`; no
-/// interim CP-020 constant exists in `nv_stx_config::bootstrap` yet).
+/// `bin/nv-stx-cp-020-rack-telemetry` in it (SEAM-19 §3.9's generic `installations/<installation-id>/active`; the
+/// entrypoint comes from `nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS`, the table the helper's
+/// `ActivateGeneration` reads).
 // SEAM-19 INV-DEP-06: the agent derives the release and handshakes only; no cp-020 code runs in it
 pub(crate) const CP020: ProviderSpec = ProviderSpec {
     instance: "cp-020",
     account: "nvstx-cp020",
     family: ("nv-stx.mgmt-handler.v1", 1),
-    release: ("cp-020", "nv-stx-cp-020-rack-telemetry"),
+    release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[1],
     socket: "provider-mgmt/cp-020/mgmt.sock",
     exclusive: true,
     thread: "nvstx-cp020-supervisor",

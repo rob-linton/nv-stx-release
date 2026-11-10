@@ -147,6 +147,87 @@ impl WorkerUnits {
     }
 }
 
+/// systemd as the extension host's unit control (SEAM-16 §12.2 R-02, R-04): start is `StartUnit`, end is `KillUnit`
+/// (`SIGKILL`, the whole unit) then `StopUnit`.
+impl nv_stx_extension::sandbox::unit_launch::UnitControl for WorkerUnits {
+    fn start(&self, uid: u32) -> std::io::Result<()> {
+        WorkerUnits::start(self, uid)
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))
+    }
+
+    fn end(&self, uid: u32) {
+        // kill first: stop alone would wait out the worker's own shutdown
+        if let Err(e) = self.kill(uid) {
+            tracing::warn!(uid, error = ?e, "worker unit: kill failed");
+        }
+        if let Err(e) = self.stop(uid) {
+            tracing::warn!(uid, error = ?e, "worker unit: stop failed");
+        }
+    }
+}
+
+/// How long storage waits for a started unit's launcher to connect. An implementation bound: systemd has already
+/// executed the launcher when `start` returns (`Type=exec`), so this covers only its connect.
+pub(crate) const ACCEPT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The production worker launcher (SEAM-16 §12.2; SEAM-19 §3.5): one slot's `nvstx-worker@<uid>.service`, started
+/// through systemd and polkit, its launcher checked by uid and cgroup and served `exe` (whose bytes must be the
+/// key's digest). One slot serves one worker at a time, which is all the supervisor runs.
+pub(crate) struct SystemdLauncher {
+    units: std::sync::Arc<WorkerUnits>,
+    target: nv_stx_extension::sandbox::unit_launch::UnitTarget,
+    exe: std::path::PathBuf,
+}
+
+impl SystemdLauncher {
+    pub(crate) fn new(units: WorkerUnits, slot: SlotUid, exe: std::path::PathBuf) -> Self {
+        Self {
+            units: std::sync::Arc::new(units),
+            target: nv_stx_extension::sandbox::unit_launch::UnitTarget {
+                uid: slot.get(),
+                unit: slot.unit_name(),
+                socket: nv_stx_extension::sandbox::unit_launch::socket_path(slot.get()),
+            },
+            exe,
+        }
+    }
+}
+
+impl nv_stx_extension::supervisor::WorkerLauncher for SystemdLauncher {
+    fn launch(
+        &self,
+        key: &nv_stx_extension::supervisor::WorkerKey,
+    ) -> Result<
+        Box<dyn nv_stx_extension::supervisor::LiveWorker>,
+        nv_stx_extension_api::errors::ExtError,
+    > {
+        let control: std::sync::Arc<dyn nv_stx_extension::sandbox::unit_launch::UnitControl> =
+            self.units.clone();
+        match nv_stx_extension::sandbox::unit_launch::start_in_unit(
+            control,
+            &self.target,
+            &self.exe,
+            key.digest,
+            ACCEPT_DEADLINE,
+        ) {
+            Ok(w) => {
+                if w.refused_peers() > 0 {
+                    // a peer that was not the unit's launcher was refused and dropped (SEAM-19 §3.4)
+                    tracing::warn!(unit = %self.target.unit, refused = w.refused_peers(), "worker unit: refused peers on the broker socket");
+                }
+                tracing::info!(unit = %self.target.unit, pid = w.pid(), "worker unit: started and serving");
+                Ok(Box::new(w))
+            }
+            Err(e) => {
+                // the supervisor answers EXT_PROVIDER_UNAVAILABLE and backs off; the reason is only here
+                tracing::warn!(unit = %self.target.unit, error = ?e, "worker unit: not started");
+                Err(nv_stx_extension_api::errors::ExtError::ProviderUnavailable)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +332,52 @@ mod tests {
         let t = Instant::now();
         assert_eq!(units.stop(1_000_000), Err(WorkerUnitError::Timeout));
         assert!(t.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// t2b-2: the unit control ends a unit with kill (SIGKILL, the whole unit) and then stop, in that order, and a
+    /// refused start is an error (the supervisor answers EXT_PROVIDER_UNAVAILABLE).
+    #[test]
+    fn unit_control_ends_with_kill_then_stop_and_reports_a_refused_start() {
+        use nv_stx_extension::sandbox::unit_launch::UnitControl;
+        let (units, dir) = fake("control", "exit 0");
+        assert!(UnitControl::start(&units, 1_000_000).is_ok());
+        UnitControl::end(&units, 1_000_000);
+        assert_eq!(
+            calls(&dir),
+            [
+                "--no-ask-password start nvstx-worker@1000000.service|HOME=unset",
+                "--no-ask-password kill --kill-whom=all --signal=SIGKILL nvstx-worker@1000000.service|HOME=unset",
+                "--no-ask-password stop nvstx-worker@1000000.service|HOME=unset",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (units, dir) = fake("control-refused", "exit 4");
+        assert!(UnitControl::start(&units, 1_000_000).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// t2b-2 DENY (SEAM-16 INV-EXT-29): an executable that is not the key's release starts no unit: systemctl is
+    /// never run, and the gate answers EXT_PROVIDER_UNAVAILABLE.
+    #[test]
+    fn deny_the_systemd_launcher_starts_nothing_for_a_wrong_release() {
+        use nv_stx_extension::supervisor::{WorkerKey, WorkerLauncher};
+        let (units, dir) = fake("launcher", "exit 0");
+        let launcher = SystemdLauncher::new(
+            units,
+            SlotUid::new(1_000_000).unwrap(),
+            dir.join("systemctl.sh"),
+        );
+        let key = WorkerKey {
+            binding: [0; 16],
+            generation: 1,
+            digest: [0x5a; 32],
+        };
+        assert!(matches!(
+            launcher.launch(&key),
+            Err(nv_stx_extension_api::errors::ExtError::ProviderUnavailable)
+        ));
+        assert!(calls(&dir).is_empty(), "{:?}", calls(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -138,6 +138,7 @@ fn bed_with(hosted: Option<&str>) -> Bed {
             root,
             root_path: dir.clone(),
             root_uid: uid,
+            root_gid: gid,
             agent: Ok(AgentIds { uid, gid }),
         },
         dir,
@@ -859,6 +860,10 @@ fn ct_dep_40_journal_epoch_refuses_an_oversized_or_compacted_journal() {
 #[test]
 fn ct_dep_40_an_unknown_verb_member_or_schema_is_refused() {
     let mut cases = Vec::new();
+    let mut v = start();
+    v["action"]["verb"] = serde_json::json!("remove_release");
+    cases.push(v);
+    // a known verb with unit_control's members is still the wrong shape
     let mut v = start();
     v["action"]["verb"] = serde_json::json!("install_release");
     cases.push(v);
