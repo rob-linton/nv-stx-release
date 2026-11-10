@@ -783,11 +783,39 @@ fn stalled_child_times_out_and_is_reaped() {
 
 #[test]
 fn normal_spawn_meets_a_short_deadline() {
-    // positive half: the same short deadline does not break a healthy spawn
-    let mut p = plan(&IMPLEMENTED, Some(p_ok));
-    p.exec_deadline = Duration::from_millis(300);
-    let (r, _) = spawn_with_watchdog(p, Duration::from_secs(10)).expect("spawn did not return");
-    assert_eq!(r, Ok(WorkerExit::Exited(0)));
+    // positive half: a deadline far below the stall (30 s) does not break a healthy spawn. The first attempt uses the
+    // negative half's 300 ms. A loaded host can take longer than that to exec a healthy child (D14, 64 parallel tests
+    // on 64 cores: 2 of 2 full ci runs, 10 November 2026), and that timeout is the deadline working, not misfiring. So
+    // a 300 ms timeout is followed by one healthy spawn under a generous deadline, which measures this host's exec
+    // time, and then the short deadline again at 3x that measurement (at least 300 ms, at most 5 s, still far below the
+    // stall). A healthy spawn that fails any other way, or misses the retried deadline, fails the test.
+    let short = Duration::from_millis(300);
+    let attempt = |d: Duration| {
+        let mut p = plan(&IMPLEMENTED, Some(p_ok));
+        p.exec_deadline = d;
+        spawn_with_watchdog(p, Duration::from_secs(15)).expect("spawn did not return")
+    };
+    let (r, _) = attempt(short);
+    if r == Ok(WorkerExit::Exited(0)) {
+        return;
+    }
+    assert!(
+        matches!(r, Err(SpawnError::ExecTimeout { .. })),
+        "a healthy spawn failed other than by the deadline: {r:?}"
+    );
+    let (m, took) = attempt(Duration::from_secs(10));
+    assert_eq!(
+        m,
+        Ok(WorkerExit::Exited(0)),
+        "a healthy spawn under a 10 s deadline"
+    );
+    let retry = took.saturating_mul(3).clamp(short, Duration::from_secs(5));
+    let (r2, _) = attempt(retry);
+    assert_eq!(
+        r2,
+        Ok(WorkerExit::Exited(0)),
+        "a healthy spawn missed a {retry:?} deadline, 3x its measured exec ({took:?})"
+    );
 }
 
 #[test]
