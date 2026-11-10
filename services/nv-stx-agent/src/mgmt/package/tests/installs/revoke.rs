@@ -144,6 +144,9 @@ fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_pl
     let (restricted, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    // harness: the install's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes, so no install worker
+    // still holds the store (and the journal's lock) at the restart below
+    helper.verbs_after(3);
     drop(helper);
     let before = journal_frames(&h).len();
     // DENY: authority
@@ -929,6 +932,8 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
     install(&h, &admin, "ik_install_start_0001", &other, "cp-020", "0");
+    // harness: both installs' UnitControl Starts are taken before the restart below
+    helper.verbs_after(6);
     drop(helper);
     assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
     let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
@@ -990,6 +995,76 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     assert!(boot_start(&p, CP023.instance));
 }
 
+/// S2.2 M3, end to end through the route: after the batch commits, the revoke hands the provider set its mode keyed by
+/// the `revoked` record's seq (the journal's oracle: that installation's latest `0x8032` frame). ALLOW: cp-023's revoke
+/// with `drain` (the default when absent) and cp-020's with `cancel` each reach the set for their own instance. DENY: a
+/// replay of the key hands nothing new over (the cp-023 entry, cleared by hand, stays clear), and the mode is never on
+/// the record.
+#[test]
+fn the_revoke_route_hands_its_mode_to_the_provider_set() {
+    let d = tmp("install-revoke-mode");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let dir = d.0.clone();
+    let set = Arc::new(ProviderSet::new(
+        Providers::default(),
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    ));
+    p.set_providers(Arc::clone(&set));
+    let helper = FakeHelper::start(&d.0, executes);
+    let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let o_id = install(&h, &admin, "ik_install_mode_0001", &other, "cp-020", "0");
+    // harness: both installs' UnitControl Starts are taken, and their workers' closing reconciles have run, before the
+    // revokes below, so no worker's reconcile spends a mode this test reads
+    helper.verbs_after(6);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(helper);
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(
+        set.pending_revoke(CP023.instance),
+        Some((latest_seq_of(&h, &a_id), irec::Teardown::Drain))
+    );
+    let cancel =
+        serde_json::to_vec(&serde_json::json!({ "reason": REASON, "mode": "cancel" })).unwrap();
+    let (s, _, r) = revoke_with(
+        &h,
+        Some(&admin),
+        Some("ik_install_revoke_0002"),
+        &o_id,
+        &cancel,
+    );
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(
+        set.pending_revoke(CP020.instance),
+        Some((latest_seq_of(&h, &o_id), irec::Teardown::Cancel))
+    );
+    // DENY: a replay hands nothing over
+    set.note_revoke(CP023.instance, 0, irec::Teardown::Cancel);
+    set.reconcile(&p.journal);
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    // the mode is in the audit details only: the v4 record carries the reason, no mode
+    let rec = installs(&h)
+        .into_iter()
+        .rev()
+        .find(|r| r.installation_id.to_text() == a_id)
+        .unwrap();
+    assert_eq!(rec.state, InstallationState::Revoked);
+    assert_eq!(rec.payload_version(), irec::PAYLOAD_VERSION_REVOKED);
+}
+
 /// The XO's ruling: revoking a replaced installation that is still `active` is allowed. A (generation 1) on cp-023 is
 /// replaced by B at generation 2, and B becomes current while A's latest record stays `active`. ALLOW: A's revoke is
 /// 202. DENY: A's re-enable is 403 `DEP_ARTIFACT_REVOKED`, with nothing journalled. ALLOW: after a restart, cp-023 (B
@@ -1004,6 +1079,8 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
     let helper = FakeHelper::start(&d.0, executes);
     let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
     let b_id = install(&h, &admin, "ik_install_replace_0001", &b, "cp-023", "1");
+    // harness: both installs' UnitControl Starts are taken before the restart below
+    helper.verbs_after(6);
     drop(helper);
     let latest = |h: &Arc<ClaimHost>, id: &str| {
         installs(h)

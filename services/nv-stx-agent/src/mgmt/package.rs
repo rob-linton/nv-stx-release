@@ -1912,6 +1912,19 @@ impl PackageHost {
         }
     }
 
+    /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
+    /// `ProviderSet::note_revoke`); non-blocking. Unset (a test's store): nothing, so the stop is a cancel.
+    pub(crate) fn note_revoke(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+    ) {
+        if let Some(set) = self.providers.get() {
+            set.note_revoke(instance, seq, mode);
+        }
+    }
+
     /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
     /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
     /// fail closed on `None`.
