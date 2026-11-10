@@ -2300,6 +2300,160 @@ fn t10_range_reads_default_to_feature_disabled() {
     });
 }
 
+/// WP-D3-02 task 2, CT-MD-57's class rule: an empty request is the registered set; a subset is served; a class outside
+/// a non-empty registration is `MD_SCOPE_VIOLATION`; an empty registration (every class the consumer is authorized
+/// for) serves any class.
+#[test]
+fn ct_md_57_a_consumer_is_served_only_classes_it_registered() {
+    let metering = vec![EventClass::MeteringEvidence.as_str().to_string()];
+    // ALLOW: the registered set, asked for by name or by default
+    assert_eq!(
+        consumer_read_classes(&metering, &[]).unwrap(),
+        vec![EventClass::MeteringEvidence]
+    );
+    assert_eq!(
+        consumer_read_classes(&metering, &[EventClass::MeteringEvidence]).unwrap(),
+        vec![EventClass::MeteringEvidence]
+    );
+    // DENY: an object event to a consumer registered for metering evidence only
+    for asked in [
+        vec![EventClass::ObjectCommitted],
+        vec![EventClass::MeteringEvidence, EventClass::ObjectCommitted],
+    ] {
+        assert_eq!(
+            code(&consumer_read_classes(&metering, &asked).unwrap_err()),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(
+        consumer_read_classes(&[], &[EventClass::ObjectCommitted]).unwrap(),
+        vec![EventClass::ObjectCommitted]
+    );
+    assert_eq!(
+        code(&consumer_read_classes(&["no.such-class".into()], &[]).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
+/// WP-D3-02 task 2: the multi-class page keeps exactly the asked classes (all, for none asked) and still reports the
+/// whole read as `through`, so the cursor passes the classes it never served.
+#[test]
+fn outbox_classes_page_keeps_its_classes_and_reports_the_whole_read() {
+    let ev = |order: u64, class: EventClass| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 0,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: outbox::event_type(class),
+                time_ns: 1,
+                partition: 0,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+            },
+        )
+    };
+    let run = vec![
+        ev(1, EventClass::ObjectCommitted),
+        ev(2, EventClass::MeteringEvidence),
+        ev(3, EventClass::GcHandoff),
+    ];
+    let orders = |p: OutboxClassPage| -> (Vec<u64>, u64) {
+        (
+            p.events.iter().map(|(k, _)| k.commit_order).collect(),
+            p.through,
+        )
+    };
+    assert_eq!(
+        orders(outbox_classes_page(
+            run.clone(),
+            0,
+            10,
+            &[EventClass::MeteringEvidence]
+        )),
+        (vec![2], 3)
+    );
+    assert_eq!(
+        orders(outbox_classes_page(
+            run.clone(),
+            0,
+            10,
+            &[EventClass::ObjectCommitted, EventClass::GcHandoff]
+        )),
+        (vec![1, 3], 3)
+    );
+    assert_eq!(
+        orders(outbox_classes_page(run, 0, 10, &[])),
+        (vec![1, 2, 3], 3)
+    );
+}
+
+/// WP-D3-02 task 2 through a transaction: an unregistered consumer is answered `None` (it registers first); a
+/// registration is written once and kept, and another class set for the same consumer is `MD_CONFLICT`. DENY: a
+/// registered metering consumer asking for object events is refused before any outbox read (this double's range read
+/// would answer `ERR_FEATURE_DISABLED`). ALLOW: its own class reaches the outbox read.
+#[test]
+fn a_registered_consumer_reads_only_its_classes_and_its_registration_is_kept() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let ck = OutboxConsumerKey {
+        consumer_id: "cp023.metering".into(),
+        partition: 0,
+    };
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        assert_eq!(t.outbox_consumer_after(&ck, &[], 10).await.unwrap(), None);
+        assert!(
+            t.register_outbox_consumer(&ck, true, &[EventClass::MeteringEvidence], 5)
+                .await
+                .unwrap()
+        );
+        t.commit(None).await.unwrap();
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        assert!(
+            !t.register_outbox_consumer(&ck, true, &[EventClass::MeteringEvidence], 6)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            code(
+                &t.register_outbox_consumer(&ck, true, &[EventClass::ObjectCommitted], 6)
+                    .await
+                    .unwrap_err()
+            ),
+            md::MD_CONFLICT
+        );
+        // DENY: refused on the registration, before the outbox is read
+        assert_eq!(
+            code(
+                &t.outbox_consumer_after(&ck, &[EventClass::ObjectCommitted], 10)
+                    .await
+                    .unwrap_err()
+            ),
+            md::MD_SCOPE_VIOLATION
+        );
+        // ALLOW: the registered class goes on to the outbox read
+        assert_eq!(
+            code(&t.outbox_consumer_after(&ck, &[], 10).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        t.rollback().await.unwrap();
+    });
+}
+
 #[test]
 fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain() {
     // D37 K2: ManifestPage 0x20 and RecordDirectory 0x22 move into their object's ObjectGroup 0xE7 prefix; the

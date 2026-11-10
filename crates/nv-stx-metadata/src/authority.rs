@@ -2314,17 +2314,67 @@ pub fn outbox_class_page(
     limit: u32,
     class: EventClass,
 ) -> OutboxClassPage {
+    outbox_classes_page(run, after, limit, &[class])
+}
+
+/// [`outbox_class_page`] over a set of classes: only the events whose `type` names one of `classes`, every class when
+/// `classes` is empty (a consumer registered for every class it is authorized for); an unregistered type never matches.
+#[must_use]
+pub fn outbox_classes_page(
+    run: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    after: u64,
+    limit: u32,
+    classes: &[EventClass],
+) -> OutboxClassPage {
     let more = run.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
     let through = run.last().map_or(after, |(k, _)| k.commit_order);
     let events = run
         .into_iter()
-        .filter(|(_, e)| outbox::class_of(&e.r#type) == Some(class))
+        .filter(|(_, e)| {
+            outbox::class_of(&e.r#type).is_some_and(|c| classes.is_empty() || classes.contains(&c))
+        })
         .collect();
     OutboxClassPage {
         events,
         through,
         more,
     }
+}
+
+/// One [`GuardedTxn::outbox_consumer_after`] answer: the registered consumer's cursor and the page read after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutboxConsumerPage {
+    /// The consumer's `acked_order` the page was read after.
+    pub acked: u64,
+    /// The events of the served classes after `acked`, and how far the read went.
+    pub page: OutboxClassPage,
+}
+
+/// SEAM-03 §3.12 `read_outbox`'s class rule: the classes one read of a consumer registered for `registered` (its
+/// OutboxConsumer `0x72` `class_filter`; empty = every class it is authorized for) may be served. An empty `requested`
+/// is the registered set; otherwise every requested class must be registered.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a requested class outside a non-empty registration; `MD_VALUE_MALFORMED` for a stored name
+/// outside the §3.6.6 registry (the body rules refuse it on decode, so only a bypassed decode reaches this).
+pub fn consumer_read_classes(
+    registered: &[String],
+    requested: &[EventClass],
+) -> Result<Vec<EventClass>, MdError> {
+    let registered = registered
+        .iter()
+        .map(|c| {
+            EventClass::parse(c).ok_or_else(|| NvStxError::builder(md::MD_VALUE_MALFORMED).build())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if requested.is_empty() {
+        return Ok(registered);
+    }
+    // read_outbox serves a consumer only a subset of the classes it registered (section 3.12, CT-MD-57)
+    if !registered.is_empty() && requested.iter().any(|c| !registered.contains(c)) {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    Ok(requested.to_vec())
 }
 
 /// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
@@ -3321,6 +3371,81 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<OutboxClassPage, MdError>> + Send {
         let read = self.outbox_after(partition, after, limit);
         async move { Ok(outbox_class_page(read.await?, after, limit, class)) }
+    }
+    /// §3.12 `read_outbox` for a registered consumer (WP-D3-02 task 2): reads `consumer`'s OutboxConsumer `0x72` row
+    /// (not locked), then the [`outbox_after`](Self::outbox_after) read of its partition after the row's
+    /// `acked_order`, answered as only the events of `classes` ([`consumer_read_classes`]: empty = the registered
+    /// set), plus how far the read went. The registration bounds the read, never the caller: a class it does not
+    /// register is refused before any outbox read. `None`: the consumer is not registered (no row), so it registers
+    /// first ([`register_outbox_consumer`](Self::register_outbox_consumer)) and is never served before.
+    ///
+    /// # Errors
+    /// [`consumer_read_classes`]'s; the row read's; as [`outbox_after`](Self::outbox_after).
+    fn outbox_consumer_after(
+        &mut self,
+        consumer: &OutboxConsumerKey,
+        classes: &[EventClass],
+        limit: u32,
+    ) -> impl Future<Output = Result<Option<OutboxConsumerPage>, MdError>> + Send {
+        async move {
+            let Some(row) = self.get::<outbox::OutboxConsumer>(consumer).await? else {
+                return Ok(None);
+            };
+            let served = consumer_read_classes(&row.record.class_filter, classes)?;
+            let acked = row.record.acked_order;
+            let run = self.outbox_after(consumer.partition, acked, limit).await?;
+            Ok(Some(OutboxConsumerPage {
+                acked,
+                page: outbox_classes_page(run, acked, limit, &served),
+            }))
+        }
+    }
+    /// Queues `consumer`'s registration for `classes` (its OutboxConsumer `0x72` row: `acked_order` 0, fence 1, the
+    /// class names sorted) when it has none; a registered consumer keeps its row. The registration is the consumer's
+    /// own code's constant, written by storage, never a value a request carries. Commit the transaction to keep it.
+    /// `true` when it queued the row.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT` for a stored registration of other classes (a consumer's classes never change in place); the row
+    /// read's; as [`put_if_revision`](Self::put_if_revision).
+    fn register_outbox_consumer(
+        &mut self,
+        consumer: &OutboxConsumerKey,
+        mandatory: bool,
+        classes: &[EventClass],
+        updated_ns: i64,
+    ) -> impl Future<Output = Result<bool, MdError>> + Send {
+        let mut class_filter: Vec<String> =
+            classes.iter().map(|c| c.as_str().to_string()).collect();
+        class_filter.sort_unstable();
+        class_filter.dedup();
+        async move {
+            // SEAM-03 INV-MD-16: the row is locked before it is written
+            if let Some(row) = self
+                .get_for_update::<outbox::OutboxConsumer>(consumer)
+                .await?
+            {
+                return if row.record.class_filter == class_filter {
+                    Ok(false)
+                } else {
+                    Err(conflict())
+                };
+            }
+            self.put_if_revision(
+                consumer,
+                &outbox::OutboxConsumer {
+                    consumer_id: consumer.consumer_id.clone(),
+                    mandatory,
+                    class_filter,
+                    max_evidence_version: 0,
+                    acked_order: 0,
+                    consumer_fence: 1,
+                    updated_ns,
+                },
+                None,
+            )?;
+            Ok(true)
+        }
     }
     /// §3.7 `scan`: at most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order, read (not locked) at the
     /// transaction's read timestamp, over [`ScopedRange::bounds`] under this transaction's scope only (INV-MD-07).
