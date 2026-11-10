@@ -88,6 +88,9 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-auth = { workspace = true }
 nv-stx-identity = { workspace = true }
+# S1.23 P9: the product start's time, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened to storage's start-up
+# identity checks); its unsafe lives in that crate, so this one stays forbid(unsafe_code)
+nv-stx-kernel-clock = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
@@ -152,6 +155,12 @@ nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 # (the MK and agent sessions, a blocking rustls client) before storage reads its feed; dev edge only, [library], the
 # TLS stack nv-stx-identity already carries
 rustls = { workspace = true }
+# P3a of the product data path: the acceptor's product-identity tests build a cluster PKI (a P-384 root signing the
+# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library],
+# already in the graph through nv-stx-identity
+# and S1.23 P6 slice 2: src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the
+# bed CA is P-256 and cannot sign a bundle); dev edge only, [library], already in nv-stx-identity's graph
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

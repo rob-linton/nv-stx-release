@@ -12,6 +12,7 @@ pub const SEAM_VERSION: &str = "1.0";
 // `attest::FormatProvider`.
 #[cfg(feature = "verifier")]
 pub mod attest;
+pub mod bootstrap;
 pub mod cert;
 pub mod claims;
 pub mod decision;
@@ -30,6 +31,7 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod revocation;
+pub mod secrets;
 // P2 of the product data path (XO GO, 10 November 2026): a service's identity from the signed §3.4 trust bundle, with no
 // `bed-files` code
 pub mod service_identity;
