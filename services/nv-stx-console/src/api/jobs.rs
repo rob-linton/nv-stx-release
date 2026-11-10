@@ -283,21 +283,43 @@ pub(crate) fn role_verdict(
     }
 }
 
-/// The verdict on `node` for an artifact whose card group is `group_kind`'s and whose role class is `allowed`: the card
-/// checks first ([`device_refusal`]), then the roles ([`role_verdict`]).
+/// The verdict on the registered card `d` (`None`: not registered) for an artifact whose card group is `group_kind`'s
+/// and whose role class is `allowed`: the card checks first ([`device_refusal_of`]), then the roles ([`role_verdict`]).
 pub(crate) fn card_verdict(
-    e: &Enrollment,
-    node: &str,
+    d: Option<&RegisteredDevice>,
     group_kind: &str,
     allowed: Option<&[DeploymentRole]>,
 ) -> CardVerdict {
-    if let Some(code) = device_refusal(e, node, group_kind) {
+    if let Some(code) = device_refusal_of(d, group_kind) {
         return CardVerdict::Refused(code, exclusion_reason(code));
     }
-    match e.device(node) {
+    match d {
         Some(d) => role_verdict(d, allowed),
         None => CardVerdict::Refused(con::CON_TARGET_INELIGIBLE, Some(EXCLUDED_TARGET_INELIGIBLE)),
     }
+}
+
+/// [`card_verdict`] for each of `nodes`, in order. Linear in `nodes` and the registry, because it runs under the store
+/// lock: one id-to-card index per call instead of a registry scan per card (MED-1 of the MED-cap-1 review). The index
+/// keeps a node's first card, as [`Enrollment::device`] does.
+pub(crate) fn card_verdicts(
+    e: &Enrollment,
+    nodes: Vec<String>,
+    group_kind: &str,
+    allowed: Option<&[DeploymentRole]>,
+) -> Vec<(String, CardVerdict)> {
+    let mut by_id: std::collections::HashMap<&str, &RegisteredDevice> =
+        std::collections::HashMap::with_capacity(e.devices.len());
+    for d in &e.devices {
+        by_id.entry(d.node_id.as_str()).or_insert(d);
+    }
+    nodes
+        .into_iter()
+        .map(|n| {
+            let verdict = card_verdict(by_id.get(n.as_str()).copied(), group_kind, allowed);
+            (n, verdict)
+        })
+        .collect()
 }
 
 /// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
@@ -382,8 +404,13 @@ pub(crate) fn target_refusal(
 /// revoked (`CON_TARGET_INELIGIBLE`), and delegates the kind's group (`CON_ACTION_NOT_DELEGATED`). The card half of
 /// [`target_refusal`], without the administrator's right.
 pub(crate) fn device_refusal(e: &Enrollment, node: &str, kind: &str) -> Option<ErrorCode> {
+    device_refusal_of(e.device(node), kind)
+}
+
+/// [`device_refusal`] for the registered card `d` (`None`: not registered).
+pub(crate) fn device_refusal_of(d: Option<&RegisteredDevice>, kind: &str) -> Option<ErrorCode> {
     let group = group_of(kind);
-    match e.device(node) {
+    match d {
         None => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if d.state == REMOVED || d.state == REVOKED => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if !d.delegates(group.name()) => Some(con::CON_ACTION_NOT_DELEGATED),
@@ -751,14 +778,8 @@ pub(crate) fn create_blocking(
     let one_card =
         targets.devices.len() == 1 && targets.groups.is_empty() && targets.roles.is_empty();
     let resolved = c.store.read(|e: &Enrollment| {
-        resolve(e, &targets.devices, &targets.groups, &roles).map(|all| {
-            all.into_iter()
-                .map(|n| {
-                    let verdict = card_verdict(e, &n, group_kind, allowed);
-                    (n, verdict)
-                })
-                .collect::<Vec<_>>()
-        })
+        resolve(e, &targets.devices, &targets.groups, &roles)
+            .map(|all| card_verdicts(e, all, group_kind, allowed))
     });
     let resolved = match resolved {
         Ok(Some(r)) => r,
