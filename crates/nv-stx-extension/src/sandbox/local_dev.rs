@@ -281,7 +281,7 @@ impl LocalDevWorker {
 
     /// Gives the worker's session the package's declared metrics (`nv-stx-plugin.toml`'s `[[metrics]]`, WP-D2-02 slice
     /// 7) as its binding's approved set ([`dev_metrics`]). Each accepted `emit_metric` is then one event with target
-    /// `nvstx_plugin_metric` naming [`DEV_BINDING`]. Without this call, or with no declaration, the method answers
+    /// `nvstx.plugin.metric` naming [`DEV_BINDING`]. Without this call, or with no declaration, the method answers
     /// `EXT_UNSUPPORTED`.
     pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
         self.session.set_metrics(metrics);

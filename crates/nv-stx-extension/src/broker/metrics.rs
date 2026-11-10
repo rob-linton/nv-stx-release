@@ -20,8 +20,11 @@ use std::time::{Duration, Instant};
 
 use nv_stx_types::id::BindingId;
 
-/// The `tracing` target of an accepted metric call (SEAM-18 owner nv-stx3, 10 November 2026; interim).
-pub const METRIC_TARGET: &str = "nvstx_plugin_metric";
+/// The `tracing` target of an accepted metric call (SEAM-18 owner nv-stx3, 10 November 2026; interim). Dotted, so it
+/// is never an exposition name: the owner's underscored spelling falls inside SEAM-18's
+/// `nvstx_plugin_<approved_name>` namespace (a plugin metric named `metric` would share it), which CT-TEL-20's scan
+/// refuses.
+pub const METRIC_TARGET: &str = "nvstx.plugin.metric";
 /// The most `emit_metric` calls served per invocation; the broker refuses the rest.
 pub const METRIC_CALLS_PER_INVOCATION: u32 = 64;
 /// The most bytes an `EmitMetricArgs` may have, checked before it is read.

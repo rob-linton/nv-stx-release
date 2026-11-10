@@ -24,7 +24,7 @@
 //! `set_host_capabilities`, the golden exchange, and `InvocationContext.correlation` reaching `correlation_key()`.
 //!
 //! WP-D2-02 slice 7 adds plugin metrics (`wp_d2_02_*metric*`): the real SDK worker's `emit_counter`/`emit_metric`
-//! emit one `nvstx_plugin_metric` event each with the declared name and the typed binding text; without `metric.emit`
+//! emit one `nvstx.plugin.metric` event each with the declared name and the typed binding text; without `metric.emit`
 //! they are denied and without an approved set unsupported; a scripted worker's undeclared names (the third ends the
 //! session), kind mismatches, negative counter deltas and bound violations are refused and counted into the next event;
 //! the 65th call of an invocation and the 257th event of a window are refused, and the drop is carried.
@@ -2245,7 +2245,7 @@ fn metric_burst(ctx: &MetadataContext) -> Decision {
 }
 
 impl Capture {
-    /// The metric events (target `nvstx_plugin_metric`), in order.
+    /// The metric events (target `nvstx.plugin.metric`), in order.
     fn metric_events(&self) -> Vec<Captured> {
         self.0
             .lock()
@@ -2281,7 +2281,7 @@ fn metric_gate(s: &mut BrokerSession<UnixDatagram>, h: &str) -> Result<GateOutco
 }
 
 /// ALLOW (the real SDK worker): with `metric.emit` and the approved set, a counter delta of 3 and a gauge of -5 are
-/// answered OK and emit exactly one `nvstx_plugin_metric` event each, at INFO, with the DECLARED name, the kind, the
+/// answered OK and emit exactly one `nvstx.plugin.metric` event each, at INFO, with the DECLARED name, the kind, the
 /// value, the typed binding text, zero dropped and refused counts and the untrusted marker; no `help` and no hook or
 /// invocation field. DENY: without `metric.emit` both calls are `EXT_CAPABILITY_DENIED` and nothing is emitted; with
 /// `metric.emit` but no approved set both are `EXT_UNSUPPORTED` and nothing is emitted.
