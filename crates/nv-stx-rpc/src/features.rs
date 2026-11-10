@@ -53,11 +53,19 @@ impl Feature {
     /// A single-shot PutObject posts its first `Dispatch.early_windows` windows before `Accepted`, up to the storage
     /// HELLO's `max_early_windows` (D36 lever (c)).
     pub const EXEC_EARLY_WINDOWS: Feature = Feature(20);
+    /// (S4.6 slice 3b) C2 `ListObjects` versions mode: `ListObjectsRequest` fields 9-10 and `ListEntry` fields 5-8. A
+    /// storage without it would ignore field 9 and answer a head page, so the lb sends a versions request only when it
+    /// is negotiated.
+    pub const META_LIST_VERSIONS: Feature = Feature(21);
+    /// (S4.6 slice 3c) An EXEC DELETE whose context names a version (`versionId`) removes exactly that version. A
+    /// storage without it would run the DELETE as a key DELETE (a marker, or a conflict), so the lb sends one only when
+    /// it is negotiated.
+    pub const EXEC_DELETE_VERSION: Feature = Feature(22);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 22] = [
+    pub const ALL: [Feature; 24] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -79,6 +87,8 @@ impl Feature {
         Feature::PERMIT_CRC32C,
         Feature::TRANSPORT_LOCAL_RELAY,
         Feature::EXEC_EARLY_WINDOWS,
+        Feature::META_LIST_VERSIONS,
+        Feature::EXEC_DELETE_VERSION,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -116,6 +126,8 @@ impl Feature {
             18 => "permit.crc32c",
             19 => "transport.local-relay",
             20 => "exec.early-windows",
+            21 => "meta.list-versions",
+            22 => "exec.delete-version",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -134,8 +146,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-20 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_001F_FFFF);
+    /// Every registered bit (bits 0-22 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_007F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -299,27 +311,32 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 22);
+        assert_eq!(all.unregistered().bits().count(), 128 - 24);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
             || b == 18
             || b == 19
-            || b == 20
+            || b == 21
+            || b == 22
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 21 | 1 << 127)
+            FeatureSet::from_bits(1 << 30 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [21, 127]
+            [30, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(21), None);
+        assert_eq!(Feature::from_bit(30), None);
         assert_eq!(
             Feature::from_bit(20).map(Feature::name),
             Some("exec.early-windows")
+        );
+        assert_eq!(
+            Feature::from_bit(21).map(Feature::name),
+            Some("meta.list-versions")
         );
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),

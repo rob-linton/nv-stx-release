@@ -556,6 +556,8 @@ pub(crate) enum Answer {
     Tagged(u16, String, Vec<u8>),
     /// A problem document already rendered (one with `field_errors`, [`trust`]).
     ProblemBody(u16, Vec<u8>),
+    /// `200 OK` with a non-JSON body of the given `content-type` (`GET /v1/system/metrics`).
+    Text(&'static str, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -831,6 +833,10 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // SEAM-17 INV-MGT-34: a planned D/… row answers unsupported_feature, past the session, action and owner checks
+    if dev::planned(&head.method, &head.target) {
+        return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
     }
     // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
     if let Some(rest) = head
@@ -1121,6 +1127,9 @@ async fn route<S: AsyncRead + Unpin>(
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
         }
+        // nv-stx3's ruling R1 + A1: the sys-scope Prometheus text (console:administrators.admin, past the gate above);
+        // a read, no audit record
+        ("GET", crate::metrics::SYSTEM_METRICS_PATH) => system_metrics(console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(&session, console),
@@ -1465,6 +1474,19 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
 }
 
+/// `GET /v1/system/metrics` (nv-stx3's ruling R1 + A1; SEAM-18 §3.11, scope class sys): the console's metric families
+/// through `export::prometheus::render` in the system scope, as `text/plain; version=0.0.4`. A render refusal is the
+/// internal 500.
+fn system_metrics(console: &Console) -> Answer {
+    match console.enrollment_polls.render_sys() {
+        Ok(text) => Answer::Text(crate::metrics::CONTENT_TYPE, text.into_bytes()),
+        Err(e) => {
+            tracing::error!(error = ?e, "console metrics: the sys-scope exposition was refused by the renderer");
+            Answer::Problem(err::ERR_INTERNAL, None)
+        }
+    }
+}
+
 const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1602,6 +1624,7 @@ fn render(a: Answer, scope: &audit::RequestScope) -> Option<Vec<u8>> {
         Answer::ProblemBody(status, body) => {
             Some(response(status, "application/problem+json", "", &body))
         }
+        Answer::Text(content_type, body) => Some(response(200, content_type, "", &body)),
         Answer::Problem(code, status) => problem_of(code, status, rq, reconcile_of(code, scope))
             .map(|(st, b)| response(st, "application/problem+json", "", &b)),
         Answer::Unauthenticated(code) => problem_of(code, Some(401), rq, None).map(|(st, b)| {
