@@ -319,11 +319,11 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         // (§3.14), and storage honours that from the envelopes
         let root = super::Root {
             id: request_id,
-            flags: crate::bed_spans::SPANS.root(&request_id),
+            flags: crate::spans::SPANS.root(&request_id),
         };
         let head = buf.get(..len).unwrap_or_default();
         let (answer, children) = with_get_send_buffer(&mut tls, is_get(head), async |tls| {
-            crate::bed_spans::collect(Box::pin(
+            crate::spans::collect(Box::pin(
                 pipeline.answer(&facts, head, root, deadline, last, tls),
             ))
             .await
@@ -344,7 +344,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
             "lb.s3 request"
         );
         // WP-D0-11 PR-4b: the request's span (bed spool only; nothing when no spool is attached)
-        crate::bed_spans::SPANS.record_answer(
+        crate::spans::SPANS.record_answer(
             &root,
             answer.op,
             started.elapsed(),

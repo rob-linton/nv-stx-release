@@ -1,0 +1,283 @@
+//! `KmsAdmin` wire (SEAM-22 §3.19; WP-D3-14 task 6 slice 3a): round trips and strict-decode refusals, each DENY paired
+//! with the valid request it was derived from.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::*;
+
+fn ns() -> DmNamespaceScope {
+    DmNamespaceScope {
+        tenant: TenantId::from_bytes([0x66; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x77; 16]).unwrap(),
+    }
+}
+
+fn body(sub: DestroySubOp) -> KeyDestructionBody {
+    let (reason, cooling_days) = match sub {
+        DestroySubOp::Request | DestroySubOp::Approve => (7, 7),
+        DestroySubOp::Cancel | DestroySubOp::Complete => (0, 0),
+    };
+    KeyDestructionBody {
+        key_id: vec![0x0d; 16],
+        version: 3,
+        sub_op: sub.code(),
+        reason,
+        cooling_days,
+    }
+}
+
+fn request() -> KmsAdminRequest {
+    KmsAdminRequest {
+        admin_version: ADMIN_VERSION,
+        request_id: vec![0x01; 16],
+        principal: Some(PrincipalContext {
+            principal_id: vec![0x11; 16],
+            roles: vec!["namespace.key-admin".to_owned()],
+            session_id: vec![0x22; 16],
+            authority: Some(AuthorityScope {
+                kind: 2,
+                id: vec![0x33; 16],
+            }),
+        }),
+        authorization_assertion: vec![0x84; 300],
+        scope: Some(KmsAdminRequest::namespace_scope(&ns())),
+        op: OP_KEY_DESTRUCTION,
+        op_body: body(DestroySubOp::Request).encode_body().unwrap().to_vec(),
+        approval_id: Vec::new(),
+        trace_context: Vec::new(),
+    }
+}
+
+fn enc(r: &KmsAdminRequest) -> Vec<u8> {
+    prost::Message::encode_to_vec(r)
+}
+
+#[test]
+fn a_request_a_result_and_every_body_round_trip() {
+    let r = request();
+    let b = r.encode_body().unwrap();
+    let back = decode_request(&b).unwrap();
+    assert_eq!(back, r);
+    assert_eq!(back.scope_typed().unwrap(), AdminScope::Namespace(ns()));
+    assert_eq!(back.approval_typed().unwrap(), None);
+    assert_eq!(back.op_code(), 0x0225);
+    // the fleet and member scopes and an approval id
+    for scope in [
+        kms_admin_request::Scope::Fleet(Fleet {}),
+        kms_admin_request::Scope::MemberId(vec![0x0e; 16]),
+    ] {
+        let mut r = request();
+        r.scope = Some(scope);
+        r.approval_id = vec![0x0b; 16];
+        let back = decode_request(&r.encode_body().unwrap()).unwrap();
+        assert_eq!(back, r);
+        assert!(back.approval_typed().unwrap().is_some());
+    }
+    for sub in [
+        DestroySubOp::Request,
+        DestroySubOp::Approve,
+        DestroySubOp::Cancel,
+        DestroySubOp::Complete,
+    ] {
+        let b = body(sub);
+        let back = KeyDestructionBody::decode_body(&b.encode_body().unwrap()).unwrap();
+        assert_eq!(back, b);
+        assert_eq!(back.sub_op_typed().unwrap(), sub);
+        assert_eq!(back.key().unwrap().1.get(), 3);
+    }
+    let res = KmsAdminResult {
+        status: STATUS_REFUSED,
+        body: Vec::new(),
+        approval_id: Vec::new(),
+        audit_index: 9,
+        detail: "AUZ_NOT_FOUND".to_owned(),
+    };
+    assert_eq!(
+        KmsAdminResult::decode_body(&res.encode_body().unwrap()).unwrap(),
+        res
+    );
+}
+
+#[test]
+fn an_unknown_op_or_version_is_refused() {
+    let mut r = request();
+    r.op = 0x0222;
+    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x0222)));
+    let mut r = request();
+    r.op = 0x1_0225;
+    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x1_0225)));
+    let mut r = request();
+    r.admin_version = 2;
+    assert_eq!(
+        decode_request(&enc(&r)),
+        Err(FrameError::Field("admin_version"))
+    );
+}
+
+type Mutation = fn(&mut KmsAdminRequest);
+
+fn case(f: Mutation, e: FrameError) -> (Mutation, FrameError) {
+    (f, e)
+}
+
+#[test]
+fn a_missing_or_malformed_field_is_refused() {
+    let cases = [
+        case(
+            |r| r.authorization_assertion.clear(),
+            FrameError::Field("authorization_assertion"),
+        ),
+        case(
+            |r| r.authorization_assertion = vec![1; MAX_ASSERTION + 1],
+            FrameError::Field("authorization_assertion"),
+        ),
+        case(|r| r.principal = None, FrameError::Field("principal")),
+        case(|r| r.scope = None, FrameError::Field("scope")),
+        case(|r| r.op_body.clear(), FrameError::Field("op_body")),
+        case(
+            |r| r.request_id = vec![1; 15],
+            FrameError::Field("request_id"),
+        ),
+        case(
+            |r| r.request_id = vec![0; 16],
+            FrameError::Field("request_id"),
+        ),
+        case(
+            |r| r.scope = Some(kms_admin_request::Scope::MemberId(vec![0; 16])),
+            FrameError::Field("scope"),
+        ),
+        case(
+            |r| r.approval_id = vec![1; 8],
+            FrameError::Field("approval_id"),
+        ),
+        case(
+            |r| r.trace_context = vec![1; MAX_TRACE_CONTEXT + 1],
+            FrameError::Field("trace_context"),
+        ),
+        case(
+            |r| {
+                r.principal
+                    .as_mut()
+                    .unwrap()
+                    .authority
+                    .as_mut()
+                    .unwrap()
+                    .kind = 3
+            },
+            FrameError::Field("principal.authority"),
+        ),
+        case(
+            |r| r.principal.as_mut().unwrap().roles = vec!["Key-Admin".to_owned()],
+            FrameError::Field("principal.roles"),
+        ),
+        case(
+            |r| r.principal.as_mut().unwrap().principal_id = vec![0; 16],
+            FrameError::Field("principal.principal_id"),
+        ),
+    ];
+    // PRESERVE
+    assert!(decode_request(&enc(&request())).is_ok());
+    for (mutate, want) in cases {
+        let mut r = request();
+        mutate(&mut r);
+        assert_eq!(decode_request(&enc(&r)), Err(want.clone()));
+        // the encoder refuses the same request
+        assert_eq!(r.encode_body().map(|_| ()), Err(want));
+    }
+}
+
+#[test]
+fn a_non_canonical_truncated_or_oversized_frame_is_refused() {
+    let good = enc(&request());
+    // an unknown field (tag 15, varint 1) appended
+    let mut unknown = good.clone();
+    unknown.extend([0x78, 0x01]);
+    assert!(decode_request(&unknown).is_err());
+    // a singular field repeated (op again at the end)
+    let mut repeated = good.clone();
+    repeated.extend([0x40, 0xa5, 0x04]);
+    assert!(decode_request(&repeated).is_err());
+    // an explicit default (trace_context present and empty) is not the canonical form
+    let mut explicit = good.clone();
+    explicit.extend([0x5a, 0x00]);
+    assert!(decode_request(&explicit).is_err());
+    // truncated
+    assert!(decode_request(&good[..good.len() - 1]).is_err());
+    // above the hard cap, refused before decoding
+    let big = vec![0u8; MAX_REQUEST + 1];
+    assert_eq!(
+        decode_request(&big),
+        Err(FrameError::Oversize(
+            u32::try_from(MAX_REQUEST + 1).unwrap()
+        ))
+    );
+}
+
+#[test]
+fn the_destruction_body_is_strict() {
+    let cases: Vec<(KeyDestructionBody, &str)> = vec![
+        (
+            KeyDestructionBody {
+                key_id: vec![0; 16],
+                ..body(DestroySubOp::Request)
+            },
+            "key_id",
+        ),
+        (
+            KeyDestructionBody {
+                version: 0,
+                ..body(DestroySubOp::Request)
+            },
+            "version",
+        ),
+        (
+            KeyDestructionBody {
+                sub_op: 5,
+                ..body(DestroySubOp::Request)
+            },
+            "sub_op",
+        ),
+        (
+            KeyDestructionBody {
+                reason: 0,
+                ..body(DestroySubOp::Request)
+            },
+            "reason",
+        ),
+        (
+            KeyDestructionBody {
+                reason: 8,
+                ..body(DestroySubOp::Approve)
+            },
+            "reason",
+        ),
+        (
+            KeyDestructionBody {
+                reason: 7,
+                ..body(DestroySubOp::Cancel)
+            },
+            "reason",
+        ),
+        (
+            KeyDestructionBody {
+                cooling_days: 7,
+                ..body(DestroySubOp::Complete)
+            },
+            "cooling_days",
+        ),
+    ];
+    for (b, name) in cases {
+        let bytes = prost::Message::encode_to_vec(&b);
+        assert_eq!(
+            KeyDestructionBody::decode_body(&bytes),
+            Err(FrameError::Field(name))
+        );
+    }
+    // PRESERVE: billing and licensing reasons decode (guard 8 refuses them, not the codec)
+    for reason in [REASON_BILLING, REASON_LICENSING] {
+        let b = KeyDestructionBody {
+            reason,
+            ..body(DestroySubOp::Request)
+        };
+        assert!(KeyDestructionBody::decode_body(&b.encode_body().unwrap()).is_ok());
+    }
+}

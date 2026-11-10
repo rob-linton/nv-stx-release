@@ -46,6 +46,7 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
+//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -188,6 +189,8 @@ pub(crate) enum ConsoleCommand {
     GrantsList,
     /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
     GrantsShow(String),
+    /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
+    DevSessions(dev_sessions::DevSessionsCommand),
     /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2): `POST /v1/auth/sessions`; the access
     /// token goes to the token file.
     Login {
@@ -206,6 +209,8 @@ pub(crate) enum ConsoleCommand {
     Jobs(jobs::JobsCommand),
     /// `console sources …` (WP-D3-29 task 2; [`sources`]).
     Sources(sources::SourcesCommand),
+    /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
+    PackagesImport(import::ImportCommand),
 }
 
 impl ConsoleCommand {
@@ -363,6 +368,7 @@ pub(crate) fn parse_argv_with(
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
     let mut set_flags = Vec::new();
+    let mut dev_flags = Vec::new();
     // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
     // that verb's alone. The password itself never comes from argv
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
@@ -370,6 +376,9 @@ pub(crate) fn parse_argv_with(
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
     let (mut targets, mut action, mut idempotency_key) = (None, None, None);
+    // slice 2 (WP-D3-29): `console packages import`'s own options
+    let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
+        (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -420,11 +429,21 @@ pub(crate) fn parse_argv_with(
             "--targets" => &mut targets,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
+            "--source" => &mut source_flag,
+            "--reference" => &mut reference_flag,
+            "--digest" => &mut digest_flag,
+            "--size" => &mut size_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
                         .to_owned(),
                 );
+            }
+            // `console dev sessions create`'s options; `--card` and `--endpoint-allow` repeat
+            _ if dev_sessions::FLAGS.contains(&a) => {
+                let v = it.next().filter(|v| !v.is_empty());
+                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
+                continue;
             }
             _ if a.starts_with("--") => {
                 return Err(format!("{a} does not apply at console authority"));
@@ -480,6 +499,13 @@ pub(crate) fn parse_argv_with(
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
+        ["console", "dev", "sessions", rest @ ..] => {
+            // `--ttl` is also `grants create`'s flag and the scan above filed it there; `create` takes it here
+            if let Some(t) = ttl.take() {
+                dev_flags.push(("--ttl", t));
+            }
+            ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
+        }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
         ["console", "devices", "revoke", id] => {
             let reason = reason.unwrap_or(DEFAULT_REVOKE_REASON);
@@ -508,6 +534,12 @@ pub(crate) fn parse_argv_with(
         ["console", "sources", rest @ ..] => {
             ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
         }
+        ["console", "packages", "import"] => ConsoleCommand::PackagesImport(import::parse(
+            source_flag.take(),
+            reference_flag.take(),
+            digest_flag.take(),
+            size_flag.take(),
+        )?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -582,8 +614,9 @@ pub(crate) fn parse_argv_with(
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
                  stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
-                 `console trust show|set --file <policy.json> --if-match <generation>`, `login --username <name> \
-                 [--password-file <path>]` and `logout`; node verbs need node authority"
+                 `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
+                 create|list|show|stop`, `login --username <name> [--password-file <path>]` and `logout`; node verbs \
+                 need node authority"
                     .to_owned(),
             );
         }
@@ -595,6 +628,12 @@ pub(crate) fn parse_argv_with(
         );
     }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if let (Some((f, _)), false) = (
+        dev_flags.first(),
+        matches!(command, ConsoleCommand::DevSessions(_)),
+    ) {
+        return Err(format!("{f} belongs to `console dev sessions create` only"));
+    }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
     }
@@ -624,6 +663,16 @@ pub(crate) fn parse_argv_with(
     if file_flag.is_some() {
         return Err(
             "--file belongs to `console trust set` and `console sources create|update` only"
+                .to_owned(),
+        );
+    }
+    if source_flag.is_some()
+        || reference_flag.is_some()
+        || digest_flag.is_some()
+        || size_flag.is_some()
+    {
+        return Err(
+            "--source, --reference, --digest and --size belong to `console packages import` only"
                 .to_owned(),
         );
     }
@@ -1011,6 +1060,9 @@ pub(crate) fn run(
         ConsoleCommand::DevicesSet(s) => {
             return devices_set::run(c, s, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevSessions(d) => {
+            return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
+        }
         // run above, before the token was read
         ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
         ConsoleCommand::Administrators(a) => {
@@ -1021,6 +1073,9 @@ pub(crate) fn run(
         }
         ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
         ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
+        ConsoleCommand::PackagesImport(i) => {
+            return import::run(c, i, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1110,9 +1165,11 @@ pub(crate) fn run(
 
 mod admins;
 mod cache;
+mod dev_sessions;
 mod devices_set;
 mod grant_writes;
 mod groups;
+mod import;
 pub(crate) mod jobs;
 mod sources;
 mod trust;
