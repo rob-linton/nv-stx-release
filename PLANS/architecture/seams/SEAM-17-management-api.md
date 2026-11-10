@@ -1547,6 +1547,19 @@ unsupported; installed services with missing dependencies report unavailable (PC
 
 [PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.12, Trust:** `GET /v1/system/trust` at node authority is served as `system.trust.get`, with node.admin and the trimmed v1 `TrustView`: it shows the verifier's own policy; KeyView carries fingerprints, never key bytes; `source` is operator, builtin or none; `ETag` is the generation. The record `0x8011` and the `PUT` follow in the next slice (S6-R20).
 
+[PROPOSED] (#1499, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 37db58636) **SEAM-17 §3.12, Auth: node-local
+accounts.** `GET /v1/system/accounts` (`system.accounts.list`), `POST /v1/system/accounts` (`system.accounts.create`,
+audit code 39) and `POST /v1/system/accounts/{principal_id}/disable` (`system.accounts.disable`, audit code 40) are
+`Builtin` rows, node authority, node.admin only; the claim's restricted host-maintenance session is refused, as on
+every other node.admin route. A node administrator grants only `node.operator` and `node.read-only` (SEAM-14 §3.19).
+Each create or disable is one batch of its `0x8060` record and its J1 record (`mgt.account.created` 0x0007000D or
+`mgt.account.disabled` 0x0007000E, SEAM-18 §3.6); `Idempotency-Key` is required on both
+(`services/nv-stx-agent/src/mgmt/accounts.rs`). A disabled account's sessions stop at their next use: a session whose
+account is no longer active answers 403 `AUZ_PRINCIPAL_INACTIVE` on `agent.mgmt`, never a 401
+(`mgmt/session.rs`). §3.24.1 verbs: `nv-stxctl accounts list`, `accounts create --login <l> --roles <r>[,<r>]
+--password-file <f> --idempotency-key <k>` (the password only from a 0600 file the caller owns, never argv) and
+`accounts disable <principal_id> --idempotency-key <k>` (`tools/nv-stxctl/src/remote.rs`).
+
 [PROPOSED] (#1328, lane nv-stx3) **SEAM-17 §3.12, Evidence: the audit read window.** `GET /v1/system/audit` reads
 only its page window: it asks the store for `page_size` + 1 records above the cursor's position
 (`JournalBootstrapStore::audit_records`), never the whole history.
