@@ -99,6 +99,8 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .map(|_| ())
@@ -119,7 +121,8 @@ fn put_applied_then_ack_lost_reconciles_committed() {
     assert_eq!(
         r,
         Resolution::Committed {
-            version: Some((commit(PUT_COMMIT), 1))
+            version: Some((commit(PUT_COMMIT), 1)),
+            versioned: false,
         }
     );
     assert_eq!(
@@ -205,7 +208,10 @@ fn delete_applied_then_ack_lost_reconciles_committed() {
     assert_eq!(e.effect(), Effect::Unknown);
     assert_eq!(
         reconcile(&md, &ctx, DELETE_COMMIT, GEN).unwrap(),
-        Resolution::Committed { version: None }
+        Resolution::Committed {
+            version: None,
+            versioned: false,
+        }
     );
     assert!(current(&md, &ctx).is_empty(), "the object is deleted");
 }

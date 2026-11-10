@@ -319,6 +319,65 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
 
+# `disabled` and `enabled` (S2.2 task 5b, code first; nv-stx3's SEAM-18 ruling): PATCH
+# /v1/system/plugin-installations/{installation_id} recorded the operator's desired state (disabled or enabled), in the
+# same batch as the installation's 0x8032 record. The effective state is unchanged (SEAM-16 owner: the effective edge
+# follows the provider unit, a later slice); `ext.installation.activated` stays the effective edge's and is never
+# reused for an enable. `action` 74 = `system.plugin_installations.update`. Details: the old and new revision and the
+# desired state (INV-TEL-43).
+[[kind]]
+code           = 0x00080007
+name           = "ext.installation.disabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationDesired"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L164 (enable and disable of installations); ADMIN §3 L103 (desired vs effective state); SEAM-16 §3.7.2"
+
+[[kind]]
+code           = 0x00080008
+name           = "ext.installation.enabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationDesired"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L164 (enable and disable of installations); ADMIN §3 L103 (desired vs effective state); SEAM-16 §3.7.2"
+
+# `staged_removed` (S2.2 task 5c; nv-stx3's SEAM-18 ruling, details nv-stx6's SEAM-16 ruling, 10 November 2026): DELETE
+# /v1/system/plugin-packages/staged/{artifact_digest} removed a staged artifact no installation references, in the same
+# host-journal batch as its 0x8030 version-2 `removed` record (A1, J1). `action` 75 =
+# `system.plugin_packages.staged.delete`; the actor is the caller (the node.admin principal, or a binding's console
+# delegate); the target is the staged package (resource_kind "staged_package", resource_id the 16-byte upload ID that
+# staged it); claim class RuntimeObserved. Details: the digest, the bytes reclaimed, the initiator (origin and its
+# binding or principal ID), the package's manifest name and version and the publisher key ID; no path or host file
+# name. A refused removal (409 or 404) writes no event.
+[[kind]]
+code           = 0x00080009
+name           = "ext.package.staged_removed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtPackageStagedRemoved"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); DIST §4 L119 (a staged artifact is freed only when nothing maps it); SEAM-16 §3.7.1"
+
+# `removed` (S2.2 task 5d-a; nv-stx3's SEAM-18 ruling, details nv-stx6's SEAM-16 ruling 5d-a-1, 10 November 2026):
+# DELETE /v1/system/plugin-installations/{installation_id} removed an installation that was not running (failed, or
+# desired disabled with no live provider session from its release), in the same host-journal batch as its 0x8032
+# version-3 `removed` record (A1, J1; no answer before the batch is durable, INV-TEL-02). `action` 76 =
+# `system.plugin_installations.delete`; the actor is the caller (the node.admin principal, or a binding's console
+# delegate); the target is the installation (resource_kind "plugin_installation", resource_id its 16-byte ID); claim
+# class RuntimeObserved. Details: the installation ID, the artifact digest, the prior effective state and the teardown
+# mode asked for; nothing else. Earlier records of the installation are kept (INV-TEL-42). A refused removal (409 or
+# 404) writes no event.
+[[kind]]
+code           = 0x0008000A
+name           = "ext.installation.removed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationRemoved"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §1.1 L36 (installation status distinguishes removed); SEAM-16 §3.7.2 (Failed/Staged -> Removed by DELETE)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
@@ -701,6 +760,68 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"
+
+# S4.6 writer locks, slice 3 (nv-stx3's SEAM-18 ruling, 9 November 2026; code first, the §3.6 rows in the docs PR): the
+# first lk.* rows. A writer-lock state or ownership change is written as the T1 `audit.required` event of the lock's own
+# CP-019 transaction, beside its `lock.changed` event (SEAM-06 §3.7, §3.18), so the change and its record commit
+# together or not at all. `acquire_denied` is written by storage after the refused transaction (outcome denied with the
+# LK code). Actor the request's principal; target the bucket; `action` the S3 operation code (58 acquire, 60 release,
+# 61 reconcile, 62 break; an orphaning carries the reconcile's or break's code that observed it). No details but the
+# break's (the XO's ruling: an administrative override names its reason and the counter it named); the key and the
+# session travel only in `lock.changed`; never a lock token, its fingerprint or a hash of either.
+[[kind]]
+code           = 0x00030001
+name           = "lk.writer_lock.acquired"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L568 (writer acquire audited, quorum transaction); SEAM-06 §3.7 (acquire), §3.19"
+
+[[kind]]
+code           = 0x00030002
+name           = "lk.writer_lock.released"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L570 (writer release audited); SEAM-06 §3.7 (release), §3.12, §3.19"
+
+[[kind]]
+code           = 0x00030003
+name           = "lk.writer_lock.orphaned"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L570 (lost contact moves a lock to orphaned); SEAM-06 §3.7 (sweeper observation), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030004
+name           = "lk.writer_lock.reconciled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L570 (quorum-backed reconciliation); SEAM-06 §3.7 (reconcile), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030005
+name           = "lk.writer_lock.broken"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#LkWriterLockBroken"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552, L570 (break with scoped authority and an audit event); SEAM-06 §3.7 (administrative break), §3.11, §3.19"
+
+[[kind]]
+code           = 0x00030006
+name           = "lk.writer_lock.acquire_denied"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L560 (one owner); SEAM-06 §3.7 (acquire by anyone else), §3.19 (A1, denials included)"
 
 # WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
 # an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in

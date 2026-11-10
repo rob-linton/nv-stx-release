@@ -47,6 +47,7 @@ use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
     DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
+    written_marker,
 };
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -58,6 +59,7 @@ use nv_stx_object_io::pipeline::multipart::{
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_object_io::pipeline::tagging::{TagsRequest, write_tags};
+use nv_stx_object_io::pipeline::versioning::PublicVersion;
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -67,8 +69,8 @@ use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, AuditEventKind, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind,
-    InstanceId, InternalGenerationId, ManifestKind, NamespaceId, NodeId, OutboxEventKind,
-    SecurityDomainKind, UploadId,
+    InstanceId, InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
+    OutboxEventKind, SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -527,8 +529,12 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// checked against ([`ExecHost::with_cluster`]); `None` refuses every writer-lock Dispatch.
     cluster: Option<nv_stx_types::id::ClusterId>,
     /// S4.6 (XO ruling, 9 November 2026): a writer-lock acquire is served ([`ExecHost::with_writer_lock_acquire`]);
-    /// false (the default) refuses every acquire until slice 3. Heartbeat and release are served either way.
+    /// false (the default) refuses every acquire until slice 3. Heartbeat, release, reconcile and break are served
+    /// either way.
     writer_lock_acquire: bool,
+    /// S4.6 slice 3: this process's observations of active writer locks, the input of the use-site orphaning a
+    /// reconcile or break runs (SEAM-06 §3.11 steps 2-4).
+    lock_seen: super::writer_lock::LockObservations,
     /// P3b-2 S2: the clock of every informational stamp this host writes (the bed's system clock in [`Self::new`]);
     /// with no stamp a request is refused retryable before any metadata write, and a background tick skips.
     stamp: crate::stamp::StampClock,
@@ -694,6 +700,7 @@ impl<S: ExecSource> ExecHost<S> {
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
             writer_lock_acquire: false,
+            lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
         }
@@ -905,13 +912,12 @@ impl<S: ExecSource> ExecHost<S> {
                 .collect();
             buckets.sort_unstable();
             buckets.dedup();
-            let live = self
-                .rt
-                .block_on(
-                    self.reads
-                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
-                )
-                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let live = self.rt.block_on(self.reads.recovery_live(
+                self.service,
+                &*self.admitted,
+                scope,
+                &buckets,
+            ))?;
             let port = MdReplay {
                 meta: self.meta.clone(),
                 publisher: super::route_put::MdBackground {
@@ -1777,7 +1783,8 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
 
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
-/// is read or verified; heartbeat and release always pass, so a lock taken while it was on can be released.
+/// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
+/// recover its owner), so a lock taken while it was on can always be released, recovered or broken.
 ///
 /// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
 /// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
@@ -2609,12 +2616,19 @@ impl<S: ExecSource> SessionExec<S> {
         })
     }
 
-    /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat or Release. Admission
+    /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat, Release, Reconcile or Break. Admission
     /// ([`super::writer_lock::admit_writer_lock`]) verifies the kind 15 token, its fingerprint against the received
-    /// lock token before anything opens it, and re-mints the context. Then a heartbeat's or release's token passes
-    /// SEAM-06 §3.8 steps 2-6 here (plaintext, the namespace's lock-token key, the AEAD, the identity), every failure the
-    /// one `LK_TOKEN_INVALID`; the payload is checked against the record inside the lock transaction; and an acquire's
-    /// new token is sealed under the active key with a fresh nonce.
+    /// lock token before anything opens it (and a break's expected counter against the capability's), and re-mints the
+    /// context. Then a heartbeat's, release's or reconcile's token passes SEAM-06 §3.8 steps 2-6 here (plaintext, the
+    /// namespace's lock-token key, the AEAD, the identity), every failure the one `LK_TOKEN_INVALID`; the payload is
+    /// checked against the record inside the lock transaction; and an acquire's or reconcile's new token is sealed under
+    /// the active key with a fresh nonce.
+    ///
+    /// Slice 3: a reconcile or break passes this process's observation of the lock to the transaction, which orphans
+    /// an active lock first only when that observation is due (SEAM-06 §3.11 steps 2-4); every outcome, and a refusal
+    /// that left the lock active, updates the observation. A break that passed admission was granted
+    /// `nvstx:WriterLockBreak` by the decision; storage adds no owner check of its own, only the state and counter
+    /// refusals. A reconcile's caller must be the record's owner (checked in the transition).
     fn writer_lock(
         &mut self,
         env: &proto::Envelope,
@@ -2623,9 +2637,11 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         received_at: Instant,
     ) -> proto::ResponseEnvelope {
+        use super::writer_lock::is_acquire_denial;
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
-        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
         if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
             tracing::info!(
                 op = t.op,
@@ -2687,21 +2703,17 @@ impl<S: ExecSource> SessionExec<S> {
             let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
             failure(engine_status(&e), &e)
         };
-        let presented = if t.lock_token.is_empty() {
-            None
-        } else {
-            // the SEAM-14 owner's condition (c): opening takes the admission, so the fingerprint was compared first
-            let Some(payload) = super::writer_lock::open_presented(
-                &admitted,
-                &t.lock_token,
-                cluster,
-                &scope,
-                &identity,
-                ring,
-            ) else {
-                return invalid();
-            };
-            Some(payload)
+        let presented = match &admitted.presented {
+            None => None,
+            // the SEAM-14 owner's condition (c): opening takes the fingerprint proof, so the fingerprint was compared first
+            Some(proof) => {
+                let Some(payload) =
+                    super::writer_lock::open_presented(proof, cluster, &scope, &identity, ring)
+                else {
+                    return invalid();
+                };
+                Some(payload)
+            }
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
@@ -2711,38 +2723,78 @@ impl<S: ExecSource> SessionExec<S> {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // slice 3 step 2: the change's lock.changed and audit.required events
+        let Some(events) = super::writer_lock::mint_event_ids(&mut entropy) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // an acquire's and a reconcile's new session: the active key it will be sealed under, a fresh CSPRNG session
+        // and the replay digest of this request (the refusal is boxed: a ResponseEnvelope is large)
+        let new_session = |entropy: &mut OsEntropy| {
+            let Some(active) = ring
+                .active()
+                .and_then(nv_stx_types::generation::LockTokenKeyGeneration::new)
+            else {
+                tracing::error!("exec: no active lock-token key to seal a new lock session under");
+                return Err(Box::new(code(
+                    RpcStatus::AuthorityUnavailable,
+                    md::MD_AUTHORITY_UNAVAILABLE,
+                )));
+            };
+            let Ok(session) = ids::mint::<Storage, nv_stx_types::id::LockSessionKind>(entropy)
+            else {
+                return Err(Box::new(code(RpcStatus::Internal, err::ERR_INTERNAL)));
+            };
+            // the replay window keys on this request: a lost answer's retry is a new request, never a replay
+            let digest = aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA256,
+                admitted.ctx.request_id().as_bytes(),
+            );
+            let mut idempotency_key_digest = [0u8; 32];
+            idempotency_key_digest.copy_from_slice(digest.as_ref());
+            Ok((session, idempotency_key_digest, active))
+        };
+        // SEAM-06 INV-LK-36: what this process saw of the lock (§3.11 step 2), for a reconcile's or break's use-site
+        // orphaning
+        let lock_id = identity.digest();
+        let observed = self.host.lock_seen.observed(&lock_id, Instant::now());
         let op = match (t.op, presented.as_ref()) {
             (px::WRITER_LOCK_OP_ACQUIRE, None) => {
-                let Some(active) = ring
-                    .active()
-                    .and_then(nv_stx_types::generation::LockTokenKeyGeneration::new)
-                else {
-                    tracing::error!("exec: no active lock-token key to seal an acquire under");
-                    return code(
-                        RpcStatus::AuthorityUnavailable,
-                        md::MD_AUTHORITY_UNAVAILABLE,
-                    );
-                };
-                let Ok(session) =
-                    ids::mint::<Storage, nv_stx_types::id::LockSessionKind>(&mut entropy)
-                else {
-                    return code(RpcStatus::Internal, err::ERR_INTERNAL);
-                };
-                // the replay window keys on this request: a lost answer's retry is a new request, never a replay
-                let digest = aws_lc_rs::digest::digest(
-                    &aws_lc_rs::digest::SHA256,
-                    admitted.ctx.request_id().as_bytes(),
-                );
-                let mut idempotency_key_digest = [0u8; 32];
-                idempotency_key_digest.copy_from_slice(digest.as_ref());
+                let (session, idempotency_key_digest, token_key_generation) =
+                    match new_session(&mut entropy) {
+                        Ok(s) => s,
+                        Err(r) => return *r,
+                    };
                 LockOp::Acquire {
                     session,
                     idempotency_key_digest,
-                    token_key_generation: active,
+                    token_key_generation,
                 }
             }
             (px::WRITER_LOCK_OP_HEARTBEAT, Some(p)) => LockOp::Heartbeat { presented: p },
             (px::WRITER_LOCK_OP_RELEASE, Some(p)) => LockOp::Release { presented: p },
+            // slice 3: the old token was opened above (after the fingerprint check of admission)
+            (px::WRITER_LOCK_OP_RECONCILE, Some(p)) => {
+                let (session, idempotency_key_digest, token_key_generation) =
+                    match new_session(&mut entropy) {
+                        Ok(s) => s,
+                        Err(r) => return *r,
+                    };
+                LockOp::Reconcile {
+                    presented: p,
+                    session,
+                    idempotency_key_digest,
+                    token_key_generation,
+                    observed,
+                }
+            }
+            // slice 3: the decision granted nvstx:WriterLockBreak (admission); the transaction checks the state and the
+            // counter, which step 5 already matched with the capability's
+            (px::WRITER_LOCK_OP_BREAK, None) => LockOp::Break {
+                expected_counter: t.expected_counter,
+                // validate_target checked it: 1..=1,024 printable ASCII bytes
+                reason: &t.reason,
+                observed,
+            },
             // validate_target paired the token with the op; admission compared it with the binding
             _ => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
         };
@@ -2755,6 +2807,17 @@ impl<S: ExecSource> SessionExec<S> {
             now: nv_stx_locks::time::UnixMillis::from_millis(0),
             commit_id,
             marker_generation,
+            // the events' advisory time (SEAM-03 §3.6.11 time_ns, SEAM-18 occurred_unix_ns ≥ 1): the bed clock, never a
+            // lock decision (SEAM-06 INV-LK-31)
+            #[cfg(feature = "bed-file-identity")]
+            occurred_at_ns: i64::try_from(crate::acceptor::bed_system_clock().0)
+                .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+                .max(1),
+            // no bed clock: unreachable, writer_lock_time_gate refused the op above (no trusted time outside a bed);
+            // the advisory minimum, never a lock decision
+            #[cfg(not(feature = "bed-file-identity"))]
+            occurred_at_ns: 1,
+            events,
         };
         // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
         let fenced = fenced_lock_txn(
@@ -2781,12 +2844,47 @@ impl<S: ExecSource> SessionExec<S> {
             Ok(Err(e)) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                // SEAM-06 INV-LK-36: a reconcile or break refused because the lock is still held records what this
+                // process now sees of it, so a first sight starts the clock and a changed seq restarts it
+                if matches!(op, LockOp::Reconcile { .. } | LockOp::Break { .. })
+                    && e.code() == nv_stx_errors::lk::LK_LOCK_HELD
+                {
+                    match self
+                        .host
+                        .rt
+                        .block_on(observe(self.host.meta.authority(), &req))
+                    {
+                        Ok(seen) => {
+                            self.host
+                                .lock_seen
+                                .record(lock_id, seen.as_ref(), Instant::now());
+                        }
+                        Err(oe) => {
+                            tracing::debug!(code = %oe.code(), "exec: the writer-lock observation read failed; orphaning waits");
+                        }
+                    }
+                }
+                // SEAM-06 INV-LK-41: an acquire refused because another holds the lock is audited (A1, a refusal),
+                // after the refused transaction, best effort in this slice: the answer stays the denial whatever the
+                // audit write returns
+                if matches!(op, LockOp::Acquire { .. }) && is_acquire_denial(e.code()) {
+                    let audited = self.host.rt.block_on(audit_acquire_denied(
+                        self.host.meta.authority(),
+                        &req,
+                        e.code(),
+                    ));
+                    if let Err(ae) = audited {
+                        tracing::warn!(denied = %e.code(), code = %ae.code(), "exec: the lk.writer_lock.acquire_denied audit write failed; the denial stands");
+                    }
+                }
                 return failure(status, &e);
             }
         };
         let r = &done.record;
-        // SEAM-06 INV-LK-40: only an acquire returns a token
-        let lock_token = if matches!(op, LockOp::Acquire { .. }) {
+        // the record this process just wrote (or replayed) is its newest observation of the lock
+        self.host.lock_seen.record(lock_id, Some(r), Instant::now());
+        // SEAM-06 INV-LK-40: only an acquire and a reconcile return a token
+        let lock_token = if matches!(op, LockOp::Acquire { .. } | LockOp::Reconcile { .. }) {
             let Some(key) = super::writer_lock::lock_token_key(
                 ring,
                 r.token_key_generation.get(),
@@ -3158,8 +3256,9 @@ impl<S: ExecSource> SessionExec<S> {
     }
 
     /// PILOT (XO ruling R2): the unary key DELETE. object-io's `delete_current` removes the head and its version rows in
-    /// one transaction, only on an unversioned bucket and only while the head still names `generation`, under a fresh
-    /// storage-minted `CommitId`. Refusals: a versioned bucket `ERR_UNSUPPORTED` (8); another generation current
+    /// one transaction, only while the head still names `generation`, under a fresh storage-minted `CommitId`; in an
+    /// Enabled or Suspended bucket (S4.6 slice 2) the installed provider decides a delete marker instead. Refusals: a
+    /// versioned bucket with no provider `ERR_FEATURE_NOT_INSTALLED` (501); another generation current
     /// `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head `IO_NOT_FOUND` (the lb answers 204).
     fn delete(
         &mut self,
@@ -3201,6 +3300,16 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
         };
+        // S4.6 slice 2: the installed version-lifecycle provider (none: Unversioned only), and the generation of the
+        // delete marker it may decide on, kernel-minted by this storage worker (SEAM-02 0x0004)
+        let versioning = super::versioning::object_policy();
+        let marker_generation = match versioning {
+            None => None,
+            Some(_) => match ids::mint::<Storage, InternalGenerationKind>(&mut OsEntropy::new()) {
+                Ok(g) => Some(g),
+                Err(_) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+            },
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -3211,6 +3320,8 @@ impl<S: ExecSource> SessionExec<S> {
             now_ns,
             withdraw: &withdraw,
             withdraw_ids: &withdraw_ids,
+            versioning,
+            marker_generation,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -3245,7 +3356,14 @@ impl<S: ExecSource> SessionExec<S> {
                         // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
                         Ok(Resolution::Committed { .. }) => {
                             tracing::info!("exec: DELETE reconciled committed");
-                            Ok((generation, root_before))
+                            // S4.6 slice 2: whether it wrote a marker is read back (the marker's own version row),
+                            // never assumed from the provider's answer to a state the lost attempt may not have seen
+                            let marker = match (marker_generation, MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo)) {
+                                (Some(g), Ok(scope)) => written_marker(meta, &scope, bucket, &key, g).await?,
+                                (Some(_), Err(e)) => return Err(e),
+                                (None, _) => None,
+                            };
+                            Ok((generation, root_before, marker))
                         }
                         // the store failed it before it applied; definite and retryable, never a 500
                         Ok(Resolution::Withdrawn) => {
@@ -3258,12 +3376,12 @@ impl<S: ExecSource> SessionExec<S> {
                         Err(e) => Err(e),
                     }
                 }
-                done => done.map(|o| (o.generation, o.manifest_root)),
+                done => done.map(|o| (o.generation, o.manifest_root, o.marker)),
             }
         });
         match done {
-            Ok((deleted, _root)) => {
-                tracing::info!("exec: DELETE committed (pilot)");
+            Ok((deleted, _root, marker)) => {
+                tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
                 // S6.23 slice D2-1: the withdrawals committed with the DELETE (a reconciled-committed DELETE too)
                 for (c, _) in &withdraw {
                     tracing::warn!(
@@ -3283,10 +3401,17 @@ impl<S: ExecSource> SessionExec<S> {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
                             internal_generation: deleted.as_bytes().to_vec(),
-                            // an unversioned bucket's DELETE names no version (S3: no x-amz-version-id)
-                            public_version_id: Vec::new(),
+                            // a DELETE that removed a version names none (S3: no x-amz-version-id); one that wrote a
+                            // delete marker names the marker's version (S4.6 slice 2, nv-stx's SEAM-08 ack)
+                            public_version_id: marker.map_or_else(Vec::new, |m| {
+                                super::put::public_version_text(
+                                    m.generation,
+                                    m.version == PublicVersion::Versioned,
+                                )
+                            }),
                             etag: Vec::new(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            delete_marker: marker.is_some(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3439,6 +3564,7 @@ impl<S: ExecSource> SessionExec<S> {
                             public_version_id: Vec::new(),
                             etag: Vec::new(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            delete_marker: false,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3450,6 +3576,95 @@ impl<S: ExecSource> SessionExec<S> {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: tag write refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.6 Object Lock slice 1: the unary PutObjectLegalHold (a kind 14 `LEGAL_HOLD` token) or GetObjectLegalHold (an
+    /// `ObjectRead` token). object-io's `put_legal_hold` rewrites only field 64 of the bound version (SEAM-03 R5) under a
+    /// fresh storage-minted `CommitId`, answered `Committed` as a tag write is; `get_legal_hold` reads it, answered
+    /// `LegalHoldDone`. The installed version-lifecycle provider owns the hold: none installed `ERR_FEATURE_NOT_INSTALLED`
+    /// (501), one refusing the bucket `LK_OBJECT_LOCK_NOT_ENABLED` (400). A retried write is idempotent.
+    fn legal_hold(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_object_io::pipeline::legal_hold::{
+            LegalHoldRequest, get_legal_hold, put_legal_hold,
+        };
+        use nv_stx_object_io::pipeline::versioning::LegalHold;
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = LegalHoldRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            versioning: super::versioning::object_policy(),
+        };
+        let audit = || {
+            Some(px::AuditEvidence {
+                required: false,
+                persisted: Vec::new(),
+            })
+        };
+        let md = self.host.meta.authority();
+        let answer = if t.op == px::METADATA_OP_GET_LEGAL_HOLD {
+            self.host.rt.block_on(get_legal_hold(md, &req)).map(|h| {
+                px::outcome::Kind::LegalHold(px::LegalHoldDone {
+                    internal_generation: generation.as_bytes().to_vec(),
+                    status: match h {
+                        LegalHold::Off => px::LEGAL_HOLD_OFF,
+                        LegalHold::On => px::LEGAL_HOLD_ON,
+                    },
+                })
+            })
+        } else {
+            // validate_target admitted only OFF or ON
+            let hold = if t.legal_hold == px::LEGAL_HOLD_ON {
+                LegalHold::On
+            } else {
+                LegalHold::Off
+            };
+            self.host
+                .rt
+                .block_on(put_legal_hold(md, &req, hold))
+                .map(|done| {
+                    tracing::info!(
+                        on = hold == LegalHold::On,
+                        "exec: legal-hold write committed"
+                    );
+                    px::outcome::Kind::Committed(px::CommittedOutcome {
+                        internal_generation: done.generation.as_bytes().to_vec(),
+                        public_version_id: Vec::new(),
+                        etag: Vec::new(),
+                        commit_id: commit_id.as_bytes().to_vec(),
+                        delete_marker: false,
+                    })
+                })
+        };
+        match answer {
+            Ok(kind) => ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome { kind: Some(kind) }),
+                audit: audit(),
+            })),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: legal hold refused");
                 failure(status, &e)
             }
         }
@@ -3771,6 +3986,7 @@ fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::Response
                         public_version_id: Vec::new(),
                         etag: o.etag,
                         commit_id: o.commit_id.as_bytes().to_vec(),
+                        delete_marker: false,
                     })),
                 }),
                 audit: Some(px::AuditEvidence {
@@ -4057,7 +4273,7 @@ impl<S: ExecSource> SessionExec<S> {
         let t = super::spans::Timer::start();
         let admission = admit(&mut self.session, authority, env, d, kind, received_at);
         t.end("exec.admit", admission.is_ok());
-        let admitted = match admission {
+        let mut admitted = match admission {
             Ok(Admission::New(a)) => *a,
             // PILOT: a duplicate does not attach to the running execution yet
             Ok(Admission::Duplicate(_)) => {
@@ -4107,6 +4323,24 @@ impl<S: ExecSource> SessionExec<S> {
                 )
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
+                // S4.6 slice 3: the holder's own PUT. admit matched the token with the capability's io fingerprint, so
+                // only that proof is opened here, before Accepted; the publication is then guarded by this exact lock
+                if let Some(proof) = admitted.lock.take() {
+                    let Some(cluster) = self.host.cluster else {
+                        tracing::error!("exec: a locked PUT on a storage with no admitted cluster");
+                        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+                    };
+                    let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
+                        self.host.source.token_root();
+                    let Some(writer) =
+                        super::writer_lock::open_put_lock(&proof, &admitted.ctx, cluster, ring)
+                    else {
+                        // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
+                        let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
+                        return failure(engine_status(&e), &e);
+                    };
+                    admitted.writer = Some(writer);
+                }
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
@@ -4143,6 +4377,16 @@ impl<S: ExecSource> SessionExec<S> {
             // S6.23 D2-3: the blind DELETE reaches only the withdrawal, never `delete` (the head-removing path)
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Withdraw) => {
                 self.withdraw_only(&admitted, t)
+            }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) if matches!(
+                t.op,
+                px::METADATA_OP_PUT_LEGAL_HOLD | px::METADATA_OP_GET_LEGAL_HOLD
+            ) =>
+            {
+                self.legal_hold(&admitted, t, generation)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),
@@ -4372,9 +4616,10 @@ mod tests {
     }
 
     /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
-    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat
-    /// and release pass it either way, so a lock taken while it was on can always be released. S6.25 item 3: DENY an
-    /// enabled acquire before the start's replay finished (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
+    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat,
+    /// release and (slice 3) reconcile and break pass it either way, so a lock taken while it was on can always be
+    /// released, recovered or broken. S6.25 item 3: DENY an enabled acquire before the start's replay finished
+    /// (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
     #[test]
     fn s46_writer_lock_acquire_is_refused_unless_the_switch_is_on() {
         let acquire = px::WRITER_LOCK_OP_ACQUIRE;
@@ -4394,7 +4639,14 @@ mod tests {
             Some(md::MD_AUTHORITY_UNAVAILABLE.get())
         );
         assert!(writer_lock_switch(acquire, true, true).is_none());
-        for op in [px::WRITER_LOCK_OP_HEARTBEAT, px::WRITER_LOCK_OP_RELEASE] {
+        // slice 3: reconcile and break pass the switch too (they only reduce a held lock or recover its owner), and
+        // never wait for the start's replay
+        for op in [
+            px::WRITER_LOCK_OP_HEARTBEAT,
+            px::WRITER_LOCK_OP_RELEASE,
+            px::WRITER_LOCK_OP_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK,
+        ] {
             for on in [false, true] {
                 for replayed in [false, true] {
                     assert!(

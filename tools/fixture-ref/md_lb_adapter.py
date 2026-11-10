@@ -239,12 +239,15 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
             + f_varint(6, sfv) + f_bytes(7, sel) + f_varint(8, ra) + f_varint(9, sppg))
 
 
-def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO):
+def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
+                        versioning=AUTO):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
     bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes.
-    `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body."""
+    `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body.
+    `versioning` (S4.6 slice 2, field 7, `optional uint32`) AUTO: 1 (Unversioned) exactly when a bucket context is
+    answered; None: no field 7; int: that value, written even when 0 (explicit presence)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -257,7 +260,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     if view is AUTO:
         view = ns_authority()
     v = b"" if view is None else f_present(6, view)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v
+    if versioning is AUTO:
+        versioning = None if bucket_ctx is None else 1
+    w = b"" if versioning is None else key(7, 0) + varint(versioning)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -391,6 +397,9 @@ def cases():
         ("policy-state-answer-stripe-5", PA, "read-policy-state-stripe-5", "stripe 5 equals the view's policy generation (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)])),
         ("policy-state-answer-no-ns-policy", PA, "read-policy-state-no-ns-policy", "no NsPolicy named: any valid view generation (0.25)", policy_state_answer(guards=[(gk_tenant_mirror(), 1, 4)], view=ns_authority(pg=99))),
         ("policy-state-answer-provider-view", PA, "read-policy-state", "a selected provider, read audit required, storage format 65535 (0.25)", policy_state_answer(bucket_ctx=bucket_context(), view=ns_authority(sel=sel_provider(), ra=2, sfv=65535))),
+        # S4.6 slice 2: field 7, the bucket's versioning (1 Unversioned is every bucket answer above)
+        ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
+        ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
@@ -435,6 +444,10 @@ def cases():
         ("pa-owner-15", PA, "read-policy-state", "bucket owner of 15 bytes (0.18)", policy_state_answer(bucket_ctx=bucket_context(), owner=BUCKET_OWNER[:15])),
         ("pa-ns-owner-zero", PA, "read-policy-state", "namespace owner all zero (0.18)", policy_state_answer(ns_owner=bytes(16))),
         ("pa-ns-owner-17", PA, "read-policy-state", "namespace owner of 17 bytes (0.18)", policy_state_answer(ns_owner=NAMESPACE_OWNER + b"\x5b")),
+        ("pa-versioning-0", PA, "read-policy-state", "bucket_versioning 0, unspecified (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=0)),
+        ("pa-versioning-4", PA, "read-policy-state", "bucket_versioning 4, unknown (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=4)),
+        ("pa-versioning-without-bucket", PA, "read-policy-state", "bucket_versioning with no bucket context (S4.6 slice 2)", policy_state_answer(versioning=2)),
+        ("pa-bucket-without-versioning", PA, "read-policy-state", "a bucket context with no bucket_versioning (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=None)),
         ("rr-no-ctx", RR, "-", "ctx absent", resolve_read(ctx=None)),
         ("rr-window-0", RR, "-", "window_pages 0", resolve_read(window=0)),
         ("rr-window-17", RR, "-", "window_pages 17", resolve_read(window=17)),
