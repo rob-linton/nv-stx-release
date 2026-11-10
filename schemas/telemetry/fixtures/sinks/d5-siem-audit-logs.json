@@ -1,0 +1,1 @@
+{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"siem","kind":"siem","endpoint":"https://siem.example/collector","planes":["audit","logs"],"audit_ack":"durable"}]}

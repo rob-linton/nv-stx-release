@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[0].name","basis":"S7: a name matches [a-z][a-z0-9-]{0,62}"}

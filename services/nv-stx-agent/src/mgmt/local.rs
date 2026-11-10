@@ -1459,7 +1459,7 @@ pub(crate) fn problem_body_reconciled(
                 vec![FieldError {
                     code: entry.name().to_owned(),
                     field_id: f.to_owned(),
-                    pointer: format!("/{f}"),
+                    pointer: field_pointer(f),
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
@@ -1497,9 +1497,10 @@ pub(crate) fn problem_body_reconciled(
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()
                         }
-                        _ => {
-                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
-                        }
+                        // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
+                        _ => nv_stx_telemetry::export::sink::field_constraint(f)
+                            .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
+                            .to_owned(),
                     },
                     correction: String::new(),
                 }]
@@ -1511,6 +1512,19 @@ pub(crate) fn problem_body_reconciled(
         vendor: None,
     };
     Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`.
+fn field_pointer(f: &str) -> String {
+    if f.contains('[') {
+        format!(
+            "/{}",
+            f.replace('[', "/").replace("].", "/").replace(']', "")
+        )
+    } else {
+        format!("/{f}")
+    }
 }
 
 #[cfg(test)]
