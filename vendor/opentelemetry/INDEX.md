@@ -30,6 +30,23 @@ digests in `sha256sum -c` form, and `crates/nv-stx-telemetry/tests/otlp_profile_
 | `upstream/raw.githubusercontent.com/open-telemetry/opentelemetry-proto/v1.11.1/opentelemetry/proto/metrics/v1/metrics.proto` | `9663b2670f980041e73a71a7c09fdf4fe0bc64056be762f2fcbd2642c4d112a3` | 31935 |
 | `upstream/raw.githubusercontent.com/open-telemetry/opentelemetry-proto/v1.11.1/opentelemetry/proto/resource/v1/resource.proto` | `34fe1c26b8959f09d97656348ae03b105d15a5f07ada0f8f1614ef5dff7d1569` | 1741 |
 
+## Independent pin: upstream git blob SHAs
+
+The SHA-256 table and `SHA256SUMS` above are derived from these files, so an edit to a `.proto` plus `SHA256SUMS`
+would pass the crate tests. This pin comes from upstream instead (SEAM-01 Q14 condition, nv-stx4, 10 November 2026). It
+lists each file's git blob SHA-1 in upstream's own tree at commit `b3f75588eb23c5fca62264edd05d382de49beb1a`, from the
+GitHub git trees API (`GET repos/open-telemetry/opentelemetry-proto/git/trees/<commit>?recursive=1`, 10 November 2026).
+Check it with `git hash-object <file>`, which must print the same SHA; all five matched when recorded. Re-check against
+upstream, never against this tree.
+
+| File (under `v1.11.1/`) | Upstream git blob SHA-1 at b3f75588 |
+|---|---|
+| `LICENSE` | `261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64` |
+| `opentelemetry/proto/collector/metrics/v1/metrics_service.proto` | `bc0242844151b6f5fd94a16a995d20f3513657da` |
+| `opentelemetry/proto/common/v1/common.proto` | `85bd3f2c00ac9a6fe8f9c8d63412870aaee17995` |
+| `opentelemetry/proto/metrics/v1/metrics.proto` | `3f06bb83d16100fb2c3238343005a8977bd627eb` |
+| `opentelemetry/proto/resource/v1/resource.proto` | `118bfed175d5b673391c40fb84923249bd43c429` |
+
 ## Re-vendoring
 
 A new tag replaces the whole `v<tag>/` directory in one change, together with this table, `SHA256SUMS`, the header line
