@@ -22,9 +22,22 @@
 //! than [`MAX_ENDPOINTS`] tables, a file over [`MAX_FILE`]) refuses the whole file (exit 78). It holds no secret. It is
 //! a subset of SEAM-12 §3.8.1's `EndpointRecord`: `security_profile`, `exposure`, `tls_identity` and `port` are not
 //! carried, so SEAM-07 §3.5 step 6 is not enforced in the interim.
+//!
+//! A product build has no endpoint directory file and no product endpoint source yet (S1.23 P11): its directory is
+//! [`EndpointDirectory::empty`], so every `lb.s3` request is 421, and the file reader is bed-only. The file is never a
+//! product fallback.
+#![cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "the file parser serves the bed's directory only (S1.23 P11)"
+    )
+)]
 
+#[cfg(feature = "bed-file-identity")]
 use std::path::Path;
 
+#[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_rpc::proto;
 use nv_stx_s3::adapter::EndpointStateView;
@@ -34,6 +47,7 @@ use nv_stx_types::context::EndpointBinding;
 use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{EndpointId, NamespaceId, NamespaceProfileId, TenantId};
 
+#[cfg(feature = "bed-file-identity")]
 use crate::admission::{open_regular, read_bounded};
 use crate::config::{LbConfigError, field};
 
@@ -93,6 +107,7 @@ impl EndpointDirectory {
     /// # Errors
     /// A field refusal of `identity.files.endpoints` (exit 78): a non-dev trust domain, an unreadable file, or any
     /// rule of the module documentation.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load(path: &Path, trust_domain: &str) -> Result<Self, LbConfigError> {
         // SEAM-03 OD-MD-29: the stand-in exists only on a dev trust domain, re-checked here so it never rests on the
         // admission-signers rule alone

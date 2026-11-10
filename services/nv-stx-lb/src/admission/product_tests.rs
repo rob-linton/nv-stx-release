@@ -280,6 +280,38 @@ impl World {
         let d = self.decision(role, leaf_spki_sha256(&leaf).unwrap(), STORAGE_NODE, mode);
         (vec![leaf], self.sign(signer, &d))
     }
+
+    /// S1.23: storage's identity for the in-process session acceptor (`session/acceptor.rs`): a leaf from the svc CA
+    /// for the P-256 `point` (the acceptor's own key), and the member's production Storage decision bound to it, naming
+    /// the acceptor's `node`, `admission_id` and `generation` (its HELLO_ACK `admission_ref`).
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn storage_session(
+        &self,
+        point: &[u8],
+        node: [u8; 16],
+        admission_id: [u8; 16],
+        generation: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let leaf = self
+            .svc_ca
+            .issue_leaf(
+                point,
+                "storage",
+                Some(&uri(node, "storage")),
+                NOW_S - 300,
+                NOW_S + 86_400,
+            )
+            .unwrap();
+        let mut d = self.decision(
+            ServiceRole::Storage,
+            leaf_spki_sha256(&leaf).unwrap(),
+            node,
+            DecisionMode::Production,
+        );
+        d.common.admission_id = admission_id;
+        d.common.generation = generation;
+        (leaf, self.sign(&self.member, &d))
+    }
 }
 
 /// ALLOW: the lb's provisioned product identity loads at the injected time, takes the bundle's generation and

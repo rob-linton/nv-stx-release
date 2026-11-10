@@ -43,9 +43,7 @@ pub(crate) struct Values {
     identity: Option<Identity>,
     /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
-    /// is defined here. Required in a bed build, whose HELLO needs them; absent elsewhere (a production build starts no
-    /// client, XO D-R3), where the table is an unknown key.
-    #[cfg(feature = "bed-file-identity")]
+    /// is defined here. Required in every build (S1.23: a product start dials storage too, and its HELLO needs them).
     topology: Topology,
     /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
     /// [`MAX_EXEC_SESSIONS`].
@@ -86,12 +84,11 @@ struct Authz {
 }
 
 /// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default (T1-37's 32 concurrent requests;
-/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`).
-#[cfg(feature = "bed-file-identity")]
+/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
+/// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
-#[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Topology {
@@ -184,8 +181,8 @@ pub(crate) struct EndpointStore {
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): the lb's product identity source.
 /// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR); the key's name in the store is `service`. The bundle's
-/// held generation is not persisted yet (floor 0, a named residual). A product start refuses (78, OD-LK-25) until
-/// SEAM-06 trusted time exists (P8).
+/// held generation is not persisted yet (floor 0, a named residual). A product start (S1.23) requires it and its
+/// endpoint keys (78 without), and judges it on the synchronised kernel clock (P8, SEAM-06 OD-LK-25 widened).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdentityStore {
     /// `identity.store.root_spki_sha256` (64 lowercase hex digits): SHA-256 of the cluster root's DER SPKI.
@@ -296,10 +293,9 @@ pub(crate) struct LbConfig {
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
-    #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: Topology,
-    /// D9-4c PILOT: the exec path's storage sessions (`exec_sessions`, 1..=32, default 32).
-    #[cfg(feature = "bed-file-identity")]
+    /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
+    /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -576,7 +572,6 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         private_key_file(&f.s3_key, "identity.files.s3_key", uids)?;
         f
     };
-    #[cfg(feature = "bed-file-identity")]
     let topology = {
         let t = v.topology;
         for (s, key) in [
@@ -598,6 +593,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let exec_sessions = MAX_EXEC_SESSIONS;
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     let cp018_provider = match v.authz {
         None => None,
@@ -638,9 +635,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
-        #[cfg(feature = "bed-file-identity")]
         topology,
-        #[cfg(feature = "bed-file-identity")]
         exec_sessions,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,

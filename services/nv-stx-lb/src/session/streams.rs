@@ -137,6 +137,13 @@ impl Body {
     }
 
     /// Its consumer decoded it as a `WindowPosted`: object payload, dropped without the wipe.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's GET decodes windows; CP-021 builds only"
+        )
+    )]
     pub(crate) fn payload(&mut self) {
         self.payload = true;
     }
@@ -252,6 +259,13 @@ enum Class {
     Secret(Arc<Zeroizing<Vec<u8>>>),
     /// A PUT window's encoded `WindowPosted` only: a plain allocation, freed when the last handle drops, never pooled
     /// or reused for another stream, request or namespace, and not wiped per frame.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's PUT posts windows; CP-021 builds only"
+        )
+    )]
     Payload(Arc<Vec<u8>>),
 }
 
@@ -259,6 +273,13 @@ impl EventBody {
     /// A PUT window's encoded `WindowPosted`: object payload bytes only, never an envelope, a permit, a grant or any
     /// other control event (those come through `From<Zeroizing<Vec<u8>>>`, which is always secret). Called only by
     /// `PutStream::post`.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the S3 front end's PUT posts windows; CP-021 builds only"
+        )
+    )]
     pub(crate) fn payload(window_event: Vec<u8>) -> EventBody {
         EventBody(Class::Payload(Arc::new(window_event)))
     }
@@ -406,7 +427,8 @@ impl Client {
     }
 }
 
-#[cfg(test)]
+// the bed's session and META tests (their harness is the bed's)
+#[cfg(all(test, feature = "bed-file-identity"))]
 impl Client {
     /// Resolves once the session task has ended (its command queue is gone). Lets a test hold every credit back
     /// until the session has acted on all of storage's frames.

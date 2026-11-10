@@ -60,6 +60,7 @@ use crate::config::{IdentityFiles, KeyFileFacts, UidView, check_key_facts};
 use crate::config::{IdentityStore, LbConfigError, field};
 
 /// The largest admission decision (SEAM-13 §3.10 and §3.15a: at most 4,096 bytes; SEAM-08 `MAX_ADMISSION_RESULT`).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const ADMISSION_RESULT_CAP: usize = 4096;
 /// The largest service-key file read (a P-256 PKCS#8 PEM is about 240 bytes).
 #[cfg(feature = "bed-file-identity")]
@@ -75,8 +76,10 @@ pub(crate) const PEER_AUDIENCE: &str = "peers";
 #[cfg(feature = "bed-file-identity")]
 pub(crate) const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The clock the load-time check reads, named in its log line (SEAM-13 §3.15a: the system clock, bed only).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) const CLOCK_SOURCE: &str = "system-bed";
 
+#[cfg(feature = "bed-file-identity")]
 const K_RESULT: &str = "identity.files.admission_result";
 #[cfg(feature = "bed-file-identity")]
 const K_SIGNERS: &str = "identity.files.admission_signers";
@@ -460,14 +463,17 @@ fn store_key(input: &str) -> &'static str {
 /// `clock`'s time (SEAM-13 §3.18, the interim `EndpointIdentity`; `nv_stx_identity::endpoint`, refusal-only): the CA
 /// under its pin, the leaf to that CA for serverAuth and covering the alias, the key store's named key the leaf's.
 /// `None` when the store names no endpoint. The resolver answers only its alias (SEAM-12 INV-NET-25) and goes into
-/// nv-stx-net's `tls.s3` configuration unchanged. `clock` is SEAM-06 trusted time (P8); until P8 only tests call this,
-/// and a product start refuses (78, OD-LK-25).
+/// nv-stx-net's `tls.s3` configuration unchanged. `clock` is the product start's synchronised kernel clock (S1.23, P8:
+/// `kernel_time::kernel_identity_now`).
 ///
 /// # Errors
 /// [`LbConfigError::Store`] naming the refused `identity.store.*` key; a field error without trusted time.
 #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a product start serves no lb.s3 until P8")
+    all(feature = "bed-file-identity", not(test)),
+    allow(
+        dead_code,
+        reason = "a bed start serves the bed resolver's identity.files certificate"
+    )
 )]
 pub(crate) fn load_endpoint(
     store: &IdentityStore,
@@ -498,14 +504,14 @@ pub(crate) fn load_endpoint(
 /// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root, the
 /// lb's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's admission-sign
 /// members for role `Lb`. Gives the identity and the svc-plane anchors (minus retired CAs) storage's chain is verified
-/// to. Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is
-/// SEAM-06 trusted time (P8); until P8 only tests call this, and a product start refuses (78, OD-LK-25).
+/// to. Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is the
+/// product start's synchronised kernel clock (S1.23, P8), which the identity keeps for storage's HELLO_ACK.
 ///
 /// # Errors
 /// The first refusal, naming its `identity.store` key (exit 78).
 #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "a product start runs no session until P8")
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
 )]
 pub(crate) fn load_product(
     store: &IdentityStore,
@@ -628,8 +634,8 @@ pub(crate) fn load_product(
 #[cfg(test)]
 pub(crate) mod product_tests;
 
-// the bed admission files' tests and fixtures (the session's tests use the fixtures too)
-#[cfg(feature = "bed-file-identity")]
+// the bed admission files' tests and fixtures (the session's tests use the fixtures too, and so does the product start
+// test's storage acceptor: its in-memory key store)
 #[cfg(test)]
 pub(crate) mod fixtures;
 #[cfg(feature = "bed-file-identity")]
