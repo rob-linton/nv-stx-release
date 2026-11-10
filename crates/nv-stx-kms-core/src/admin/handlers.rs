@@ -13,6 +13,13 @@
 //!    write, then compacts the store and scans its file for the seal nonce of every write of the version's record
 //!    ([`ErasureState`]). `Cancel` drops
 //!    an intent awaiting approvals or returns a cooling version to its prior state.
+//!
+//! **The admitted nonce** (SEAM-14 owner decision, 9 Nov 2026, amended for WP-D3-14 task 6 slice 3b): the nonce of
+//! every request that passed verification is persisted before anything is answered (state family 0x41). An admitted op
+//! carries it in its own store transaction; a refused one (expired at the handler, or refused by the handler for any
+//! reason) carries it in one separate write that is identical for every refusal, so an unknown key and another
+//! namespace's key still write the same thing and give the same answer. When the nonce cannot be written the answer is
+//! `AUZ_DEPENDENCY_UNAVAILABLE` ([`AdminRefusal::NonceUnavailable`]) and the op is not applied.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +41,7 @@ use crate::destroy::{
 };
 use crate::policy::KeyVersionState;
 use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef};
-use crate::state::store::{DestroyRead, DestroyStep};
+use crate::state::store::{AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed};
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
 /// The §3.19 op code of `RequestKeyDestruction` / `CancelKeyDestruction`.
@@ -165,15 +172,22 @@ pub struct VerifiedAdminRequest {
     ctx: AdminContext,
     op: DestroyOp,
     expires_ms: u64,
+    nonce: AdmittedNonce,
 }
 
 impl VerifiedAdminRequest {
-    /// Seals a context to its op and expiry (crate-private: `verify_admin_request` and tests only).
-    pub(crate) fn seal(ctx: AdminContext, op: DestroyOp, expires_ms: u64) -> Self {
+    /// Seals a context to its op, expiry and admitted nonce (crate-private: `verify_admin_request` and tests only).
+    pub(crate) fn seal(
+        ctx: AdminContext,
+        op: DestroyOp,
+        expires_ms: u64,
+        nonce: AdmittedNonce,
+    ) -> Self {
         Self {
             ctx,
             op,
             expires_ms,
+            nonce,
         }
     }
 
@@ -353,11 +367,20 @@ pub enum AdminRefusal {
     /// Slice 3a: a SEAM-14 §3.20.1 payload check refused; its code is [`AssertionRefusal::code`] (every refusal has
     /// one, SEAM-14 owner decision, 9 Nov 2026).
     Assertion(AssertionRefusal),
+    /// Slice 3b: the admitted assertion's nonce could not be persisted (`AUZ_DEPENDENCY_UNAVAILABLE`); the op was not
+    /// applied (fail closed: an unrecorded nonce could be replayed after a restart).
+    NonceUnavailable,
 }
 
 impl From<StoreError> for AdminRefusal {
     fn from(e: StoreError) -> Self {
         AdminRefusal::Store(e)
+    }
+}
+
+impl From<NonceWriteFailed> for AdminRefusal {
+    fn from(_: NonceWriteFailed) -> Self {
+        AdminRefusal::NonceUnavailable
     }
 }
 
@@ -376,6 +399,7 @@ impl AdminRefusal {
             AdminRefusal::Request(_) => Some("ERR_MALFORMED_MESSAGE"),
             AdminRefusal::Signer(s) => s.code(),
             AdminRefusal::Assertion(a) => a.code(),
+            AdminRefusal::NonceUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
         }
     }
 
@@ -392,6 +416,7 @@ impl AdminRefusal {
             AdminRefusal::Signer(_) | AdminRefusal::Assertion(_) => {
                 "the authorization assertion was refused"
             }
+            AdminRefusal::NonceUnavailable => "replay state unavailable",
         }
     }
 }
@@ -403,7 +428,8 @@ impl AdminRefusal {
 /// the present can be) is refused `AUZ_TOKEN_EXPIRED` before the store is read.
 ///
 /// # Errors
-/// [`AdminRefusal`]; the store record is unchanged for every refusal.
+/// [`AdminRefusal`]; for every refusal the key version records are unchanged and only the admitted nonce is written
+/// (module docs "The admitted nonce"), or nothing at all with [`AdminRefusal::NonceUnavailable`].
 pub fn handle_destroy(
     store: &mut Store,
     verified: VerifiedAdminRequest,
@@ -412,19 +438,42 @@ pub fn handle_destroy(
         ctx,
         op,
         expires_ms,
+        nonce,
     } = verified;
+    // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) a refused op's nonce is persisted in one separate write,
+    // the same for every refusal (module docs "The admitted nonce"); if that write fails the answer is
+    // AUZ_DEPENDENCY_UNAVAILABLE
+    let refuse = |store: &Store, r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
     // SEAM-14 OD-AUZ-05: a verification is good only until its assertion expires, judged on trusted time before any
     // store access (an instant before the epoch is not a time this check accepts)
     let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
     if upper.is_none_or(|u| u >= expires_ms) {
-        return Err(AdminRefusal::Assertion(AssertionRefusal::Expired));
+        return Err(refuse(
+            store,
+            AdminRefusal::Assertion(AssertionRefusal::Expired),
+        ));
     }
-    let (ctx, op) = (&ctx, &op);
     let key = op.key();
     let authority = store.authority();
-    let outcome = store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
-        decide(ctx, op, authority, read)
-    })?;
+    let stepped = store.destroy_step(
+        &ctx.entry,
+        &ctx.scope,
+        &key.key_id,
+        key.version,
+        &nonce,
+        |read| decide(&ctx, &op, authority, read),
+    );
+    let outcome = match stepped {
+        Ok(o) => o,
+        // the op's own transaction failed on its nonce: nothing of it committed, and nothing more is written
+        Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
+        Err(r) => return Err(refuse(store, r)),
+    };
     match outcome {
         DestroyOutcome::Destroyed {
             commitment,

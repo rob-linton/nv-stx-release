@@ -2546,8 +2546,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-cp-022-kms-adapters",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-kernel",
@@ -2555,6 +2557,7 @@ dependencies = [
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
  "nv-stx-locks",
+ "nv-stx-mgmt-api",
  "nv-stx-net",
  "nv-stx-runtime",
  "nv-stx-telemetry",

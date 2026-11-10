@@ -15,7 +15,7 @@ x-nv-stx-seam-version: 1.0
 ;
 ; Choices this file makes where §3.20.1 names a field but not its bytes, each [PROPOSED] (SEAM-14 owner, WP-D3-14
 ; task 6 slice 3a):
-; - [PROPOSED] Integer map keys 1-12 in the §3.20.1 field order. Every key but 9 is required; an unknown key, a
+; - [PROPOSED] Integer map keys 1-13 in the §3.20.1 field order (key 13 `member` after the §3.20.1 fields). Every key but 9 is required; an unknown key, a
 ;   duplicate key (the dcbor profile refuses it), a wrong type or an out-of-range value refuses the whole payload.
 ; - [PROPOSED] IDs are the SEAM-02 16-byte forms, never zero: principal_id a `PrincipalId` (kind 0x000F),
 ;   session_id the session's `CredentialId` (kind 0x0018; SEAM-14 §3.7 sessions are credentials), approval_id a
@@ -33,7 +33,13 @@ x-nv-stx-seam-version: 1.0
 ;   [3, tenant, namespace] one namespace.
 ; - [PROPOSED] ttl_ms is 1 to 60000 (§3.20.1 caps it at 60 000); the assertion is valid on trusted time from
 ;   issued_at_ms (inclusive) to issued_at_ms + ttl_ms (exclusive).
-; - nonce is 16 bytes (§3.20.1); the KMS refuses a nonce it has seen within the assertion's lifetime.
+; - nonce is 16 bytes (§3.20.1); the KMS refuses a nonce it has seen within the assertion's lifetime. [PROPOSED] (SEAM-14
+;   owner decision, 9 Nov 2026, WP-D3-14 task 6 slice 3b) the KMS persists every nonce that passed verification in its
+;   state store (SEAM-22 family 0x41) with its monotonic high-water time and seeds its replay set from it at start, so a
+;   restart does not reopen a window.
+; - [PROPOSED] member (key 13, required; SEAM-14 owner decision, 9 Nov 2026, WP-D3-14 task 6 slice 3b) is the
+;   `KmsMemberId` (0x0070) of the one KMS member the assertion is for. The audience names the whole authority, so the
+;   member binding is what makes a second member of the same authority refuse it (AUZ_TOKEN_INVALID, as audience).
 ; - [PROPOSED] the payload is at most 1024 bytes, and the whole COSE_Sign1 at most 8192 bytes.
 
 kms-admin-assertion = {
@@ -49,6 +55,7 @@ kms-admin-assertion = {
   10 => uint,                           ; issued_at_ms: Unix milliseconds on the minter's trusted time
   11 => 1..60000,                       ; ttl_ms
   12 => bstr .size 16,                  ; nonce
+  13 => bstr .size 16,                  ; member: KmsMemberId of the one KMS member it is for
 }
 
 role-name = tstr .regexp "[a-z0-9._-]{1,64}"

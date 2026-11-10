@@ -27,7 +27,9 @@ use nv_stx_types::id::{ClusterId, CredentialId};
 use nv_stx_types::principal::AuthorityScope;
 
 use super::*;
-use crate::admin::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
+use crate::admin::{
+    DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, open_admin_replay, verify_admin_request,
+};
 
 /// `T0` in seconds and milliseconds (the parent's trusted time).
 const NOW_S: u64 = 1_793_577_600;
@@ -138,6 +140,7 @@ fn env<'a>(
 ) -> VerifyEnv<'a> {
     VerifyEnv {
         authority_id: authority(),
+        member: member(),
         trusted_now: Some(now(T0)),
         svc_issuing_cas: cas,
         trust_domain,
@@ -178,6 +181,7 @@ fn assertion(op_body: &[u8]) -> KmsAdminAssertion {
         issued_at_ms: NOW_MS,
         ttl_ms: auz::MAX_TTL_MS,
         nonce: NONCE,
+        member: member(),
     }
 }
 
@@ -288,6 +292,74 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
         AdminRefusal::Assertion(AssertionRefusal::Replay),
         "AUZ_REPLAY",
     );
+}
+
+/// In-process layer (kms-core, the stand-in facts of this test bed; SEAM-14 owner decision, 9 Nov 2026, amended): the
+/// nonce of a handled request is persisted, so after the store is reopened the replay cache seeded from it
+/// ([`open_admin_replay`]) refuses the same bytes `AUZ_REPLAY` and keeps the high-water time, so a clock that is
+/// behind after the restart cannot admit an assertion that had already expired before it. A fresh assertion still
+/// reaches the handler. (The real-binary half, across a restart of `nv-stx-kms serve`, is in that crate's tests.)
+#[test]
+fn inproc_persisted_nonce_round_trip_replay_refused_after_reopen_and_high_water_kept() {
+    let mut bed = Bed::new("wire-persist");
+    let pki = Pki::storage("wire-persist-pki");
+    let cas = [pki.root.certificate()];
+    let bytes = valid(&pki);
+
+    let mut replay = open_admin_replay(bed.store()).unwrap();
+    assert!(replay.is_empty());
+    assert_eq!(replay.high_water_ms(), 0);
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let verified = verify_admin_request(&bytes, &e, &mut replay).unwrap();
+    assert!(matches!(
+        handle_destroy(bed.store.as_mut().unwrap(), verified),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+    let high_water = replay.high_water_ms();
+    assert_eq!(high_water, NOW_MS + 1_500, "trusted time's upper bound");
+
+    bed.reopen();
+    let mut restored = open_admin_replay(bed.store()).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored.high_water_ms(), high_water);
+    // DENY: the same bytes after the reopen are a replay
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    refused_as(
+        verify_admin_request(&bytes, &e, &mut restored),
+        AdminRefusal::Assertion(AssertionRefusal::Replay),
+        "AUZ_REPLAY",
+    );
+    // DENY: trusted time 30 s behind after the reopen; an assertion that expired at T0 (before the high-water time)
+    // is refused although it is inside its window at the stepped-back time
+    let behind = VerifyEnv {
+        trusted_now: Some(now(T0 - 30_000)),
+        ..e
+    };
+    let mut early = assertion(&body(1));
+    early.issued_at_ms = NOW_MS - 50_000;
+    early.ttl_ms = 50_000;
+    early.nonce = [0x77; 16];
+    let early = request(sign(&pki.key, pki.chain(), &early), body(1));
+    refused_as(
+        verify_admin_request(&early, &behind, &mut restored),
+        AdminRefusal::Assertion(AssertionRefusal::Expired),
+        "AUZ_TOKEN_EXPIRED",
+    );
+    // PRESERVE (the oracle for the DENY above): a cache that forgot the high-water time admits it
+    assert!(verify_admin_request(&early, &behind, &mut ReplayCache::new(64)).is_ok());
+    // PRESERVE: a fresh assertion after the reopen passes verification and reaches the handler
+    let mut fresh = assertion(&body(1));
+    fresh.nonce = [0x66; 16];
+    let fresh = request(sign(&pki.key, pki.chain(), &fresh), body(1));
+    let verified = verify_admin_request(&fresh, &e, &mut restored).unwrap();
+    assert!(matches!(
+        handle_destroy(bed.store.as_mut().unwrap(), verified),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+    bed.reopen();
+    assert_eq!(open_admin_replay(bed.store()).unwrap().len(), 2);
 }
 
 /// A DENY: exactly `want` with its code, and no context.
@@ -446,6 +518,18 @@ fn deny_a_valid_assertion_attached_to_another_request() {
     refused_as(
         verify_admin_request(&request(signed.clone(), body(1)), &elsewhere, &mut replay),
         AdminRefusal::Assertion(AssertionRefusal::AudienceMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+    // another member of the same authority is not the member the assertion names (key 13, SEAM-14 owner decision)
+    let mut other_member = e;
+    other_member.member = KmsMemberId::from_bytes(id16(0x5d)).unwrap();
+    refused_as(
+        verify_admin_request(
+            &request(signed.clone(), body(1)),
+            &other_member,
+            &mut replay,
+        ),
+        AdminRefusal::Assertion(AssertionRefusal::MemberMismatch),
         "AUZ_TOKEN_INVALID",
     );
 

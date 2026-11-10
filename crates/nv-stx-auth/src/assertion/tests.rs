@@ -65,7 +65,12 @@ fn golden() -> KmsAdminAssertion {
         issued_at_ms: NOW,
         ttl_ms: 60_000,
         nonce: [0x88; 16],
+        member: member(),
     }
+}
+
+fn member() -> KmsMemberId {
+    KmsMemberId::from_bytes([0x99; 16]).unwrap()
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -78,7 +83,7 @@ fn hex(s: &str) -> Vec<u8> {
 
 /// The golden payload, field by field from the CDDL.
 fn golden_bytes() -> Vec<u8> {
-    let mut b = hex("ab"); // map(11): key 9 (approval_id) absent
+    let mut b = hex("ac"); // map(12): key 9 (approval_id) absent
     b.extend(hex("01 50")); // 1 principal_id: bstr(16)
     b.extend([0x11; 16]);
     b.extend(hex("02 81 73")); // 2 roles: array(1) of tstr(19)
@@ -100,6 +105,8 @@ fn golden_bytes() -> Vec<u8> {
     b.extend(hex("0b 19 ea 60")); // 11 ttl_ms: 60000
     b.extend(hex("0c 50")); // 12 nonce: bstr(16)
     b.extend([0x88; 16]);
+    b.extend(hex("0d 50")); // 13 member: bstr(16)
+    b.extend([0x99; 16]);
     b
 }
 
@@ -156,9 +163,9 @@ fn a_malformed_payload_is_refused_whole() {
     let malformed = |b: &[u8]| matches!(decoded(b), Err(AssertionRefusal::Malformed(_)));
     // PRESERVE: the golden decodes
     assert!(!malformed(&golden_bytes()));
-    // DENY: an unknown key
+    // DENY: an unknown key (14, the first after key 13 `member`)
     assert_eq!(
-        decoded(&with_field(13, DValue::Uint(1))),
+        decoded(&with_field(14, DValue::Uint(1))),
         Err(AssertionRefusal::Malformed("unknown key"))
     );
     assert_eq!(
@@ -167,9 +174,9 @@ fn a_malformed_payload_is_refused_whole() {
     );
     // DENY: a duplicate key (spelled by hand: the encoder refuses to write one)
     let mut dup = golden_bytes();
-    dup[0] = 0xac; // map(12)
-    dup.extend(hex("0c 50"));
-    dup.extend([0x88; 16]);
+    dup[0] = 0xad; // map(13)
+    dup.extend(hex("0d 50"));
+    dup.extend([0x99; 16]);
     assert!(malformed(&dup));
     // DENY: a wrong type
     assert_eq!(
@@ -224,15 +231,28 @@ fn a_malformed_payload_is_refused_whole() {
         )),
         Err(AssertionRefusal::Malformed("audience"))
     );
-    // DENY: a missing required key
-    let DValue::Map(mut m) = payload_value(&golden()).unwrap() else {
-        unreachable!()
-    };
-    m.retain(|(k, _)| *k != DValue::Uint(K_NONCE));
-    assert_eq!(
-        decoded(&encode(&DValue::Map(m)).unwrap()),
-        Err(AssertionRefusal::Malformed("nonce"))
-    );
+    // DENY: a missing required key (key 13 `member` included: it is required, never defaulted)
+    for (key, name) in [(K_NONCE, "nonce"), (K_MEMBER, "member")] {
+        let DValue::Map(mut m) = payload_value(&golden()).unwrap() else {
+            unreachable!()
+        };
+        m.retain(|(k, _)| *k != DValue::Uint(key));
+        assert_eq!(
+            decoded(&encode(&DValue::Map(m)).unwrap()),
+            Err(AssertionRefusal::Malformed(name))
+        );
+    }
+    // DENY: a member that is not a 16-byte non-zero KmsMemberId
+    for bad in [
+        DValue::Bytes(vec![0x99; 15]),
+        DValue::Bytes(vec![0; 16]),
+        DValue::Uint(1),
+    ] {
+        assert_eq!(
+            decoded(&with_field(K_MEMBER, bad)),
+            Err(AssertionRefusal::Malformed("member"))
+        );
+    }
     // DENY: trailing bytes, truncation and a non-canonical head
     let mut trailing = golden_bytes();
     trailing.push(0);
@@ -240,7 +260,7 @@ fn a_malformed_payload_is_refused_whole() {
     let g = golden_bytes();
     assert!(malformed(&g[..g.len() - 1]));
     let mut long_head = golden_bytes();
-    long_head.splice(0..1, hex("b8 0b")); // map(11) with a one-byte length argument
+    long_head.splice(0..1, hex("b8 0c")); // map(12) with a one-byte length argument
     assert!(malformed(&long_head));
     // DENY: an oversize payload, before any decode
     assert_eq!(
@@ -287,6 +307,7 @@ fn valid() -> KmsAdminAssertion {
 fn expected<'a>(id: &'a KeyAuthorityId) -> Expected<'a> {
     Expected {
         authority_id: id,
+        member: member(),
         op: OP,
         op_body: BODY,
         authority: AuthorityScope::Cluster(cluster()),
@@ -325,6 +346,25 @@ fn each_payload_check_refuses_with_only_its_field_wrong() {
         AssertionRefusal::AudienceMismatch,
         INVALID,
     );
+    // step 1: an assertion minted for another member of this same authority (the second-member case)
+    let mut a = valid();
+    a.member = KmsMemberId::from_bytes([0x9a; 16]).unwrap();
+    denied(
+        check(&a, &exp, Some(NOW)),
+        AssertionRefusal::MemberMismatch,
+        INVALID,
+    );
+    // and the same assertion is refused by a KMS that is that other member, while ours accepts it (PRESERVE)
+    let theirs = Expected {
+        member: KmsMemberId::from_bytes([0x9a; 16]).unwrap(),
+        ..exp
+    };
+    denied(
+        check(&valid(), &theirs, Some(NOW)),
+        AssertionRefusal::MemberMismatch,
+        INVALID,
+    );
+    assert_eq!(check(&valid(), &exp, Some(NOW)), Ok(()));
     // step 2: another op, and the digest of another body (replayed onto another request)
     let mut a = valid();
     a.op = 0x0222;
@@ -514,6 +554,61 @@ fn a_full_cache_refuses_rather_than_forgetting_a_live_nonce() {
     assert_eq!(cache.len(), 1);
 }
 
+/// A restart (SEAM-14 owner decision, 9 Nov 2026): a cache rebuilt from the persisted set and high-water time refuses
+/// a replay of a live nonce, keeps the high-water time (a clock that stepped back after the restart cannot reopen a
+/// pruned window), drops what had expired, and refuses a set larger than its capacity rather than forgetting one.
+#[test]
+fn a_restored_cache_refuses_a_live_replay_and_keeps_its_high_water_time() {
+    let id = authority_id();
+    let exp = expected(&id);
+    let mut before = ReplayCache::new(16);
+    assert_eq!(
+        check_payload(&valid(), &exp, Some(NOW), &mut before),
+        Ok(())
+    );
+    // what a KMS persists: the nonce, its expiry, the high-water time (plus an entry already dead at it)
+    let mut after = ReplayCache::restore(
+        16,
+        before.high_water_ms(),
+        [([0x88; 16], NOW + 60_000), ([0x77; 16], NOW)],
+    )
+    .unwrap();
+    assert_eq!(after.len(), 1, "the dead entry is dropped");
+    // DENY: the same assertion after the restart
+    denied(
+        check_payload(&valid(), &exp, Some(NOW + 5), &mut after),
+        AssertionRefusal::Replay,
+        "AUZ_REPLAY",
+    );
+    // DENY: a pruned window stays closed when the restarted process's clock is behind the persisted high-water time
+    let stepped = ReplayCache::restore(16, NOW + 60_000, []).unwrap();
+    let mut stepped = stepped;
+    denied(
+        check_payload(&valid(), &exp, Some(NOW + 10), &mut stepped),
+        AssertionRefusal::Expired,
+        "AUZ_TOKEN_EXPIRED",
+    );
+    // ALLOW: a fresh nonce after the restart
+    let mut fresh = valid();
+    fresh.nonce = [0x8b; 16];
+    assert_eq!(
+        check_payload(&fresh, &exp, Some(NOW + 5), &mut after),
+        Ok(())
+    );
+    // DENY: more live entries than the capacity is refused, never truncated
+    denied(
+        ReplayCache::restore(1, NOW, [([1; 16], NOW + 1), ([2; 16], NOW + 2)]),
+        AssertionRefusal::ReplayCacheFull,
+        "AUZ_DEPENDENCY_UNAVAILABLE",
+    );
+    assert_eq!(
+        ReplayCache::restore(1, NOW, [([1; 16], NOW + 1), ([2; 16], NOW)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn every_refusal_has_its_code_and_every_code_is_registered() {
     // the SEAM-14 owner's mapping of 9 Nov 2026 (plus §3.20.1's own AUZ_TIME_UNTRUSTED), spelled independently of
@@ -521,6 +616,7 @@ fn every_refusal_has_its_code_and_every_code_is_registered() {
     let mapping = [
         (AssertionRefusal::Malformed("x"), "AUZ_TOKEN_INVALID", 7),
         (AssertionRefusal::AudienceMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::MemberMismatch, "AUZ_TOKEN_INVALID", 7),
         (AssertionRefusal::OpMismatch, "AUZ_TOKEN_INVALID", 7),
         (AssertionRefusal::OpDigestMismatch, "AUZ_TOKEN_INVALID", 7),
         (AssertionRefusal::AuthorityMismatch, "AUZ_TOKEN_INVALID", 7),
