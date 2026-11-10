@@ -1434,9 +1434,11 @@ async fn read_request<S: AsyncRead + Unpin>(
     Ok(Input::Claim(ClaimInput { admin, password }))
 }
 
-/// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
+/// SEAM-20 §3.16: 16-128 bytes (SEAM-17's bound, `nv_stx_mgmt_api::operation`'s `MIN_IDEMPOTENCY_KEY_BYTES` and
+/// `MAX_IDEMPOTENCY_KEY_BYTES`) of `[A-Za-z0-9._~-]`. A key outside it is refused, never truncated.
 pub(crate) fn valid_idempotency_key(k: &str) -> bool {
-    (16..=128).contains(&k.len())
+    use nv_stx_mgmt_api::operation::{MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES};
+    (MIN_IDEMPOTENCY_KEY_BYTES..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&k.len())
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }

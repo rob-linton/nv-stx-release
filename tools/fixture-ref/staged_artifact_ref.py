@@ -18,12 +18,13 @@ required except 6 (by rule), 10 and 12. Any other key is refused.
 
 payload_version 2 (S2.2 task 5c, the staged-artifact DELETE): the record of a removal. Version 1's map with 16
 staged_state = 2 (removed) and two more keys, both required: 20 removed_by (bstr 16, never all-zero) and 21
-removal_key (tstr, 16..128 bytes of [A-Za-z0-9._~-], the Idempotency-Key). One encoding per record: staged is version 1
-only (keys 20 and 21 absent; in a version-1 body they are UnknownKey, and staged_state 2 is Rule), removed version 2
-only. As the SEAM-19 owner ruled for 0x8032 v2, a version-2 body with staged_state 1 and neither key 20 nor 21 is a
-second encoding of a version-1 record: RemovalShape (the owner's DesiredShape rule), checked before every field rule.
-Any other version-2 body whose
-staged_state is not 2, or that lacks key 20 or 21, is Rule.
+removal_key (tstr, 16..128 bytes of [A-Za-z0-9._~-], the Idempotency-Key as received; SEAM-17's bound). One encoding
+per record: staged is version 1 only (keys 20 and 21 absent), removed version 2 only. The SEAM-19 owner pins the exact
+shape (as its DesiredShape rule for 0x8032 v2): key 20 or 21 in a version-1 body is UnknownKey (staged_state 2 there is
+Rule), and a version-2 body without key 20, without key 21, or whose staged_state is anything but 2 (absent, 1, 0, 3,
+text) is RemovalShape, checked right after the key table and before every field rule. A version-2 body of that shape
+whose key 20 or 21 breaks its value rule is Rule. A version-1-only reader refuses every version-2 body as
+UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
 Lines:
   accept <label> <mode-code> <bytes>
@@ -152,15 +153,21 @@ ACCEPT_V2 = [
 ]
 
 REFUSE_V2 = [
-    # the owner's exact-shape rule: a staged record in a version-2 frame is a second encoding (before field rules)
+    # the owner's exact-shape rule: version 2 holds only a removed record with keys 20 and 21; anything else is
+    # RemovalShape, before every field rule (the broken-field lines pin that order)
     ("staged-in-v2", "RemovalShape", rec()),
     ("staged-in-v2-with-a-broken-field", "RemovalShape", rec({3: "NV"})),
-    ("staged-with-removal-in-v2", "Rule", removed({16: 1})),
-    ("removed-without-removal", "Rule", removed({20: None, 21: None})),
-    ("removed-by-only", "Rule", removed({21: None})),
-    ("removal-key-only", "Rule", removed({20: None})),
-    ("staged-state-0-in-v2", "Rule", removed({16: 0})),
-    ("staged-state-3-in-v2", "Rule", removed({16: 3})),
+    ("staged-with-removal-in-v2", "RemovalShape", removed({16: 1})),
+    ("removed-without-removal", "RemovalShape", removed({20: None, 21: None})),
+    ("removed-by-only", "RemovalShape", removed({21: None})),
+    ("removal-key-only", "RemovalShape", removed({20: None})),
+    ("staged-state-0-in-v2", "RemovalShape", removed({16: 0})),
+    ("staged-state-3-in-v2", "RemovalShape", removed({16: 3})),
+    ("no-staged-state-in-v2", "RemovalShape", removed({16: None})),
+    ("staged-state-text-in-v2", "RemovalShape", removed({16: "removed"})),
+    ("removed-by-only-with-a-broken-field", "RemovalShape", removed({21: None, 3: "NV"})),
+    ("staged-with-removal-and-a-long-key-in-v2", "RemovalShape", removed({16: 1, 21: "k" * 129})),
+    # the shape holds, so a value rule of key 20 or 21 (or of version 1) is Rule
     ("removed-by-zero", "Rule", removed({20: bytes(16)})),
     ("removed-by-15-bytes", "Rule", removed({20: REMOVED_BY[:15]})),
     ("removed-by-text", "Rule", removed({20: "by"})),
@@ -176,6 +183,7 @@ REFUSE_V1_REMOVAL = [
     # a removal is version 2 only: in a version-1 body its keys are outside the table
     ("removed-in-v1", "UnknownKey", removed()),
     ("removal-key-in-v1", "UnknownKey", {**rec(), 21: REMOVAL_KEY}),
+    ("removed-by-in-v1", "UnknownKey", {**rec(), 20: REMOVED_BY}),
 ]
 
 

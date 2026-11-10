@@ -2295,11 +2295,8 @@ impl PackageHost {
                 tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
                 failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
             })?;
-            batch.push((
-                staged_rec::RECORD_TYPE,
-                staged_rec::PAYLOAD_VERSION,
-                payload,
-            ));
+            // the version is the record's own: a staged record is version 1 (only `removed` is ever version 2)
+            batch.push((staged_rec::RECORD_TYPE, rec.payload_version(), payload));
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));

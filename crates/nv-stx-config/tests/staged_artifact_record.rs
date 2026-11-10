@@ -6,7 +6,7 @@
 use nv_stx_config::staged_artifact::{
     CodeTable, Mode, PAYLOAD_VERSION, PAYLOAD_VERSION_REMOVED, PlatformFact, ProvenanceCode,
     RECORD_TYPE, RecordError, Removal, SignatureCode, Signer, SignerAlg, StagedArtifactRecord,
-    StagedState, artifact_hint, decode, encode,
+    StagedState, artifact_hint, decode, decode_up_to, encode,
 };
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
@@ -59,6 +59,13 @@ fn vectors() -> Vec<Vector> {
             }
         })
         .collect()
+}
+
+fn vector(label: &str) -> Vector {
+    vectors()
+        .into_iter()
+        .find(|v| v.label == label)
+        .unwrap_or_else(|| unreachable!("no vector {label}"))
 }
 
 fn sample() -> StagedArtifactRecord {
@@ -142,7 +149,8 @@ fn refuse_vectors_are_refused_with_their_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 46, "refuse vectors read");
+    // 47: S2.2 task 5c's removed-in-v1, removal-key-in-v1 and removed-by-in-v1 (keys 20 and 21 are version 2's)
+    assert_eq!(n, 47, "refuse vectors read");
 }
 
 /// S2.2 task 5c, payload version 2 (a removal): the accept vectors decode as `removed` with their removal, re-encode
@@ -190,7 +198,7 @@ fn refuse_v2_vectors_are_refused_with_their_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 17, "refuse-v2 vectors read");
+    assert_eq!(n, 21, "refuse-v2 vectors read");
 }
 
 /// One encoding per record: a removal round-trips as version 2, and `encode` refuses a removed state without its
@@ -332,5 +340,188 @@ fn the_artifact_hint_names_an_undecodable_record_only_when_key_1_is_a_digest() {
     for label in ["artifact-31", "not-a-map", "keys-out-of-order"] {
         let v = vectors().into_iter().find(|v| v.label == label).unwrap();
         assert_eq!(artifact_hint(&v.bytes), None, "{label}");
+    }
+}
+
+/// S2.2 task 5c, the SEAM-19 owner's exact shape of `0x8030` payload version 2 (the `0x8032` `DesiredShape` sibling).
+/// DENY: a version-1 frame carrying key 20 or 21 (either or both) is `UnknownKey`; a version-2 frame without key 20,
+/// without key 21, or whose key 16 is anything but 2 (absent, staged, 0, 3, text) is `RemovalShape`, before any field
+/// rule (the broken-field and long-key vectors would otherwise be `Rule`). PRESERVE: the staged-in-v2 bytes are exactly
+/// the version-1 production record, which decodes as staged; a version-2 frame of the right shape whose key 20 or 21
+/// breaks its value rule stays `Rule`.
+#[test]
+fn ct_dep_76_staged_artifact_record_deny_removal_has_one_shape() {
+    assert_eq!(RecordError::RemovalShape.class(), "RemovalShape");
+    assert_eq!(
+        RecordError::RemovalShape.to_string(),
+        "0x8030 payload: payload_version 2 holds only a removed record (key 16 = 2 with keys 20 and 21)"
+    );
+    for label in ["removed-in-v1", "removal-key-in-v1", "removed-by-in-v1"] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{label}"
+        );
+    }
+    let shape = [
+        "staged-in-v2",
+        "staged-in-v2-with-a-broken-field",
+        "staged-with-removal-in-v2",
+        "removed-without-removal",
+        "removed-by-only",
+        "removal-key-only",
+        "staged-state-0-in-v2",
+        "staged-state-3-in-v2",
+        "no-staged-state-in-v2",
+        "staged-state-text-in-v2",
+        "removed-by-only-with-a-broken-field",
+        "staged-with-removal-and-a-long-key-in-v2",
+    ];
+    for label in shape {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape),
+            "{label}"
+        );
+    }
+    // every RemovalShape vector of the file is in the list above, so a new one is named here too
+    let in_file = vectors()
+        .iter()
+        .filter(|v| v.kind == "refuse-v2" && v.arg == "RemovalShape")
+        .count();
+    assert_eq!(in_file, shape.len());
+    // PRESERVE: a staged record is the version-1 bytes, unchanged
+    assert_eq!(vector("staged-in-v2").bytes, vector("production").bytes);
+    let staged = decode(&vector("staged-in-v2").bytes, PAYLOAD_VERSION).unwrap();
+    assert_eq!(staged.staged_state, StagedState::Staged);
+    assert_eq!(staged.removal, None);
+    // the shape holds, so the value rules of keys 20 and 21 (and of version 1) decide
+    for label in [
+        "removed-by-zero",
+        "removed-by-15-bytes",
+        "removed-by-text",
+        "removal-key-15",
+        "removal-key-129",
+        "removal-key-slash",
+        "removal-key-bytes",
+        "v1-rule-in-v2",
+    ] {
+        assert!(
+            matches!(
+                decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+                Err(RecordError::Rule(_))
+            ),
+            "{label}"
+        );
+    }
+    // a removed state in a version-1 frame without keys 20 and 21 is a Rule refusal, never a removal
+    assert!(matches!(
+        decode(&vector("staged-state-2").bytes, PAYLOAD_VERSION),
+        Err(RecordError::Rule(_))
+    ));
+}
+
+/// The SHA-256 of the 21 version-1 `accept` lines of the vector file as they were before payload version 2 existed
+/// (commit 14119793b, before S2.2 task 5c), computed outside this codec:
+/// `git show 14119793b:crates/nv-stx-config/tests/vectors/staged-artifact-v1.txt | grep '^accept ' | sha256sum`.
+const PRE_V2_ACCEPT_LINES_SHA256: &str =
+    "1136147a2f7f89e15287038941d9132fe8d945617dd10121f65506fb5aa48c61";
+
+/// S2.2 task 5c, PRESERVE (the SEAM-19 owner's write rule): `removed` is written only as payload version 2, and every
+/// other state as version 1, byte for byte as before version 2. The version-1 accept lines are the pre-change file's
+/// (pinned SHA-256), a version-1-only reader still reads each, and `encode` writes each record back to exactly those
+/// bytes. Over the whole state table, only `removed` is version 2; DENY: `encode` writes no removed record without its
+/// removal and no staged record with one, and each version's bytes are refused under the other version.
+#[test]
+fn ct_dep_76_staged_artifact_record_preserve_staged_is_written_byte_unchanged_as_v1() {
+    let lines: String = VECTORS
+        .lines()
+        .filter(|l| l.starts_with("accept "))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, lines.as_bytes());
+    assert_eq!(
+        digest.as_ref(),
+        hex(PRE_V2_ACCEPT_LINES_SHA256).as_slice(),
+        "the version-1 accept vectors are no longer the pre-version-2 bytes"
+    );
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        let rec = decode_up_to(&v.bytes, PAYLOAD_VERSION, PAYLOAD_VERSION)
+            .unwrap_or_else(|e| unreachable!("{}: a version-1 reader refused it as {e}", v.label));
+        assert_eq!(rec.staged_state, StagedState::Staged, "{}", v.label);
+        assert_eq!(rec.removal, None, "{}", v.label);
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION, "{}", v.label);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        n += 1;
+    }
+    assert_eq!(n, 21, "accept vectors read");
+    for state in StagedState::ALL {
+        let rec = if *state == StagedState::Removed {
+            removed()
+        } else {
+            StagedArtifactRecord {
+                staged_state: *state,
+                ..sample()
+            }
+        };
+        let (written, other) = if *state == StagedState::Removed {
+            (PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION)
+        } else {
+            (PAYLOAD_VERSION, PAYLOAD_VERSION_REMOVED)
+        };
+        assert_eq!(rec.payload_version(), written, "{state:?}");
+        let bytes = encode(&rec).unwrap();
+        assert_eq!(decode(&bytes, written).unwrap(), rec, "{state:?}");
+        assert!(decode(&bytes, other).is_err(), "{state:?}");
+    }
+    for bad in [
+        StagedArtifactRecord {
+            removal: None,
+            ..removed()
+        },
+        StagedArtifactRecord {
+            staged_state: StagedState::Staged,
+            ..removed()
+        },
+    ] {
+        assert!(matches!(encode(&bad), Err(RecordError::Rule(_))), "{bad:?}");
+    }
+}
+
+/// S2.2 task 5c, DENY: the `0x8030` sibling of `ct_dep_76_installation_record_deny_a_v1_only_reader_refuses_v2` (the
+/// SEAM-19 owner's pinned downgrade behaviour). A reader of version 1 only, as main's codec before this change and
+/// every older core, refuses each version-2 vector as `UnknownPayloadVersion(2)`, by type and before reading a byte,
+/// never skipping it (the journal store then opens `ReadOnly`, SEAM-19 §3.20). The same bytes decode under this
+/// build's gate, so only the version refused them. PRESERVE: the version-1 reader reads every version-1 accept vector.
+#[test]
+fn ct_dep_76_staged_artifact_record_deny_a_v1_only_reader_refuses_v2() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION),
+            Err(RecordError::UnknownPayloadVersion(2)),
+            "{}",
+            v.label
+        );
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REMOVED).is_ok(),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 5);
+    // not even bytes that are no record get read: the version is refused first
+    assert_eq!(
+        decode_up_to(b"\xff", PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION),
+        Err(RecordError::UnknownPayloadVersion(2))
+    );
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION, PAYLOAD_VERSION).is_ok(),
+            "{}",
+            v.label
+        );
     }
 }
