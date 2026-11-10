@@ -25,7 +25,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::dispatch::{
+    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
@@ -260,6 +262,18 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         self.gate(hook, input, deadline)
+    }
+
+    fn pre_publish(
+        &self,
+        _ctx: &RequestContext,
+        _hook: HookId,
+        _input: CandidateView<'_>,
+        _deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        // SEAM-16 INV-EXT-18: this supervised gate serves metadata gates only; a candidate gate fails closed here,
+        // never as a pass (merge fix: the trait gained `pre_publish` after the supervisor landed)
+        Err(ExtError::ProviderUnavailable)
     }
 }
 
