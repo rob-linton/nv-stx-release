@@ -507,7 +507,7 @@ impl ExecHost {
         let pool_root = row.map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
         let pool_ref =
             row.map(|r| nv_stx_topology::placement::OpaquePoolRef::new(*r.pool.as_bytes()));
-        // SEAM-18 §3.7 S1: the node spool on this node's pool (SEAM-19 0.46 §3.9), opened once for the process
+        // the S1 node spool on this node's pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
         let s1 = super::audit_s1::start(
             row.map(|r| r.mount.as_path()),
             Path::new(super::audit_s1::PRODUCERS_DIR),

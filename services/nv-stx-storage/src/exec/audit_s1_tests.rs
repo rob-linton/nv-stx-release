@@ -139,7 +139,7 @@ fn ct_tel_61_a_real_refusal_is_recorded_after_its_answer_and_names_nothing_of_th
         (x.peer_node_id.as_slice(), x.peer_verified),
         (PEER.as_slice(), true)
     );
-    // SEAM-18 INV-TEL-55 DENY: the record's bytes hold none of the request's tenant, namespace or token bytes
+    // DENY (SEAM-18 INV-TEL-55): the record's bytes hold none of the request's tenant, namespace or token bytes
     let sc = env.scope.as_ref().unwrap();
     assert_eq!(
         sc.namespace.len(),

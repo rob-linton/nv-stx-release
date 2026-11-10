@@ -2643,9 +2643,20 @@ fn answer_exec(
             body: None,
         },
     };
-    let sent = send_terminal(conn, stream_id, &resp);
-    // SEAM-18 §3.7 "Integrity alarms", ruling 4: the refusal's record is handed over after the answer
-    exec.answered(env, &resp);
+    send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
+}
+
+/// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
+/// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
+#[cfg(feature = "bed-config-source")]
+fn send_then_answered(
+    send: impl FnOnce(&proto::ResponseEnvelope) -> bool,
+    exec: &mut dyn ExecConn,
+    env: &proto::Envelope,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
+    let sent = send(resp);
+    exec.answered(env, resp);
     sent
 }
 
@@ -4959,5 +4970,53 @@ mod tests {
         }
         // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
         assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
+    }
+
+    /// An exec connection that only records when its answer hook runs.
+    #[cfg(feature = "bed-config-source")]
+    struct OrderExec(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[cfg(feature = "bed-config-source")]
+    impl ExecConn for OrderExec {
+        fn reserve(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::ReserveCredits,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn dispatch(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::Dispatch,
+            _: nv_stx_rpc::exec::TargetKind,
+            _: &mut dyn crate::exec::route_put::StreamIo,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn answered(&mut self, _: &proto::Envelope, _: &proto::ResponseEnvelope) {
+            self.0.lock().unwrap().push("answered");
+        }
+    }
+
+    /// SEAM-18 §3.7 (nv-stx3's ruling 4): the S1 hand-over runs after the answer was sent, also when the send failed.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn an_exec_answer_is_sent_before_it_is_handed_to_the_audit() {
+        for ok in [true, false] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut exec = OrderExec(Arc::clone(&log));
+            let sent = send_then_answered(
+                |_| {
+                    log.lock().unwrap().push("sent");
+                    ok
+                },
+                &mut exec,
+                &proto::Envelope::default(),
+                &proto::ResponseEnvelope::default(),
+            );
+            assert_eq!(sent, ok);
+            assert_eq!(*log.lock().unwrap(), ["sent", "answered"]);
+        }
     }
 }
