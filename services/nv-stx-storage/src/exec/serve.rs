@@ -1946,6 +1946,12 @@ impl SessionExec {
         t.end("cp019.resolve", got.is_ok());
         let mut get = match got {
             Ok(g) => g,
+            // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
+            // its holder hint and routes the GET by C2 ResolveRead to the records' holder
+            Err(nv_stx_object_io::pipeline::get::GetError::NotLocal) => {
+                tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
+                return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
+            }
             Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
         };
         let meta = *get.meta();
