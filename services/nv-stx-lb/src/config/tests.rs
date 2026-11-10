@@ -1143,6 +1143,45 @@ fn s1_23_an_unsynchronised_clock_at_start_exits_75_before_any_bind() {
     }
 }
 
+/// S1.23 (XO ruling, 10 November 2026: a product lb that logs its refusals nowhere is a defect), the clock refusal
+/// reaches the log. The unsynchronised-clock start above, run under the subscriber `main` installs (`log::subscriber`
+/// over a buffer, at the default `info` filter): exit 75 and one `nvstx.log.v1` ERROR line naming OD-LK-25 and the
+/// rule, with no file path of the configuration in any line. NEGATIVE: the same start with no subscriber still exits
+/// 75 and the buffer takes nothing, so the line comes from the layer (tests/bed_log.rs proves `main` installs it).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_the_clock_refusal_is_an_nvstx_log_v1_error_line_at_the_default_filter() {
+    use crate::log::capture::{logged, one_record, unlogged};
+    let (cfg, _held, _w) = product_config("unsynced-log");
+    let never_id: crate::admission::Clock =
+        || panic!("the identity clock was read after the clock refusal");
+    let unsynced: crate::kernel_time::KernelRead =
+        || kernel_at_now(0, nv_stx_kernel_clock::STA_UNSYNC, 20_000);
+    let start = product_start(own_uid, unsynced, never_id);
+    let (code, lines) = logged(|| crate::start_client(&cfg, &start));
+    assert_eq!(code, 75, "{lines:#?}");
+    let r = one_record(&lines, "the kernel clock is not synchronised");
+    assert_eq!(r["sev"], "ERROR", "{r}");
+    assert_eq!(r["f"]["od"], "OD-LK-25", "{r}");
+    assert!(
+        r["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("READY is withheld") && m.contains("exit 75")),
+        "the rule text; {r}"
+    );
+    // no file value: every path of this configuration (the world's store, the runtime directory) is under temp_dir
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().expect("utf-8");
+    assert!(
+        !lines.iter().any(|l| l.contains(tmp)),
+        "no file value; {lines:#?}"
+    );
+    // NEGATIVE: no subscriber, the same refusal, nothing captured
+    let (code, lines) = unlogged(|| crate::start_client(&cfg, &start));
+    assert_eq!(code, 75, "the same refusal; {lines:#?}");
+    assert!(lines.is_empty(), "NEGATIVE: {lines:#?}");
+}
+
 // ---- S1.23 P11: `[metadata] catalog`, the product endpoint directory's source ---------------------------------
 
 /// S1.23 P11, storage's three catalog keys in a product build. ALLOW: all three parse, normalized; none is no

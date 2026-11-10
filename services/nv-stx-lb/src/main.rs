@@ -21,7 +21,9 @@ mod config;
 // INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build, the one a product
 // start loads (S1.23)
 mod admission;
-// WP-D0-11 PR-3: the bed's nvstx.log.v1 log and the spool's bounded file
+// S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
+mod log;
+// WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
 // WP-D0-11 PR-4b: one span per answered S3 request to the same spool
@@ -130,26 +132,13 @@ fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
 fn main() -> std::process::ExitCode {
+    // S1.23 (XO ruling, 10 November 2026): the log first, in every build (`log`): one `nvstx.log.v1` line per event
+    // under `RUST_LOG`, else `info`, to stderr (journald); a bed build's lines move to its stage spool once attached
+    #[cfg(not(feature = "bed-file-identity"))]
+    log::install(log::Stderr);
     #[cfg(feature = "bed-file-identity")]
-    install_bed_log();
+    log::install(&bed_log::LOG);
     std::process::ExitCode::from(run(std::env::args_os().skip(1)))
-}
-
-/// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
-/// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
-/// stderr until the admitted stage spool is attached ([`bed_log::LogSink`]). A product build installs no subscriber and
-/// links none (tests/bed_log.rs), so its events are still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
-#[cfg(feature = "bed-file-identity")]
-fn install_bed_log() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(bed_log::LogLayer::new(&bed_log::LOG))
-        .try_init();
 }
 
 /// What the start may vary: the product uses [`Start::default`]; tests shorten the session's start budget.
@@ -205,9 +194,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
 /// [`run`] with `start`.
 ///
 /// The configuration is validated (exit 64 or 78), then the storage session starts ([`start_client`]), then the
-/// `lb.s3` listener and sd_notify `READY=1` (P5-3d-0). A refusal is a `tracing::error!` event naming the rule (SEAM-18
-/// owns the subscriber; until it is installed the event is not written anywhere, and the exit status alone carries
-/// the outcome). The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
+/// `lb.s3` listener and sd_notify `READY=1` (P5-3d-0). A refusal is a `tracing::error!` event naming the rule, written
+/// as an `nvstx.log.v1` line by the subscriber `main` installs (`log`, every build, S1.23), and the exit status carries
+/// the outcome. The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
 fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -> u8 {
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {

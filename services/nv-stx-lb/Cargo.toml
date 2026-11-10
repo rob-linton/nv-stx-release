@@ -33,14 +33,12 @@ provider-cuobject-rdma = ["dep:nv-stx-cuobject-rdma"]
 # their libraries (tokio, prost, aws-lc-rs, rustix, rustls, tokio-rustls) are plain dependencies below; the product
 # start takes `identity.store`, the endpoint certificate and the synced clock. Only the bed reads the `lb.s3` leaf's SAN
 # from a PEM chain (rustls-webpki, the bed resolver's names), so that edge stays here.
-# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
-# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
-# (tests/bed_log.rs).
+# The log subscriber (tracing-subscriber) is no longer bed-only: since S1.23 (the XO ruling of 10 November 2026)
+# every build installs it (the plain dependency below). The bed keeps only the spool its lines move to.
 bed-file-identity = [
   "nv-stx-net/bed-file-identity",
   "nv-stx-identity/bed-files",
   "dep:rustls-webpki",
-  "dep:tracing-subscriber",
 ]
 
 [dependencies]
@@ -112,8 +110,12 @@ tokio-rustls = { workspace = true }
 # `bed-file-identity` only: the bed `lb.s3` leaf's SAN DNS names (webpki's `EndEntityCert::valid_dns_names`); a product
 # endpoint serves its one configured alias
 rustls-webpki = { workspace = true, optional = true }
-# The bed's stderr log, `bed-file-identity` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
-tracing-subscriber = { workspace = true, optional = true }
+# The lb's `nvstx.log.v1` log (`log`), every build: S1.23, the XO ruling of 10 November 2026 (a product lb that logs
+# its refusals nowhere is a defect), widening the bed-only log of 6 November 2026. `main` installs it first, an env
+# filter (`RUST_LOG`, else `info`) over one `nvstx.log.v1` line per event to stderr (journald captures it); a bed
+# build moves the lines to its stage spool once attached. A plain stderr subscriber until SEAM-18's nv-stx-runtime sink
+# replaces it. [library], confined to lb and storage (storage: bed builds only)
+tracing-subscriber = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]

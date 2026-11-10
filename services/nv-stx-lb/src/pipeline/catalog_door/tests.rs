@@ -373,6 +373,44 @@ mod product {
         assert_eq!(fs::read(&c.floor).unwrap(), b"4\n");
     }
 
+    /// S1.23 (XO ruling, 10 November 2026: a product lb that logs its refusals nowhere is a defect), the door's refusal
+    /// reaches the log. Another root's catalog at the door, run under the subscriber `main` installs (`log::subscriber`
+    /// over a buffer, at the default `info` filter): an empty directory and the door's one `nvstx.log.v1` ERROR line,
+    /// carrying the rule (`ID_CERT_CHAIN_INVALID`) and the refusal's reason, and no file value (neither file's path,
+    /// no alias). NEGATIVE: the same door with no subscriber still refuses and the buffer takes nothing, so the line
+    /// comes from the layer (tests/bed_log.rs proves `main` installs it).
+    #[test]
+    fn the_doors_refusal_is_one_nvstx_log_v1_error_line_at_the_default_filter() {
+        use crate::log::capture::{logged, one_record, unlogged};
+        let w = World::new("door-log");
+        let b = bundle(&w);
+        let doc = document(b.trust_domain(), b.cluster_id(), &[COVERED]);
+        let other = pki::new_root(NOW_S - 3600, NOW_S + 86_400).unwrap();
+        let c = cfg("log-root", &signed(&other, 4, &doc));
+        let (n, lines) = logged(|| directory(Some(&c), &b, ALIAS).len());
+        assert_eq!(n, 0, "{lines:#?}");
+        assert_eq!(lines.len(), 1, "the one ERROR line; {lines:#?}");
+        let r = one_record(&lines, "the metadata catalog is refused");
+        assert_eq!(r["sev"], "ERROR", "{r}");
+        assert_eq!(r["f"]["rule"], "ID_CERT_CHAIN_INVALID", "{r}");
+        assert_eq!(
+            r["f"]["reason"],
+            "not a metadata catalog signed by the trust bundle's root: ID_CERT_CHAIN_INVALID",
+            "{r}"
+        );
+        // no file value
+        let dir = c.path.parent().unwrap().to_str().unwrap();
+        assert!(
+            !lines[0].contains(dir) && !lines[0].contains(ALIAS),
+            "no file value; {r}"
+        );
+        assert!(!c.floor.exists(), "no floor for a refused catalog");
+        // NEGATIVE: no subscriber, the same refusal, nothing captured
+        let (n, lines) = unlogged(|| directory(Some(&c), &b, ALIAS).len());
+        assert_eq!(n, 0, "the same refusal; {lines:#?}");
+        assert!(lines.is_empty(), "NEGATIVE: {lines:#?}");
+    }
+
     /// The XO's pair for the uncovered-alias rule. ALLOW: a catalog with two `front` rows, one whose alias the lb's
     /// endpoint certificate covers and one it does not: the covered alias resolves. DENY: the uncovered alias resolves
     /// to nothing (421), and the catalog is still accepted: the floor is raised and the covered row is bound. A
