@@ -835,6 +835,7 @@ fn cli_calls_resolve_to_their_operations() {
         (
             "config export",
             nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
+        ),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -4191,13 +4192,6 @@ fn the_events_watch_verb_parses_prints_and_stops() {
     let d = tmp("watch-open");
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
-/// Serves one connection: keeps the request head and exactly its `Content-Length` body bytes, answers `status` with
-/// `body` (JSON for a 2xx, a problem otherwise) and closes.
-fn serve_capture(
-    cfg: Arc<ServerConfig>,
-    status: u16,
-    body: String,
-) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -4439,6 +4433,22 @@ fn the_support_bundle_verb_writes_stdout_or_a_new_private_file() {
     );
     assert_eq!((code, lines.len()), (3, 1));
     assert!(!fresh.exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Serves one connection: keeps the request head and exactly its `Content-Length` body bytes, answers `status` with
+/// `body` (JSON for a 2xx, a problem otherwise) and closes.
+fn serve_capture(
+    cfg: Arc<ServerConfig>,
+    status: u16,
+    body: String,
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
         let mut req = Vec::new();
         let mut b = [0u8; 1];
         while tls.read(&mut b).unwrap_or(0) != 0 {

@@ -173,11 +173,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
      events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
-     config show\n          \
-     config export\n          \
      system metrics\n          \
      system observability validate --file <sinks.json>\n          \
      config show\n          \
+     config export\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
      accounts disable <principal_id> --idempotency-key <key>\n          \
@@ -255,14 +254,13 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("system audit list", "system.audit.list"),
     ("system logs list", "system.logs.list"),
     ("events watch", "events.subscribe"),
-    ("config show", "system.config.get"),
-    ("config export", "system.config.export"),
     ("system metrics", "system.metrics.get"),
     (
         "system observability validate",
         "system.observability.config.validate",
     ),
     ("config show", "system.config.get"),
+    ("config export", "system.config.export"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -843,6 +841,11 @@ pub(crate) fn logs_table(body: &[u8]) -> Option<String> {
             w2 = w[2]
         );
         s.push_str(line.trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `accounts list` table (S0.7 WP-M0-07 task 7): LOGIN, PRINCIPAL, ROLES (comma-joined, `-` for none), STATE and
 /// GENERATION, one row per account in the node's order (by login); `None` when the body is not an `AccountList`, and
 /// the raw body is printed instead.
@@ -2755,6 +2758,7 @@ pub(crate) fn run_paced(
                         EXIT_INTERNAL
                     }
                 };
+            }
             // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
             if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
                 let _ = out.write_all(&body);
@@ -2801,6 +2805,8 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     written
+}
+
 /// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.
 pub(crate) fn install_body(
     artifact: &str,
