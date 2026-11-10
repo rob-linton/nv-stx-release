@@ -11,6 +11,7 @@ use nv_stx_identity::cert::bed_pki::{BedLeaf, LeafUsage};
 use nv_stx_identity::cert::{
     CertificateDer, KeyUsage, UnixTime, trust_anchors, verify_chain_to_bundle,
 };
+use nv_stx_identity::decision::signers::AdmissionSigners;
 use nv_stx_identity::decision::{AdmissionDecision, DecisionKind, VerifyContext, verify_decision};
 use nv_stx_identity::keystore::Pkcs8KeyStore;
 use nv_stx_identity::peer_binding::{
@@ -341,6 +342,7 @@ impl Initiator {
             trust_bundle_generation: 1,
             service_cert_chain: lb.chain.clone(),
             cap_key_share: self.share_pub.to_vec(),
+            max_early_windows: 0,
         }
         .encode_to_vec()
     }
@@ -354,6 +356,18 @@ impl Initiator {
     /// proof with the acceptor's side over storage's `SO_PEERCRED` transport binding.
     pub fn expect_ack(&mut self, lb: &Lb, bed: &Bed) -> Acked {
         let f = self.conn.frame(Duration::from_secs(10));
+        self.check_ack(f, lb, &bed.ca.cert_pem(), &bed.signers)
+    }
+
+    /// [`Initiator::expect_ack`] on a frame already received, against `bundle_pem` (the CA storage's chain verifies to)
+    /// and `signers` (whose members sign storage's decision, in their cluster): S4.17 (a1)'s verifier-issued bed.
+    pub fn check_ack(
+        &mut self,
+        f: Frame,
+        lb: &Lb,
+        bundle_pem: &str,
+        signers: &AdmissionSigners,
+    ) -> Acked {
         assert_eq!(
             f.header.frame_type(),
             FrameType::HelloAck,
@@ -382,7 +396,7 @@ impl Initiator {
             "storage's bit 15 offer"
         );
         let (now_s, now_ms) = now();
-        let anchors = trust_anchors(bed.ca.cert_pem().as_bytes()).expect("anchors");
+        let anchors = trust_anchors(bundle_pem.as_bytes()).expect("anchors");
         let chain: Vec<CertificateDer<'_>> = h
             .service_cert_chain
             .iter()
@@ -395,13 +409,13 @@ impl Initiator {
             KeyUsage::server_auth(),
         )
         .expect("storage's chain verifies to the bundle");
-        let keys = bed.signers.member_keys();
+        let keys = signers.member_keys();
         let never = |_: &[u8; 16], _: u64| false;
         let v = verify_decision(
             &h.admission_result,
             &VerifyContext {
-                trust_domain: bed.signers.trust_domain(),
-                cluster_id: bed.cluster,
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
                 audience: "peers",
                 expected_kind: DecisionKind::Service,
                 now_ms,

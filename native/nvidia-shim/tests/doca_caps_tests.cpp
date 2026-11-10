@@ -270,6 +270,57 @@ void test_ec_engine_present() {
   CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_ABSENT);
 }
 
+// S0.9 PR B: the decompress engine is PRESENT with only what it runs (LZ4 block, DEFLATE; decompress; one buffer);
+// LZ4 stream and compress stay unreported however the device answers.
+void test_decompress_engine_present() {
+  nvstx_engine_caps_t c[8];
+  Observation o = bf3_like();
+  o.decompress_engine = true;
+  do_map(o, c);
+  const nvstx_engine_caps_t &cz = kind(c, NVSTX_ENGINE_DOCA_COMPRESS);
+  CHECK(cz.support == NVSTX_SUPPORT_PRESENT);
+  CHECK(cz.directions == NVSTX_DIR_DECOMPRESS && cz.algorithms == ((1ull << 0) | (1ull << 1)));
+  CHECK(cz.max_task_bytes == (1u << 20) && cz.max_sge == 1);  // the smaller of LZ4 block's and DEFLATE's
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);  // other engines untouched
+  // Paired: without the flag the same observation stays NOT_IMPLEMENTED (task 2a behaviour).
+  o.decompress_engine = false;
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // LZ4 block only: LZ4 alone, its own limit.
+  o = bf3_like();
+  o.decompress_engine = true;
+  o.decompress_deflate = no();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).support == NVSTX_SUPPORT_PRESENT);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).algorithms == (1ull << 0));
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).max_task_bytes == (1u << 20));
+  // Compress offered too: still decompress only (the engine runs no compress task).
+  o = bf3_like();
+  o.decompress_engine = true;
+  o.compress_deflate = yes();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).directions == NVSTX_DIR_DECOMPRESS);
+  // Compress and LZ4 stream offered, but neither decompress task the engine runs: observed, so NOT_IMPLEMENTED, never
+  // PRESENT. (LZ4 stream alone maps to ABSENT: the 2a map counts it as a query, not a task.)
+  o = all_absent();
+  o.decompress_engine = true;
+  o.compress_deflate = yes();
+  o.decompress_lz4_stream = yes();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // A failed compress query stays PROBE_FAILED.
+  o = bf3_like();
+  o.decompress_engine = true;
+  o.decompress_lz4_block = failed();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).support == NVSTX_SUPPORT_PROBE_FAILED);
+  // No compress engine at all: ABSENT.
+  o = all_absent();
+  o.decompress_engine = true;
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_COMPRESS).support == NVSTX_SUPPORT_ABSENT);
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +333,7 @@ int main() {
   test_aes_gcm_key_type();
   test_limits_clamp_and_zero();
   test_ec_engine_present();
+  test_decompress_engine_present();
   std::printf("doca_caps_tests cases=%d failures=%d\n", g_cases, g_failures);
   if (g_cases == 0) return 2;
   return g_failures == 0 ? 0 : 1;

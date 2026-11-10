@@ -146,9 +146,14 @@ void test_discovery() {
   CHECK(ec.algorithms == (1ull << 17) && ec.max_ec_k == 32 && ec.max_ec_m == 8 && ec.block_size_multiple == 64);
   CHECK(ec.directions == (NVSTX_DIR_ENCODE | NVSTX_DIR_DECODE));
   CHECK(ec.max_task_bytes == (1u << 20) && ec.max_sge == 32);
+  // S0.9 PR B: the fake offers LZ4 block and DEFLATE decompress (no compress, no LZ4 stream): only what the engine
+  // runs is PRESENT, decompress only, one buffer, the smaller observed max buffer.
+  const nvstx_engine_caps_t &cz = caps[NVSTX_ENGINE_DOCA_COMPRESS - 1];
+  CHECK(cz.support == NVSTX_SUPPORT_PRESENT);
+  CHECK(cz.directions == NVSTX_DIR_DECOMPRESS && cz.algorithms == ((1ull << 0) | (1ull << 1)));
+  CHECK(cz.max_task_bytes == (1u << 20) && cz.max_sge == 1);
   // Paired: what the fake device does not offer stays ABSENT; nothing becomes PRESENT without an implementation.
   CHECK(caps[NVSTX_ENGINE_DOCA_DMA - 1].support == NVSTX_SUPPORT_ABSENT);
-  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].support == NVSTX_SUPPORT_ABSENT);
   CHECK(caps[NVSTX_ENGINE_NIXL - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   nvstx_status_t st = NVSTX_OK;
   nvstx_handle_t dma = open_engine(NVSTX_ENGINE_DOCA_DMA, 16, &st);
@@ -315,6 +320,145 @@ void test_delayed_and_batched() {
   CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
+// ---------------------------------------------------------------- decompress (S0.9 PR B)
+// Hand vectors: an LZ4 block (4 literals "abcd", an 8-byte match at offset 4, then the literal "x") and a raw DEFLATE
+// stored block ("hello"). Both decode with codec:: in the fake, so this proves the glue, not DOCA's framing.
+const uint8_t kLz4[] = {0x44, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x10, 'x'};
+const char kLz4Out[] = "abcdabcdabcdx";  // 13 bytes
+const uint8_t kDeflate[] = {0x01, 0x05, 0x00, 0xFA, 0xFF, 'h', 'e', 'l', 'l', 'o'};
+const uint8_t kLz4Bad[] = {0x10, 'x', 0x00, 0x00, 0x00};  // match offset 0: malformed
+
+// One region: the compressed input at 0, the output range at 64 (64 bytes).
+struct Cbuf {
+  uint8_t mem[128];
+  nvstx_handle_t r{};
+  void init(const uint8_t *in, size_t n) {
+    std::memset(mem, 0, sizeof mem);
+    std::memcpy(mem, in, n);
+    r = reg(mem, sizeof mem);
+  }
+};
+
+nvstx_op_t dz_op(const nvstx_range_t *src, const nvstx_range_t *dst, uint32_t codec, uint64_t expected_out,
+                 uint32_t kind = NVSTX_OP_DECOMPRESS) {
+  nvstx_op_t op;
+  std::memset(&op, 0, sizeof op);
+  op.hdr.struct_size = sizeof op;
+  op.hdr.struct_version = 1;
+  op.op_kind = kind;
+  op.correlation_id = 11;
+  op.owner_tag = kOwner;
+  op.src = src;
+  op.dst = dst;
+  op.n_src = 1;
+  op.n_dst = 1;
+  op.params.compress.codec = codec;
+  op.params.compress.expected_out = expected_out;
+  return op;
+}
+
+void test_decompress() {
+  nvstx_status_t st = NVSTX_OK;
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_COMPRESS, 8, &st);
+  CHECK(st == NVSTX_OK && eng.raw != 0 && fake_doca::live_contexts() == 1);
+  static Cbuf lz, df;
+  lz.init(kLz4, sizeof kLz4);
+  df.init(kDeflate, sizeof kDeflate);
+  nvstx_handle_t task{};
+  const nvstx_range_t lz_in{lz.r, 0, sizeof kLz4}, lz_out{lz.r, 64, 64};
+  const nvstx_range_t df_in{df.r, 0, sizeof kDeflate}, df_out{df.r, 64, 64};
+  // LZ4 block: QUIESCED, bytes_out the decoded length, the bytes in the destination.
+  nvstx_op_t op = dz_op(&lz_in, &lz_out, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == 13);
+  CHECK(std::memcmp(lz.mem + 64, kLz4Out, 13) == 0);
+  // DEFLATE through the same engine.
+  op = dz_op(&df_in, &df_out, NVSTX_CODEC_DEFLATE, 5);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == 5);
+  CHECK(std::memcmp(df.mem + 64, "hello", 5) == 0);
+  CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
+  // INV-FFI-07: the device produced 13 bytes where 12 were expected: DATA_INTEGRITY, QUIESCED, no bytes reported.
+  std::memset(lz.mem + 64, 0, 64);
+  op = dz_op(&lz_in, &lz_out, NVSTX_CODEC_LZ4, 12);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_E_DATA_INTEGRITY && is_quiesced(c[0]) && c[0].bytes_out == 0);
+  // COMPRESS is refused at submit (no compress engine), and so is an unknown codec; neither reaches the device.
+  op = dz_op(&lz_in, &lz_out, NVSTX_CODEC_LZ4, 13, NVSTX_OP_COMPRESS);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_E_UNSUPPORTED);
+  op = dz_op(&lz_in, &lz_out, 9, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_E_UNSUPPORTED);
+  // DOCA task allocation fails: NO_MEMORY, QUIESCED (the device never saw it).
+  fake_doca::controls().alloc_fail = 1;
+  op = dz_op(&lz_in, &lz_out, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  fake_doca::controls().alloc_fail = 0;
+  CHECK(c.size() == 1 && c[0].status == NVSTX_E_NO_MEMORY && is_quiesced(c[0]));
+  CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
+  // Paired positive after the refusals: the same op decodes, and both regions deregister.
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && c[0].bytes_out == 13 && std::memcmp(lz.mem + 64, kLz4Out, 13) == 0);
+  CHECK(T.region_deregister(lz.r, nullptr) == NVSTX_OK);
+  CHECK(T.region_deregister(df.r, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  CHECK(fake_doca::live_contexts() == 0);
+}
+
+// A destination range larger than the device's max buffer (a pooled buffer): the buffer handed to DOCA is capped at
+// the task's observed max buffer, never above it, and expected_out (validated against max_task_bytes) still fits.
+void test_decompress_large_destination() {
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_COMPRESS, 8);
+  static uint8_t mem[(2u << 20) + 64];
+  std::memset(mem, 0, sizeof mem);
+  std::memcpy(mem, kLz4, sizeof kLz4);
+  const nvstx_handle_t r = reg(mem, sizeof mem);
+  const nvstx_range_t in{r, 0, sizeof kLz4}, out{r, 64, 2u << 20};
+  nvstx_handle_t task{};
+  nvstx_op_t op = dz_op(&in, &out, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == 13);
+  CHECK(std::memcmp(mem + 64, kLz4Out, 13) == 0);
+  // Paired: a destination exactly the max buffer goes through uncapped.
+  const nvstx_range_t exact{r, 64, 1u << 20};
+  std::memset(mem + 64, 0, 64);
+  op = dz_op(&in, &exact, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && c[0].bytes_out == 13 && std::memcmp(mem + 64, kLz4Out, 13) == 0);
+  CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
+  CHECK(T.region_deregister(r, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
+// A malformed input fails in the device: an error completion without fence proof, so no QUIESCED and the region
+// stays pinned (INV-FFI-08); paired with a good task on the same engine. Quarantines memory: runs in the late group.
+void test_decompress_error_completion() {
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_COMPRESS, 8);
+  static Cbuf bad, good;
+  bad.init(kLz4Bad, sizeof kLz4Bad);
+  good.init(kLz4, sizeof kLz4);
+  nvstx_handle_t task{};
+  const nvstx_range_t bad_in{bad.r, 0, sizeof kLz4Bad}, bad_out{bad.r, 64, 64};
+  nvstx_op_t op = dz_op(&bad_in, &bad_out, NVSTX_CODEC_LZ4, 5);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_E_DEVICE_ERROR && !is_quiesced(c[0]) && c[0].bytes_out == 0);
+  CHECK(T.region_deregister(bad.r, nullptr) == NVSTX_E_BUSY);  // pinned
+  const nvstx_range_t good_in{good.r, 0, sizeof kLz4}, good_out{good.r, 64, 64};
+  op = dz_op(&good_in, &good_out, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == 13);
+  CHECK(T.region_deregister(good.r, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
 // ---------------------------------------------------------------- teardown never fails open (E3)
 void test_mmap_stop_failure() {
   nvstx_handle_t eng = open_engine();
@@ -429,6 +573,62 @@ void test_fence_unproven() {
   CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
+// ---------------------------------------------------------------- the completion ring after a fence (#1453 L3)
+// A STOP fence quarantines tasks the device still holds; they stay allocated in DOCA while new tasks of the other EC
+// type (DOCA keeps a pool per task type) join them. One progress call may deliver all of them, so the ring must hold
+// every configured pool: no completion is lost. Quarantines memory: runs in the late group.
+void test_ring_holds_every_pool() {
+  constexpr uint32_t N = 4;
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_EC, N);
+  static Stripe good[N], held[N];
+  nvstx_handle_t task{};
+  for (uint32_t i = 0; i < N; ++i) {
+    good[i].init(4, 60 + i);
+    held[i].init(4, 70 + i);
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, good[i].blk, 4, good[i].blk + 4, 2, 4, 2);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).size() == N);  // parity for the decodes below
+  // N encodes held in the device, then STOP: FENCE_UNPROVEN, quarantined, still allocated in DOCA.
+  fake_doca::controls().hold = 1;
+  for (uint32_t i = 0; i < N; ++i) {
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, held[i].blk, 4, held[i].blk + 4, 2, 4, 2);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).empty() && fake_doca::live_tasks() == static_cast<int>(N));
+  nvstx_fence_result_t fr;
+  std::memset(&fr, 0, sizeof fr);
+  fr.hdr.struct_size = sizeof fr;
+  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_STOP, &fr, nullptr) == NVSTX_E_FENCE_UNPROVEN && fr.tasks_synthesized == N);
+  CHECK(poll_all(eng).size() == N);  // the synthesized completions
+  // N decodes (the recover pool) join them in the device.
+  for (uint32_t i = 0; i < N; ++i) {
+    const nvstx_range_t in[4] = {good[i].blk[0], good[i].blk[2], good[i].blk[3], good[i].blk[4]};
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_DECODE, in, 4, good[i].blk + 6, 1, 4, 2, 0x1Du, 0x02u);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  CHECK(poll_all(eng).empty() && fake_doca::live_tasks() == static_cast<int>(2 * N));
+  // One progress call delivers all 2N: every decode completes exactly once; the late encodes are released silently.
+  fake_doca::controls().batch = 1;
+  fake_doca::controls().hold = 0;
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  fake_doca::controls().batch = 0;
+  uint32_t ok = 0;
+  for (const nvstx_completion_t &x : c) ok += (x.status == NVSTX_OK && is_quiesced(x) && x.bytes_out == B) ? 1 : 0;
+  CHECK(c.size() == N && ok == N);
+  if (c.size() != N || ok != N)
+    for (const nvstx_completion_t &x : c)
+      std::printf("DIAG ring: status=%d flags=0x%x bytes_out=%llu corr=%llu\n", static_cast<int>(x.status), x.flags,
+                  static_cast<unsigned long long>(x.bytes_out), static_cast<unsigned long long>(x.correlation_id));
+  for (uint32_t i = 0; i < N; ++i) CHECK(std::memcmp(good[i].mem + 6 * B, good[i].mem + B, B) == 0);
+  CHECK(fake_doca::live_tasks() == 0);
+  for (uint32_t i = 0; i < N; ++i) {
+    CHECK(T.region_deregister(good[i].r, nullptr) == NVSTX_OK);
+    CHECK(T.region_deregister(held[i].r, nullptr) == NVSTX_E_BUSY);  // quarantined for good
+  }
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
 // ---------------------------------------------------------------- close while the device still holds a task (E2)
 void test_close_with_task_in_device() {
   nvstx_handle_t eng = open_engine();
@@ -477,6 +677,8 @@ int main() {
     test_submit_failures();
     test_delayed_and_batched();
     test_drain_waits();
+    test_decompress();
+    test_decompress_large_destination();
     // These quarantine memory on purpose (their regions are never freed), so they run last. What they keep is the
     // contract (INV-FFI-06/08/09: nothing the device may still use is freed), so LeakSanitizer ignores allocations
     // made inside them only; the cases above run with leak detection on, and the fake's counters check them too.
@@ -484,8 +686,10 @@ int main() {
     __lsan_disable();
 #endif
     test_error_completion();
+    test_decompress_error_completion();
     test_mmap_stop_failure();
     test_fence_unproven();
+    test_ring_holds_every_pool();
     test_close_with_task_in_device();
 #ifdef NVSTX_TEST_LSAN
     __lsan_enable();

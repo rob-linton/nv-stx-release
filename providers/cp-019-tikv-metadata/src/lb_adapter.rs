@@ -21,7 +21,7 @@
 //! [`CredentialAuthority`], which alone opens the sealed secret.
 
 use core::future::Future;
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,12 +38,11 @@ use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
     PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES,
-    StripeScope,
+    StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    BucketPolicyState, CredentialAnswer, GuardRead, MembershipFact, NamespaceAuthorityView,
-    PolicyStateAnswer, ReadAudit, SigningKey,
+    BucketPolicyState, CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey,
 };
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
@@ -56,18 +55,11 @@ use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::generation::{
-    NamespaceEpoch, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
-};
-use nv_stx_types::id::{
-    BucketId, ClusterId, CredentialId, EndpointId, NamespaceProfileId, NodeId, PrincipalId,
-};
-use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
-use nv_stx_types::profile::TrustClass;
+use nv_stx_types::generation::PolicyGeneration;
+use nv_stx_types::id::{BucketId, ClusterId, CredentialId, EndpointId, NodeId, PrincipalId};
+use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::topology::InstanceRef;
-use nv_stx_types::{
-    NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
-};
+use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole};
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
@@ -81,9 +73,8 @@ mod resolve;
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
-/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
-/// path; not an adapter operation.
-#[cfg(feature = "bed-config-source")]
+/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a read beside the adapter, in every build, sharing its
+/// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
 use zeroize::Zeroizing;
@@ -111,6 +102,12 @@ pub trait ServiceAssignments: Send + Sync {
 
 /// One read-only snapshot of the metadata store: every read sees one timestamp (SEAM-03 §3.16 skeleton item (d)).
 pub trait PolicySnapshot: Send {
+    /// S6.22 slice A: the fresh TSO this snapshot reads at, when it took one of its own (a write's order stamp is taken
+    /// from it); `None` for a pinned, leased or in-memory snapshot, which never orders a write.
+    fn read_ts(&self) -> Option<u64> {
+        None
+    }
+
     /// The stored value of `key`, or `None` when it has no record.
     ///
     /// # Errors
@@ -142,6 +139,24 @@ pub trait PolicySnapshot: Send {
         }
     }
 
+    /// `key`'s stored value decoded as an `R` with every §3.5 check (`authority::decode_record`), or `None` when it
+    /// has no record. The default reads the bytes and decodes them; a leased entry (S6 B1) decodes each of its own
+    /// values once and answers later GETs from that (R2b), so a decode is never served past the entry's lease.
+    ///
+    /// # Errors
+    /// The store's failure class, or the decode's refusal.
+    fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        async move {
+            match self.get(key.clone()).await? {
+                None => Ok(None),
+                Some(bytes) => crate::authority::decode_record::<R>(&key, &bytes).map(Some),
+            }
+        }
+    }
+
     /// At most `limit` stored `(key, value)` pairs in `[start, end)`, in key order, at the snapshot's timestamp. The
     /// caller builds both bounds with `nv_stx_metadata`'s typed key builder (`list::HeadScan`), inside one family
     /// header (SEAM-03 INV-MD-07).
@@ -158,6 +173,10 @@ pub trait PolicySnapshot: Send {
 
 /// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
 impl<P: PolicySnapshot> PolicySnapshot for &mut P {
+    fn read_ts(&self) -> Option<u64> {
+        (**self).read_ts()
+    }
+
     fn get(
         &mut self,
         key: Vec<u8>,
@@ -171,6 +190,13 @@ impl<P: PolicySnapshot> PolicySnapshot for &mut P {
         max_value_len: usize,
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, MdError>> + Send {
         (**self).get_many(keys, max_value_len)
+    }
+
+    fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        (**self).get_decoded::<R>(key)
     }
 
     fn scan(
@@ -291,69 +317,11 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
     }
 }
 
-/// A principal's facts in one namespace (SEAM-03 0.32 §3.16 "The principal's facts"): what `LookupCredential` adds to
-/// its answer after `derive`. All three come from one (namespace, principal) row of the endpoint's namespace mirror
-/// (OD-MD-29 item (3) until the OD-MD-24 mirror body and SEAM-14's `0x42` NamespaceMembership exist), never from the
-/// administrative `0x04` Principal record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrincipalFacts {
-    /// SEAM-02 §3.6 `PrincipalKind`.
-    pub kind: PrincipalKind,
-    /// SEAM-02 §3.6 `PrincipalHome`. Passed through, except that `lookup_credential` answers a tenant home outside the
-    /// endpoint's tenant as an unknown key (defence in depth); the kernel refuses one too (INV-DM-30).
-    pub home: PrincipalHome,
-    /// `Active` only when the principal and its membership in the namespace are both `Active`.
-    pub membership: MembershipFact,
-}
-
-/// (SEAM-03 0.32, §12 D13) A principal's facts and the `PrincipalMirror(p)` generation that fences them, both read
-/// from one namespace-mirror row at one read. `LookupCredential` answers the generation as `CredentialAnswer` field 10,
-/// and nv-stx-lb binds exactly it as the decision's `PrincipalMirror(p)` pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FencedFacts {
-    pub facts: PrincipalFacts,
-    /// The row's `PrincipalMirror(p)` generation (guard kind `0x0005`); ≥ 1 by type.
-    pub mirror_generation: NonZeroU64,
-}
-
-/// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
-/// which `ReadPolicyState` always reads from NsPolicy stripe 0 at its snapshot. Static configuration, not a snapshot
-/// read; it leaves field by field with the records OD-MD-36 names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamespaceAuthorityStandIn {
-    /// NamespaceDescriptor `0x30`/`0x01` once it has a body.
-    pub profile_id: NamespaceProfileId,
-    pub profile_version: ProfileVersion,
-    /// Only `TrustedInfrastructure` is ever answered (the answer check refuses the other class).
-    pub trust_class: TrustClass,
-    /// NamespaceFence `0x0F` (SEAM-06 §3.17).
-    pub namespace_epoch: NamespaceEpoch,
-    /// A NamespaceDescriptor field once that body is registered.
-    pub storage_format_version: NonZeroU16,
-    /// The ProviderProfile `0x09` body.
-    pub authz_selection: Selection<ProviderRef>,
-    /// SEAM-18 OD-TEL-05's namespace audit policy.
-    pub read_audit: ReadAudit,
-    /// The `ServiceRole::Storage` ProviderProfile `0x09` generation.
-    pub storage_provider_profile_generation: ProviderProfileGeneration,
-}
-
-impl NamespaceAuthorityStandIn {
-    /// The view, with `policy_generation` as read at the snapshot.
-    pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
-        NamespaceAuthorityView {
-            profile_id: self.profile_id,
-            profile_version: self.profile_version,
-            trust_class: self.trust_class,
-            policy_generation,
-            namespace_epoch: self.namespace_epoch,
-            storage_format_version: self.storage_format_version,
-            authz_selection: self.authz_selection.clone(),
-            read_audit: self.read_audit,
-            storage_provider_profile_generation: self.storage_provider_profile_generation,
-        }
-    }
-}
+// (S1.23 P11) `PrincipalFacts`, `FencedFacts` and `NamespaceAuthorityStandIn` live in nv-stx-metadata, beside the one
+// catalog parser that builds them; these paths keep resolving, with the two field types they carry
+pub use nv_stx_metadata::lb_adapter::{
+    FencedFacts, MembershipFact, NamespaceAuthorityStandIn, PrincipalFacts, ReadAudit,
+};
 
 /// The product path's stand-ins: none (SEAM-03 0.25 §3.16 skeleton item (d); lane nv-stx8's condition C1). A build with
 /// neither `test-doubles` nor `bed-config-source` has no other `GuardStandIns`, so its `ReadPolicyState` refuses with
@@ -1365,16 +1333,11 @@ fn malformed() -> NvStxError {
 }
 
 /// Reads `key` in `snap` and decodes it as an `R`, with every §3.5 check (the owner stamp included, INV-MD-05).
-async fn read_record<R: Record, P: PolicySnapshot>(
+async fn read_record<R: Record + Clone + 'static, P: PolicySnapshot>(
     snap: &mut P,
     key: Vec<u8>,
 ) -> Result<Option<R>, MdError> {
-    match snap.get(key.clone()).await? {
-        None => Ok(None),
-        Some(bytes) => Ok(Some(
-            crate::authority::decode_record::<R>(&key, &bytes)?.record,
-        )),
-    }
+    Ok(snap.get_decoded::<R>(key).await?.map(|v| v.record))
 }
 
 /// [`read_record`] for many keys at one timestamp through [`PolicySnapshot::get_many`]: the answers in `keys` order,
@@ -1469,7 +1432,6 @@ impl<S: PolicySnapshot> Prefetch<S> {
     /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones) with the value it was
     /// answered, and hand the list to `sink` when this prefetch is dropped. S6 B1: the values let a read-lease populate
     /// cache only what this very read saw.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn record_reads(&mut self, max: usize, sink: ReadSink) {
         self.reads = Some(ReadLog {
             reads: Vec::new(),
@@ -1508,6 +1470,10 @@ impl<S: PolicySnapshot> Prefetch<S> {
 }
 
 impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
+    fn read_ts(&self) -> Option<u64> {
+        self.snap.read_ts()
+    }
+
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         if let Some(v) = self.cache.get(&key) {
             let v = v.clone();
@@ -1525,6 +1491,21 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
             }
         }
         got
+    }
+
+    async fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        // R2b: only a read the cache does not answer and no log records goes to the snapshot's own typed read (a
+        // leased entry's decode-once); a primed or logged read decodes the bytes `get` answers, as before
+        if self.reads.is_some() || self.cache.contains_key(&key) {
+            return match self.get(key.clone()).await? {
+                None => Ok(None),
+                Some(bytes) => crate::authority::decode_record::<R>(&key, &bytes).map(Some),
+            };
+        }
+        self.snap.get_decoded::<R>(key).await
     }
 
     async fn get_many(

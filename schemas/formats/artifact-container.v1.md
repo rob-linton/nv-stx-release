@@ -77,8 +77,8 @@ production at step 11 (`DEP_PROVENANCE_INVALID`). "That whole schema" includes S
 `artifact_kind` (`bin` when absent): a record with `artifact_kind = "example"` (test tooling, SEAM-01 INV-WS-50) is
 `DEP_ARTIFACT_DIGEST_MISMATCH` in both modes (SEAM-19 0.7 INV-DEP-56; golden `build-record-kind-example`, paired with
 `build-record-kind-bin`). A present `artifact_kind` must be one of the enum's strings: `null` is a schema violation
-(golden `build-record-kind-null`). Entrypoints that are not first-party Rust (`debug-tool`,
-`third-party-runtime`, `native-dependency`) will carry SEAM-01's sibling upstream-build record (its own schema ID,
+(golden `build-record-kind-null`). Entrypoints that are not first-party Rust (`third-party-runtime`,
+`native-dependency`) will carry SEAM-01's sibling upstream-build record (its own schema ID,
 never a wider `build-record.v1`; OD-DEP-30) under the same binding; until SEAM-01 defines that schema they carry no
 record and production relies on provenance.
 

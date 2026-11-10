@@ -31,6 +31,7 @@ use nv_stx_metadata::authority::{
     TestScopeParts, VersionRecordView, Versioned, bucket_content_ranges,
 };
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::destination_grant::GrantDenied;
 use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ManifestRootRef};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
@@ -120,6 +121,7 @@ impl Mem {
                 etag: vec![],
                 last_modified_ns: 1,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 1,
             last_commit_id: vec![0x72; 16],
@@ -175,7 +177,24 @@ impl MemTxn<'_> {
         v: Option<&R>,
         expect: Expect,
     ) -> Result<(), MdError> {
+        // CP-019's rule: a scope writes only the families its purpose's gate admits (P9 9b-1: the bootstrap scope, its
+        // latch only)
+        let op = if v.is_some() {
+            nv_stx_metadata::scope_gate::FamilyOp::Put
+        } else {
+            nv_stx_metadata::scope_gate::FamilyOp::Delete
+        };
+        if !nv_stx_metadata::scope_gate::family_admitted(
+            self.scope.purpose(),
+            R::DOMAIN,
+            R::FAMILY,
+            op,
+        ) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
         let key = k.encode(&self.scope)?;
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero
+        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
@@ -187,8 +206,8 @@ impl MemTxn<'_> {
                     schema_id: R::SCHEMA_ID,
                     schema_version: R::SCHEMA_VERSION,
                     flags: 0,
-                    owner_tenant: *self.scope.tenant_id().unwrap().as_bytes(),
-                    owner_namespace: *self.scope.namespace_id().unwrap().as_bytes(),
+                    owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
+                    owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
                     record_revision: 0,
                     required_caps: Vec::new(),
                     ext: Vec::new(),
@@ -244,8 +263,9 @@ impl GuardedTxn for MemTxn<'_> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
-        if marker.is_none() && !self.writes.is_empty() {
+        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13), unless the scope is self-marked (P9 9b-1)
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.writes.is_empty()
+        {
             return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
         }
         if let Some(m) = &marker {
@@ -794,6 +814,74 @@ fn delete_bucket_refuses_a_bucket_with_a_multipart_upload() {
     assert_eq!(mem.snapshot(), before);
 }
 
+/// q90 Q3 (XO ruling on review M2), two nodes: node X answered a one-sync PUT into the bucket after node B's barrier
+/// passed, so X's committed window row lists the bucket while no object head exists yet. DENY: B's fenced
+/// DeleteBucket refuses `MD_BUCKET_NOT_EMPTY` and writes nothing (the unfenced delete, today's path, frees the
+/// bucket here and X's acknowledged PUT is lost). ALLOW: a row of X listing only another bucket, an absent row and
+/// X's row in another namespace never block it.
+#[test]
+fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let absent = NodeId::from_bytes([0x59; 16]).unwrap();
+    let put_row = |s: &MetadataScope, b: u8| {
+        let key = NodeWindowKey { node: x }.encode(s).unwrap();
+        let row = NodeWindow {
+            node: x.as_bytes().to_vec(),
+            s: 200,
+            mark: 150,
+            buckets: vec![vec![b; 16]],
+            epoch: 1,
+            seen: 0,
+        };
+        let owner = nv_stx_types::NamespaceScope {
+            tenant: s.tenant_id().unwrap(),
+            namespace: s.namespace_id().unwrap(),
+        };
+        let bytes = crate::record_value::encode_owned(&owner, &key, &row).unwrap();
+        (key, bytes)
+    };
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let (k, v) = put_row(&d, 0x30);
+    mem.rows.lock().unwrap().insert(k.clone(), v);
+    let before = mem.snapshot();
+    // DENY: X lists the bucket; nothing changes
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            &[absent, x]
+        ))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: X's row in another namespace lists the same bucket ID, and X's row here lists only another bucket
+    let (kb, vb) = put_row(&scope(B, OWNER, None), 0x30);
+    mem.rows.lock().unwrap().insert(kb, vb);
+    let (k2, v2) = put_row(&d, 0x31);
+    mem.rows.lock().unwrap().insert(k2, v2);
+    block_on(delete_bucket_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        &[absent, x],
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
 #[test]
 fn delete_bucket_never_reaches_another_namespace() {
     let mem = Mem::default();
@@ -991,8 +1079,415 @@ fn put_bucket_policy_never_reaches_another_namespace_or_scope() {
     );
 }
 
+fn versioning<'a>(
+    s: &'a MetadataScope,
+    b: u8,
+    to: Versioning,
+    c: u8,
+) -> PutBucketVersioningRequest<'a> {
+    PutBucketVersioningRequest {
+        scope: s,
+        bucket: bucket(b),
+        to,
+        commit_id: commit(c),
+    }
+}
+
+fn versioning_of(mem: &Mem, s: &MetadataScope, b: u8) -> i32 {
+    mem.get::<BucketRecord>(s, &BucketRecordKey { bucket: bucket(b) })
+        .unwrap()
+        .record
+        .versioning
+}
+
+/// S4.6 slice 1 PRESERVE: the admitted state is stored in the record, and the provider sees the record's state read for
+/// update as `from` (Unversioned on a new bucket, then the state the last write stored).
+#[test]
+fn put_bucket_versioning_stores_the_state_the_provider_admitted() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    let seen = std::sync::Mutex::new(Vec::new());
+    let admit = |from, to| {
+        seen.lock().unwrap().push((from, to));
+        Ok(())
+    };
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Enabled, 0x60),
+        &admit,
+    ))
+    .unwrap();
+    assert_eq!(versioning_of(&mem, &put, 0x30), Versioning::Enabled as i32);
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Suspended, 0x61),
+        &admit,
+    ))
+    .unwrap();
+    assert_eq!(
+        versioning_of(&mem, &put, 0x30),
+        Versioning::Suspended as i32
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Versioning::Unversioned, Versioning::Enabled),
+            (Versioning::Enabled, Versioning::Suspended)
+        ]
+    );
+}
+
+/// S4.6 slice 1 DENY: the provider's refusal is the answer and nothing is written; another namespace's scope is concealed
+/// as absent; a scope of another operation and a state other than Enabled or Suspended are refused before anything is
+/// read (the provider is never asked); a bucket no longer Active is not found. PRESERVE: the owner's scope, after.
+#[test]
+fn put_bucket_versioning_writes_nothing_the_provider_or_the_scope_refuses() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    let refuse_all = |_, _| Err(refuse(err::ERR_UNSUPPORTED));
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&put, 0x30, Versioning::Enabled, 0x60),
+            &refuse_all,
+        ))),
+        err::ERR_UNSUPPORTED
+    );
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let counting = |_, _| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let foreign = scope(B, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&foreign, 0x30, Versioning::Enabled, 0x61),
+            &counting,
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_PUT_BUCKET_POLICY)),
+        scope(A, OWNER, Some(OP_DELETE_BUCKET)),
+    ] {
+        assert_eq!(
+            code(block_on(put_bucket_versioning(
+                &mem,
+                &versioning(&s, 0x30, Versioning::Enabled, 0x62),
+                &counting,
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    for to in [Versioning::Unversioned, Versioning::Unspecified] {
+        assert_eq!(
+            code(block_on(put_bucket_versioning(
+                &mem,
+                &versioning(&put, 0x30, to, 0x63),
+                &counting,
+            ))),
+            md::MD_BOUND_EXCEEDED
+        );
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the provider was asked");
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Enabled, 0x64),
+        &counting,
+    ))
+    .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x65))).unwrap();
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&put, 0x30, Versioning::Suspended, 0x66),
+            &counting,
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+const RELEASE: [u8; 32] = [0xD1; 32];
+
+fn grant_id(g: u8) -> DestinationGrantId {
+    DestinationGrantId::from_bytes([g; 16]).unwrap()
+}
+
+fn new_grant(s: &MetadataScope, b: u8, g: u8, c: u8) -> CreateDestinationGrantRequest<'_> {
+    CreateDestinationGrantRequest {
+        scope: s,
+        bucket: bucket(b),
+        grant: grant_id(g),
+        release_digest: RELEASE,
+        created_ms: 1_000,
+        commit_id: commit(c),
+    }
+}
+
+fn revoke(s: &MetadataScope, b: u8, g: u8, c: u8) -> RevokeDestinationGrantRequest<'_> {
+    RevokeDestinationGrantRequest {
+        scope: s,
+        bucket: bucket(b),
+        grant: grant_id(g),
+        now_ms: 5_000,
+        commit_id: commit(c),
+    }
+}
+
+fn grant_of(mem: &Mem, s: &MetadataScope, g: u8) -> Option<DestinationGrant> {
+    mem.get::<DestinationGrant>(s, &DestinationGrantKey { grant: grant_id(g) })
+        .map(|v| v.record)
+}
+
+/// WP-D2-05 task 2 PR-2 ALLOW: the owner's create writes one `Active` grant of the context's bucket, granted by the
+/// scope's principal at generation 1, which decodes through CP-019's reader and covers the release's output into that
+/// bucket; its revoke stores `Revoked` at generation 2 with `revoked_ms` set, and the grant then covers nothing
+/// (`GrantDenied::Revoked`). A second revoke is `Ok(None)` and writes nothing (idempotent).
+#[test]
+fn a_destination_grant_is_created_covering_and_revoked_once() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    let g = grant_of(&mem, &cg, 0xD8).expect("the grant row");
+    assert_eq!(g.grant_state(), Some(GrantState::Active));
+    assert_eq!(g.generation, 1);
+    assert_eq!(g.bucket, bucket(0x30).as_bytes().to_vec());
+    assert_eq!(g.granted_by, vec![OWNER; 16]);
+    assert_eq!((g.created_ms, g.expires_at_ms, g.revoked_ms), (1_000, 0, 0));
+    assert_eq!(g.covers(&[0x30; 16], &RELEASE, 2_000), Ok(()));
+    // the grant covers only its own bucket and release
+    assert_eq!(
+        g.covers(&[0x31; 16], &RELEASE, 2_000),
+        Err(GrantDenied::OtherBucket)
+    );
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    assert!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x61)
+        ))
+        .unwrap()
+        .is_some(),
+        "the first revoke commits"
+    );
+    let r = grant_of(&mem, &rv, 0xD8).expect("the grant row");
+    assert_eq!(r.grant_state(), Some(GrantState::Revoked));
+    assert_eq!(r.generation, 2);
+    assert_eq!(r.revoked_ms, 5_000);
+    assert_eq!(
+        r.covers(&[0x30; 16], &RELEASE, 6_000),
+        Err(GrantDenied::Revoked)
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x62)
+        ))
+        .unwrap(),
+        None,
+        "the second revoke is idempotent"
+    );
+    assert_eq!(mem.snapshot(), before, "the second revoke wrote nothing");
+}
+
+/// WP-D2-05 task 2 PR-2 DENY: a revoke naming a grant of another bucket of the namespace is concealed exactly like an
+/// absent grant (`ERR_CONCEALED_NOT_FOUND`) and leaves the row unchanged; an absent grant, and the grant under another
+/// namespace's scope, are not found; a scope of another operation is `MD_SCOPE_VIOLATION` before anything is read; a
+/// create on a bucket no longer `Active`, or another namespace's, is not found. PRESERVE: the owner's revoke on the
+/// grant's own bucket, after.
+#[test]
+fn a_destination_grant_is_never_revoked_through_another_bucket_or_scope() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    block_on(create_bucket(&mem, &create(&c, 0x31, b"other", 0x51))).unwrap();
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    let before = mem.snapshot();
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    // another bucket's grant: concealed, the row unchanged
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x31, 0xD8, 0x61)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // an absent grant
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD9, 0x62)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // the grant ID under another namespace's scope is another key, where no row is
+    let foreign = scope(B, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&foreign, 0x30, 0xD8, 0x63)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // a scope of another operation, on either entry point
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_DELETE_BUCKET)),
+        scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT)),
+    ] {
+        assert_eq!(
+            code(block_on(revoke_destination_grant(
+                &mem,
+                &revoke(&s, 0x30, 0xD8, 0x64)
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&rv, 0x30, 0xDA, 0x65)
+        ))),
+        md::MD_SCOPE_VIOLATION
+    );
+    // a create in another namespace's scope does not find the bucket
+    let foreign_create = scope(B, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&foreign_create, 0x30, 0xDB, 0x66)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    assert_eq!(
+        grant_of(&mem, &rv, 0xD8).map(|g| g.grant_state()),
+        Some(Some(GrantState::Active))
+    );
+    // a bucket no longer Active takes no new grant
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, 0x31, 0x67))).unwrap();
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&cg, 0x31, 0xDC, 0x68)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // PRESERVE: the owner's revoke on the grant's own bucket
+    assert!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x69)
+        ))
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// S6.25 (F) ruling 2 (`principal()` is `Option`), DENY: a grant scope (OutboxScan or FeedDelivery, which names no
+/// principal) never creates a bucket or a destination grant: `create_bucket` refuses it at the purpose check, and the
+/// two stages themselves, reached past that check, refuse a principal-less scope fail-closed (`MD_SCOPE_VIOLATION`),
+/// nothing written. ALLOW on the same store: the principal's scope creates both, owned and granted by that principal.
+#[test]
+fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_still_does() {
+    let mem = Mem::default();
+    let grant_scope = |purpose| {
+        MetadataScope::for_grant_test(
+            TenantId::from_bytes([1; 16]).unwrap(),
+            NamespaceId::from_bytes([A; 16]).unwrap(),
+            purpose,
+            Some("dev-gate/object.committed"),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    };
+    let staged = |s: &MetadataScope, grant: bool| {
+        block_on(async {
+            let mut t = mem
+                .begin(s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let r = if grant {
+                stage_create_grant(&mut t, &new_grant(s, 0x30, 0xD8, 0x61)).await
+            } else {
+                stage_create(&mut t, &create(s, 0x31, b"other", 0x51)).await
+            };
+            let _ = t.rollback().await;
+            r.map(|_| ())
+        })
+    };
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        let g = grant_scope(purpose);
+        assert_eq!(
+            code(block_on(create_bucket(
+                &mem,
+                &create(&g, 0x30, b"photos", 0x50)
+            ))),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} create_bucket"
+        );
+        assert_eq!(
+            code(staged(&g, false)),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} stage_create"
+        );
+    }
+    assert!(mem.snapshot().is_empty(), "nothing written");
+    // ALLOW: the principal's scope creates the bucket
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    // DENY: with the bucket present, a grant scope's destination-grant stage still refuses (no grantor)
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        assert_eq!(
+            code(staged(&grant_scope(purpose), true)),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} stage_create_grant"
+        );
+    }
+    assert_eq!(mem.snapshot(), before, "nothing written");
+    // ALLOW: the principal's scope creates the grant, granted by that principal
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    assert_eq!(
+        grant_of(&mem, &cg, 0xD8).unwrap().granted_by,
+        vec![OWNER; 16]
+    );
+}
+
 // CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3). `#[cfg(test)]` on the declaration
 // itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
 #[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
+
+// The first-tenant latch's unit half reuses it too (P9 9b-1)
+#[cfg(test)]
+#[path = "first_tenant_tests.rs"]
+mod first_tenant;

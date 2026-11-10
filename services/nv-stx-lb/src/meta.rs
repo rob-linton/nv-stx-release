@@ -348,7 +348,7 @@ fn live_place(turn: usize, n: usize, lost: impl Fn(usize) -> bool) -> usize {
 
 impl MetaClient {
     /// A client on `session` alone.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn new(session: Client) -> MetaClient {
         Self::over(vec![session]).unwrap_or_else(|| unreachable!("one session"))
     }
@@ -376,6 +376,13 @@ impl MetaClient {
         };
         l.store(true, std::sync::atomic::Ordering::Release);
         true
+    }
+
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.lost
+            .iter()
+            .any(|l| l.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Puts `session` in place `i` (a re-established session in a lost one's place). `false` when there is no place
@@ -438,7 +445,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: the C2 round trip, session queueing included, as the child span `meta.lookup_credential`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -485,7 +492,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: as `meta.lookup_credential`, the child span `meta.read_policy_state`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -535,13 +542,17 @@ impl MetaClient {
                 "the ResolveRead request is outside its SEAM-03 shape",
             )
         })?;
+        // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
                 method::RESOLVE_READ,
                 proto::envelope::Body::ResolveRead(body),
             )
-            .await?;
+            .await;
+        timer.end("meta.resolve_read", bytes.is_ok());
+        let bytes = bytes?;
         wire::decode_lb_read_plan(&bytes, req.window_pages).map_err(|_| {
             fail(
                 method::RESOLVE_READ,
@@ -882,6 +893,7 @@ impl CredentialFetch for MetaCredentialFetch<'_> {
     }
 }
 
-// The session tests build their envelopes from these tests' golden readers.
+// The session tests build their envelopes from these tests' golden readers (both on the bed's harness).
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 pub(crate) mod tests;

@@ -12,11 +12,14 @@
 //! idempotency, partial outcomes and the other surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
+pub mod backoff;
 mod code;
 mod deadline;
 mod effect;
 mod error;
 mod generated;
+/// The §3.16 binding tuple `binding_digest` hashes (the input encoding; the caller hashes).
+pub mod idempotency;
 pub mod map;
 mod reconcile;
 pub mod registry;

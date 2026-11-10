@@ -6,7 +6,12 @@
 //! add or update a record in one ([`tools`]). Each runs one `nv-stxctl` verb as a child per call ([`child`]). That gives CLI/MCP parity by construction: the
 //! same verb, the same profile and token store, and the CLI's own exit code mapped through one table to the SEAM-20
 //! kinds it stands for (per SEAM-20 §3.26, [`exit`]). The adapter holds no password or token, and the child's output
-//! reaches the model only inside a fixed untrusted-data wrapper (per SEAM-18 INV-TEL-37, [`protocol`]).
+//! reaches the model only inside an untrusted-data wrapper whose start and end lines carry a per-call OS nonce (per
+//! SEAM-18 INV-TEL-37, [`protocol`]).
+//!
+//! Slice 2 serves calls concurrently (at most 8 in flight; `ping`, `initialize` and `tools/list` never wait behind a
+//! call) and honours MCP `notifications/cancelled`: the call's whole child process group is killed and the call is
+//! never answered. EOF on stdin cancels every call in flight and exits 0.
 //!
 //! Usage: `nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds>]`. The program is `--nv-stxctl`, else
 //! `NV_STX_CTL`, else `nv-stxctl` on `PATH`.
@@ -108,8 +113,8 @@ fn main() -> ExitCode {
         env,
     };
     let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    match protocol::serve(&mut stdin, &mut stdout, &cfg) {
+    // `Stdout`, not a lock: workers write responses from their own threads, through the server's one writer lock
+    match protocol::serve(&mut stdin, std::io::stdout(), &cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(stderr, "nv-stx-pdk-mcp: stdio failed: {}", e.kind());

@@ -25,7 +25,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 142; // 1 ABI-basis golden in reference v12 (plugin-worker-rpc, ruling R2); 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
+const CASES: usize = 143; // 2 step-7 dependency goldens in reference v13 (dependency-supplied-plugin and -profile, PR/agent-supplied-deps); operator ruling q78: the 2 debug-tool goldens replaced by 1 retired-kind golden; 1 ABI-basis golden in reference v12 (plugin-worker-rpc, ruling R2); 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
 const POLICIES: usize = 3;
 /// The ceilings file a run names by default (reference v11): the interim node ceilings.
 const DEFAULT_CEILINGS: &str = "ceilings-node.json";
@@ -169,6 +169,18 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
         .get("policy")
         .and_then(Value::as_str)
         .map(|p| TrustPolicy::from_json(&std::fs::read(d.join(p)).unwrap()).unwrap());
+    run_with(blob, r, d, pf, budget, policy)
+}
+
+/// [`run`] with the trust policy given instead of the run's `policy` file.
+fn run_with(
+    blob: &[u8],
+    r: &Value,
+    d: &Path,
+    pf: &PlatformFacts,
+    budget: u64,
+    policy: Option<TrustPolicy>,
+) -> Outcome {
     let mode = match r["mode"].as_str().unwrap() {
         "production" => AdmissionMode::Production,
         _ => AdmissionMode::Development {
@@ -402,5 +414,118 @@ fn ct_dep_61_policy_loads_match_the_reference() {
             Err(_) => "policy_invalid",
         };
         assert_eq!(got, want.as_str().unwrap(), "{name}");
+    }
+}
+
+/// A policy written before `debug-tool` was retired: `debug-tool` added to every publisher's `allowed_kinds` and
+/// `allowed_classes`, plus one publisher that allowed nothing else.
+fn with_retired_debug_tool(bytes: &[u8]) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(bytes).unwrap();
+    let pubs = v["publishers"].as_array_mut().unwrap();
+    for p in pubs.iter_mut() {
+        p["allowed_kinds"]
+            .as_array_mut()
+            .unwrap()
+            .push("debug-tool".into());
+        p["allowed_classes"]
+            .as_array_mut()
+            .unwrap()
+            .push("debug-tool".into());
+    }
+    if let Some(first) = pubs.first().cloned() {
+        let mut only = first;
+        only["publisher_id"] = "q78-retired-only".into();
+        only["allowed_kinds"] = serde_json::json!(["debug-tool"]);
+        only["allowed_classes"] = serde_json::json!(["debug-tool"]);
+        pubs.push(only);
+    }
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Operator ruling q78 (XO: #1627 review M1 as HIGH). DENY: a policy naming the retired `debug-tool` still loads, the
+/// retired entries are skipped and never allowed (a debug-tool package stays refused), and an unknown kind still
+/// fails the whole policy. ALLOW: every other golden verdict under that policy equals the verdict under the original,
+/// so a card holding an old pre-release policy keeps verifying packages without a reprovision.
+#[test]
+fn a_policy_naming_the_retired_debug_tool_loads_and_allows_only_the_rest() {
+    let d = dir();
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+        .map(|n| n.trim_end_matches(".expect.json").to_owned())
+        .collect();
+    names.sort();
+    let (mut compared, mut oks, mut retired_refused) = (0usize, 0usize, 0usize);
+    for name in &names {
+        let blob = std::fs::read(d.join(format!("{name}.nvx"))).unwrap();
+        let meta = json(&d.join(format!("{name}.expect.json")));
+        for r in meta["runs"].as_array().unwrap() {
+            let Some(file) = r.get("policy").and_then(Value::as_str) else {
+                continue;
+            };
+            let bytes = std::fs::read(d.join(file)).unwrap();
+            let original = TrustPolicy::from_json(&bytes).unwrap();
+            let old = with_retired_debug_tool(&bytes);
+            let loaded = TrustPolicy::from_json(&old)
+                .unwrap_or_else(|e| panic!("{file} with debug-tool must still load: {e:?}"));
+            // the retired entries are gone and the retired-only publisher is dropped: what is allowed is unchanged
+            assert_eq!(loaded.publishers, original.publishers, "{file}");
+            assert!(original.retired_skipped.is_empty(), "{file}");
+            // two entries per publisher, plus the retired-only publisher's two and its drop (none with no publisher)
+            let n = original.publishers.len();
+            let want_skipped = if n == 0 { 0 } else { 2 * n + 3 };
+            assert_eq!(
+                loaded.retired_skipped.len(),
+                want_skipped,
+                "{file}: {:?}",
+                loaded.retired_skipped
+            );
+            assert_eq!(
+                loaded
+                    .retired_skipped
+                    .contains(&"q78-retired-only: dropped".to_owned()),
+                n > 0,
+                "{file}"
+            );
+            let pf_file = platform_file(r);
+            let pf = platform(&d, pf_file);
+            let budget = json(&d.join(pf_file))["staging_budget_bytes"]
+                .as_u64()
+                .unwrap();
+            let want = run_with(&blob, r, &d, &pf, budget, Some(original));
+            let got = run_with(&blob, r, &d, &pf, budget, Some(loaded));
+            assert_eq!(
+                (&got.expect, got.step, &got.digest),
+                (&want.expect, want.step, &want.digest),
+                "{name} under {file} with debug-tool"
+            );
+            compared += 1;
+            if got.expect == "ok" {
+                oks += 1;
+            }
+            if name == "retired-kind-debug-tool" {
+                assert_ne!(got.expect, "ok", "a debug-tool package is never admitted");
+                retired_refused += 1;
+            }
+        }
+    }
+    assert!(compared > 0 && oks > 0, "compared {compared}, ok {oks}");
+    assert_eq!(
+        retired_refused, 1,
+        "the retired-kind fixture ran under the policy"
+    );
+    // fail closed is unchanged: an unknown (never valid) kind or class still fails the whole policy
+    let bytes = std::fs::read(d.join("policy-fixture.json")).unwrap();
+    for field in ["allowed_kinds", "allowed_classes"] {
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        v["publishers"][0][field]
+            .as_array_mut()
+            .unwrap()
+            .push("firmware".into());
+        assert!(
+            TrustPolicy::from_json(&serde_json::to_vec(&v).unwrap()).is_err(),
+            "{field}: firmware"
+        );
     }
 }

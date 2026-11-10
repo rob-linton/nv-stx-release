@@ -10,6 +10,13 @@ publish.workspace = true
 # D36 client SigV4 signer (src/sigv4.rs): HMAC-SHA256 and SHA-256 only, the one crypto provider (INV-WS-10)
 aws-lc-rs = { workspace = true }
 nv-stx-testkit = { workspace = true }
+# WP-D4-01 task 3 (src/lab_inventory.rs): the CT-DEP-43 preflight itself, `bom::BomExpectation` and `bom::preflight`
+# (SEAM-19 §3.27), so the lab-inventory record judges a card with the agent's comparison, never a copy. L1, which a
+# test-tier crate may name (SEAM-01 §3.3); nothing here enters a release graph.
+nv-stx-config = { workspace = true }
+# the strict `scenario.toml` v1 type (src/scenario/; WP-D1-09 task 1): `deny_unknown_fields` derives. serde with
+# `derive` is already in this crate's graph through nv-stx-testkit, so the edge adds no crate and no feature.
+serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 # D36 T1 load driver and null sink (src/s3load/): async I/O and TLS on aws-lc-rs (INV-WS-10); md-5 only for the S3

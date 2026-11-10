@@ -13,11 +13,22 @@
 )]
 
 use super::*;
+// (S1.23 P6) the parser's types moved to `catalog`; the tests still build the same documents and stand-ins
+use crate::lb_adapter::PrincipalFacts;
 use crate::token_seal::{Expect, TokenSealer};
+use core::num::NonZeroU16;
 use nv_stx_auth::s3cred::seal::seal_secret;
+use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::LeafUsage;
+use nv_stx_metadata::lb_adapter::{MembershipFact, ReadAudit};
+use nv_stx_types::Selection;
 use nv_stx_types::ServiceRole;
+use nv_stx_types::generation::{
+    InstanceGeneration, NamespaceEpoch, ProfileVersion, ProviderProfileGeneration,
+};
+use nv_stx_types::id::{InstanceId, NamespaceId, NamespaceProfileId, TenantId};
 use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::token::{TokenHeader, TokenKind};
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -26,6 +37,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, UnixTime};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::time::Duration;
 
 const NOW_S: u64 = 1_800_000_000;
@@ -948,6 +960,29 @@ fn assigned_namespaces_answer_only_the_asked_nodes_rows() {
         src.assigned_namespaces(&NodeId::from_bytes([0x4E; 16]).unwrap())
             .is_empty()
     );
+}
+
+#[test]
+fn namespaces_lists_the_files_namespaces_whatever_the_assignment_rows_say() {
+    // bed run hbed (9 November 2026): the rows named only the lb's node, so the storage start-time checks that took
+    // the pool node's assigned namespaces saw none; `namespaces()` is the file's whole namespaces[] list
+    let d = Dir::new("all-ns");
+    let (token, seal) = keys(&d);
+    let mut v = doc(&token, &seal);
+    v["assignments"] = serde_json::json!([{
+        "node": NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+        "tenant": scope().tenant.to_text(),
+        "namespace": scope().namespace.to_text(),
+    }]);
+    let src = load(&v).unwrap();
+    assert!(
+        src.assigned_namespaces(&NodeId::from_bytes([0x4E; 16]).unwrap())
+            .is_empty()
+    );
+    let all = src.namespaces();
+    assert!(all.contains(&scope()), "{all:?}");
+    let listed = v["namespaces"].as_array().map_or(0, Vec::len);
+    assert_eq!(all.len(), listed);
 }
 
 #[test]

@@ -103,6 +103,23 @@ impl ExtError {
             ExtError::WorkerUnauthenticated => "EXT_WORKER_UNAUTHENTICATED",
         }
     }
+
+    /// The registered code a host refuses a request with when a metadata gate failed with `self` (the same mapping
+    /// nv-stx-storage's `put.admit` uses): a missing provider, a missed deadline, a crashed worker, a suspended or
+    /// revoked binding and a capability refusal keep their own code; every other failure is unavailable. A failed
+    /// gate is never reported as the veto's `EXT_HOOK_DENIED`, and none of them is a pass (INV-EXT-18, INV-EXT-39).
+    pub fn gate_refusal(self) -> nv_stx_errors::ErrorCode {
+        use nv_stx_errors::ext;
+        match self {
+            ExtError::ProviderMissing => ext::EXT_PROVIDER_MISSING,
+            ExtError::HookTimeout => ext::EXT_HOOK_TIMEOUT,
+            ExtError::WorkerCrashed => ext::EXT_WORKER_CRASHED,
+            ExtError::BindingSuspended => ext::EXT_BINDING_SUSPENDED,
+            ExtError::BindingRevoked => ext::EXT_BINDING_REVOKED,
+            ExtError::CapabilityDenied => ext::EXT_CAPABILITY_DENIED,
+            _ => ext::EXT_PROVIDER_UNAVAILABLE,
+        }
+    }
 }
 
 impl std::fmt::Display for ExtError {
@@ -139,6 +156,29 @@ mod tests {
                 doc.contains(&format!("`{}`", e.code_name())),
                 "{e} is not a SEAM-16 §6.1 code"
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_gate_keeps_its_cause_is_registered_and_is_never_the_veto() {
+        use nv_stx_errors::ext;
+        assert_eq!(ExtError::HookTimeout.gate_refusal(), ext::EXT_HOOK_TIMEOUT);
+        assert_eq!(
+            ExtError::WorkerCrashed.gate_refusal(),
+            ext::EXT_WORKER_CRASHED
+        );
+        assert_eq!(
+            ExtError::ProviderMissing.gate_refusal(),
+            ext::EXT_PROVIDER_MISSING
+        );
+        assert_eq!(
+            ExtError::HookError.gate_refusal(),
+            ext::EXT_PROVIDER_UNAVAILABLE
+        );
+        for e in ExtError::ALL {
+            let c = e.gate_refusal();
+            assert_ne!(c, ext::EXT_HOOK_DENIED, "{e:?}");
+            assert!(nv_stx_errors::registry::lookup(c).is_some(), "{e:?}");
         }
     }
 }

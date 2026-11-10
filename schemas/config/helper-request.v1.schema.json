@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/helper-request.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx privileged helper request /run/nv-stx/helper/queue/<request_id>.json (SEAM-19 §3.6)",
+  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries unit_control (S1.18 slice 2a), install_release and activate_generation (S1.7, SEAM-19 owner rulings Q1-Q3 of 10 November 2026: no staged_dir, the target an installation of the closed hostable list, the role kind reserved and refused); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch; InstallRelease and ActivateGeneration: the epoch, the verified staged manifest and, for activation, the expected current generation).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "request_id", "node_id", "journal_seq", "expected_development_epoch", "action"],
+  "properties": {
+    "schema": { "const": "nv-stx.helper-request.v1" },
+    "request_id": { "description": "SEAM-02 OperationId text; the file is <request_id>.json.", "type": "string", "pattern": "^op_[0-9a-z]{26}$" },
+    "node_id": { "description": "SEAM-02 NodeId text.", "type": "string", "pattern": "^nd_[0-9a-z]{26}$" },
+    "journal_seq": { "description": "The host-journal record that authorized the action.", "type": "integer", "minimum": 1 },
+    "expected_development_epoch": { "description": "OD-DEP-12; refused unless equal to the persisted epoch.", "type": "integer", "minimum": 1 },
+    "action": {
+      "oneOf": [
+        { "$ref": "#/$defs/unit_control" },
+        { "$ref": "#/$defs/install_release" },
+        { "$ref": "#/$defs/activate_generation" }
+      ]
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "unit_control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "unit", "op", "expected_release"],
+      "properties": {
+        "verb": { "const": "unit_control" },
+        "unit": { "type": "string", "maxLength": 128, "pattern": "^nv-stx-[a-z0-9@-]+\\.(service|socket)$" },
+        "op": { "enum": ["start", "stop", "restart", "reload", "reload_dropins"] },
+        "expected_release": { "$ref": "#/$defs/digest" },
+        "instance_token": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "install_release": {
+      "description": "Copy the verified staged tree of artifact into releases/<hex>/. No path: the helper derives packages/staged/<artifact>/ and <artifact>.manifest.json itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "artifact"],
+      "properties": {
+        "verb": { "const": "install_release" },
+        "artifact": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "activate_generation": {
+      "description": "Point installations/<instance>/active at releases/<hex> and write generation n + 1, where generation is the expected current n (absent = 0).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "target", "artifact", "generation"],
+      "properties": {
+        "verb": { "const": "activate_generation" },
+        "target": { "$ref": "#/$defs/activation_target" },
+        "artifact": { "$ref": "#/$defs/digest" },
+        "generation": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      }
+    },
+    "activation_target": {
+      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order. The role kind is reserved and refused in v1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["installation"],
+      "properties": {
+        "installation": { "enum": ["cp-023", "cp-020"] }
+      }
+    }
+  }
+}

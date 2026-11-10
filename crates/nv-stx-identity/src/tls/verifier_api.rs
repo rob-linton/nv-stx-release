@@ -71,14 +71,20 @@ pub enum VerifierCaller {
     /// A card's `agent` `svc` leaf, chained to the verifier's development root, for an associated node:
     /// `RequestServiceAdmission` only (WP-D3-17 slice 2, XO ruling (i)).
     Agent(NodeId),
+    /// An associated node's `lb` or `storage` `svc` leaf under the same root: the revocation feed only
+    /// (`GetRevocationSnapshot`, `WatchRevocations`; S4.17 (a1), XO ruling (2)). No other `svc` role is a caller.
+    FeedReader(NodeId, ServiceRole),
 }
+
+/// The `svc` roles that read the feed as [`VerifierCaller::FeedReader`] (S4.17 (a1)): the data-path consumers.
+pub const FEED_READER_ROLES: [ServiceRole; 2] = [ServiceRole::Lb, ServiceRole::Storage];
 
 impl VerifierCaller {
     /// The node the session acts for.
     pub fn node(&self) -> NodeId {
         match self {
             VerifierCaller::Mk(pin) => pin.node_id,
-            VerifierCaller::Agent(node) => *node,
+            VerifierCaller::Agent(node) | VerifierCaller::FeedReader(node, _) => *node,
         }
     }
 }
@@ -154,12 +160,19 @@ impl MkPinnedClientVerifier {
                 .ok()?;
         let uri = svc_uri_of(leaf.as_ref()).ok()?;
         let node = uri.node();
-        // XO ruling (i): the agent leaf of an associated node in this domain, and nothing else
-        (uri.role() == ServiceRole::Agent
-            && uri.trust_domain() == agents.trust_domain
-            && uri.qualifier().is_none()
-            && self.associations.iter().any(|p| p.node_id == node))
-        .then_some(VerifierCaller::Agent(node))
+        // SEAM-13 INV-ID-44: an associated node's leaf in this domain, unqualified, and only these roles: the agent
+        // (XO ruling (i)) and the feed readers lb and storage (S4.17 (a1)); every other role is refused
+        if uri.trust_domain() != agents.trust_domain
+            || uri.qualifier().is_some()
+            || !self.associations.iter().any(|p| p.node_id == node)
+        {
+            return None;
+        }
+        match uri.role() {
+            ServiceRole::Agent => Some(VerifierCaller::Agent(node)),
+            r if FEED_READER_ROLES.contains(&r) => Some(VerifierCaller::FeedReader(node, r)),
+            _ => None,
+        }
     }
 }
 
@@ -243,10 +256,13 @@ pub fn verifier_api_server_config(
 }
 
 /// The `verifier.api` server-certificate check of a caller: the chain verifies to `anchors` with serverAuth at the
-/// handshake time, and the leaf's URI names role `verifier` in `trust_domain`.
+/// handshake time, and the leaf's URI names role `verifier` in `trust_domain` (and, built with
+/// [`VerifierServerCheck::for_node`], the one verifier member's `node`: SEAM-13 §3.3 item 8 (r11), an answer counts for
+/// voter M only over a session whose server leaf names M's node).
 pub struct VerifierServerCheck {
     anchors: Vec<TrustAnchor<'static>>,
     trust_domain: String,
+    node: Option<NodeId>,
 }
 
 impl fmt::Debug for VerifierServerCheck {
@@ -254,6 +270,7 @@ impl fmt::Debug for VerifierServerCheck {
         f.debug_struct("VerifierServerCheck")
             .field("anchors", &self.anchors.len())
             .field("trust_domain", &self.trust_domain)
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -264,6 +281,15 @@ impl VerifierServerCheck {
         Self {
             anchors,
             trust_domain: trust_domain.to_owned(),
+            node: None,
+        }
+    }
+
+    /// [`VerifierServerCheck::new`] for one verifier member's endpoint: the leaf's URI must also name `node`.
+    pub fn for_node(anchors: Vec<TrustAnchor<'static>>, trust_domain: &str, node: NodeId) -> Self {
+        Self {
+            node: Some(node),
+            ..Self::new(anchors, trust_domain)
         }
     }
 
@@ -300,6 +326,12 @@ impl ServerCertVerifier for VerifierServerCheck {
             .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
         // The server is the `svc` leaf `verifier` of the expected trust domain (SEAM-13 §3.13).
         if uri.role() != ServiceRole::Verifier || uri.trust_domain() != self.trust_domain {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        // SEAM-13 INV-ID-10: (r11) a member-bound session is that member's own endpoint, or no answer counts for it
+        if self.node.is_some_and(|n| uri.node() != n) {
             return Err(Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ));

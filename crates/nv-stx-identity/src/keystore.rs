@@ -21,11 +21,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use aws_lc_rs::encoding::AsDer;
+use aws_lc_rs::encoding::{AsBigEndian, AsDer};
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+use rustls::crypto::hpke::{EncapsulatedSecret, Hpke, HpkePrivateKey};
 /// The zeroizing buffer of [`ServiceKeyStore::derive_secret`], re-exported so a consumer holds derived secrets and
 /// other key-adjacent plaintext in the same type without naming `zeroize` itself.
 pub use zeroize::Zeroizing;
@@ -278,9 +279,100 @@ impl FileKeyStore {
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
+
+    /// HPKE base-mode open (RFC 9180) with key `name` as the recipient key `skR` (SEAM-13 §3.19 rule 1). The scalar is
+    /// taken from the PKCS#8 document into an `HpkePrivateKey`, which zeroizes on drop, and never leaves this call;
+    /// the plaintext comes back zeroizing. Crate-private: only [`crate::secrets`] opens ring envelopes.
+    pub(crate) fn hpke_open(
+        &self,
+        name: &str,
+        suite: &dyn Hpke,
+        enc: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+        let l = self.load(name)?;
+        let scalar = l
+            .pair
+            .private_key()
+            .as_be_bytes()
+            .map_err(|_| KeyStoreError::Crypto)?;
+        // SEAM-13 INV-ID-14: the private key enters rustls only as an HpkePrivateKey (zeroized on drop)
+        let sk = HpkePrivateKey::from(scalar.as_ref().to_vec());
+        drop(scalar);
+        suite
+            .open(&EncapsulatedSecret(enc.to_vec()), info, aad, ct, &sk)
+            .map(Zeroizing::new)
+            .map_err(|_| KeyStoreError::Crypto)
+    }
+
+    fn floor_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.gen"))
+    }
+
+    /// The persisted generation floor `name` (SEAM-13 §3.19 rule 5: the installed generation of a ring, kept beside the
+    /// ring-recipient key so a restart that reuses the key does not reset it). `None` when no floor was written. The
+    /// file is read under the key files' rules (regular, owned by the process uid, mode 0600) and is exactly 8 bytes,
+    /// big-endian.
+    pub(crate) fn read_floor(&self, name: &str) -> Result<Option<u64>, KeyStoreError> {
+        check_name(name)?;
+        let path = self.floor_path(name);
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !m.file_type().is_file() {
+            return Err(KeyStoreError::Insecure(format!(
+                "floor {name} is not a regular file"
+            )));
+        }
+        // SEAM-13 INV-ID-58: the floor is refused, never read, unless it is the process's own private file
+        check_owner(m.uid(), self.ids, &format_args!("floor {name}"))?;
+        if m.permissions().mode() & 0o777 != 0o600 {
+            return Err(KeyStoreError::Insecure(format!(
+                "floor {name} is not mode 0600"
+            )));
+        }
+        let bytes = fs::read(&path)?;
+        let be: [u8; 8] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| KeyStoreError::Malformed)?;
+        Ok(Some(u64::from_be_bytes(be)))
+    }
+
+    /// Replaces floor `name` with `value` atomically: a new 0600 temporary, `fsync`, `rename(2)` over the old file,
+    /// directory `fsync`. A crash leaves the old floor or the new one, never a torn file.
+    pub(crate) fn write_floor(&self, name: &str, value: u64) -> Result<(), KeyStoreError> {
+        check_name(name)?;
+        let path = self.floor_path(name);
+        let tmp = self
+            .dir
+            .join(format!(".{name}.gen.tmp-{}", std::process::id()));
+        // A stray temporary from a crashed write of this process id is ours (the directory is private): clear it.
+        let _ = fs::remove_file(&tmp);
+        let written = (|| -> Result<(), KeyStoreError> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&value.to_be_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written?;
+        self.sync_dir()
+    }
 }
 
-fn spki(pair: &EcdsaKeyPair) -> Result<Vec<u8>, KeyStoreError> {
+pub(crate) fn spki(pair: &EcdsaKeyPair) -> Result<Vec<u8>, KeyStoreError> {
     let der = pair
         .public_key()
         .as_der()
