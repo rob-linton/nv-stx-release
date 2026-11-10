@@ -208,7 +208,7 @@ pub(crate) async fn create(
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
     let (c, actor, now) = (Arc::clone(console), who(session), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.live_device_groups().count() >= MAX_DEVICE_GROUPS {
                 return Err(err::ERR_LIMIT_EXCEEDED);
@@ -283,7 +283,7 @@ pub(crate) async fn rename(
     };
     let (c, gp, if_match) = (Arc::clone(console), gp.to_owned(), if_match.to_owned());
     let (actor, now) = (who(session), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.device_group(&gp) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -337,7 +337,7 @@ pub(crate) async fn delete(
     }
     let (c, gp, if_match) = (Arc::clone(console), gp.to_owned(), if_match.to_owned());
     let (actor, now) = (who(session), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.device_group(&gp) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);

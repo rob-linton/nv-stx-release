@@ -146,17 +146,21 @@ fn deny_a_failed_worker_is_never_asked_again_and_a_fresh_one_serves_next() {
         ExtError::WorkerUnauthenticated,
     ] {
         let (l, s) = supervisor();
-        l.next
-            .lock()
-            .unwrap()
-            .push(Some((DIGEST, vec![Err(failure)])));
+        l.next.lock().unwrap().push(Some((
+            DIGEST,
+            vec![Ok(GateOutcome::Continue), Err(failure)],
+        )));
+        assert_eq!(
+            s.gate(&key(1), hook(), view(&[]), DEADLINE),
+            Ok(GateOutcome::Continue)
+        );
         assert_eq!(s.gate(&key(1), hook(), view(&[]), DEADLINE), Err(failure));
         assert!(
             l.killed(100),
             "{failure:?}: the failed worker was not killed"
         );
         assert_eq!(s.worker_pid(), None);
-        // the next dispatch runs on a fresh process, at once (only a failed launch backs off)
+        // it had answered, so the next dispatch runs on a fresh process at once
         assert_eq!(
             s.gate(&key(1), hook(), view(&[]), DEADLINE),
             Ok(GateOutcome::Continue)
@@ -164,6 +168,55 @@ fn deny_a_failed_worker_is_never_asked_again_and_a_fresh_one_serves_next() {
         assert_eq!(s.worker_pid(), Some(101), "{failure:?}");
         assert_eq!(l.launches.load(Ordering::SeqCst), 2);
     }
+}
+
+/// Review M2 of #1778: a worker that dies on its first call every time is not relaunched for every request.
+#[test]
+fn deny_a_crash_loop_backs_off_and_allow_a_worker_that_answered_resets_it() {
+    let (l, s) = supervisor();
+    l.next.lock().unwrap().extend([
+        Some((DIGEST, vec![Err(ExtError::WorkerCrashed)])),
+        Some((DIGEST, vec![Err(ExtError::WorkerCrashed)])),
+    ]);
+    // DENY: the first worker dies before answering anything; the next call inside the backoff launches nothing
+    let before = Instant::now();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::WorkerCrashed)
+    );
+    // the crash scheduled a wait (read, not timed); a call inside it launches nothing
+    let retry_at = s.state.lock().unwrap().retry_at.unwrap();
+    assert!(
+        retry_at >= before + RESTART_BACKOFF_MIN,
+        "no backoff after a crash loop"
+    );
+    if Instant::now() < retry_at {
+        assert_eq!(
+            s.gate(&key(1), hook(), view(&[]), DEADLINE),
+            Err(ExtError::ProviderUnavailable)
+        );
+        assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    }
+    // the second one dies the same way: its wait doubles (read, not timed)
+    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    let second = Instant::now();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::WorkerCrashed)
+    );
+    let retry_at = s.state.lock().unwrap().retry_at.unwrap();
+    assert!(
+        retry_at >= second + RESTART_BACKOFF_MIN * 2,
+        "the wait did not double"
+    );
+    // ALLOW: the third (healthy) one answers, and the backoff is back at its floor
+    std::thread::sleep(RESTART_BACKOFF_MIN * 2 + Duration::from_millis(20));
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 3);
+    assert_eq!(s.state.lock().unwrap().backoff, RESTART_BACKOFF_MIN);
 }
 
 #[test]
@@ -296,12 +349,18 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let s2 = scratch.clone();
-    // one long-lived dispatching thread: the local-development worker's parent-death signal follows it
     std::thread::spawn(move || {
-        let gate = SupervisedGate::new(LocalDevLauncher { exe, scratch: s2 }, k1);
+        let gate = SupervisedGate::new(LocalDevLauncher::new(exe, s2).unwrap(), k1);
         let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
-        let allow = gate.gate(hook(), view(ds), DEADLINE);
+        // the first dispatch comes from a thread that then ends (a storage session closing): the worker's
+        // parent-death signal follows the launcher's own thread, so the worker outlives it
+        let allow = std::thread::scope(|sc| {
+            sc.spawn(|| gate.gate(hook(), view(ds), DEADLINE))
+                .join()
+                .unwrap()
+        });
         let pid1 = gate.supervisor().worker_pid().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         let deny = gate.gate(hook(), view(&[]), DEADLINE);
         let same = gate.supervisor().worker_pid() == Some(pid1);
         // the worker dies outside the host's control
@@ -365,7 +424,10 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
             code: None,
         })
     );
-    assert!(same, "the healthy worker was replaced");
+    assert!(
+        same,
+        "the healthy worker was replaced (or died with its first caller's thread)"
+    );
     assert_eq!(crashed, Err(ExtError::WorkerCrashed));
     assert!(gone_after_crash, "the failed worker was kept");
     assert_eq!(fresh, Ok(GateOutcome::Continue));
