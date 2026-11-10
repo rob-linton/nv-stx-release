@@ -40,6 +40,8 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console trust show` and `console trust set --file <policy.json> --if-match <generation>` (WP-D3-29 task 4,
+//!   [`trust`]): `GET` and `PUT /v1/system/trust`, the console's package trust policy.
 //! - `console grants list` and `console grants show <eg_id>` (WP-D1-14; SEAM-23 §3.4.5):
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
@@ -53,9 +55,10 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage] [--idempotency-key <key>]` and
-//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1; SEAM-23 §3.18, §3.23): a deployment job that
-//!   stages one cached package on one card over its channel, and its per-card rollout states ([`jobs`]).
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]` and
+//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23 §3.18, §3.19, §3.23): a
+//!   deployment job that stages one cached package on one card over its channel, or upgrades its core, and its
+//!   per-card rollout states ([`jobs`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -165,6 +168,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console packages cache`: `GET /v1/system/package-cache`.
     PackagesCache,
+    /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
+    PackagesCacheEvict(String),
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -177,6 +182,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
+    Trust(trust::TrustCommand),
     /// `console grants list`: `GET /v1/system/enrollment-grants`.
     GrantsList,
     /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
@@ -208,11 +215,13 @@ impl ConsoleCommand {
             self,
             Self::AuthorizationsApprove { .. }
                 | Self::AuthorizationsDeny { .. }
+                | Self::Trust(trust::TrustCommand::Set { .. })
                 | Self::DevicesSet(_)
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
                 | Self::Jobs(jobs::JobsCommand::Deploy { .. })
+                | Self::PackagesCacheEvict(_)
         )
     }
 }
@@ -346,9 +355,11 @@ pub(crate) fn parse_argv_with(
     let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
     // slice 7: `packages upload`'s own option
     let mut resume = None;
+    // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
     let mut if_match = None;
-    // WP-D3-29 task 2: `console sources create|update`'s document file
-    let mut doc_file = None;
+    // WP-D3-29 task 4 and task 2: `--file`, the document file of `console trust set` and of `console sources
+    // create|update`; one slot, because a second `"--file"` match arm would never be reached
+    let mut file_flag = None;
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
     let mut set_flags = Vec::new();
@@ -404,11 +415,11 @@ pub(crate) fn parse_argv_with(
             "--reason" => &mut reason,
             "--resume" => &mut resume,
             "--if-match" => &mut if_match,
+            "--file" => &mut file_flag,
             "--role" => &mut role_flag,
             "--targets" => &mut targets,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
-            "--file" => &mut doc_file,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -486,13 +497,16 @@ pub(crate) fn parse_argv_with(
             resume: resume.map(str::to_owned),
         },
         ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
+        ["console", "packages", "cache", "evict", d] => {
+            ConsoleCommand::PackagesCacheEvict(cache::digest(d)?)
+        }
         ["console", "administrators", rest @ ..] => ConsoleCommand::Administrators(admins::parse(
             rest,
             role_flag.take(),
             password_file.take(),
         )?),
         ["console", "sources", rest @ ..] => {
-            ConsoleCommand::Sources(sources::parse(rest, if_match.take(), doc_file.take())?)
+            ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
         }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
@@ -528,6 +542,9 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "trust", rest @ ..] => {
+            ConsoleCommand::Trust(trust::parse(rest, file_flag.take(), if_match.take())?)
+        }
         ["console", "grants", "list"] => ConsoleCommand::GrantsList,
         ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
             EnrollmentGrantId::parse_text(id)
@@ -558,13 +575,15 @@ pub(crate) fn parse_argv_with(
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
-                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
+                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console packages cache evict \
+                 <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
-                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action stage] \
-                 [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
-                 `login --username <name> [--password-file <path>]` and `logout`; node verbs need node authority"
+                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
+                 stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
+                 `console trust show|set --file <policy.json> --if-match <generation>`, `login --username <name> \
+                 [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -579,9 +598,11 @@ pub(crate) fn parse_argv_with(
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
     }
+    // `groups::parse`, `devices_set::parse` and `trust::parse` take the flag; one still here belongs to none of them
     if if_match.is_some() {
         return Err(
-            "--if-match belongs to `console groups rename|delete`, `console sources update|delete` and `console devices set` only"
+            "--if-match belongs to `console groups rename|delete`, `console sources update|delete`, `console devices set` \
+             and `console trust set` only"
                 .to_owned(),
         );
     }
@@ -600,8 +621,11 @@ pub(crate) fn parse_argv_with(
                 .to_owned(),
         );
     }
-    if doc_file.is_some() {
-        return Err("--file belongs to `console sources create|update` only".to_owned());
+    if file_flag.is_some() {
+        return Err(
+            "--file belongs to `console trust set` and `console sources create|update` only"
+                .to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -924,6 +948,7 @@ pub(crate) fn run(
             format!("{REGISTERED_DEVICES_PATH}/{node_id}"),
             Vec::new(),
         )),
+        ConsoleCommand::PackagesCacheEvict(d) => Some(("DELETE", cache::evict_path(d), Vec::new())),
         _ => None,
     };
     if let Some((method, path, payload)) = mutation {
@@ -954,7 +979,8 @@ pub(crate) fn run(
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
-        | ConsoleCommand::PackagesUpload { .. } => {
+        | ConsoleCommand::PackagesUpload { .. }
+        | ConsoleCommand::PackagesCacheEvict(_) => {
             return EXIT_INTERNAL;
         }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
@@ -981,6 +1007,7 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
         ConsoleCommand::DevicesSet(s) => {
             return devices_set::run(c, s, &host, token.as_deref(), out, err);
         }
@@ -1082,11 +1109,13 @@ pub(crate) fn run(
 }
 
 mod admins;
+mod cache;
 mod devices_set;
 mod grant_writes;
 mod groups;
 pub(crate) mod jobs;
 mod sources;
+mod trust;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
 /// pair with the next argument.
