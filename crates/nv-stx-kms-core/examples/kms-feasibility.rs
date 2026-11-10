@@ -109,7 +109,7 @@ use nv_stx_kms_core::backup::{
 };
 use nv_stx_kms_core::hierarchy::{
     ArrCommitContext, BackupSectionContext, EscrowContext, EscrowSecret, Id16, KEY_LEN,
-    SealContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap, verify_commitment,
+    KekWrapContext, SealContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap, verify_commitment,
 };
 use nv_stx_kms_core::policy::{
     AuditIndex, AuditReserveTier, BepView, DenyRow, DomainState, DomainView, KeyVersionState,
@@ -129,9 +129,10 @@ use nv_stx_kms_core::state::records::{
     KeyPolicyRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
     RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
+use nv_stx_kms_core::state::store::DomainCustody;
 use nv_stx_kms_core::state::{
     AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOpenOptions,
-    Store, StoreError, VersionCreate, with_current_sek,
+    Store, StoreError, with_current_sek,
 };
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
@@ -211,6 +212,7 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "restore" => cmd_restore(rest),
         Some((cmd, rest)) if cmd == "lease" => cmd_lease(rest),
         Some((cmd, rest)) if cmd == "key-revoke" => cmd_key_revoke(rest),
+        Some((cmd, rest)) if cmd == "material-check" => cmd_material_check(rest),
         Some((cmd, rest)) if cmd == "export" => cmd_export(rest),
         Some((cmd, rest)) if cmd == "verify-bundle" => cmd_verify_bundle(rest),
         Some((cmd, rest)) if cmd == "canary-hold" => cmd_canary_hold(rest),
@@ -226,6 +228,7 @@ fn main() -> ExitCode {
                  kms-feasibility lease --state-dir D --ausk-public P --separation dpu|host [--socket S] \
                  [--version current|N]\n       \
                  kms-feasibility key-revoke --state-dir D --version N --ausk-public P --share-fd F...\n       \
+                 kms-feasibility material-check --state-dir D --ausk-public P --share-fd F...\n       \
                  kms-feasibility export --state-dir D --ausk-public P --share-fd F... --out B\n       \
                  kms-feasibility verify-bundle --in B --ausk-public P\n       \
                  kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H"
@@ -1198,9 +1201,6 @@ const STORE_ARTIFACT: &str = "nv-stx-kms";
 /// How long the genesis admission-feed record stays fresh: the colocated development KMS has no verifier feed, so
 /// genesis stands in for one fixed horizon (one year), after which serve refuses every grant (row 2a).
 const DEV_FEED_HORIZON_MS: u64 = 365 * 86_400_000;
-/// The material reference of the development key version: a decision-only slice generates no key, so the version
-/// names a provider handle and holds no key byte.
-const DEV_MATERIAL_HANDLE: &[u8] = b"nv-stx-dev:decision-only";
 
 /// The store options of `authority`'s store at this tool's release.
 fn store_options(authority: Id16, security_version: u32) -> Result<StoreOpenOptions, String> {
@@ -1242,10 +1242,14 @@ fn dev_entry(applied: &AuthorityStamp, index: u64, node: NodeId) -> Result<Entry
 /// (`hybrid-kms@1`, colocated development custody), its policy (role `Storage` with every operation,
 /// `prewrapped-pool` only, at most 900 s, generation 1, export permitted), the development recipient's assignment as
 /// storage, a fresh admission feed with no floor, and one KEK lineage of purpose `object-record` with version 1
-/// `Active`. `ids` are in `KEY_STATE_IDS` order (the same IDs the key state carries).
+/// `Active`. `ids` are in `KEY_STATE_IDS` order (the same IDs the key state carries). The domain is `local-software`
+/// (S4.14 CP-022): its roots are created under `arr` (the genesis ARR, alive only here) and version 1 holds a KEK
+/// wrapped under the NRK.
+#[allow(clippy::too_many_arguments)]
 fn genesis_store(
     state_dir: &Path,
     ids: &[Id16; KEY_STATE_IDS.len()],
+    arr: &[u8; KEY_LEN],
     params: ShamirParams,
     security_version: u32,
     sek: SekKeys,
@@ -1341,8 +1345,10 @@ fn genesis_store(
     // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK
     store.put_ausk(&e(2)?, &signer).map_err(store_err("AuSK"))?;
     let e3 = e(3)?;
+    // S4.14 CP-022: the colocated development profile's custody is `local-software`, so the domain is created with its
+    // roots (NSK escrowed under the genesis ARR, NRK sealed under the NSK) in the same entry
     store
-        .ensure_domain(
+        .ensure_key_domain(
             &e3,
             &NamespaceKeyDomainRecord {
                 scope,
@@ -1353,7 +1359,7 @@ fn genesis_store(
                 required_transport: hybrid.clone(),
                 revocation_class: RevocationClass::Standard,
                 recovery_generation: one,
-                // references only: this slice generates no namespace hierarchy material
+                // the NRK's material is created with the domain (family 0x15); the NRSK is a reference only (owed)
                 nrk: reference("nrk")?,
                 nrsk: reference("nrsk")?,
                 security_domains: [sd].into_iter().collect(),
@@ -1362,6 +1368,7 @@ fn genesis_store(
                 created: e3.audit,
                 state_stamp: e3.stamp,
             },
+            DomainCustody::LocalSoftware { arr: Some(arr) },
         )
         .map_err(store_err("key domain"))?;
     let e4 = e(4)?;
@@ -1442,21 +1449,10 @@ fn genesis_store(
             },
         )
         .map_err(store_err("lineage"))?;
+    // S4.14 CP-022: version 1 is a fresh KEK wrapped under the NRK (`Software` material), so serve's RotateKey carries
+    // the lineage on with CP-022; serve's leases still release no key byte
     store
-        .add_version(
-            &e(8)?,
-            &scope,
-            &key_id,
-            &VersionCreate {
-                material: KeyMaterialRef::Provider {
-                    provider,
-                    handle: DEV_MATERIAL_HANDLE.to_vec(),
-                },
-                wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
-                wrapped_under: None,
-                export_permitted: true,
-            },
-        )
+        .add_genesis_kek_version(&e(8)?, &scope, &key_id, arr, true)
         .map_err(store_err("key version"))?;
     Ok(())
 }
@@ -1666,6 +1662,7 @@ fn genesis_core(
     genesis_store(
         state_dir,
         &ids,
+        &arr,
         params,
         security_version,
         sek,
@@ -3590,6 +3587,160 @@ fn revoke_core(
     Ok((ks, seq))
 }
 
+/// One version as `material-check` found it: its number, state, whether it holds `Software` material wrapped under
+/// the domain's NRK, and the SHA-256 of its KEK when that opened (compared, never printed).
+struct MaterialRow {
+    version: u64,
+    state: KeyVersionState,
+    software: bool,
+    kek_digest: Option<[u8; 32]>,
+}
+
+/// The NRK→KEK context (`NXK1` 0x0301) of `kek` under NRK version `nrk_version`, built here field by field from
+/// SEAM-22 §3.4 (the card oracle's own, not serve's).
+fn oracle_kek_ctx(kek: &KeyRef, nrk_version: u64) -> KekWrapContext {
+    let d = kek.domain();
+    KekWrapContext {
+        authority_id: Id16(*kek.authority().as_bytes()),
+        tenant_id: Id16(*d.scope().tenant.as_bytes()),
+        namespace_id: Id16(*d.scope().namespace.as_bytes()),
+        security_domain_id: d
+            .security_domain()
+            .map_or(Id16::ZERO, |x| Id16(*x.as_bytes())),
+        purpose: d.purpose().code(),
+        kek_key_id: Id16(*kek.key_id().as_bytes()),
+        kek_version: kek.version().get(),
+        nrk_version,
+    }
+}
+
+/// `material-check` (S4.14 CP-022 card oracle): unseals with k shares (the NRK opens through ARR → NSK), then opens
+/// every version of the development lineage under the NRK with this tool's own context. Read-only: nothing is written.
+fn material_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+) -> Result<(u64, Vec<MaterialRow>), String> {
+    let m = signed_manifest(state_dir, ausk_public)?;
+    let [authority, _, node, _, _, tenant, namespace, _, key] = read_key_state(state_dir)?.ids;
+    // SEAM-22 INV-KMS-29: state that is not this authority's is refused
+    if authority != m.authority_id {
+        return Err("the key state belongs to another authority than the manifest".to_owned());
+    }
+    let opened = open_dev_store(state_dir, &m, ausk_public, shares)?;
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(tenant.0).map_err(id_err("tenant"))?,
+        namespace: NamespaceId::from_bytes(namespace.0).map_err(id_err("namespace"))?,
+    };
+    let key_id = KeyId::from_bytes(key.0).map_err(id_err("key"))?;
+    let node = NodeId::from_bytes(node.0).map_err(id_err("node"))?;
+    let view = opened
+        .store
+        .view(nv_stx_kms_core::state::ViewContext {
+            entry: dev_entry(&opened.applied, opened.applied.commit_index(), node)?,
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .map_err(|e| format!("view: {e}"))?;
+    let domain = view
+        .domain_record(&scope)
+        .map_err(|e| format!("domain: {e}"))?
+        .ok_or("no key domain")?;
+    let lineage = view
+        .lineage(&scope, &key_id)
+        .map_err(|e| format!("lineage: {e}"))?
+        .ok_or("no lineage")?;
+    let mut rows = Vec::new();
+    for n in 1..lineage.next_version.get() {
+        let v = KeyVersion::new(n).map_err(|e| format!("version: {e:?}"))?;
+        let rec = view
+            .version_record(&scope, &key_id, v)
+            .map_err(|e| format!("version {n}: {e}"))?
+            .ok_or_else(|| format!("version {n} missing"))?;
+        let blob = match (&rec.material, rec.wrapped_under) {
+            (KeyMaterialRef::Software { blob }, Some(under)) if under == domain.nrk => Some(blob),
+            _ => None,
+        };
+        let kek_digest = blob.and_then(|b| {
+            let ctx = oracle_kek_ctx(&rec.key, domain.nrk.version().get());
+            opened
+                .roots
+                .with_nrk(&scope, |_, nrk| {
+                    kwp_ctx_v1_unwrap(nrk, &ctx, b).ok().and_then(|k| {
+                        (k.len() == KEY_LEN)
+                            .then(|| digest(&SHA256, &k).as_ref().try_into().ok())
+                            .flatten()
+                    })
+                })
+                .flatten()
+        });
+        rows.push(MaterialRow {
+            version: n,
+            state: rec.state,
+            software: blob.is_some(),
+            kek_digest,
+        });
+    }
+    Ok((lineage.current_active.map_or(0, |v| v.get()), rows))
+}
+
+/// The verdict over `material_core`'s rows: every `Software` version opens, the KEKs are pairwise distinct, and the
+/// current `Active` version is one of them.
+fn material_ok(current: u64, rows: &[MaterialRow]) -> bool {
+    let opened: Vec<&[u8; 32]> = rows.iter().filter_map(|r| r.kek_digest.as_ref()).collect();
+    let distinct = opened
+        .iter()
+        .enumerate()
+        .all(|(i, a)| opened.iter().skip(i + 1).all(|b| a != b));
+    rows.iter().all(|r| !r.software || r.kek_digest.is_some())
+        && distinct
+        && rows.iter().any(|r| {
+            r.version == current && r.state == KeyVersionState::Active && r.kek_digest.is_some()
+        })
+}
+
+fn cmd_material_check(args: &[String]) -> u8 {
+    let run = || -> Result<u8, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "ausk-public", "share-fd"])?;
+        if !pos.is_empty() {
+            return Err("material-check takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        let mut shares = Vec::new();
+        for (_, fd) in opts.iter().filter(|(o, _)| o == "share-fd") {
+            let raw = read_fd_secret(fd, shamir::SHARE_LEN, shamir::SHARE_LEN)?;
+            shares.push(
+                Share::decode(raw.as_slice())
+                    .map_err(|e| format!("share on descriptor {fd}: {e:?}"))?,
+            );
+        }
+        let (current, rows) = material_core(&state_dir, &public, &shares)?;
+        // SEAM-22 INV-KMS-30: states and booleans only, never a key byte or digest
+        for r in &rows {
+            println!(
+                "material version={} state={:?} software={} opens_under_nrk={}",
+                r.version,
+                r.state,
+                r.software,
+                r.kek_digest.is_some()
+            );
+        }
+        let ok = material_ok(current, &rows);
+        println!(
+            "material versions={} current={current} custody={CUSTODY_DEV} verdict={}",
+            rows.len(),
+            if ok { "MATERIAL_OK" } else { "MATERIAL_FAILED" }
+        );
+        Ok(if ok { EXIT_OK } else { EXIT_FOUND_OR_FAILED })
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("kms-feasibility material-check: {e}");
+        EXIT_REFUSED
+    })
+}
+
 fn cmd_key_revoke(args: &[String]) -> u8 {
     let run = || -> Result<u8, String> {
         let (opts, pos) = parse(args)?;
@@ -4328,7 +4479,8 @@ mod tests {
     /// DENY (SEAM-22 INV-KMS-31, run in a child process whose soft `RLIMIT_MEMLOCK` it lowers): with no lockable
     /// memory `genesis` refuses and writes no manifest, `unseal` and the store open refuse naming the mlock refusal,
     /// and `key-revoke` exits `EXIT_REFUSED`; with one page (ARR's arena locks, the SEK's does not) `unseal` still
-    /// refuses. ALLOW: with two pages `unseal` and the store open succeed.
+    /// refuses; with two pages the store open (which also locks the local-software NRKs' arena) refuses. ALLOW: with
+    /// two pages `unseal` succeeds, with three the store open.
     #[test]
     fn inv_kms_31_unseal_paths_refuse_without_locked_memory() {
         if std::env::var_os(ARENA_CHILD_ENV).is_none() {
@@ -4398,6 +4550,15 @@ mod tests {
 
         set_memlock(2 * page as u64);
         unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).unwrap();
+        // S4.14 CP-022: the genesis domain is local-software, so opening the store also locks the NRKs' arena (ARR
+        // and the SEK, then the SEK, the NRKs and the AuSK). Under two pages the roots arena is refused and nothing
+        // opens on unlocked memory; three pages open it.
+        let e = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[0])).unwrap_err();
+        assert!(
+            e.contains("mlock failed"),
+            "the NRKs' arena is refused: {e}"
+        );
+        set_memlock(3 * page as u64);
         open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[0])).unwrap();
     }
 
@@ -5144,6 +5305,59 @@ mod tests {
             .unwrap(),
             audit_tier: AuditReserveTier::Normal,
         }
+    }
+
+    /// S4.14 CP-022: genesis (the colocated development profile) creates a `local-software` domain with its roots, and
+    /// version 1 is a KEK wrapped under the NRK. ALLOW: `material-check` unseals with k shares and v1 opens under the
+    /// NRK (MATERIAL_OK) and unseal holds the namespace's NRK. DENY: too few shares open nothing;
+    /// a Software row that does not open, or two equal KEKs, fail the verdict.
+    #[test]
+    fn genesis_writes_a_local_software_kek_that_material_check_opens() {
+        let a = make_authority("gmaterial", 2, 3, TOOL_SECURITY_VERSION);
+        let (current, rows) =
+            material_core(&a.state.0, &a.public, &shares_of(&a, &[0, 2])).unwrap();
+        assert_eq!(current, 1);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].software && rows[0].kek_digest.is_some());
+        assert!(material_ok(current, &rows));
+        // the store side: v1's material is Software under the domain's NRK, and the roots record exists
+        let m = read_manifest(&a.state.0).unwrap();
+        let s = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[1, 2])).unwrap();
+        assert_eq!(
+            s.roots.len(),
+            1,
+            "the genesis namespace's NRK opened at unseal"
+        );
+        drop(s);
+        // DENY: k - 1 shares unseal nothing, so no material is read
+        assert!(material_core(&a.state.0, &a.public, &shares_of(&a, &[1])).is_err());
+        // the verdict: a Software version that does not open, or a repeated KEK, fails
+        let row = |version, software, d: Option<u8>| MaterialRow {
+            version,
+            state: if version == 2 {
+                KeyVersionState::Active
+            } else {
+                KeyVersionState::DecryptOnly
+            },
+            software,
+            kek_digest: d.map(|b| [b; 32]),
+        };
+        assert!(material_ok(
+            2,
+            &[row(1, true, Some(1)), row(2, true, Some(2))]
+        ));
+        assert!(!material_ok(
+            2,
+            &[row(1, true, None), row(2, true, Some(2))]
+        ));
+        assert!(!material_ok(
+            2,
+            &[row(1, true, Some(2)), row(2, true, Some(2))]
+        ));
+        assert!(!material_ok(
+            2,
+            &[row(1, true, Some(1)), row(2, false, None)]
+        ));
     }
 
     /// The key state codec: round trip; DENY a wrong header, versions out of order, an unknown state, no version and
