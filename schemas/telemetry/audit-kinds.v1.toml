@@ -478,6 +478,19 @@ details_schema = "none"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
 
+# WP-D1-18 slice 1a (ruling D118a-R5): node-root set the node's recovery public keys over agent.mgmt.local
+# (`POST /local/v1/recovery/policy`, MGT audit_code 38), in the batch of its 0x8012 record. `from_generation` is the
+# replaced policy's generation (0: none), `key_ids` the new keys' SHA-256 digests. Never key bytes. 0x0007000A and
+# 0x0007000B are held by nv-stx4's open #1290 (mgt.session.expired, mgt.credential.rotated), so this is 0x0007000C.
+[[kind]]
+code           = 0x0007000C
+name           = "mgt.recovery.policy_set"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryPolicySet"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 (the RecoveryPolicy record, SEAM-19 0x8012, provisioned locally by node-root)"
+
 # `POST /v1/system/accounts` (`system.accounts.create`, MGT audit_code 39; S0.7 WP-M0-07 task 7): a node.admin created a
 # node-local account holding node.operator and/or node.read-only, written in the one batch of its 0x8060 record. Actor
 # the node.admin principal; target the node; details the new principal and its role set, never the login, the password or

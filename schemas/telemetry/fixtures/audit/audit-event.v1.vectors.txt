@@ -1858,6 +1858,53 @@ details.mgt_trust_reprovisioned.policy_sha256=0123456789abcdef0123456789abcdef01
 details.mgt_trust_reprovisioned.policy_class=pre-release
 details.mgt_trust_reprovisioned.unreadable_skipped=1
 
+== kind-mgt-recovery-policy-set
+hex: 08011210a0300000000000000000000000000030188c801c22180a14080212106e640000000000000000000000000001100428c59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420212004a270a14080212106e640000000000000000000000000001120f7265636f76
+hex: 6572795f706f6c69637950265a020a00621072710000000000000000000000000005980103aa01020a00ba016fe280e0016a0a220803121c6c6f63616c2e7265
+hex: 636f766572792e706f6c6963792e7570646174651801100118022240 a1*32
+hex: b2*32
+kind=mgt.recovery.policy_set
+reencode=identical
+schema_version=1
+event_id=a0300000000000000000000000000030
+kind_code=458764
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456837
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=recovery_policy
+action=38
+outcome={}
+outcome.succeeded={}
+request_id=72710000000000000000000000000005
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_recovery_policy_set={}
+details.mgt_recovery_policy_set.common={}
+details.mgt_recovery_policy_set.common.origin=3
+details.mgt_recovery_policy_set.common.operation_name=local.recovery.policy.update
+details.mgt_recovery_policy_set.common.route_registry_version=1
+details.mgt_recovery_policy_set.from_generation=1
+details.mgt_recovery_policy_set.to_generation=2
+details.mgt_recovery_policy_set.key_ids=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+
 == kind-mgt-account-created
 hex: 08011210a0300000000000000000000000000030188d801c22180a14080212106e640000000000000000000000000001100428c59a89cd818081f11832020801
 hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
