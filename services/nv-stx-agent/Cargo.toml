@@ -110,6 +110,8 @@ nv-stx-cp-020-rack-telemetry = { workspace = true }
 # Tests only: the helper's core-update tests build their core .deb inputs with the producer's `deb` writer, as
 # nv-stx-package's core_deb tests do. Never a normal dependency
 nv-stx-build = { workspace = true }
+# Tests only: the console e2e and service_main tests claim the ports they hand a child through the shared flocked claim
+nv-stx-testkit = { workspace = true }
 
 [lints]
 workspace = true
