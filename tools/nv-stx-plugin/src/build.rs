@@ -890,6 +890,63 @@ mod tests {
         std::fs::remove_dir_all(&w).ok();
     }
 
+    /// WP-D2-01 task 2, under slice 3's rule (lock_root asks cargo): a member of a nested workspace (the first-party
+    /// `plugins/`) finds its workspace's lockfile and toolchain pin, a member listed through a glob too (cargo's own
+    /// member rule); a standalone project keeps its own; a directory the nearest workspace does not list is not a
+    /// member and is refused as before.
+    #[test]
+    fn a_nested_workspace_member_takes_its_workspaces_lock_and_pin() {
+        let t = std::env::temp_dir().join(format!("nvstx-lock-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let ws = t.join("plugins");
+        let member = ws.join("probe");
+        let stray = ws.join("stray");
+        let globbed = t.join("g/x");
+        // a target each, so cargo reads every manifest as a package (lock_root asks cargo)
+        for d in [&member, &stray, &globbed] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("src/main.rs"), "fn main() {}\n").unwrap();
+        }
+        // every listed member exists: cargo refuses to load a workspace with a missing member
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"probe/\"]\n",
+        )
+        .unwrap();
+        std::fs::write(t.join("g/Cargo.toml"), "[workspace]\nmembers = [\"*\"]\n").unwrap();
+        for f in ["Cargo.lock", "rust-toolchain.toml"] {
+            std::fs::write(ws.join(f), "").unwrap();
+            std::fs::write(t.join("g").join(f), "").unwrap();
+        }
+        for d in [&member, &stray, &globbed] {
+            std::fs::write(
+                d.join("nv-stx-plugin.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("Cargo.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        // ALLOW: the listed member, and the member a glob lists, take their workspace's pins, and identity passes
+        assert_eq!(lock_root(&member), std::fs::canonicalize(&ws).unwrap());
+        assert_eq!(identity(&member).unwrap(), ("p".into(), "0.1.0".into()));
+        assert_eq!(
+            lock_root(&globbed),
+            std::fs::canonicalize(t.join("g")).unwrap()
+        );
+        assert_eq!(identity(&globbed).unwrap(), ("p".into(), "0.1.0".into()));
+        // DENY: unlisted stays itself and its missing lockfile is refused
+        assert_eq!(lock_root(&stray), std::fs::canonicalize(&stray).unwrap());
+        assert_eq!(identity(&stray).unwrap_err().kind, ErrorKind::NotFound);
+        // PRESERVE: a project with its own lockfile keeps it even inside a workspace
+        std::fs::write(stray.join("Cargo.lock"), "").unwrap();
+        assert_eq!(lock_root(&stray), std::fs::canonicalize(&stray).unwrap());
+        std::fs::remove_dir_all(&t).ok();
+    }
+
     #[test]
     fn sdk_only_and_forbidden_features() {
         let sdk = [
