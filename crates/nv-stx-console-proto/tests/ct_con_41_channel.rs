@@ -595,6 +595,93 @@ fn ct_con_41_pending_operations_bound() {
     );
 }
 
+/// The minimal accept vector with key 20 replaced by `readiness`, built from nv-stx-dcbor values (never the hello
+/// encoder).
+fn minimal_hello_with_readiness(readiness: Vec<(DValue, DValue)>) -> Vec<u8> {
+    let f = lines("accept")
+        .into_iter()
+        .find(|f| f[1] == "hello" && f[2] == "minimal")
+        .expect("vector");
+    let DValue::Map(mut entries) =
+        nv_stx_dcbor::decode(&unhex(f[4]), nv_stx_dcbor::MAX_CAP).expect("dcbor")
+    else {
+        panic!("not a map")
+    };
+    for (k, v) in entries.iter_mut() {
+        if *k == u(20) {
+            *v = DValue::Map(readiness);
+            break;
+        }
+    }
+    nv_stx_dcbor::encode(&DValue::Map(entries)).expect("encode")
+}
+
+/// SEAM-23 owner ruling RE-1 (10 November 2026): HELLO key 20.4 `role_assignment`. `true` with roles round-trips
+/// byte-identically; a HELLO without key 4 (every vector written before it) decodes as `false`, and `false` is
+/// encoded by leaving key 4 out, so those bytes are unchanged; the R-C1 vector's uint under key 4 is not a source.
+#[test]
+fn ct_con_44_readiness_key_4_role_assignment_round_trips_and_absent_is_false() {
+    let role = |name: &str| DValue::Map(vec![(u(1), DValue::Text(name.to_owned())), (u(2), u(1))]);
+    let with = minimal_hello_with_readiness(vec![
+        (u(1), DValue::Bool(true)),
+        (u(2), DValue::Bool(true)),
+        (u(3), DValue::Array(vec![role("ingress"), role("storage")])),
+        (u(4), DValue::Bool(true)),
+    ]);
+    let h = Hello::decode(&with).expect("key 20.4 true decodes");
+    assert!(h.readiness.role_assignment);
+    let names: Vec<&str> = h.readiness.roles.iter().map(|r| r.role.as_str()).collect();
+    assert_eq!(names, ["ingress", "storage"]);
+    assert_eq!(
+        h.encode().expect("encode"),
+        with,
+        "re-encodes byte-identically"
+    );
+
+    // absent: false, and the bytes of a HELLO with false are the bytes without the key
+    let without = minimal_hello_with_readiness(vec![
+        (u(1), DValue::Bool(true)),
+        (u(2), DValue::Bool(true)),
+        (u(3), DValue::Array(vec![role("storage")])),
+    ]);
+    let mut h = Hello::decode(&without).expect("no key 20.4 decodes");
+    assert!(!h.readiness.role_assignment, "absent is no source");
+    assert_eq!(h.encode().expect("encode"), without);
+    h.readiness.role_assignment = true;
+    let flipped = h.encode().expect("encode");
+    assert_ne!(flipped, without, "true is on the wire");
+    assert!(
+        Hello::decode(&flipped)
+            .expect("decode")
+            .readiness
+            .role_assignment
+    );
+
+    // an explicit false reads as false and re-encodes without the key
+    let explicit = minimal_hello_with_readiness(vec![
+        (u(1), DValue::Bool(true)),
+        (u(2), DValue::Bool(true)),
+        (u(3), DValue::Array(vec![role("storage")])),
+        (u(4), DValue::Bool(false)),
+    ]);
+    let h = Hello::decode(&explicit).expect("explicit false decodes");
+    assert!(!h.readiness.role_assignment);
+    assert_eq!(h.encode().expect("encode"), without);
+
+    // every accept vector (none carries key 20.4) reads as no source
+    for f in lines("accept").into_iter().filter(|f| f[1] == "hello") {
+        let h = Hello::decode(&unhex(f[4])).expect("accept vector");
+        assert!(!h.readiness.role_assignment, "{}", f[2]);
+    }
+    // the R-C1 ignore vector put a uint under the then-unlisted key 4: still ignored, still no source
+    let f = lines("ignore")
+        .into_iter()
+        .find(|f| f[1] == "hello" && f[2] == "readiness-unknown-key-4")
+        .expect("vector");
+    let h = Hello::decode(&unhex(f[4])).expect("ignore vector");
+    assert!(!h.readiness.role_assignment);
+}
+
 // ---- the schema TOMLs against the Rust enums (the reference holds them to the seam tables)
 
 /// The `[[<table>]]` blocks of a flat TOML file as (key, raw value) lists.

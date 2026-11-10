@@ -41,7 +41,8 @@ message KmsAdminRequest {
     NamespaceScope namespace = 7;         // session.proto
   }
   uint32 op = 8;                          // SEAM-22 §3.19 op code
-  bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody), 1..4096 B
+  bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody;
+                                          // 0x0220: RotateKeyBody), 1..4096 B
   bytes approval_id = 10;                 // 16-byte KmsApprovalId when executing an approved request, else absent
   bytes trace_context = 11;               // SEAM-18, at most 256 B
 }
@@ -76,4 +77,21 @@ message KeyDestructionBody {
   uint32 reason = 4;                      // Request and Approve: a §3.11 RevocationReason code (1..7), or 100
                                           // billing / 101 licensing (refused by guard 8); Cancel and Complete: absent
   uint32 cooling_days = 5;                // Request and Approve: the cooling period; Cancel and Complete: absent
+}
+
+// Op 0x0222 RevokeKey (§3.7 "Revoke": Active or DecryptOnly -> Revoked, no approval, RevocationSeq + 1, namespace
+// scope, `namespace.key-admin`). Carried as protobuf like KeyDestructionBody; the assertion's op_digest covers op_body
+// exactly as received.
+message RevokeKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId, non-zero
+  uint64 version = 2;                     // KeyVersion, non-zero
+  uint32 reason = 3;                      // a §3.11 RevocationReason code (1..7); billing and licensing are refused
+}
+
+// Op 0x0220 GenerateKey / RotateKey (§3.7 "Generate / Rotate": the lineage's next version becomes Active and the
+// previous Active one DecryptOnly, no approval, namespace scope, `namespace.key-admin`). This version carries the
+// rotate step only; GenerateKey (a new lineage) is a later sub_op.
+message RotateKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId of the lineage, non-zero
+  uint32 sub_op = 2;                      // 1 Rotate; anything else is refused
 }

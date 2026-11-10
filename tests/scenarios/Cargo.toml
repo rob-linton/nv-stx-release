@@ -30,8 +30,11 @@ tokio-rustls = { workspace = true }
 # the D36 driver tests: ephemeral in-memory certificates for the loopback TLS sink
 rcgen = { workspace = true }
 # tests/ct_net_tls.rs (SEAM-12 0.5): real handshakes against nv-stx-net's tls.s3 server_config with the bed-file
-# CertResolver (INV-NET-37: a dev-dependency only, so the feature reaches no library, binary or release graph)
-nv-stx-net = { workspace = true, features = ["bed-file-identity"] }
+# CertResolver (INV-NET-37: a dev-dependency only, so the feature reaches no library, binary or release graph).
+# tests/lk_nts_client.rs (SEAM-06 CT-LK-45): the NTS-KE session (feature `nts`) and the sans-I/O NTS client of
+# nv-stx-locks against a local NTS server on loopback
+nv-stx-net = { workspace = true, features = ["bed-file-identity", "nts"] }
+nv-stx-locks = { workspace = true }
 # the provider-cost microbenchmark (examples/provider_cost.rs; D36): the software data-path providers and the key type
 # CP-011's calls take. A test-tier crate may reach any layer (SEAM-01 §3.3); nothing here enters a release graph.
 aws-lc-rs                    = { workspace = true }

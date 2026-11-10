@@ -80,7 +80,8 @@ pub enum CapKind {
     /// Its ops are exactly `TAG`; it binds the SEAM-02 `CapabilityBinding` of that version, as `ObjectDelete` does.
     ObjectMetadata = 14,
     /// 15 (S4.6 writer locks; SEAM-14 owner's OK of 9 November 2026, row owed in the docs PR), lb kernel → storage
-    /// worker: acquire, heartbeat or release the writer lock of one exact key (SEAM-06 §3.13, operations 58-60). Its
+    /// worker: acquire, heartbeat, release, reconcile or break the writer lock of one exact key (SEAM-06 §3.13,
+    /// operations 58-62; 61 and 62 since slice 3). Its
     /// ops are exactly `LOCK`; it binds a [`WriterLockBinding`] (struct `0x1404`), never an object version, because
     /// storage reads the lock record in its own transaction. Only [`verify_writer_lock`] accepts it; [`verify`] and
     /// [`verify_bucket_admin`] refuse it.
@@ -111,7 +112,8 @@ impl CapKind {
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
             Self::ObjectDelete => CapOps::DELETE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
-            Self::ObjectMetadata => CapOps::TAG.0,
+            // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
+            Self::ObjectMetadata => CapOps::TAG.0 | CapOps::LEGAL_HOLD.0,
             Self::WriterLock => CapOps::LOCK.0,
         })
     }
@@ -144,7 +146,10 @@ impl CapOps {
     pub const TAG: Self = Self(1 << 9);
     /// Bit 10: acquire, heartbeat or release one key's writer lock (kind 15 only; the token's operation says which).
     pub const LOCK: Self = Self(1 << 10);
-    const KNOWN: u32 = 0x7FF;
+    /// Bit 11 (S4.6 Object Lock slice 1; the SEAM-14 owner's OK of 10 November 2026): set or clear one version's legal
+    /// hold (kind 14 only, alone: PutObjectLegalHold). It authorizes no read and no tag write.
+    pub const LEGAL_HOLD: Self = Self(1 << 11);
+    const KNOWN: u32 = 0xFFF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -437,6 +442,10 @@ fn body_code() -> Result<StructCode, AuthError> {
 
 fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
     if ops.0 == 0 || ops.0 & !CapOps::KNOWN != 0 || !kind.allowed_ops().contains(ops) {
+        return Err(invalid());
+    }
+    // SEAM-14 INV-AUZ-68: a kind 14 token is a tag write or a legal-hold write, never both (owner's condition 1)
+    if kind == CapKind::ObjectMetadata && ops != CapOps::TAG && ops != CapOps::LEGAL_HOLD {
         return Err(invalid());
     }
     Ok(())
@@ -1423,12 +1432,14 @@ pub fn verify_bucket_admin(
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kind 15, WriterLock (S4.6 writer locks; SEAM-14 owner's OK of 9 November 2026): the token that lets one storage
-// worker acquire, heartbeat or release the writer lock of one exact key (SEAM-06 §3.13). The header, the MAC, the
-// holder, the lifetime and the revocation steps are the object kinds' own; the binding names the lock identity
-// (SEAM-06 INV-LK-01: bucket ID and exact key bytes) and, for heartbeat and release, the SHA-256 fingerprint of the
-// lock token the client presented (`nv_stx_locks::token::lock_token_fp`, the only function that computes it), so a
-// capability minted for one token is useless with another. The lb never holds the lock-token ring (SEAM-06
-// INV-LK-15) and so cannot bind the lock's counter or session; storage opens the token in its transaction.
+// worker acquire, heartbeat, release, reconcile or break the writer lock of one exact key (SEAM-06 §3.13; reconcile
+// and break since slice 3). The header, the MAC, the holder, the lifetime and the revocation steps are the object
+// kinds' own; the binding names the lock identity (SEAM-06 INV-LK-01: bucket ID and exact key bytes) and, for
+// heartbeat, release and reconcile, the SHA-256 fingerprint of the lock token the client presented
+// (`nv_stx_locks::token::lock_token_fp`, the only function that computes it), so a capability minted for one token is
+// useless with another; a break binds the client's expected fencing counter instead. The lb never holds the
+// lock-token ring (SEAM-06 INV-LK-15) and so cannot bind the lock's current counter or session; storage opens the
+// token, and compares a break's counter with the record, in its transaction.
 // ---------------------------------------------------------------------------------------------------------------
 
 /// DM-CBE struct code of `WriterLockBinding v1` (SEAM-14 block; row owed in the docs PR).
@@ -1441,13 +1452,20 @@ pub const OP_WRITER_LOCK_ACQUIRE: u16 = 58;
 pub const OP_WRITER_LOCK_HEARTBEAT: u16 = 59;
 /// SEAM-07 §3.9 operation code of `WriterLockRelease`.
 pub const OP_WRITER_LOCK_RELEASE: u16 = 60;
+/// (S4.6 slice 3, pilot allocation) SEAM-07 §3.9 operation code of `WriterLockReconcile`: the owner reactivates an
+/// orphaned lock presenting its old token, so the binding carries that token's fingerprint.
+pub const OP_WRITER_LOCK_RECONCILE: u16 = 61;
+/// (S4.6 slice 3) SEAM-07 §3.9 operation code of `WriterLockBreak`: an administrative break, no token; the binding
+/// carries the `expected_fencing_counter` instead (the SEAM-14 owner's ruling of 9 November 2026).
+pub const OP_WRITER_LOCK_BREAK: u16 = 62;
 /// S3 keys are at most 1,024 bytes (SEAM-07 INV-S3-10); a binding never carries more.
 pub const MAX_LOCK_KEY_LEN: usize = 1024;
 
 /// What a `WriterLock` token binds (struct `0x1404` v1, the first field of its `CapBody`): the namespace, the bucket,
-/// the exact key bytes, the operation (58/59/60), the presented token's fingerprint (heartbeat and release only), the
-/// worker and the policy generation. Decoded at the holder as a claim and compared field by field with the request
-/// ([`verify_writer_lock`] step 5); it authorizes nothing by itself.
+/// the exact key bytes, the operation (58-62), the presented token's fingerprint (heartbeat, release and reconcile
+/// only), the break's expected fencing counter (break only), the worker and the policy generation. Decoded at the
+/// holder as a claim and compared field by field with the request ([`verify_writer_lock`] step 5); it authorizes
+/// nothing by itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WriterLockBinding {
     /// Tenant and namespace.
@@ -1456,11 +1474,15 @@ pub struct WriterLockBinding {
     pub bucket: BucketId,
     /// The exact key bytes, 1..=1,024, never normalized.
     pub key: Vec<u8>,
-    /// The operation: 58 acquire, 59 heartbeat, 60 release.
+    /// The operation: 58 acquire, 59 heartbeat, 60 release, 61 reconcile, 62 break.
     pub operation: OperationCode,
-    /// `lock_token_fp` of the presented lock token: `None` for acquire, `Some` for heartbeat and release (the SEAM-14
-    /// owner's condition (b); any other pairing is malformed at mint and at decode).
+    /// `lock_token_fp` of the presented lock token: `None` for acquire and break, `Some` for heartbeat, release and
+    /// reconcile (the SEAM-14 owner's condition (b); any other pairing is malformed at mint and at decode).
     pub token_fp: Option<[u8; 32]>,
+    /// The break's `expected_fencing_counter`, >= 1: `Some` exactly for break (62), `None` for every other operation
+    /// (the SEAM-14 owner's ruling of 9 November 2026), so a break capability never acts on another incarnation of
+    /// the lock.
+    pub expected_fencing_counter: Option<u64>,
     /// The worker the token is for.
     pub worker: ServiceInstanceRef,
     /// The namespace policy generation of the decision.
@@ -1476,6 +1498,7 @@ impl core::fmt::Debug for WriterLockBinding {
             .field("key_len", &self.key.len())
             .field("operation", &self.operation)
             .field("token_fp", &self.token_fp.is_some())
+            .field("expected_fencing_counter", &self.expected_fencing_counter)
             .field("worker", &self.worker)
             .field("policy", &self.policy)
             .finish()
@@ -1486,19 +1509,26 @@ fn writer_lock_binding_code() -> Result<StructCode, AuthError> {
     StructCode::new(WRITER_LOCK_BINDING_CODE).map_err(|_| invalid())
 }
 
-/// SEAM-14 owner's condition (b): the fingerprint's presence follows the operation, and an operation outside 58-60 is
-/// never a lock operation.
+/// SEAM-14 owner's condition (b): the fingerprint's presence follows the operation, and an operation outside 58-62 is
+/// never a lock operation; the owner's ruling of 9 November 2026: the expected fencing counter is present (>= 1)
+/// exactly for break.
 fn check_lock_shape(
     operation: OperationCode,
     key: &[u8],
     fp: Option<&[u8; 32]>,
+    expected: Option<u64>,
 ) -> Result<(), AuthError> {
     if key.is_empty() || key.len() > MAX_LOCK_KEY_LEN {
         return Err(invalid());
     }
-    match (operation.0, fp) {
-        (OP_WRITER_LOCK_ACQUIRE, None)
-        | (OP_WRITER_LOCK_HEARTBEAT | OP_WRITER_LOCK_RELEASE, Some(_)) => Ok(()),
+    match (operation.0, fp, expected) {
+        (OP_WRITER_LOCK_ACQUIRE, None, None)
+        | (
+            OP_WRITER_LOCK_HEARTBEAT | OP_WRITER_LOCK_RELEASE | OP_WRITER_LOCK_RECONCILE,
+            Some(_),
+            None,
+        ) => Ok(()),
+        (OP_WRITER_LOCK_BREAK, None, Some(c)) if c >= 1 => Ok(()),
         _ => Err(invalid()),
     }
 }
@@ -1506,7 +1536,12 @@ fn check_lock_shape(
 impl WriterLockBinding {
     #[cfg(feature = "mint")]
     fn encode(&self, w: &mut Writer) -> Result<(), AuthError> {
-        check_lock_shape(self.operation, &self.key, self.token_fp.as_ref())?;
+        check_lock_shape(
+            self.operation,
+            &self.key,
+            self.token_fp.as_ref(),
+            self.expected_fencing_counter,
+        )?;
         w.struct_header(writer_lock_binding_code()?, WRITER_LOCK_BINDING_VERSION);
         self.scope.encode(w);
         self.bucket.encode(w);
@@ -1517,6 +1552,13 @@ impl WriterLockBinding {
             Some(fp) => {
                 w.u8(1);
                 w.raw(fp);
+            }
+        }
+        match self.expected_fencing_counter {
+            None => w.u8(0),
+            Some(c) => {
+                w.u8(1);
+                w.u64(c);
             }
         }
         self.worker.encode(w);
@@ -1538,13 +1580,19 @@ impl WriterLockBinding {
             1 => Some(r.array::<32>().map_err(dm)?),
             _ => return Err(invalid()),
         };
-        check_lock_shape(operation, &key, token_fp.as_ref())?;
+        let expected_fencing_counter = match r.u8().map_err(dm)? {
+            0 => None,
+            1 => Some(r.u64().map_err(dm)?),
+            _ => return Err(invalid()),
+        };
+        check_lock_shape(operation, &key, token_fp.as_ref(), expected_fencing_counter)?;
         Ok(Self {
             scope,
             bucket,
             key,
             operation,
             token_fp,
+            expected_fencing_counter,
             worker: ServiceInstanceRef::decode(r).map_err(dm)?,
             policy: PolicyGeneration::decode(r).map_err(dm)?,
         })
@@ -1552,7 +1600,8 @@ impl WriterLockBinding {
 }
 
 /// What the issuing kernel puts in a `WriterLock` token. The binding's fields come from the kernel-minted context
-/// (and, for heartbeat and release, the fingerprint of the client's token); only the kernel enables `mint`.
+/// (and, for heartbeat, release and reconcile, the fingerprint of the client's token; for break, its expected fencing
+/// counter); only the kernel enables `mint`.
 #[cfg(feature = "mint")]
 #[derive(Debug)]
 pub struct WriterLockMintRequest<'a> {
@@ -1580,8 +1629,8 @@ pub struct WriterLockMintRequest<'a> {
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID` for a field out of its bounds (ttl, an all-zero device digest, a key of 0 or more than
-/// 1,024 bytes, an operation outside 58-60, a fingerprint present on acquire or absent on heartbeat or release) or a
-/// token above 4,096 bytes.
+/// 1,024 bytes, an operation outside 58-62, a fingerprint present on acquire or break or absent on heartbeat, release or
+/// reconcile, an expected counter absent or 0 on break or present on any other operation) or a token above 4,096 bytes.
 // SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint`, SEAM-01 [mint] "*/mint")
 #[cfg(feature = "mint")]
 pub fn mint_writer_lock(
@@ -1675,9 +1724,13 @@ pub struct WriterLockRequestFacts<'a> {
     pub key: &'a [u8],
     /// The operation.
     pub operation: OperationCode,
-    /// `lock_token_fp` over the token bytes the request carries (heartbeat and release), computed by the holder with
-    /// `nv_stx_locks::token::lock_token_fp` BEFORE anything opens the token (the SEAM-14 owner's condition (c)).
+    /// `lock_token_fp` over the token bytes the request carries (heartbeat, release and reconcile), computed by the
+    /// holder with `nv_stx_locks::token::lock_token_fp` BEFORE anything opens the token (the SEAM-14 owner's condition
+    /// (c)).
     pub token_fp: Option<&'a [u8; 32]>,
+    /// The break's expected fencing counter as the request carries it (SEAM-08 `WriterLockTarget.expected_counter`);
+    /// `None` for every other operation.
+    pub expected_fencing_counter: Option<u64>,
 }
 
 /// Steps 6 and 7 for a `WriterLock` token (as [`CurrencyCheck`]); an error is a failed read and refuses.
@@ -1715,8 +1768,9 @@ impl VerifiedWriterLock {
 }
 
 /// SEAM-14 §3.15 verification of a `WriterLock` (kind 15) token at the holder, steps 1-7 in the object kinds' order;
-/// the first failure refuses with no partial result. Step 5: the token's scope, bucket, key, operation and token
-/// fingerprint equal the request's, and its ops are exactly `LOCK`. Any other kind (14 included) is refused at step 1.
+/// the first failure refuses with no partial result. Step 5: the token's scope, bucket, key, operation, token
+/// fingerprint and expected fencing counter equal the request's, and its ops are exactly `LOCK`. Any other kind (14
+/// included) is refused at step 1.
 ///
 /// # Errors
 /// Step 1, 2, 3a, 4, 5, 7: `AUZ_CAPABILITY_INVALID` (3a with `security_event`); step 3b, 6: `AUZ_STALE_GENERATION`;
@@ -1753,13 +1807,15 @@ pub fn verify_writer_lock(
         Some(seen),
     )?;
     // step 5: the request is exactly the token's; the fingerprint comparison is what keeps a capability minted for
-    // one lock token from carrying another
+    // one lock token from carrying another, and the expected counter one minted for one incarnation of a lock from
+    // breaking another
     let claim = &body.binding;
     if claim.scope != *request.scope
         || claim.bucket != *request.bucket
         || claim.key.as_slice() != request.key
         || claim.operation != request.operation
         || claim.token_fp.as_ref() != request.token_fp
+        || claim.expected_fencing_counter != request.expected_fencing_counter
         || body.ops != CapOps::LOCK
     {
         return Err(invalid().into());
@@ -2202,8 +2258,33 @@ mod object_metadata_kind {
         ] {
             assert!(check_ops(kind, CapOps::TAG).is_err(), "{kind:?}");
         }
-        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above it is unknown
+        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above LEGAL_HOLD (11) is unknown
         assert!(check_ops(CapKind::ObjectMetadata, CapOps::LOCK).is_err());
-        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 11)).is_err());
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 12)).is_err());
+    }
+
+    /// S4.6 Object Lock slice 1 (the SEAM-14 owner's condition 1): ALLOW a kind 14 token of exactly `LEGAL_HOLD`;
+    /// DENY `TAG | LEGAL_HOLD`, `LEGAL_HOLD` with any other op, and `LEGAL_HOLD` on every other kind.
+    #[test]
+    fn kind_14_carries_legal_hold_alone_and_never_with_tag() {
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps::LEGAL_HOLD).is_ok());
+        for ops in [
+            CapOps::TAG.with(CapOps::LEGAL_HOLD),
+            CapOps::LEGAL_HOLD.with(CapOps::READ),
+            CapOps::LEGAL_HOLD.with(CapOps::DELETE),
+        ] {
+            assert!(check_ops(CapKind::ObjectMetadata, ops).is_err(), "{ops:?}");
+        }
+        for kind in [
+            CapKind::ObjectRead,
+            CapKind::ObjectStage,
+            CapKind::ObjectPublish,
+            CapKind::MetadataRead,
+            CapKind::ObjectDelete,
+            CapKind::BucketAdmin,
+            CapKind::WriterLock,
+        ] {
+            assert!(check_ops(kind, CapOps::LEGAL_HOLD).is_err(), "{kind:?}");
+        }
     }
 }

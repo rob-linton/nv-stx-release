@@ -833,6 +833,10 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::TRANSPORT_LOCAL_OWNED)
             .with(Feature::PERMIT_SHA256)
             .with(Feature::META_POLICY_STATE)
+            // S4.6 slice 3b: bit 21, so a versions-mode ListObjects can go out on a storage that offers it too
+            .with(Feature::META_LIST_VERSIONS)
+            // S4.6 slice 3c: bit 22, so a DELETE naming a version goes out only to a storage that offers it too
+            .with(Feature::EXEC_DELETE_VERSION)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)
