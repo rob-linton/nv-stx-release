@@ -1,12 +1,14 @@
-//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3, the bed only): the facts nv-stx-storage's
+//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3; every build since S1.23 P3b-2, read-only):
+//! the facts nv-stx-storage's
 //! `ExecAuthority` answers SEAM-08 `Dispatch` admission from, read in **one** snapshot through the same
 //! [`PolicyStateStore`] port and value path `ReadPolicyState` uses. This is not an LB adapter operation: nothing here is
 //! reachable from nv-stx-lb, so INV-MD-34's closed set is unchanged.
 //!
 //! The caller (nv-stx-storage) runs the acceptance rule first: it reads nothing for a namespace the session peer is not
 //! authorized for (SEAM-08 §3.8 row 1). Every answer is for the asked scope only:
-//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36, the sealed fixture or the bed
-//!   source; never a product value) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
+//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36: the sealed fixture, the bed source
+//!   or a product build's [`ProductStandIns`](crate::catalog::ProductStandIns), whose `None` holds no namespace so the
+//!   caller refuses before any namespace read) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
 //!   as `ReadPolicyState` (§3.8 writes all S stripes in one transaction);
 //! - the endpoints: the stand-in's `(EndpointId, EndpointGeneration)` rows of that scope (OD-MD-29 item (1));
 //! - the bucket: BucketRecord `0x03` by ID under the scope's key, through the §3.5 owner check, answered only when its
@@ -608,7 +610,8 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
-    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
+    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture, the bed source or the
+    // product catalog)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
         None => None,

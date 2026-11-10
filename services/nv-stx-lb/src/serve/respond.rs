@@ -44,9 +44,23 @@ pub(crate) const SEND_BUFFER_LIMIT: usize = 16 * 1024;
 /// answer and set back to [`SEND_BUFFER_LIMIT`] when the answer returns, whatever its outcome; bytes reach it only from
 /// a streaming GET body, and each streaming body holds one exec session, so the lb holds at most
 /// `exec_sessions` (≤ `MAX_EXEC_SESSIONS`, 32) × 1 MiB in these buffers, whatever the connection count.
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the S3 front end's GET raises it; CP-021 builds only"
+    )
+)]
 pub(crate) const GET_BODY_SEND_LIMIT: usize = 1024 * 1024;
 
 /// A connection whose TLS send buffer limit can be set (the GET-body raise and its restore).
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the S3 front end's GET raises it; CP-021 builds only"
+    )
+)]
 pub(crate) trait SendBuffer {
     /// rustls's send buffer limit becomes `bytes`.
     fn set_send_buffer(&mut self, bytes: usize);

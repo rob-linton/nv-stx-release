@@ -811,7 +811,9 @@ fn main() -> ExitCode {
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
              {SCENARIO_USAGE}\n       \
-             nv-stx-scenarios probes run --config <file.toml>"
+             nv-stx-scenarios probes run --config <file.toml>\n       \
+             {}",
+            nv_stx_scenarios::lab_inventory::USAGE
         );
         ExitCode::from(2)
     };
@@ -824,6 +826,14 @@ fn main() -> ExitCode {
         let rest = args.get(2..).unwrap_or_default();
         let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
         return ExitCode::from(nv_stx_scenarios::probes::cli(rest, &mut out, &mut err));
+    }
+    // WP-D4-01 task 3: one card's read-only probe set judged against its platform BOM, written as one run record
+    if sub == Some("lab-inventory") {
+        let rest = args.get(2..).unwrap_or_default();
+        let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+        return ExitCode::from(nv_stx_scenarios::lab_inventory::cli(
+            rest, &mut out, &mut err,
+        ));
     }
     if sub == Some("stage") || sub == Some("unstage") {
         let (Some(cfg), Some(mount), Some(dir)) = (

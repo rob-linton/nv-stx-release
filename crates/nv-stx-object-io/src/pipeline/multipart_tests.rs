@@ -2077,3 +2077,6 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
         Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
     );
 }
+// q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
+#[path = "multipart_mp2c_tests.rs"]
+mod mp2c;

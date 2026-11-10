@@ -102,6 +102,18 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     }
 }
 
+/// The action a request is decided on: [`action_of`] its operation, except that a GetObject or HeadObject naming a
+/// version (`versionId=null`, the only one CP-021 admits) is `s3:GetObjectVersion`, as AWS evaluates it (the SEAM-07
+/// owner's condition 6, 10 November 2026). The owner holds it (`OWNER_OBJECT_ACTIONS`).
+pub(crate) fn action_for(op: S3OperationId, names_version: bool) -> Option<&'static str> {
+    match op {
+        S3OperationId::GetObject | S3OperationId::HeadObject if names_version => {
+            Some("s3:GetObjectVersion")
+        }
+        _ => action_of(op),
+    }
+}
+
 /// A bucket-policy operation (WP-D0-17 PR-2): served only where the namespace selects an authorization provider.
 pub(crate) fn policy_op(op: S3OperationId) -> bool {
     matches!(
@@ -568,7 +580,7 @@ impl PolicyCache {
     }
 
     /// [`PolicyCache::lookup`]'s answer, claiming no refresh.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn get(
         &self,
         k: &SlotKey,
@@ -690,7 +702,7 @@ impl PolicyCache {
     }
 
     /// Every entry's `read_at` moved `by` into the past (a test's stand-in for waiting).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn backdate(&self, by: std::time::Duration) {
         for slot in self.slots().map.values_mut() {
             for e in &mut slot.by_stripe {
@@ -704,7 +716,7 @@ impl PolicyCache {
     }
 
     /// Every entry's (`read_at`, refresh running), expired or not.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn entries(&self) -> Vec<(std::time::Instant, bool)> {
         self.slots()
             .map
@@ -869,8 +881,9 @@ pub(crate) fn evaluator_for(
 #[cfg(feature = "provider-cp-018")]
 static CP018: std::sync::OnceLock<nv_stx_types::profile::ProviderRef> = std::sync::OnceLock::new();
 
-/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced).
-#[cfg(feature = "provider-cp-018")]
+/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced). Bed
+/// builds only: a product build has no `authz` key and admits none (S1.23), so a namespace selecting CP-018 is 503.
+#[cfg(all(feature = "provider-cp-018", feature = "bed-file-identity"))]
 pub(crate) fn admit_cp018(release: nv_stx_types::profile::ProviderRef) -> bool {
     *CP018.get_or_init(|| release) == release
 }
@@ -995,6 +1008,8 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) op: S3OperationId,
     /// The object key, as parsed.
     pub(crate) key: Option<&'a [u8]>,
+    /// A GetObject or HeadObject names a version (`versionId=null`): decided as `s3:GetObjectVersion` ([`action_for`]).
+    pub(crate) names_version: bool,
     /// CP-021's evidence.
     pub(crate) evidence: &'a VerifiedRequestEvidence,
     /// The verified grant's binding.
@@ -1022,7 +1037,8 @@ pub(crate) fn decide(
         return Err(internal("bucket"));
     };
     check_fences(parts, answer)?;
-    let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
+    let action_text =
+        action_for(parts.op, parts.names_version).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {

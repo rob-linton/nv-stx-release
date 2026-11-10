@@ -276,6 +276,8 @@ pub(crate) struct MemTxn<'a> {
     locked: bool,
     /// The record type of each `put`, applied to [`Mem`]'s type map at commit.
     typed: Vec<(Vec<u8>, &'static str)>,
+    /// Events this transaction emitted, typed (the sealer's `outbox_after` reads this map), added to it at commit.
+    emitted: Vec<(OutboxEventKey, OutboxEvent)>,
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
     gate: ScopeGate,
 }
@@ -304,6 +306,7 @@ impl MetadataAuthority for Mem {
             locked: false,
             typed: vec![],
             gate,
+            emitted: vec![],
         });
         async move { t }
     }
@@ -410,6 +413,64 @@ impl GuardedTxn for MemTxn<'_> {
         self.gate.put(&key, v, Some(expected))?;
         self.reads.push((key.clone(), expected));
         self.write(key, v)
+    }
+    /// The typed outbox's `emit_all`: each event at the partition's next order (the head row is not modelled), kept in
+    /// the typed map the sealer reads and also stored as its `OutboxEvent` row, as CP-019 stores it (a publication test
+    /// reads the committed `audit.required` rows with [`Mem::rows_of`]).
+    fn emit_all(
+        &mut self,
+        evs: Vec<nv_stx_metadata::authority::OutboxEventDraft>,
+    ) -> impl Future<Output = Result<Vec<nv_stx_metadata::authority::OutboxPosition>, MdError>> + Send
+    {
+        let mut out = Vec::new();
+        let mut failed = None;
+        for ev in evs {
+            let p = ev.partition;
+            let next = {
+                let outbox = self.mem.outbox.lock().unwrap();
+                let stored = outbox
+                    .range((p, 0)..=(p, u64::MAX))
+                    .next_back()
+                    .map_or(0, |(k, _)| k.1);
+                let pending = self
+                    .emitted
+                    .iter()
+                    .filter(|(k, _)| k.partition == p)
+                    .map(|(k, _)| k.commit_order)
+                    .max()
+                    .unwrap_or(0);
+                stored.max(pending) + 1
+            };
+            let key = OutboxEventKey {
+                partition: p,
+                commit_order: next,
+                event: ev.event_id,
+            };
+            let event = OutboxEvent {
+                id: ev.event_id.as_bytes().to_vec(),
+                r#type: event_type(ev.class),
+                time_ns: ev.time_ns,
+                partition: u32::from(p),
+                commit_order: next,
+                commit_id: ev
+                    .commit_id
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                policy_generation: ev.policy_generation,
+                trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
+                data: ev.data,
+            };
+            if let Err(e) = self.put(&key, &event) {
+                failed = Some(e);
+                break;
+            }
+            self.emitted.push((key, event));
+            out.push(nv_stx_metadata::authority::OutboxPosition {
+                partition: p,
+                commit_order: next,
+            });
+        }
+        async move { failed.map_or(Ok(out), Err) }
     }
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
@@ -619,9 +680,17 @@ impl GuardedTxn for MemTxn<'_> {
                     return Err(conflict());
                 }
             }
-            assert!(marker.is_some(), "a sealing commit carries its marker");
+            // as CP-019's commit: a marker is required unless the scope is self-marked (the first-tenant latch, P6)
+            assert!(
+                marker.is_some() || self.scope.self_marked_commit().is_some(),
+                "a sealing commit carries its marker"
+            );
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
+            let mut outbox = self.mem.outbox.lock().unwrap();
+            for (k, e) in self.emitted {
+                outbox.insert((k.partition, k.commit_order), (k, e));
+            }
             for (k, v) in self.writes {
                 match v {
                     Some(b) => {
@@ -693,7 +762,7 @@ fn chain(mem: &Mem, c: &RequestContext, p: u16) -> (u64, Vec<(u64, u64, u64, usi
 /// The sealer with every partition of the test namespace already seen once (its first `committed` queues all of them,
 /// the restart resume), and the counters zeroed.
 fn primed(mem: &Mem, c: &RequestContext) -> AuditSealer {
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     sealer.committed(c, bucket(), P);
     let run = block_on(sealer.run_once(mem));
     assert_eq!((run.batches, run.failed), (0, 0));
@@ -721,13 +790,58 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
     assert_eq!(mem.counts(), (0, 0, 0));
 }
 
+/// XO HIGH on #1667: a start replay's quarantine, with no PUT after it, is sealed on the sealer's next tick and
+/// readable in its batch: the audit commit queues its outbox partition (0) itself.
+#[test]
+fn a_quarantine_audit_with_no_later_put_is_sealed_and_readable() {
+    use super::super::bench_replay::{QuarantineAudit, commit_quarantine_audit, quarantine_draft};
+    use nv_stx_telemetry::audit::kinds::IO_REPLAY_RECORD_QUARANTINED;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let (mem, c) = (Mem::default(), ctx());
+    // a fresh sealer (a restart): nothing has queued any partition, and no PUT follows
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events), (0, 0));
+    let q = QuarantineAudit {
+        at: ([0x5A; 16], 8192),
+        len: 4096,
+        reason: nv_stx_errors::pf::PF_FORMAT_UNSUPPORTED,
+        named: None,
+    };
+    let draft = quarantine_draft(&c, &q, (tid(7), tid(8)), 1_000).unwrap();
+    block_on(commit_quarantine_audit(&mem, &sealer, &c, draft)).unwrap();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(chain(&mem, &c, 0), (1, vec![(1, 1, 1, 1)]));
+    // readable: the sealed batch carries the event's exact bytes
+    let body = mem
+        .get::<AuditBatchBody>(
+            &scope(&c),
+            &AuditBatchKey {
+                stream_kind: STREAM_T1,
+                partition: 0,
+                batch_seq: 1,
+            },
+        )
+        .unwrap();
+    let batch = decode_batch(body.as_bytes()).unwrap();
+    let ev = nv_stx_telemetry::audit::decode(&batch.events[0]).unwrap();
+    assert_eq!(ev.event().kind_code, IO_REPLAY_RECORD_QUARANTINED);
+    match ev.event().details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoReplayRecordQuarantined(d)) => {
+            assert_eq!((d.segment_id.clone(), d.offset), (vec![0x5A; 16], 8192));
+        }
+        other => panic!("not a quarantine event: {other:?}"),
+    }
+}
+
 /// D36 (XO finding 1): DENY: a seal with nothing to seal takes no lock, so it rolls none back (on TiKV each was one
 /// PessimisticRollback, a raft write and its sync, 0.73 per PUT at 64 KiB c1). ALLOW: a partition with an audit event
 /// is still locked, sealed and its cursor advanced, and a moved cursor is planned from its locked value.
 #[test]
 fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
     let (mem, c) = (Mem::default(), ctx());
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     // the first `committed` queues every partition of the namespace (the restart resume); none has an event
     sealer.committed(&c, bucket(), P);
     let run = block_on(sealer.run_once(&mem));
