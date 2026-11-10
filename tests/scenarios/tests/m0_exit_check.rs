@@ -371,3 +371,132 @@ fn a_dangling_supersede_a_repeated_row_id_or_a_non_row_link_is_no_data() {
         assert!(err.contains("NO DATA"), "stderr: {err}");
     }
 }
+
+/// A scratch seam set: `seams/SEAM-NN-sNN.md` with Version row `doc_v[i]`, and `cat.toml` listing them with
+/// version `cat_v[i]`.
+fn seam_set(root: &Path, doc_v: &[&str], cat_v: &[&str]) {
+    std::fs::create_dir_all(root.join("seams")).unwrap();
+    let mut cat = String::new();
+    for (i, (d, c)) in doc_v.iter().zip(cat_v).enumerate() {
+        let n = i + 1;
+        let doc = format!("seams/SEAM-{n:02}-s{n:02}.md");
+        std::fs::write(
+            root.join(&doc),
+            format!("# SEAM-{n:02}\n\n| Field | Value |\n|---|---|\n| Version | {d} (draft) |\n"),
+        )
+        .unwrap();
+        cat.push_str(&format!(
+            "[[seam]]\nid = \"SEAM-{n:02}\"\nversion = \"{c}\"\ndoc = \"{doc}\"\n\n"
+        ));
+    }
+    std::fs::write(root.join("cat.toml"), cat).unwrap();
+}
+
+fn seam_half(count: u32) -> Value {
+    json!({"name": "seams-at-1.0", "column": "development", "required_level": "document", "forbidden": [],
+           "records": [], "documents": ["cat.toml"], "missing": "", "not_selected": "",
+           "seam_versions": {"catalogue": "cat.toml", "expect": "1.0", "count": count}})
+}
+
+fn seam_result(root: &Path, count: u32) -> (String, String) {
+    let m = map(root, json!([seam_half(count)]), "pending");
+    let (rc, rep, err) = check(&[root, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-M0-08")["halves"][0];
+    (
+        h["result"].as_str().unwrap().to_owned(),
+        h["why"].as_str().unwrap_or("").to_owned(),
+    )
+}
+
+/// EX-M0-16 seams-at-1.0 (XO, 10 November 2026; #1866 review L1): the half reads every seam's two version sources.
+/// ALLOW: three seams at 1.0 in both the documents and the catalogue Pass, and the report lists each pair.
+#[test]
+fn seams_all_at_1_0_in_documents_and_catalogue_pass() {
+    let d = scratch("seams-allow");
+    seam_set(&d, &["1.0", "1.0", "1.0"], &["1.0", "1.0", "1.0"]);
+    assert_eq!(seam_result(&d, 3), ("Pass".to_owned(), String::new()));
+    let m = map(&d, json!([seam_half(3)]), "pending");
+    let (_, rep, _) = check(&[&d, &m]);
+    let rows = &row(&rep, "EX-M0-08")["halves"][0]["seam_versions"];
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(
+        rows[1],
+        json!({"id": "SEAM-02", "catalogue": "1.0", "document": "1.0"})
+    );
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// DENY: one seam at 1.1 is Partial, naming it, whichever source says so (a stamp that missed one side): the
+/// document alone, the catalogue alone, or both. Also Partial: a seam document the catalogue omits, and a catalogue
+/// that is short of `count`. A seam document that is missing is NO DATA, never a Pass.
+#[test]
+fn one_seam_off_1_0_or_unlisted_is_partial_and_a_missing_document_is_no_data() {
+    for (tag, doc_v, cat_v, needle) in [
+        (
+            "doc",
+            ["1.0", "1.1", "1.0"],
+            ["1.0", "1.0", "1.0"],
+            "SEAM-02: seams/SEAM-02-s02.md has Version row 1.1",
+        ),
+        (
+            "cat",
+            ["1.0", "1.0", "1.0"],
+            ["1.0", "1.0", "1.1"],
+            "SEAM-03: the catalogue's version is '1.1'",
+        ),
+        (
+            "both",
+            ["1.1", "1.0", "1.0"],
+            ["1.1", "1.0", "1.0"],
+            "SEAM-01",
+        ),
+    ] {
+        let d = scratch(&format!("seams-deny-{tag}"));
+        seam_set(&d, &doc_v, &cat_v);
+        let (result, why) = seam_result(&d, 3);
+        assert_eq!(result, "Partial", "{tag}");
+        assert!(why.contains(needle), "{tag}: {why}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    let d = scratch("seams-deny-unlisted");
+    seam_set(&d, &["1.0", "1.0"], &["1.0", "1.0"]);
+    std::fs::write(d.join("seams/SEAM-03-s03.md"), "| Version | 1.0 |\n").unwrap();
+    let (result, why) = seam_result(&d, 2);
+    assert_eq!(result, "Partial");
+    assert!(
+        why.contains("seams/SEAM-03-s03.md is a seam document the catalogue does not list"),
+        "{why}"
+    );
+    let (result, why) = seam_result(&d, 3);
+    assert_eq!(result, "Partial");
+    assert!(why.contains("not SEAM-01..SEAM-03"), "{why}");
+    let _ = std::fs::remove_dir_all(d);
+
+    let d = scratch("seams-deny-gone");
+    seam_set(&d, &["1.0", "1.0"], &["1.0", "1.0"]);
+    std::fs::remove_file(d.join("seams/SEAM-02-s02.md")).unwrap();
+    let m = map(&d, json!([seam_half(2)]), "pending");
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 3, "stderr: {err}");
+    assert_eq!(rep, Value::Null);
+    assert!(err.contains("NO DATA"), "stderr: {err}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The committed map's EX-M0-16 seams-at-1.0 half reads all 26 seams from the tree (it is no longer an existence
+/// check), and its result agrees with what it read.
+#[test]
+fn the_committed_seams_half_reads_26_seams() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-M0-16")["halves"][0];
+    assert_eq!(h["name"], "seams-at-1.0");
+    let seams = h["seam_versions"].as_array().unwrap();
+    assert_eq!(seams.len(), 26);
+    let all_1_0 = seams
+        .iter()
+        .all(|s| s["catalogue"] == "1.0" && s["document"] == "1.0");
+    assert_eq!(h["result"] == "Pass", all_1_0, "{h}");
+}
