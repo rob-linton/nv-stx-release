@@ -1,0 +1,438 @@
+//! `KmsAdmin` over the supervisor channel (SEAM-22 §3.19 "Transport", SEAM-17 §3.21.1; WP-D3-14 task 6 slice 3b): what
+//! `serve` does with the bytes of one SCC `KmsAdmin` packet ([`crate::supervisor`] owns the socket and the session).
+//!
+//! 1. A sealed member answers `KMS_SEALED`; a member without its signer-check inputs answers
+//!    `ID_REVOCATION_FEED_STALE` (below). Either way nothing is decoded.
+//! 2. Under one lock (one admin request at a time): the replay cache is seeded from the store the first time
+//!    (`nv_stx_kms_core::admin::open_admin_replay`: the persisted nonces and their high-water time, so a restart opens
+//!    no replay window); the revocation feed file is re-read and verified; the next entry is taken (one above the
+//!    last applied, under the same `applied` lock the `kms.local` sessions take).
+//! 3. `verify_admin_request` (the strict `KmsAdminRequest` decode, the SEAM-13 signer check against the configured
+//!    `svc` CAs, trust domain, cluster and node and the fresh feed view, the SEAM-14 payload checks with this member's
+//!    authority and `KmsMemberId`, the replay cache), then `handle_destroy` under the store's write lock. Every request
+//!    that passed verification has its nonce persisted before the answer (kms-core, state family 0x41).
+//! 4. One `KmsAdminResult`: on success status 0, the entry's audit index, an empty body; on a refusal status 1 and the
+//!    SEAM-20 code name only (empty body, no approval, audit index 0), so two refusals with the same code are the same
+//!    bytes: an unknown key and another namespace's key answer alike (`AUZ_NOT_FOUND`).
+//!
+//! Logging: `tracing` warn/error lines carry codes and entry indices only, never the request, the assertion or the
+//! instance token (SEAM-18 INV-TEL-07).
+//!
+//! **Signer-check inputs** (config `values.admin`, flags `--svc-ca`, `--trust-domain`, `--cluster-id`, `--node-id`,
+//! `--feed-file`, `--verifier-members`): the `svc` issuing CA PEM, the trust domain, this KMS's cluster and node IDs (32
+//! lowercase hex digits each), the revocation feed file and the verifier members' feed-signing keys (a text file, one
+//! `<member id: 32 hex> <SEC 1 P-256 point: 130 hex>` per line). Any of them absent does not stop the start: unseal
+//! still works, one warn line at start names the absent keys, and every `KmsAdmin` is refused
+//! `ID_REVOCATION_FEED_STALE` (fail closed). A present but malformed one refuses the start (exit 78).
+//!
+//! **The feed file is interim** ([PROPOSED], WP-D3-14 task 6 slice 3b, XO decision of 9 Nov 2026, option (a)): a
+//! signed SEAM-13 §3.16 revocation-feed snapshot, re-read on every `KmsAdmin` and applied with
+//! `RevocationView::apply_at` under the verifier members' keys. A read or verification that fails keeps the last
+//! verified view, which then ages out; a view older than [`FEED_MAX_STALENESS_MS`], or none, refuses
+//! `ID_REVOCATION_FEED_STALE`. Nothing in this binary bypasses the check (no development or test switch). Production
+//! gets the feed through SEAM-13's `FeedClient` over `verifier.api` (SEAM-22) in the slice after this one; until then a
+//! production member, which has no such file, refuses every `KmsAdmin` (fail closed).
+//!
+//! **Guard 2 has no source here** (owed, SEAM-06/SEAM-22): the kernel's `KeyRetentionClearance` reaches no `KmsAdmin`
+//! yet, so the stand-in facts carry none and every destruction request or approval is refused `KMS_RETENTION_BLOCKED`
+//! after verification. No admin destroy over the wire succeeds until that source lands. The other facts the store
+//! cannot supply take their refusing value where one exists (`retention_strict` true); none is an authorization.
+
+use std::path::PathBuf;
+
+use nv_stx_identity::cert::{self, CertificateDer};
+use nv_stx_identity::decision::MemberKey;
+use nv_stx_identity::revocation::{FEED_CAP, MAX_MEMBER_KEYS, RevocationView};
+use nv_stx_identity::signing::LeafRevocation;
+use nv_stx_kms_core::admin::{
+    AdminRefusal, DestroyOutcome, DestroyStandIns, ReplayCache, VerifyEnv, handle_destroy,
+    open_admin_replay, verify_admin_request,
+};
+use nv_stx_kms_proto::admin::{KmsAdminResult, STATUS_OK, STATUS_REFUSED};
+use nv_stx_types::id::{ClusterId, NodeId};
+
+use crate::serve::{Service, read_input};
+use crate::session::qualified_now;
+
+/// SEAM-13 §3.16 rule 3: a feed older than this refuses every `KmsAdmin` (`ID_REVOCATION_FEED_STALE`).
+pub(crate) const FEED_MAX_STALENESS_MS: u64 = 120_000;
+/// How far past this member's trusted time a feed snapshot's `issued_at_ms` may lie (the stand-in clock's width and
+/// more); a later one is refused and never refreshes the view.
+const FEED_MAX_SKEW_MS: u64 = 5_000;
+/// Largest `--svc-ca` and `--verifier-members` file read.
+const INPUT_MAX: u64 = 64 * 1024;
+/// A `--trust-domain` is 1..=255 bytes of printable ASCII.
+const TRUST_DOMAIN_MAX: usize = 255;
+/// An uncompressed SEC 1 P-256 point.
+const P256_POINT_LEN: usize = 65;
+
+/// The signer-check inputs as configured (module docs), unparsed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AdminArgs {
+    pub(crate) svc_ca: Option<PathBuf>,
+    pub(crate) trust_domain: Option<String>,
+    pub(crate) cluster_id: Option<String>,
+    pub(crate) node_id: Option<String>,
+    pub(crate) feed_file: Option<PathBuf>,
+    pub(crate) verifier_members: Option<PathBuf>,
+}
+
+/// The signer-check inputs, parsed.
+pub(crate) struct SignerInputs {
+    cas: Vec<CertificateDer<'static>>,
+    trust_domain: String,
+    cluster: ClusterId,
+    node: NodeId,
+    feed_file: PathBuf,
+    /// `(member id, SEC 1 point)` of each verifier member that may sign the feed.
+    members: Vec<Member>,
+}
+
+/// Whether `KmsAdmin` can be verified at all on this member.
+pub(crate) enum Signer {
+    /// Every input is present and well formed.
+    Ready(SignerInputs),
+    /// These configuration keys are absent: every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE`.
+    Missing(Vec<&'static str>),
+}
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Signer::Ready(i) => f
+                .debug_struct("Ready")
+                .field("cas", &i.cas.len())
+                .field("trust_domain", &i.trust_domain)
+                .field("members", &i.members.len())
+                .finish_non_exhaustive(),
+            Signer::Missing(m) => f.debug_tuple("Missing").field(m).finish(),
+        }
+    }
+}
+
+/// Exactly 32 lowercase hex digits.
+fn hex16(key: &str, s: &str) -> Result<[u8; 16], String> {
+    let mut out = [0u8; 16];
+    hex_into(s, &mut out).ok_or_else(|| format!("`{key}` must be 32 lowercase hex digits"))?;
+    Ok(out)
+}
+
+fn hex_into(s: &str, out: &mut [u8]) -> Option<()> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let b = s.as_bytes();
+    if b.len() != out.len().checked_mul(2)? {
+        return None;
+    }
+    let (pairs, _) = b.as_chunks::<2>();
+    for (o, [hi, lo]) in out.iter_mut().zip(pairs) {
+        *o = (digit(*hi)? << 4) | digit(*lo)?;
+    }
+    Some(())
+}
+
+/// One verifier member: its ID and its SEC 1 P-256 point.
+type Member = ([u8; 16], Vec<u8>);
+
+/// The verifier members file (module docs): at least one line, at most `MAX_MEMBER_KEYS`, no member twice.
+fn parse_members(text: &[u8]) -> Result<Vec<Member>, String> {
+    let text = std::str::from_utf8(text).map_err(|_| "`verifier_members`: not UTF-8".to_owned())?;
+    let mut out: Vec<Member> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || {
+            format!(
+                "`verifier_members` line {}: expected `<member id> <public key>`",
+                n + 1
+            )
+        };
+        let mut f = line.split_ascii_whitespace();
+        let (Some(id), Some(key), None) = (f.next(), f.next(), f.next()) else {
+            return Err(bad());
+        };
+        let mut member = [0u8; 16];
+        hex_into(id, &mut member).ok_or_else(bad)?;
+        let mut point = vec![0u8; P256_POINT_LEN];
+        hex_into(key, &mut point).ok_or_else(bad)?;
+        if point.first() != Some(&0x04) {
+            return Err(bad());
+        }
+        if out.iter().any(|(m, _)| *m == member) {
+            return Err(format!(
+                "`verifier_members` line {}: a member given twice",
+                n + 1
+            ));
+        }
+        out.push((member, point));
+    }
+    if out.is_empty() || out.len() > MAX_MEMBER_KEYS {
+        return Err(format!(
+            "`verifier_members` must name 1 to {MAX_MEMBER_KEYS} members"
+        ));
+    }
+    Ok(out)
+}
+
+/// Loads the signer-check inputs (module docs). Absent keys give [`Signer::Missing`] and one warn line naming them;
+/// a present but malformed input is `Err` (exit 78).
+pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
+    let missing: Vec<&'static str> = [
+        ("svc_ca", a.svc_ca.is_none()),
+        ("trust_domain", a.trust_domain.is_none()),
+        ("cluster_id", a.cluster_id.is_none()),
+        ("node_id", a.node_id.is_none()),
+        ("feed_file", a.feed_file.is_none()),
+        ("verifier_members", a.verifier_members.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(k, absent)| absent.then_some(k))
+    .collect();
+    let (
+        Some(svc_ca),
+        Some(trust_domain),
+        Some(cluster_id),
+        Some(node_id),
+        Some(feed_file),
+        Some(members),
+    ) = (
+        &a.svc_ca,
+        &a.trust_domain,
+        &a.cluster_id,
+        &a.node_id,
+        &a.feed_file,
+        &a.verifier_members,
+    )
+    else {
+        tracing::warn!(
+            code = "ID_REVOCATION_FEED_STALE",
+            missing = ?missing,
+            "KmsAdmin signer-check inputs absent: every KmsAdmin is refused (unseal is unaffected)"
+        );
+        return Ok(Signer::Missing(missing));
+    };
+    let cas = cert::pem_certificates(&read_input(svc_ca, INPUT_MAX, false)?)
+        .map_err(|e| format!("`svc_ca`: {}", e.as_str()))?;
+    if cas.is_empty() {
+        return Err("`svc_ca` holds no certificate".to_owned());
+    }
+    if trust_domain.is_empty()
+        || trust_domain.len() > TRUST_DOMAIN_MAX
+        || !trust_domain.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("`trust_domain` must be 1-255 printable characters".to_owned());
+    }
+    let cluster = ClusterId::from_bytes(hex16("cluster_id", cluster_id)?)
+        .map_err(|_| "`cluster_id` is not a cluster ID".to_owned())?;
+    let node = NodeId::from_bytes(hex16("node_id", node_id)?)
+        .map_err(|_| "`node_id` is not a node ID".to_owned())?;
+    let members = parse_members(&read_input(members, INPUT_MAX, false)?)?;
+    Ok(Signer::Ready(SignerInputs {
+        cas,
+        trust_domain: trust_domain.clone(),
+        cluster,
+        node,
+        feed_file: feed_file.clone(),
+        members,
+    }))
+}
+
+/// The admin path's own state, behind one lock (module docs step 2).
+#[derive(Default)]
+pub(crate) struct AdminState {
+    /// The last verified feed view; `None` until a feed file first verifies.
+    view: Option<RevocationView>,
+    /// The replay cache, seeded from the store at the first `KmsAdmin` after unseal.
+    replay: Option<ReplayCache>,
+}
+
+/// Re-reads and applies the feed file; on any failure the held view is kept (and ages out).
+fn refresh_feed(view: &mut Option<RevocationView>, inputs: &SignerInputs, now_ms: u64) {
+    let cap = u64::try_from(FEED_CAP).unwrap_or(u64::MAX);
+    let Ok(bytes) = read_input(&inputs.feed_file, cap, false) else {
+        tracing::warn!(
+            code = "ID_REVOCATION_FEED_STALE",
+            "the revocation feed file is unreadable: the last verified view is kept"
+        );
+        return;
+    };
+    let keys: Vec<MemberKey<'_>> = inputs
+        .members
+        .iter()
+        .map(|(member_id, public_key)| MemberKey {
+            member_id: *member_id,
+            public_key,
+        })
+        .collect();
+    let v = view.get_or_insert_with(|| {
+        RevocationView::new(&inputs.trust_domain, *inputs.cluster.as_bytes())
+    });
+    // a refused message changes nothing in the view (RevocationView::apply)
+    if let Err(e) = v.apply_at(&bytes, &keys, now_ms, FEED_MAX_SKEW_MS) {
+        tracing::warn!(
+            code = e.code().as_str(),
+            "the revocation feed file did not verify: the last verified view is kept"
+        );
+    }
+    if v.generation().is_none() {
+        *view = None;
+    }
+}
+
+/// The SEAM-20 code name of a refusal (every `AdminRefusal` names one; the fallbacks are fail-closed names).
+fn refusal_code(r: &AdminRefusal) -> &'static str {
+    r.code().unwrap_or(match r {
+        AdminRefusal::Signer(_) | AdminRefusal::Assertion(_) => "AUZ_TOKEN_INVALID",
+        _ => "ERR_INTERNAL",
+    })
+}
+
+fn outcome_label(o: &DestroyOutcome) -> &'static str {
+    match o {
+        DestroyOutcome::ApprovalPending { .. } => "approval-pending",
+        DestroyOutcome::Approved { .. } => "approved",
+        DestroyOutcome::DestroyPending { .. } => "destroy-pending",
+        DestroyOutcome::Cancelled { .. } => "cancelled",
+        DestroyOutcome::Destroyed { .. } => "destroyed",
+    }
+}
+
+/// The answer to one `KmsAdmin` (module docs step 4).
+pub(crate) fn handle(svc: &Service, request: &[u8]) -> KmsAdminResult {
+    match run(svc, request) {
+        Ok((outcome, index)) => {
+            tracing::info!(
+                entry = index,
+                outcome = outcome_label(&outcome),
+                "KmsAdmin handled"
+            );
+            KmsAdminResult {
+                status: STATUS_OK,
+                body: Vec::new(),
+                approval_id: Vec::new(),
+                audit_index: index,
+                detail: String::new(),
+            }
+        }
+        Err(code) => {
+            tracing::warn!(code, "KmsAdmin refused");
+            refused(code)
+        }
+    }
+}
+
+/// The refusal answer: the code name only, so equal codes are equal bytes.
+pub(crate) fn refused(code: &'static str) -> KmsAdminResult {
+    KmsAdminResult {
+        status: STATUS_REFUSED,
+        body: Vec::new(),
+        approval_id: Vec::new(),
+        audit_index: 0,
+        detail: code.to_owned(),
+    }
+}
+
+fn run(svc: &Service, request: &[u8]) -> Result<(DestroyOutcome, u64), &'static str> {
+    // SEAM-22 INV-KMS-14: nothing of a request is read while sealed
+    let auth = svc.authority.get().ok_or("KMS_SEALED")?;
+    let Signer::Ready(inputs) = &svc.signer else {
+        return Err("ID_REVOCATION_FEED_STALE");
+    };
+    let mut state = svc.admin.lock().map_err(|_| "ERR_INTERNAL")?;
+    let AdminState { view, replay } = &mut *state;
+    if replay.is_none() {
+        // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) never an empty cache over a store that holds
+        // live nonces
+        let store = auth.store().map_err(|_| "AUZ_DEPENDENCY_UNAVAILABLE")?;
+        *replay = Some(open_admin_replay(&store).map_err(|e| refusal_code(&e))?);
+    }
+    let replay = replay.as_mut().ok_or("AUZ_DEPENDENCY_UNAVAILABLE")?;
+    let now = qualified_now(inputs.node).map_err(|_| "AUZ_TIME_UNTRUSTED")?;
+    let now_ms = u64::try_from(now.upper().as_millis()).map_err(|_| "AUZ_TIME_UNTRUSTED")?;
+    refresh_feed(view, inputs, now_ms);
+    // one entry above the last applied, under the sessions' lock (lock order: applied, then the store)
+    let mut applied = auth.applied.lock().map_err(|_| "ERR_INTERNAL")?;
+    let index = applied.checked_add(1).ok_or("ERR_INTERNAL")?;
+    let facts = DestroyStandIns {
+        entry: auth.entry(index, now),
+        // guard 2: never fabricated (module docs)
+        clearance: None,
+        backup_key_dependencies: 0,
+        retained_kms_backups: 0,
+        leader_change_lease_floor: None,
+        retention_strict: true,
+    };
+    let env = VerifyEnv {
+        authority_id: auth.authority_id(),
+        member: auth.member,
+        trusted_now: Some(now),
+        svc_issuing_cas: &inputs.cas,
+        trust_domain: &inputs.trust_domain,
+        cluster: inputs.cluster,
+        own_node: inputs.node,
+        feed: view.as_ref().map(|v| v as &dyn LeafRevocation),
+        max_feed_staleness_ms: FEED_MAX_STALENESS_MS,
+        facts: &facts,
+    };
+    let verified = verify_admin_request(request, &env, replay).map_err(|e| refusal_code(&e))?;
+    let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
+    let out = handle_destroy(&mut store, verified);
+    drop(store);
+    // the handler wrote at `index` (the op's transaction or its nonce alone); a later entry starts above it
+    *applied = index;
+    drop(applied);
+    out.map(|o| (o, index)).map_err(|e| refusal_code(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+    use super::*;
+
+    /// ALLOW: the members file and the IDs in their one form. DENY: every other form, refused rather than guessed.
+    #[test]
+    fn signer_inputs_parse_in_one_form_and_refuse_the_rest() {
+        let id = "a7".repeat(16);
+        let point = format!("04{}", "11".repeat(64));
+        let ok = format!("# verifier members\n\n{id} {point}\n");
+        assert_eq!(
+            parse_members(ok.as_bytes()).unwrap(),
+            vec![([0xa7; 16], {
+                let mut p = vec![0x11; 65];
+                p[0] = 0x04;
+                p
+            })]
+        );
+        for bad in [
+            String::new(),
+            format!("{id}\n"),
+            format!("{id} {point} extra\n"),
+            format!("{} {point}\n", "A7".repeat(16)),
+            format!("{id} 02{}\n", "11".repeat(64)),
+            format!("{id} {point}\n{id} {point}\n"),
+            format!("{} {point}\n", "a7".repeat(15)),
+        ] {
+            assert!(parse_members(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        assert_eq!(hex16("k", &"0b".repeat(16)).unwrap(), [0x0b; 16]);
+        for bad in [
+            "0B".repeat(16),
+            "0b".repeat(15),
+            "0b".repeat(17),
+            "zz".repeat(16),
+        ] {
+            assert!(hex16("k", &bad).is_err(), "{bad}");
+        }
+        // every input absent: missing, never an error (the start goes on)
+        match load_signer(&AdminArgs::default()).unwrap() {
+            Signer::Missing(m) => assert_eq!(m.len(), 6),
+            Signer::Ready(_) => panic!("nothing was configured"),
+        }
+    }
+}

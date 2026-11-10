@@ -28,8 +28,9 @@ use nv_stx_package::{
 
 const POLICY: &str = include_str!("../../../packaging/trust/production.trust-policy.json");
 const PRE_RELEASE: &str = include_str!("../../../packaging/trust/pre-release.trust-policy.json");
-const TIMESTAMP: &str =
-    include_str!("../../../packaging/trust/production-trust-timestamp-1.dsse.json");
+/// Where the policy and its trust timestamps are committed; the timestamps are read at run time, so a re-sign
+/// (SIGNING-ROOTS.md, "Freshness re-sign") adds `production-trust-timestamp-<sequence>.dsse.json` with no edit here.
+const TRUST_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/trust");
 const CHECK: &str = include_str!("../../../packaging/trust/production-signing-check.json");
 const PRODUCTION_SIGNED: &[u8] = include_bytes!("data/production-roots/signed-production.nvx");
 const PRE_RELEASE_SIGNED: &[u8] = include_bytes!("data/production-roots/signed-pre-release.nvx");
@@ -183,10 +184,34 @@ fn every_production_key_verifies_its_check_signature_and_no_other() {
     assert_eq!(verify_signature(&keys[1], &payload, &root_sig), Some(false));
 }
 
-#[test]
-fn the_production_root_signed_the_trust_timestamp_the_policy_freshness_came_from() {
-    let p = policy(POLICY);
-    let env = json(TIMESTAMP);
+/// Every committed `production-trust-timestamp-<n>.dsse.json`, by `n` ascending, with its text.
+fn timestamps() -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = std::fs::read_dir(TRUST_DIR)
+        .expect("packaging/trust is readable")
+        .filter_map(|e| {
+            let name = e
+                .expect("a directory entry")
+                .file_name()
+                .into_string()
+                .ok()?;
+            let n = name
+                .strip_prefix("production-trust-timestamp-")?
+                .strip_suffix(".dsse.json")?
+                .parse::<u64>()
+                .ok()?;
+            let text = std::fs::read_to_string(format!("{TRUST_DIR}/{name}"))
+                .expect("a timestamp file reads");
+            Some((n, text))
+        })
+        .collect();
+    out.sort_by_key(|(n, _)| *n);
+    out
+}
+
+/// The timestamp body `text` carries, once its envelope type and the root's signature over it are checked; DENY on
+/// the way: the publisher key does not verify the root's timestamp.
+fn root_signed_timestamp(p: &TrustPolicy, text: &str) -> serde_json::Value {
+    let env = json(text);
     let ptype = env["payloadType"].as_str().expect("payloadType");
     assert_eq!(ptype, "application/vnd.nv-stx.trust-timestamp.v1+json");
     let body = b64(&env["payload"]);
@@ -196,16 +221,40 @@ fn the_production_root_signed_the_trust_timestamp_the_policy_freshness_came_from
         verify_signature(&p.roots[0], &pae(ptype, &body), &sig),
         Some(true)
     );
-    let ts: serde_json::Value = serde_json::from_slice(&body).expect("timestamp JSON");
-    assert_eq!(ts["schema"], "nv-stx.trust-timestamp.v1");
-    assert_eq!(ts["sequence"], p.freshness.sequence);
-    assert_eq!(ts["issued_at_s"], p.freshness.issued_at_s);
-    assert_eq!(ts["expires_at_s"], p.freshness.expires_at_s);
-    // DENY: the publisher key does not verify the root's timestamp
     assert_eq!(
         verify_signature(&p.publishers[0].keys[0], &pae(ptype, &body), &sig),
         Some(false)
     );
+    let ts: serde_json::Value = serde_json::from_slice(&body).expect("timestamp JSON");
+    assert_eq!(ts["schema"], "nv-stx.trust-timestamp.v1");
+    ts
+}
+
+/// The newest committed timestamp is the one the policy's freshness came from, so a re-sign needs no edit here
+/// (SIGNING-ROOTS.md, "Freshness re-sign"). Every committed timestamp is the root's, names its own sequence in its
+/// file name, and the sequences run 1, 2, ... with none skipped.
+#[test]
+fn the_production_root_signed_the_trust_timestamp_the_policy_freshness_came_from() {
+    let p = policy(POLICY);
+    let all = timestamps();
+    assert!(
+        !all.is_empty(),
+        "no production-trust-timestamp-<n>.dsse.json in packaging/trust"
+    );
+    for (i, (n, text)) in all.iter().enumerate() {
+        assert_eq!(
+            *n,
+            i as u64 + 1,
+            "timestamp sequences run 1, 2, ... with none skipped"
+        );
+        let ts = root_signed_timestamp(&p, text);
+        assert_eq!(ts["sequence"], *n, "file {n}'s body names another sequence");
+    }
+    let (_, newest) = all.last().expect("at least one timestamp");
+    let ts = root_signed_timestamp(&p, newest);
+    assert_eq!(ts["sequence"], p.freshness.sequence);
+    assert_eq!(ts["issued_at_s"], p.freshness.issued_at_s);
+    assert_eq!(ts["expires_at_s"], p.freshness.expires_at_s);
 }
 
 #[test]

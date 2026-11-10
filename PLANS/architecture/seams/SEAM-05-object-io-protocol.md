@@ -824,6 +824,20 @@ then does not commit, nothing is published, and no success or `AuditRef` is retu
 `SlowDown`/503 mapping (CT-IO-61). A committed publication's `AuditRef` is the T1 outbox position of its E11 row,
 returned in SEAM-08 `AuditEvidence.persisted` (CT-IO-62).
 
+[PROPOSED] (#1760, as built; `crates/nv-stx-object-io/src/pipeline/publication.rs` `null_version_of`,
+`superseded_null`, `build_over`) **E1's `null_version` follows the bucket's versioning.** A PUT's W6 transaction sets
+SEAM-03 `ObjectHead.null_version` by the BucketRecord `versioning` it read under the fence in the same transaction,
+with no second read:
+- **Unversioned:** the new generation.
+- **Enabled:** the old head's `null_version`, carried unchanged (empty when there is no head or it has none), so a new
+  version never becomes the null version.
+- **Suspended:** the new generation. The previous null version, when the old head names one (16 bytes) and it is not
+  the new generation, gets one `Superseded` `gc.handoff` event in the same emit (the single handoff event ID: at most
+  one candidate per publication). The old current version, when it is another generation, stays readable.
+- An absent bucket record or a `versioning` value this build does not know keeps the earlier behaviour (the new
+  generation) and hands nothing over. An Unversioned overwrite still hands over the replaced current generation.
+  Multipart Complete, which serves Unversioned buckets only, keeps the Unversioned rule.
+
 [PROPOSED] (0.5; XO ruling X7 (a), 4 November 2026) **The E2 expected-absent precondition.** It refuses with its own
 code, so it works as a commit-time guard, evaluated inside the transaction like G1..G13; it is stated with E2 and not
 numbered G14, so the G1..G13 set its neighbours cite stays unchanged. Its rules:
@@ -1240,6 +1254,16 @@ orphan proposed to CP-017. Abandoned staging recovery stays
 active when no lifecycle binding exists [ARCH] (MVP §10 L746; CPD §3 L117). Core cleanup never depends
 on a plugin callback [ARCH] (MKT §6 L211).
 
+One-sync crash replay [PROPOSED] (S6.20 E3a + S4.6 tags, #1661, lane nv-stx3):
+
+- One-sync crash replay publishes with the carried `request_id` and `audit_event_id` (`OBJECT_META` v2, SEAM-04):
+  the same T1 event, never a fresh one. A v1 carrier is reminted, logs one WARN and never refuses start.
+- A tagged PUT is one-sync eligible: its tag set is durable in the carrier before the 200, and the replay publishes it
+  (ObjectTags via `version_rows`). A carried tag set that `tag_set_rule` refuses is `IO_INTEGRITY_FAILURE`
+  (INV-IO-22), quarantined after 3 attempts, never published without its tags.
+- Owed (E3b), a forward note and not yet a rule: the one-sync ack `AuditRef` `required:true` with a carried position
+  (INV-IO-48); lane nv-stx3 brings the rule text first.
+
 ### 3.26 Maintenance plan/apply protocol (CP-016, CP-017)
 
 This seam owns the plan/apply/receipt protocol between `MaintenancePlanner` providers and kernel
@@ -1394,7 +1418,7 @@ development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Names are stable
 | `io.w5.after_validate` | receipts collected, transaction not opened |
 | `io.w6.before_commit` | transaction built, not committed |
 | `io.w6.after_commit_before_reply` | committed, no response sent |
-| `io.w7.after_ack` | response sent |
+| `io.w7.after_ack` | response sent. On the one-sync path it fires after the 200 and before the background publication, so it precedes W6 there. Armed per key prefix: `NVSTX_BED_FAILPOINTS=io.w7.after_ack=<prefix>`; an armed key's publication is held and never sent. Compiled only with storage `dev-failpoints` + `bed-config-source`; unarmed behaviour unchanged; E11 unchanged [PROPOSED] (#1661) |
 | `io.r6.after_first_byte` | first response bytes emitted |
 | `io.mpu.complete.after_commit` | Complete committed, no response |
 | `io.reuse.after_pin_before_commit` | reuse pin held |
@@ -2030,4 +2054,6 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 1.0 | 7 November 2026 | §3.21 (R6 verify) states that a namespace profile may turn off the whole-object `payload_sha256` check on GET (default ON); per-record CRC-32C still verifies every byte before it is sent (INV-IO-12), and the session reports DigestSkipped, never verified (XO ruling (b) of 7 November 2026; lane nv-stx8; code PR/get-digest-switch, [PROPOSED]); clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | §3.21: the GET whole-object `payload_sha256` check is OFF by default and ON per namespace (`namespace_profiles.get_whole_digest_on`; `get_whole_digest_off` retired and refused), a confidential namespace always verifies (`whole_digest_for`), storage logs the effective mode at startup; opted-in hashing runs on a fixed bounded pool (S6.10). Replaces 1.0-03's "default ON" sentence. Tests: `a_confidential_namespace_always_verifies_the_digest` (DENY+PRESERVE), `preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread`, storage `config` tests. Lane nv-stx6, code #1113 (26623b2e4). P2: G12 for an alg-2 (CRC-32C, SEAM-08 bit 18) permit compares length and the worker's received CRC-32C; `payload_sha256` stays the engine's own SHA-256 (INV-IO-19 unchanged); OD-IO-04 note; PutObject only, UploadPart and COPY stay SHA-256. Tests: `g12_crc32c_matches_length_and_received_crc_and_keeps_the_engines_sha256`, `crc32c_permit_matches_the_combined_window_crcs_and_refuses_reordered_or_changed_bytes`, `crc32c_dispatch_refuses_a_sha256_permit`. Lane nv-stx6, code #1115 (d7bb3a509); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | #1099 (B3, lane nv-stx7): after the §4 table, the unresolved `Current` GET: INV-IO-29's worker order unchanged, R1's snapshot is the worker's admission snapshot (one timestamp for currency, guards and resolve), an unresolved GET's miss is `IO_NOT_FOUND` rendered as the concealed miss, the resolved generation pinned for the response (INV-IO-28), and H2 (the lb's `ResolvedHead.etag` is the plan's ETag on the resolved GET and COPY-source paths; no wire change). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Lane nv-stx3's rows of merged #1661 (S6.20 E3a + S4.6 tags), numbered by lane nv-stx: §3.29 `io.w7.after_ack` on the one-sync path fires after the 200 and before the background publication (armed per key prefix through `NVSTX_BED_FAILPOINTS`, compiled only with storage `dev-failpoints` + `bed-config-source`); §3.25 one-sync crash replay publishes with the carried `request_id` and `audit_event_id` (`OBJECT_META` v2), so the same T1 event, and a v1 carrier is reminted with one WARN; a tagged PUT is one-sync eligible, its tag set durable in the carrier before the 200, and a carried tag set that `tag_set_rule` refuses is `IO_INTEGRITY_FAILURE`, quarantined after 3 attempts. The one-sync ack `AuditRef` (E3b) is a forward note only. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Merged #1760 (2558809ef): §3.14 states the as-built rule for E1's `ObjectHead.null_version`, set in the W6 transaction from the BucketRecord `versioning` read under the fence. Unversioned: the new generation. Enabled: the old head's null version carried (empty when none). Suspended: the new generation, plus one `Superseded` `gc.handoff` of the previous null version when it is non-empty and not the new generation; the old current stays readable. An absent bucket record or an unknown state keeps the new generation and hands nothing over; multipart Complete keeps the Unversioned rule (`publication.rs` `null_version_of`, `superseded_null`). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
