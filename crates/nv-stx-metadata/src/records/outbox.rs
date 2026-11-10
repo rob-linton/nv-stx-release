@@ -73,6 +73,21 @@ pub struct OutboxEvent {
     /// The class's payload, at most 16 KiB, namespace-private.
     #[prost(bytes = "vec", tag = "10")]
     pub data: Vec<u8>,
+    /// Outbox byte budget: the partition head's `bytes_emitted` after this event (≥ 1); `None` for an event emitted
+    /// before the head counted bytes.
+    #[prost(uint64, optional, tag = "11")]
+    pub bytes_through: Option<u64>,
+}
+
+/// Outbox byte budget: the bytes one event counts for, the one measure the head's `bytes_emitted`, each event's
+/// `bytes_through` and so each consumer's `bytes_acked` are built from. It is the encoded body length with
+/// `bytes_through` cleared, so the counter does not count itself.
+#[must_use]
+pub fn event_bytes(e: &OutboxEvent) -> u64 {
+    let own = e.bytes_through.map_or(0, |b| {
+        ::prost::encoding::encoded_len_varint(b).saturating_add(1)
+    });
+    u64::try_from(::prost::Message::encoded_len(e).saturating_sub(own)).unwrap_or(u64::MAX)
 }
 
 impl fmt::Debug for OutboxEvent {
@@ -112,6 +127,9 @@ impl Body for OutboxEvent {
         if !(self.trace_id.is_empty() || self.trace_id.len() == 16) {
             return Err(bad("outbox trace_id is not empty or 16 bytes"));
         }
+        if self.bytes_through == Some(0) {
+            return Err(bad("outbox bytes_through is 0"));
+        }
         at_most(
             &self.data,
             MAX_OUTBOX_DATA_LEN,
@@ -129,11 +147,18 @@ pub struct OutboxPartitionHead {
     /// The event at `next_order - 1`; empty only while `next_order` is 1.
     #[prost(bytes = "vec", tag = "2")]
     pub last_event_id: Vec<u8>,
+    /// Outbox byte budget: the [`event_bytes`] of every event emitted since the head began counting (≥ 1); `None`
+    /// before its first counted emit.
+    #[prost(uint64, optional, tag = "3")]
+    pub bytes_emitted: Option<u64>,
 }
 
 impl Body for OutboxPartitionHead {
     const SCHEMA_ID: u16 = OUTBOX_HEAD_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
+        if self.bytes_emitted == Some(0) {
+            return Err(bad("outbox head bytes_emitted is 0"));
+        }
         // SEAM-03 INV-MD-31: a head names the event before next_order, or none while next_order is 1
         match self.next_order {
             0 => Err(bad("outbox head next_order is 0")),
@@ -171,6 +196,10 @@ pub struct OutboxConsumer {
     /// Advisory wall clock of the last write.
     #[prost(int64, tag = "7")]
     pub updated_ns: i64,
+    /// Outbox byte budget: the `bytes_through` of the event at `acked_order` (≥ 1); `None` = unknown (that event
+    /// carries none, or the consumer counts no bytes, as optional consumers do).
+    #[prost(uint64, optional, tag = "8")]
+    pub bytes_acked: Option<u64>,
 }
 
 impl Body for OutboxConsumer {
@@ -197,6 +226,9 @@ impl Body for OutboxConsumer {
         }
         if self.consumer_fence == 0 {
             return Err(bad("outbox consumer_fence is 0"));
+        }
+        if self.bytes_acked == Some(0) {
+            return Err(bad("outbox consumer bytes_acked is 0"));
         }
         Ok(())
     }

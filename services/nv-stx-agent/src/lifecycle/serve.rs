@@ -572,14 +572,33 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
+    // S2.2 task 5d-a (condition 2): an instance whose current installation is removed is not supervised, even
+    // when [providers] hosts it: its kept release link would otherwise be dialled
+    let start = mgmt::providers::start_set(
+        |instance| providers.hosts(instance),
+        |instance| {
+            packages
+                .as_ref()
+                .is_some_and(|p| p.instance_removed(instance))
+        },
+    );
     let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+        mgmt::providers::start_hosted(&start, provider_cfg);
+    // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
+    if let Some(p) = &packages {
+        p.set_providers(vec![
+            (mgmt::providers::CP023.instance, cp023_status.clone()),
+            (mgmt::providers::CP020.instance, cp020_status.clone()),
+        ]);
+    }
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
-    // installed. Under the persisted development epoch; nothing without the mode state (fail closed)
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). "Hosted" is the
+    // supervisors' own set: an instance whose current installation is removed (S2.2 task 5d-a) gets a Stop, never a
+    // Start of its kept release
     mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
-        mgmt::unit_requests::plan(&|instance| providers.hosts(instance), &provider_cfg),
+        mgmt::unit_requests::plan(&start, &provider_cfg),
         &*node.journal,
         devmode.as_deref(),
     );
