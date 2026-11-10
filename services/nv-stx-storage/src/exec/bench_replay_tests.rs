@@ -1855,6 +1855,7 @@ fn own_inputs<'a>(s: &'a OwnSigner, keys: &'a [MemberKey<'a>]) -> OwnInputs<'a> 
         cluster_id: *s.signers.cluster_id(),
         member_keys: keys,
         presented_spki_sha256: Some(OWN_SPKI),
+        require_production: false,
     }
 }
 
