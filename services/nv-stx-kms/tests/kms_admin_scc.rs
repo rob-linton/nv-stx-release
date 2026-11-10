@@ -65,7 +65,8 @@ use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
     self as wire, Body as _, DestroySubOp, GetKeyAnswer, GetKeyBody, KeyDestructionBody,
-    KeyVersionInfo, RevokeKeyBody, RotateKeyBody, STATUS_OK, STATUS_REFUSED,
+    KeySummary, KeyVersionInfo, ListKeysAnswer, RevokeKeyBody, RotateKeyBody, STATUS_OK,
+    STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
@@ -1500,6 +1501,60 @@ fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
     b.assert_state(
         GENESIS_ENTRIES + 4,
         "the two refusals past verification and the two reads each wrote their nonce, no key state",
+    );
+}
+
+/// `ListKeys` (op 0x0228 sub-op 1) over the SCC on the real binary: a key admin lists its namespace's lineages (the
+/// genesis lineage: `Active` v2, next v3), with nothing of the material.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; a key admin of another tenant's namespace lists
+///   nothing of this namespace (an empty list).
+/// - ALLOW: status 0 with the `ListKeysAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification (the role refusal is made in verification).
+#[test]
+fn binary_list_keys_over_scc_lists_only_the_callers_namespace() {
+    let mut b = bed("scc-list-keys");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: another tenant's namespace lists none of this namespace's lineages
+    let (_, r) = a.admin(&b.list_keys_request(None, scope_b(), |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let other = ListKeysAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(
+        other,
+        ListKeysAnswer {
+            keys: Vec::new(),
+            more: false
+        }
+    );
+
+    // ALLOW
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    assert_eq!(
+        ListKeysAnswer::decode_body(&r.body).unwrap(),
+        ListKeysAnswer {
+            keys: vec![KeySummary {
+                key_id: b.fixture.key_id.as_bytes().to_vec(),
+                current_active: 2,
+                next_version: 3,
+            }],
+            more: false,
+        }
+    );
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 2,
+        "the other namespace's list and the allowed list each wrote their nonce, no key state",
     );
 }
 

@@ -1907,15 +1907,16 @@ impl Bed {
         handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
     }
 
-    /// A version-less KEK lineage `id` in `scope`.
-    fn add_lineage(&self, scope: NamespaceScope, id: u8) -> KeyId {
+    /// A version-less KEK lineage `id` in `scope` for `purpose`: the store holds one lineage per key domain, and the
+    /// bed's lineages hold `ObjectRecord`, so each added one takes another purpose of the bed's security domain.
+    fn add_lineage(&self, scope: NamespaceScope, id: u8, purpose: KeyPurpose) -> KeyId {
         let key_id = KeyId::from_bytes(id16(id)).unwrap();
         self.store()
             .create_lineage(
                 &self.entry(T0 - DAY),
                 &LineageCreate {
                     key_id,
-                    domain: kdomain(scope),
+                    domain: KeyDomain::new(scope, Some(sd()), purpose).unwrap(),
                     class: KeyClass::Kek,
                     parent: None,
                     provider: provider(),
@@ -1942,9 +1943,9 @@ impl Bed {
 #[test]
 fn inproc_list_keys_lists_only_the_callers_namespace_in_key_order() {
     let mut bed = Bed::new("list-keys-allow");
-    let low = bed.add_lineage(scope_a(), 0x10);
-    let high = bed.add_lineage(scope_a(), 0x80);
-    let b_extra = bed.add_lineage(scope_b(), 0x6d);
+    let low = bed.add_lineage(scope_a(), 0x10, KeyPurpose::ManifestAuth);
+    let high = bed.add_lineage(scope_a(), 0x80, KeyPurpose::KeyRecordVerify);
+    let b_extra = bed.add_lineage(scope_b(), 0x6d, KeyPurpose::ManifestAuth);
     let before = bed.all_versions();
 
     let ctx = bed.ctx(requester(), 3, T0);
@@ -2017,8 +2018,8 @@ fn inproc_list_keys_deny_role_then_preserve_and_an_empty_namespace() {
 #[test]
 fn inproc_list_keys_pages_by_cursor() {
     let bed = Bed::new("list-keys-page");
-    let low = bed.add_lineage(scope_a(), 0x10);
-    let high = bed.add_lineage(scope_a(), 0x80);
+    let low = bed.add_lineage(scope_a(), 0x10, KeyPurpose::ManifestAuth);
+    let high = bed.add_lineage(scope_a(), 0x80, KeyPurpose::KeyRecordVerify);
     let read = |after: Option<KeyId>| {
         let ctx = bed.ctx(requester(), 3, T0);
         let nonce = bed.admitted(&ctx, u64::MAX);
