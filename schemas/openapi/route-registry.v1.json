@@ -10,6 +10,7 @@
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+    "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
     "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
   },
@@ -982,6 +983,41 @@
       }
     },
     {
+      "operation": "system.plugin_installations.update",
+      "method": "PATCH",
+      "path_template": "/v1/system/plugin-installations/{installation_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.update" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 41,
+      "request_schema": "InstallationPatch",
+      "response_schema": "InstallationAccepted",
+      "openapi": {
+        "summary": "Set an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). If-Match is required: the installation's revision, \"<n>\" with n the number of its 0x8032 records (\"2\" once a create has settled); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. disabled moves an active installation to staged at its generation, enabled a staged one back to active; the same state again is re-recorded; any other state (activating, failed, removed, revoked) or an installation the instance has since replaced is ERR_FAILED_PREREQUISITE. One host-journal batch (the 0x8032 record, the plugin_installation operation already succeeded, ext.installation.disabled or ext.installation.activated) before the 202. Needs an unrestricted node.admin session, or the console channel's installations group as the binding's console delegate. The provider unit's start and stop are not driven by this state yet",
+        "success": {
+          "status": 202,
+          "description": "Applied (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 412, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "operations.list",
       "method": "GET",
       "path_template": "/v1/operations",
@@ -1019,14 +1055,14 @@
       "revision": "none",
       "async_kind": null,
       "feature": "API-B24",
-      "channel_delegable": false,
-      "channel_group": null,
+      "channel_delegable": true,
+      "channel_group": "observe",
       "page_bounds": null,
       "dev_only": false,
       "audit_code": null,
       "response_schema": "Operation",
       "openapi": {
-        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404. Over the console channel (group observe; S2.2 task 5b) a binding sees only the operations its own console delegate initiated, never a node administrator's or another binding's (the same concealed 404)",
         "success": { "status": 200, "description": "The operation" },
         "problems": [401, 404, 500, 503]
       }

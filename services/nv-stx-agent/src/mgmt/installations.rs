@@ -28,6 +28,13 @@
 //!   restart reconciliation of an `activating` record is owed).
 //! - **The staged tree** stays: the agent removes a served staged tree only when its record is not durable, so the
 //!   tree the helper copies is in place until, and after, `active` is journalled.
+//! - **The update** (S2.2 task 5b): `PATCH …/{installation_id}` with `{desired_state: enabled|disabled}`, its
+//!   `Idempotency-Key` and one `If-Match` (428 without; the revision is the number of the installation's `0x8032`
+//!   records), moves `active ↔ staged` at the kept generation in one batch ([`accept_update`]).
+//! - **The console channel** (S2.2 task 5b): both routes are `channel_delegable` in group `installations`.
+//!   `console::dispatch` calls [`serve`] as the binding's console delegate, after SEAM-23 §3.12 checks 6-7 put the
+//!   group in the binding's effective set; the operation's `origin` is then `console_channel`. Request key 10 reaches
+//!   the update as its `If-Match`.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -40,11 +47,11 @@ use nv_stx_config::installation_record::{self as irec, InstallationRecord, Insta
 use nv_stx_errors::{ErrorCode, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::installation::{
-    CreateRefusal, INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate,
-    plugin_change_warning,
+    CreateRefusal, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate,
+    InstallationPatch, installation_path, plugin_change_warning,
 };
 use nv_stx_mgmt_api::operation::{
-    Operation, OperationKind, OperationRecord, OperationState, Origin,
+    self as mop, Operation, OperationKind, OperationRecord, OperationState, Origin,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
@@ -65,15 +72,30 @@ use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 
 /// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
+/// SEAM-17's MGT audit_code of `system.plugin_installations.update` (S2.2 task 5b; the registry row's `audit_code`).
+pub(crate) const ACTION_PLUGIN_INSTALLATION_UPDATE: u32 = 41;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
 
-/// Whether `method` and `target` are this route.
+/// Whether `method` and `target` are the create (`POST` on the collection).
 pub(crate) fn is_route(method: &str, target: &str) -> bool {
     method == "POST" && target == INSTALLATIONS_PATH
 }
 
-/// The route on `agent.mgmt`: an unrestricted `node.admin` session (SEAM-14 INV-AUZ-13).
+/// Whether `method` and `target` are the update (`PATCH` on one installation; S2.2 task 5b).
+pub(crate) fn is_item_route(method: &str, target: &str) -> bool {
+    method == "PATCH" && item_id(target).is_some()
+}
+
+/// The `{installation_id}` segment of an item path, when the path is exactly `…/plugin-installations/<one segment>`.
+fn item_id(target: &str) -> Option<&str> {
+    target
+        .strip_prefix(INSTALLATIONS_PATH)?
+        .strip_prefix('/')
+        .filter(|id| !id.is_empty() && !id.contains(['/', '?']))
+}
+
+/// The routes on `agent.mgmt`: an unrestricted `node.admin` session (SEAM-14 INV-AUZ-13), then [`serve`].
 pub(crate) async fn route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
@@ -87,14 +109,55 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     let Some(p) = host.packages.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
+    serve(s, head, session.principal_id, Origin::HttpNode, p).await
+}
+
+/// The create and the update for `owner`, once the caller is authorized: the local route's node.admin session
+/// ([`route`]) or the console channel's delegate of a binding that delegates `installations` (SEAM-23 §3.12 checks
+/// 6-7, then step 10 in `console::dispatch`). One implementation for both: the same key, body, journal batch and
+/// audit; only the operation's `origin` differs.
+pub(crate) async fn serve<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    owner: PrincipalId,
+    origin: Origin,
+    p: &Arc<PackageHost>,
+) -> Answer {
+    let update = is_item_route(&head.method, &head.target);
+    if !update && !is_route(&head.method, &head.target) {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
     // SEAM-17 INV-MGT-10: the key is read from the head, before the body, so a replay is decided on it
     let key = match idempotency_key(&head) {
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
-    match read_body(s, &head, MAX_BODY_BYTES).await {
-        Ok(body) => create(p, session.principal_id, &key, &body),
-        Err(r) => Answer::Refused(r),
+    // SEAM-17 INV-MGT-11: the update is revision-guarded: no If-Match is 428, never applied blind
+    let if_match = if update {
+        match head.headers.all("if-match").as_slice() {
+            [] => return Answer::Refused(Refusal::problem(err::ERR_PRECONDITION_REQUIRED)),
+            [one] => Some((*one).to_owned()),
+            _ => return Answer::Refused(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+        }
+    } else {
+        None
+    };
+    let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match (if_match, item_id(&head.target)) {
+        (Some(m), Some(id)) => {
+            let ask = PatchAsk {
+                owner,
+                origin,
+                key: &key,
+                if_match: &m,
+                id,
+            };
+            update_installation(p, &ask, &body)
+        }
+        _ => create(p, owner, origin, &key, &body),
     }
 }
 
@@ -112,6 +175,8 @@ struct Started {
     epoch: DevelopmentEpoch,
     /// The `0x8032` `activating` record's seq: the helper requests' `journal_seq`.
     seq: u64,
+    /// The audit records' `action`: the route's audit_code.
+    action: u32,
 }
 
 /// What the store step decided.
@@ -120,8 +185,15 @@ enum Accepted {
     Replay(OperationRecord),
 }
 
-/// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc).
-pub(crate) fn create(p: &Arc<PackageHost>, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
+/// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
+/// records `origin`.
+pub(crate) fn create(
+    p: &Arc<PackageHost>,
+    owner: PrincipalId,
+    origin: Origin,
+    key: &str,
+    body: &[u8],
+) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     let Ok(req) = serde_json::from_slice::<InstallationCreate>(body) else {
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
@@ -137,6 +209,7 @@ pub(crate) fn create(p: &Arc<PackageHost>, owner: PrincipalId, key: &str, body: 
     };
     let ask = Ask {
         owner,
+        origin,
         key,
         instance,
         artifact: req.release.artifact_digest,
@@ -173,6 +246,7 @@ fn unsupported(field: &'static str) -> Refusal {
 /// The checked request.
 struct Ask<'a> {
     owner: PrincipalId,
+    origin: Origin,
     key: &'a str,
     instance: HostedInstance,
     artifact: ArtifactDigest,
@@ -275,12 +349,9 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
     {
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
-    // 3. SEAM-19 §3.17: the caller's n is the instance's current generation
-    let current = records
-        .iter()
-        .rev()
-        .find(|r| r.instance == a.instance && r.state == InstallationState::Active)
-        .map_or(0, |r| r.generation);
+    // 3. SEAM-19 §3.17: the caller's n is the instance's current generation (a disabled installation keeps its
+    //    generation: S2.2 task 5b's Staged)
+    let current = current_generation(&records, a.instance);
     if a.expected != current {
         return Err(dep::DEP_GENERATION_CONFLICT);
     }
@@ -325,7 +396,7 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
         state: OperationState::Running,
         target: format!("{INSTALLATIONS_PATH}/{}", installation_id.to_text()),
         initiated_by: a.owner,
-        origin: Origin::HttpNode,
+        origin: a.origin,
         idempotency_key: Some(a.key.to_owned()),
         development_epoch: t.mode.epoch,
         accepted_unix_ms: t.now_unix_ms,
@@ -343,6 +414,7 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
         from: current,
         epoch: t.mode.epoch,
         seq: 0,
+        action: ACTION_PLUGIN_INSTALLATION,
     };
     let batch = vec![
         record_entry(&record)?,
@@ -375,12 +447,268 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
     Ok(Accepted::New(Box::new(Started { seq, ..started }), op))
 }
 
+/// The current generation `n` of `instance`: its newest `active` or `staged` record's (a disabled installation keeps
+/// its generation), else 0.
+fn current_generation(records: &[InstallationRecord], instance: HostedInstance) -> u64 {
+    records
+        .iter()
+        .rev()
+        .find(|r| {
+            r.instance == instance
+                && matches!(
+                    r.state,
+                    InstallationState::Active | InstallationState::Staged
+                )
+        })
+        .map_or(0, |r| r.generation)
+}
+
+/// The checked head of an update (S2.2 task 5b).
+struct PatchAsk<'a> {
+    owner: PrincipalId,
+    origin: Origin,
+    key: &'a str,
+    /// The single `If-Match` value, as sent.
+    if_match: &'a str,
+    /// The `{installation_id}` segment, not yet parsed.
+    id: &'a str,
+}
+
+/// What the update's store step decided: the 202 body, and the `Location` of a new operation.
+enum Patched {
+    New(Vec<u8>, String),
+    Replay(Vec<u8>),
+}
+
+/// `PATCH /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.update`, S2.2 task 5b; the
+/// routes of SEAM-17 §3.14.3 and the edges of SEAM-16 §3.7.2), once the caller is authorized and the head carried an
+/// `Idempotency-Key` and one `If-Match`:
+/// 1. the ID must parse (a malformed one is the concealed 404, as an unknown one), the strict v1 body must read and
+///    pass [`InstallationPatch::check`];
+/// 2. under one hold of the store and the journal ([`accept_update`]): the key's replay, the installation, its
+///    revision against `If-Match`, its state, then one batch and the 202.
+fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
+    let Ok(id) = InstallationId::parse_text(a.id) else {
+        return refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    let Ok(req) = serde_json::from_slice::<InstallationPatch>(body) else {
+        return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
+    };
+    let change = match req.check() {
+        Ok(c) => c,
+        Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
+        Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
+    };
+    match p.install_txn(|t| accept_update(t, a, id, change)) {
+        Ok(Patched::Replay(body)) => Answer::Replayed(202, body),
+        Ok(Patched::New(body, location)) => Answer::Located(202, body, location),
+        Err(code) => refuse(Refusal::problem(code)),
+    }
+}
+
+/// The 202 body of operation `op` on installation `id`: the installation, the operation as it stands, the warning.
+fn accepted_body(id: InstallationId, op: &OperationRecord) -> Option<Vec<u8>> {
+    serde_json::to_vec(&InstallationAccepted {
+        installation_id: id,
+        operation: Operation::from_record(op, true).ok()?,
+        warnings: vec![plugin_change_warning()],
+    })
+    .ok()
+}
+
+/// The installation and state an update's batch journalled for operation `op`: the `0x8032` frame right before the
+/// operation's first `0x0040` frame, in the same batch ([`accept_update`] writes the record, the operation and the
+/// audit record in that order). `None` when `op` was not an update (a create's batch also starts with its record,
+/// in state `activating`, which no update writes).
+fn patched_state(
+    frames: &[Frame],
+    op: &OperationId,
+) -> Option<(InstallationId, InstallationState)> {
+    let at = frames.iter().position(|f| {
+        f.record_type == mop::RECORD_TYPE
+            && mop::decode_operation_record(&f.payload, f.payload_version)
+                .is_ok_and(|r| r.operation_id == *op && r.rev == 1)
+    })?;
+    let first = frames.get(at)?;
+    let prev = frames.get(at.checked_sub(1)?)?;
+    if prev.record_type != irec::RECORD_TYPE || prev.seq.checked_add(1) != Some(first.seq) {
+        return None;
+    }
+    let r = irec::decode(&prev.payload, prev.payload_version).ok()?;
+    (r.state != InstallationState::Activating).then_some((r.installation_id, r.state))
+}
+
+/// The store step of an update (S2.2 task 5b; [`update_installation`]'s step 2):
+/// 1. a key this principal already used on these routes replays its first answer when it was an update of the same
+///    installation to the same state, and is `ERR_IDEMPOTENCY_KEY_REUSED` otherwise (a create's key included). A
+///    replay is not re-checked against `If-Match`: the revision it changed has moved on;
+/// 2. the installation must have a `0x8032` record: otherwise the concealed 404;
+/// 3. `If-Match` must be its revision `"<n>"`, `n` the number of its `0x8032` records (SEAM-17 INV-MGT-11):
+///    otherwise `ERR_REVISION_CONFLICT`;
+/// 4. it must be its instance's newest record, `active` or `staged` (SEAM-16 §3.7.2's only edges of a desired-state
+///    change): otherwise `ERR_FAILED_PREREQUISITE`. An enable also needs its release still a staged record eligible
+///    under the node's mode (SEAM-19 INV-DEP-14: `DEP_DEV_ONLY_ARTIFACT`); a disable needs nothing of the release
+///    (SEAM-17 INV-MGT-18);
+/// 5. one batch: the `0x8032` record in the new state at the same generation (`staged` is payload version 2), the
+///    `plugin_installation` operation already `succeeded`, and `ext.installation.disabled` or
+///    `ext.installation.activated` (action 41). The 202 follows its `fdatasync` (SEAM-17 INV-MGT-07).
+///
+/// The provider unit is not started or stopped here: the create does not start it either, and no agent producer of
+/// the helper's `UnitControl` exists yet (owed).
+fn accept_update(
+    t: InstallTxn<'_>,
+    a: &PatchAsk<'_>,
+    id: InstallationId,
+    change: DesiredChange,
+) -> Result<Patched, ErrorCode> {
+    // S6-R18b: an unreadable store is never appended to
+    if t.ops.unreadable() {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    let records = installation_records(t.journal.frames())?;
+    let target = installation_path(&id);
+    let want = match change {
+        DesiredChange::Enable => InstallationState::Active,
+        DesiredChange::Disable => InstallationState::Staged,
+    };
+    // 1. SEAM-20 §3.17: the key is this principal's on these routes; a replay never applies again
+    let used = t
+        .ops
+        .newest()
+        .into_iter()
+        .find(|r| {
+            r.kind == OperationKind::PluginInstallation
+                && r.initiated_by == a.owner
+                && r.idempotency_key.as_deref() == Some(a.key)
+        })
+        .cloned();
+    if let Some(first) = used {
+        let same = first.target == target
+            && first.rev == 1
+            && first.state == OperationState::Succeeded
+            && patched_state(t.journal.frames(), &first.operation_id) == Some((id, want));
+        if !same {
+            return Err(err::ERR_IDEMPOTENCY_KEY_REUSED);
+        }
+        return accepted_body(id, &first)
+            .map(Patched::Replay)
+            .ok_or(err::ERR_INTERNAL);
+    }
+    // 2. SEAM-17 INV-MGT-09: an unknown installation is the concealed 404
+    let Some(latest) = records.iter().rev().find(|r| r.installation_id == id) else {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    // 3. SEAM-17 INV-MGT-11: a stale revision is 412, with nothing journalled
+    let revision = records.iter().filter(|r| r.installation_id == id).count();
+    if a.if_match != format!("\"{revision}\"") {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    // 4. SEAM-16 §3.7.2: only active <-> staged, on the instance's current installation
+    let current = records
+        .iter()
+        .rev()
+        .find(|r| r.instance == latest.instance)
+        .map(|r| r.installation_id);
+    if current != Some(id)
+        || !matches!(
+            latest.state,
+            InstallationState::Active | InstallationState::Staged
+        )
+    {
+        return Err(err::ERR_FAILED_PREREQUISITE);
+    }
+    if change == DesiredChange::Enable {
+        let rec = t
+            .staged
+            .get(&latest.artifact)
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        // SEAM-19 INV-DEP-14: a development-verified release is never enabled outside its development epoch
+        if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
+            return Err(dep::DEP_DEV_ONLY_ARTIFACT);
+        }
+    }
+    let node = t
+        .journal
+        .node_id()
+        .and_then(|n| NodeId::from_bytes(n).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let record = InstallationRecord {
+        state: want,
+        dep_code: None,
+        floor: None,
+        ..latest.clone()
+    };
+    let op = OperationRecord {
+        operation_id,
+        kind: OperationKind::PluginInstallation,
+        state: OperationState::Succeeded,
+        target,
+        initiated_by: a.owner,
+        origin: a.origin,
+        idempotency_key: Some(a.key.to_owned()),
+        development_epoch: t.mode.epoch,
+        accepted_unix_ms: t.now_unix_ms,
+        finished_unix_ms: Some(t.now_unix_ms),
+        error_detail_code: None,
+        rev: 1,
+    };
+    let audited = Started {
+        installation_id: id,
+        operation_id,
+        owner: a.owner,
+        node,
+        instance: latest.instance,
+        artifact: ArtifactDigest(latest.artifact),
+        // the audit's generation is `from + 1`: the record's own, kept
+        from: latest.generation.saturating_sub(1),
+        epoch: t.mode.epoch,
+        seq: 0,
+        action: ACTION_PLUGIN_INSTALLATION_UPDATE,
+    };
+    let event = match want {
+        InstallationState::Staged => Change::Disabled,
+        _ => Change::Activated,
+    };
+    let batch = vec![
+        record_entry(&record)?,
+        op_entry(&op)?,
+        audit_entry(&audited, t.now_unix_ms, event)?,
+    ];
+    // SEAM-17 INV-MGT-07: the 202 is answered only after this batch's fdatasync
+    // SEAM-19 INV-DEP-09: one change is one batch: the state, its operation and its audit record land together
+    t.journal.append_batch(&batch).map_err(|e| {
+        tracing::warn!(error = %e, "installations: the update batch was not journalled");
+        e.code(PersistPhase::Append)
+    })?;
+    t.ops.apply(op.clone());
+    tracing::info!(
+        f.installation_id = %id.to_text(),
+        f.operation_id = %operation_id.to_text(),
+        f.instance = latest.instance.as_str(),
+        f.generation = latest.generation,
+        f.from_state = latest.state.name(),
+        f.to_state = want.name(),
+        f.revision = revision.saturating_add(1),
+        "plugin installation desired state updated"
+    );
+    let body = accepted_body(id, &op).ok_or(err::ERR_INTERNAL)?;
+    Ok(Patched::New(
+        body,
+        format!("{OPERATIONS_PATH}/{}", operation_id.to_text()),
+    ))
+}
+
 fn record_entry(r: &InstallationRecord) -> Result<Entry, ErrorCode> {
     let payload = irec::encode(r).map_err(|e| {
         tracing::warn!(error = e.class(), "installations: no 0x8032 record");
         err::ERR_INTERNAL
     })?;
-    Ok((irec::RECORD_TYPE, irec::PAYLOAD_VERSION, payload))
+    // S2.2 task 5b: state 6 (staged) is payload version 2, every other state version 1
+    Ok((irec::RECORD_TYPE, r.payload_version(), payload))
 }
 
 fn op_entry(op: &OperationRecord) -> Result<Entry, ErrorCode> {
@@ -397,6 +725,8 @@ enum Change<'a> {
     Activated,
     /// With its registered SEAM-20 code name.
     Failed(&'a str),
+    /// S2.2 task 5b: the update's `disabled` (the record's `Staged`).
+    Disabled,
 }
 
 /// The J1 audit event of `s` reaching `c` (SEAM-18 `ext.installation.*`, node stream, A1): the installation is the
@@ -437,6 +767,11 @@ fn audit_event(
             }),
             Details::ExtInstallationFailed(change(code)),
         ),
+        Change::Disabled => (
+            kinds::EXT_INSTALLATION_DISABLED,
+            AuditOutcome::Succeeded(proto::Succeeded {}),
+            Details::ExtInstallationDisabled(change("")),
+        ),
     };
     AuditEvent {
         schema_version: SCHEMA_VERSION,
@@ -473,7 +808,7 @@ fn audit_event(
             resource_kind: RESOURCE_KIND.into(),
             resource_id: s.installation_id.as_bytes().to_vec(),
         }),
-        action: ACTION_PLUGIN_INSTALLATION,
+        action: s.action,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(outcome),
         }),

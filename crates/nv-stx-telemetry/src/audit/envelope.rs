@@ -304,6 +304,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
+        (kinds::EXT_INSTALLATION_DISABLED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -380,6 +381,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
+        Details::ExtInstallationDisabled(_) => kinds::EXT_INSTALLATION_DISABLED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -953,7 +955,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
         }
-        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+        Details::ExtInstallationActivating(c)
+        | Details::ExtInstallationActivated(c)
+        | Details::ExtInstallationDisabled(c) => {
             installation_change_ok(c)?;
             ensure(c.code.is_empty(), "details.code")
         }

@@ -96,7 +96,8 @@ pub(crate) enum ConsoleOp {
 }
 
 /// A node route call that passed the §3.12 checks: the route's method and path, the request's `operation_key` (the
-/// route's `Idempotency-Key`), its allowlisted headers and its body.
+/// route's `Idempotency-Key`), its allowlisted headers (plus key 10 `expected_revision` as `if-match`, S2.2 task 5b)
+/// and its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HttpCall {
     pub(crate) method: &'static str,
@@ -306,16 +307,22 @@ impl SessionAuth {
             if !read && req.operation_key.is_none() {
                 return Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED);
             }
+            let mut headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .map(|(h, v)| (h.name().to_owned(), v.clone()))
+                .collect();
+            // S2.2 task 5b: key 10 is the route's If-Match (key 11's allowlist has no if-match, so it is the only one);
+            // a route that takes a precondition compares it to its revision, every other route ignores it
+            if let Some(r) = &req.expected_revision {
+                headers.push(("if-match".to_owned(), r.clone()));
+            }
             return Ok(ConsoleOp::Http(HttpCall {
                 method: method.name(),
                 path: path.clone(),
                 group: req.action_group,
                 operation_key: req.operation_key.clone(),
-                headers: req
-                    .headers
-                    .iter()
-                    .map(|(h, v)| (h.name().to_owned(), v.clone()))
-                    .collect(),
+                headers,
                 body: req.body.bytes().to_vec(),
             }));
         }

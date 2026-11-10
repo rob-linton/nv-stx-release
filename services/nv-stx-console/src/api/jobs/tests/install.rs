@@ -10,10 +10,12 @@
 //!   plugin-change warning. The same key and body replay the first answer; another body is
 //!   `ERR_IDEMPOTENCY_KEY_REUSED`. Success writes generation `n + 1`.
 //! - **`PATCH /v1/system/plugin-installations/{id}`** with `{desired_state}` and `If-Match` (request key 10) is SEAM-17
-//!   §3.14.3's contract, which the card does not serve yet: a missing revision `ERR_PRECONDITION_REQUIRED`, a stale one
-//!   `ERR_REVISION_CONFLICT`, then the same 202 shape.
-//! - **`GET /v1/operations/{id}`** (group `observe`) is SEAM-17 §3.7's `Operation`, not channel-delegable on the card
-//!   yet; the double settles the operation at its first read unless scripted otherwise.
+//!   §3.14.3's contract, which the card serves since S2.2 task 5b (`installations.rs` `accept_update`): a missing
+//!   revision `ERR_PRECONDITION_REQUIRED`, a stale one `ERR_REVISION_CONFLICT`, then the same 202 shape. The card's
+//!   revision text is `"<n>"` (the installation's record count); the double's `"r<n>"` is opaque to the console alike.
+//! - **`GET /v1/operations/{id}`** (group `observe`) is SEAM-17 §3.7's `Operation`, channel-delegable on the card since
+//!   S2.2 task 5b (the binding's own operations only); the double settles the operation at its first read unless
+//!   scripted otherwise.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // a test module; SEAM-01 §3.11
 
@@ -92,7 +94,7 @@ pub(super) struct InstallCard {
     pub(super) fail_with: Option<&'static str>,
     /// Apply the next mutation, then lose its answer (once).
     pub(super) lose_next_answer: bool,
-    /// Refuse every operation read with this code (the card today: the route is not channel-delegable).
+    /// Refuse every operation read with this code (a card before S2.2 task 5b: the route was not channel-delegable).
     pub(super) refuse_reads: Option<ErrorCode>,
     /// Reads answered `running` before an operation settles.
     pub(super) running_reads: u32,

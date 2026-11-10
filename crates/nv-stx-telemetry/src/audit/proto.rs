@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 524295, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -579,6 +579,9 @@ pub mod audit_details {
         /// 0x00080006 `ext.installation.failed` (SEAM-16).
         #[prost(message, tag = "524294")]
         ExtInstallationFailed(super::ExtInstallationChange),
+        /// 0x00080007 `ext.installation.disabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524295")]
+        ExtInstallationDisabled(super::ExtInstallationChange),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),

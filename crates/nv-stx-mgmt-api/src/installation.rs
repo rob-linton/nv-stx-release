@@ -13,6 +13,8 @@
 //! The answer is SEAM-17 §3.14.3's 202 operation: [`InstallationAccepted`] carries the installation ID, the
 //! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
 //! §3.9 plugin-change warning, byte-identical to MVP §20 L1456 (INV-MGT-21). Pure: no I/O.
+//!
+//! `PATCH …/{installation_id}` (S2.2 task 5b) takes [`InstallationPatch`] and answers the same 202 shape.
 
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +124,72 @@ impl InstallationCreate {
 /// `expected_generation` must be below this: SEAM-19's helper caps a generation at 2^53 - 1, so `n + 1` must fit.
 pub const MAX_EXPECTED_GENERATION_EXCLUSIVE: u64 = (1 << 53) - 1;
 
+/// [`InstallationPatch::desired_state`] that enables an installation (SEAM-17 §3.14.3 `DesiredState::Enabled`).
+pub const DESIRED_ENABLED: &str = "enabled";
+/// [`InstallationPatch::desired_state`] that disables an installation (`DesiredState::Disabled`).
+pub const DESIRED_DISABLED: &str = "disabled";
+/// SEAM-16's `DesiredInstallState::Removed`: the DELETE's, never this PATCH's (`unsupported_feature`).
+pub const DESIRED_REMOVED: &str = "removed";
+
+/// The path of installation `id` (`PATCH` target, and the `plugin_installation` operation's `target`).
+#[must_use]
+pub fn installation_path(id: &InstallationId) -> String {
+    format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+}
+
+/// `PATCH /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.update`, SEAM-17 §3.14.3;
+/// S2.2 task 5b, code first): v1 changes the desired state only. `If-Match` is required (the installation's revision,
+/// `"<n>"`).
+/// - `desired_state` is required: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] is
+///   `unsupported_feature` (removal is the DELETE, not served); any other value is `validation_failed`.
+/// - `release` and `config` may be present and are then `unsupported_feature`: a release change goes through a new
+///   `POST` at the next generation, and PCFG configuration is not served.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationPatch {
+    /// [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state: Option<String>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<serde_json::Value>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+/// What a checked [`InstallationPatch`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredChange {
+    /// `enabled`: a disabled (staged) installation becomes active at its generation.
+    Enable,
+    /// `disabled`: an active installation becomes staged, keeping its generation.
+    Disable,
+}
+
+impl InstallationPatch {
+    /// The v1 checks, in order: the members v1 does not serve, then `desired_state`.
+    ///
+    /// # Errors
+    /// The first [`CreateRefusal`].
+    pub fn check(&self) -> Result<DesiredChange, CreateRefusal> {
+        for (present, field) in [
+            (self.release.is_some(), "release"),
+            (self.config.is_some(), "config"),
+        ] {
+            if present {
+                return Err(CreateRefusal::Unsupported(field));
+            }
+        }
+        match self.desired_state.as_deref() {
+            Some(DESIRED_ENABLED) => Ok(DesiredChange::Enable),
+            Some(DESIRED_DISABLED) => Ok(DesiredChange::Disable),
+            Some(DESIRED_REMOVED) => Err(CreateRefusal::Unsupported("desired_state")),
+            _ => Err(CreateRefusal::Field("desired_state")),
+        }
+    }
+}
+
 /// The 202 body: the installation, its operation and the §3.9 warning.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -226,5 +294,52 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
         v["extra"] = serde_json::json!(1);
         assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
+    }
+
+    /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check. DENY: `removed`, `release` and `config` are
+    /// unsupported; a missing or unknown desired state names the field; an unknown member does not read.
+    #[test]
+    fn the_v1_patch_and_its_refusals() {
+        let p = |s: &str| serde_json::from_str::<InstallationPatch>(s);
+        assert_eq!(
+            p(r#"{"desired_state":"enabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Enable)
+        );
+        assert_eq!(
+            p(r#"{"desired_state":"disabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Disable)
+        );
+        for (body, want) in [
+            (
+                r#"{"desired_state":"removed"}"#,
+                CreateRefusal::Unsupported("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"enabled","release":{}}"#,
+                CreateRefusal::Unsupported("release"),
+            ),
+            (
+                r#"{"desired_state":"disabled","config":{}}"#,
+                CreateRefusal::Unsupported("config"),
+            ),
+            (r"{}", CreateRefusal::Field("desired_state")),
+            (
+                r#"{"desired_state":"active"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"Enabled"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+        ] {
+            assert_eq!(p(body).unwrap().check(), Err(want), "{body}");
+        }
+        assert!(p(r#"{"desired_state":"enabled","extra":1}"#).is_err());
+        assert!(p(r#"{"desired_state":1}"#).is_err());
+        let id = InstallationId::from_bytes([0x17; 16]).unwrap();
+        assert_eq!(
+            installation_path(&id),
+            format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+        );
     }
 }

@@ -522,7 +522,8 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
-    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
+                  "ext_installation_disabled"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
         need(m.get("generation", 0) >= 1, "details.generation")
@@ -720,6 +721,10 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
 K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
 PLUGIN_INSTALLATIONS_CREATE = 25
+# S2.2 task 5b: PATCH .../{installation_id} desired_state disabled (the record's Staged state); action 41 =
+# system.plugin_installations.update
+K_INST_DISABLED = 0x00080007
+PLUGIN_INSTALLATIONS_UPDATE = 41
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -922,6 +927,14 @@ def goldens():
                           "resource_id": INSTALLATION},
                   details={member: change})
         g[name] = ev
+    # S2.2 task 5b: a PATCH that disabled an installation, in the batch of its Staged 0x8032 record; same actor,
+    # target and details shape, action 41 (system.plugin_installations.update), no code
+    ev = base(65, K_INST_DISABLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_disabled": {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2}})
+    g["kind-ext-installation-disabled"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member

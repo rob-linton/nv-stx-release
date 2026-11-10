@@ -291,6 +291,19 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
 
+# `disabled` (S2.2 task 5b, code first): PATCH /v1/system/plugin-installations/{installation_id} with desired_state
+# disabled moved the installation to Staged at its kept generation (SEAM-16 §3.7.2 Active -> Staged), in the same
+# batch as that 0x8032 record. `action` 41 = `system.plugin_installations.update`. The PATCH's enable (Staged -> Active)
+# is `ext.installation.activated` with the same action.
+[[kind]]
+code           = 0x00080007
+name           = "ext.installation.disabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L164 (enable and disable of installations); SEAM-16 §3.7.2 (Active -> Staged on disable)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

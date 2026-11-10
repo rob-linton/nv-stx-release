@@ -364,6 +364,20 @@
         "required": ["release", "target_instance", "expected_generation", "desired_state"],
         "type": "object"
       },
+      "InstallationPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled (a disabled installation becomes active at its generation) or disabled (an active installation becomes staged, keeping its generation); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "properties": {
+          "config": {
+            "description": "Refused (unsupported_feature): PCFG configuration is not served"
+          },
+          "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
+          "release": {
+            "description": "Refused (unsupported_feature): a release change is a new POST at the next generation"
+          }
+        },
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -1641,10 +1655,11 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404. Over the console channel (group observe; S2.2 task 5b) a binding sees only the operations its own console delegate initiated, never a node administrator's or another binding's (the same concealed 404)",
         "x-nv-stx-action": "mgmt:operations.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2373,6 +2388,78 @@
         "security": [{ "session": [] }],
         "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.plugin_installations.create",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-installations/{installation_id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "system.plugin_installations.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/InstallationPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
+            },
+            "description": "Applied (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Set an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). If-Match is required: the installation's revision, \"<n>\" with n the number of its 0x8032 records (\"2\" once a create has settled); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. disabled moves an active installation to staged at its generation, enabled a staged one back to active; the same state again is re-recorded; any other state (activating, failed, removed, revoked) or an installation the instance has since replaced is ERR_FAILED_PREREQUISITE. One host-journal batch (the 0x8032 record, the plugin_installation operation already succeeded, ext.installation.disabled or ext.installation.activated) before the 202. Needs an unrestricted node.admin session, or the console channel's installations group as the binding's console delegate. The provider unit's start and stop are not driven by this state yet",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.update",
         "x-nv-stx-async": "plugin_installation",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,

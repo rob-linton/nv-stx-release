@@ -81,9 +81,23 @@ installation-record-v1 = {
   ? 7 => uint .ge 1,              ; floor: the revocation floor; present iff state is 5
 }
 
+; record_type 0x8032 InstallationRecord, payload_version 2 (S2.2 task 5b, the installation PATCH; code first, the
+; SEAM-19 rows in the daily docs PR): version 1's map with state 6 staged (SEAM-16 §3.7.2 Active -> Staged on
+; desired_state disabled, Staged -> Active on enabled; the generation is kept) and only that state. States 1..5 stay
+; payload_version 1, so a record has one encoding; a version-1 frame with state 6 or a version-2 frame with any other
+; state is refused. Same golden-vector file (accept-v2 / refuse-v2 lines).
+installation-record-v2 = {
+  1 => bstr .size 16,             ; installation_id
+  2 => hosted-instance,           ; instance
+  3 => digest,                    ; artifact
+  4 => 1..9007199254740991,       ; generation: kept from the active record it disabled
+  5 => 6,                         ; state: staged
+}
+
 hosted-instance = "cp-023" / "cp-020"
 
-; installation states (append-only, never 0): 1 activating, 2 active, 3 failed, 4 removed, 5 revoked
+; installation states (append-only, never 0): 1 activating, 2 active, 3 failed, 4 removed, 5 revoked (version 1);
+; 6 staged (version 2 only)
 installation-state = 1..5
 
 ; record_type 0x0031 UploadProgress, payload_version 1 (SEAM-19 §3.20 registry row 0x0031; WP-D0-07 S1.7 PR-2a, the

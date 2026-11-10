@@ -377,6 +377,16 @@
           "resources": { "description": "Refused (unsupported_feature)" }
         }
       },
+      "InstallationPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled (a disabled installation becomes active at its generation) or disabled (an active installation becomes staged, keeping its generation); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "properties": {
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "release": { "description": "Refused (unsupported_feature): a release change is a new POST at the next generation" },
+          "config": { "description": "Refused (unsupported_feature): PCFG configuration is not served" }
+        }
+      },
       "InstallationAccepted": {
         "type": "object",
         "additionalProperties": false,

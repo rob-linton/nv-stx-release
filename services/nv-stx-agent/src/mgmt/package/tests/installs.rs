@@ -673,3 +673,7 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
     // the one request it queued was never taken, and helper::submit withdrew it: it can never sit beside the next
     assert_eq!(queued(&d.0), 0);
 }
+
+// S2.2 task 5b: the update route, and both routes and the operation read over the console channel
+mod channel;
+mod updates;

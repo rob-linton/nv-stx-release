@@ -11,7 +11,7 @@
 //! | 2 | `instance` | tstr, an entry of the closed `HOSTABLE_PROVIDERS` list ([`HostedInstance`]) |
 //! | 3 | `artifact` | bstr, 32 bytes: the release's `ArtifactDigest` |
 //! | 4 | `generation` | uint in 1..=[`MAX_GENERATION`] |
-//! | 5 | `state` | uint, an [`InstallationState`] code 1..5 |
+//! | 5 | `state` | uint, an [`InstallationState`] code: 1..5 in `payload_version` 1, exactly 6 in version 2 |
 //! | 6 | `dep_code` | tstr, a registered SEAM-20 code name, present if and only if the state is `failed` |
 //! | 7 | `floor` | uint ≥ 1, the revocation floor, present if and only if the state is `revoked` |
 //!
@@ -20,6 +20,13 @@
 //! is present only in `revoked`. `dep_code` keeps its name but accepts any registered SEAM-20 code (an `EXT_*` package
 //! refusal as well as a `DEP_*` helper refusal; SEAM-16 owner ruling on key 6): a name
 //! `nv_stx_errors::registry::lookup_name` does not find is refused.
+//!
+//! **Version 2** (S2.2 task 5b, the installation PATCH; code first, the SEAM-19 rows in the daily docs PR): the CDDL's
+//! rule "a new field or state is payload_version 2". Version 2 is version 1's map with exactly one more state, 6
+//! `staged` (SEAM-16 §3.7.2 `Active → Staged` on `desired_state = disabled`; `Staged → Active` on `enabled`), and
+//! carries only that state, so every record has one encoding: states 1..5 are always written and read as version 1
+//! ([`InstallationRecord::payload_version`]), and a journal that never disabled an installation holds no version-2
+//! frame. A version-1 frame with state 6, or a version-2 frame with any other state, is refused.
 //!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
 //! this codec (CT-DEP-76's method).
@@ -31,8 +38,10 @@ use crate::helper::{HostedInstance, MAX_GENERATION};
 
 /// The host-journal record type of this payload (SEAM-19 §3.20; critical, bit 15 set).
 pub const RECORD_TYPE: u16 = 0x8032;
-/// The one payload version this codec reads and writes (SEAM-19 §5).
+/// The payload version of states 1..5 (SEAM-19 §5).
 pub const PAYLOAD_VERSION: u16 = 1;
+/// The payload version of state 6 `staged`, and only of it (module doc, "Version 2").
+pub const PAYLOAD_VERSION_STAGED: u16 = 2;
 
 /// An installation's state with its payload code. The table is append-only and no code is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,16 +56,20 @@ pub enum InstallationState {
     Removed,
     /// 5: revoked; carries the revocation `floor` (SEAM-17 §3.13.1).
     Revoked,
+    /// 6 (payload version 2 only): disabled. SEAM-16 §3.7.2 `Staged`: the installed release and its generation are
+    /// kept, not enabled; `desired_state = enabled` returns it to `active` at the same generation.
+    Staged,
 }
 
 impl InstallationState {
     /// Every state, in code order.
-    pub const ALL: [InstallationState; 5] = [
+    pub const ALL: [InstallationState; 6] = [
         InstallationState::Activating,
         InstallationState::Active,
         InstallationState::Failed,
         InstallationState::Removed,
         InstallationState::Revoked,
+        InstallationState::Staged,
     ];
 
     /// The state's code in the payload.
@@ -68,6 +81,7 @@ impl InstallationState {
             InstallationState::Failed => 3,
             InstallationState::Removed => 4,
             InstallationState::Revoked => 5,
+            InstallationState::Staged => 6,
         }
     }
 
@@ -89,6 +103,7 @@ impl InstallationState {
             InstallationState::Failed => "failed",
             InstallationState::Removed => "removed",
             InstallationState::Revoked => "revoked",
+            InstallationState::Staged => "staged",
         }
     }
 }
@@ -120,7 +135,7 @@ pub enum RecordError {
     Malformed(DcborError),
     /// A top-level key other than uint 1..7.
     UnknownKey,
-    /// A `payload_version` other than [`PAYLOAD_VERSION`].
+    /// A `payload_version` other than [`PAYLOAD_VERSION`] and [`PAYLOAD_VERSION_STAGED`].
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
     Rule(&'static str),
@@ -171,7 +186,7 @@ const K_LAST: u64 = K_FLOOR;
 /// [`RecordError::Rule`] for the first rule broken.
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
     // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
-    if payload_version != PAYLOAD_VERSION {
+    if payload_version != PAYLOAD_VERSION && payload_version != PAYLOAD_VERSION_STAGED {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
@@ -231,10 +246,16 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
         },
     };
     record.validate()?;
+    // SEAM-19 INV-DEP-62: one encoding per record: state 6 only in version 2, and version 2 only for state 6
+    if record.payload_version() != payload_version {
+        return Err(RecordError::Rule(
+            "state 6 (staged) is payload_version 2, and every other state payload_version 1",
+        ));
+    }
     Ok(record)
 }
 
-/// Encodes a record as its `payload_version` 1 bytes.
+/// Encodes a record as the bytes of its [`InstallationRecord::payload_version`] (the frame's `payload_version`).
 ///
 /// # Errors
 /// [`RecordError::Rule`] when the record breaks a payload rule, so the codec never writes a payload [`decode`]
@@ -276,6 +297,17 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
 }
 
 impl InstallationRecord {
+    /// The frame `payload_version` this record is written and read under: [`PAYLOAD_VERSION_STAGED`] for
+    /// [`InstallationState::Staged`], [`PAYLOAD_VERSION`] for every other state (module doc, "Version 2").
+    #[must_use]
+    pub fn payload_version(&self) -> u16 {
+        if self.state == InstallationState::Staged {
+            PAYLOAD_VERSION_STAGED
+        } else {
+            PAYLOAD_VERSION
+        }
+    }
+
     /// The rules the types cannot hold: the generation range, `dep_code` presence and registration, and `floor`
     /// presence and range.
     ///
