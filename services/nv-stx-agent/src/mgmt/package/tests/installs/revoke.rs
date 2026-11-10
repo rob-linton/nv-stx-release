@@ -1486,3 +1486,69 @@ fn a_preempt_whose_stop_fails_refuses_the_install_and_writes_nothing() {
     provider.finish();
     drop(helper);
 }
+
+/// nv-stx's review MED on the stop slice: the revoke alone stops a running provider. cp-023 is supervised and running
+/// (the deaf provider's session up) in a provider set wired as `lifecycle/serve.rs` wires the agent's: the agent's own
+/// stopper (`installations::stopper`), then the restart ticker (`start_restarts` with `installations::starter`), here
+/// at a 50 ms tick. cp-023 is revoked through the route in `cancel` mode, and nothing else happens: no manual reconcile
+/// and no other event. The route's `request_provider_reconcile` sets `reconcile_owed`, which the production ticker turns
+/// into a whole reconcile at its next tick. ALLOW: within a bounded time (2 s, 40 ticks), cp-023 leaves supervision and
+/// the helper's `UnitControl Stop` bound to the revoked seq arrives, the only Stop.
+#[test]
+fn a_revoke_alone_stops_the_running_provider() {
+    use crate::mgmt::providers::ProviderState;
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-revoke-alone");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(50)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(&p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(&p),
+    );
+    let provider = DeafProvider::start(&d.0);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let active = latest_seq_of(&h, &id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Running);
+    let cancel =
+        serde_json::to_vec(&serde_json::json!({ "reason": REASON, "mode": "cancel" })).unwrap();
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &id, &cancel);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(&h, &id);
+    // no reconcile here: only the route's request and the ticker
+    let until = t0 + Duration::from_secs(2);
+    while helper.verbs().len() < 4 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, revoked))],
+        "no Stop within 2 s of the revoke alone"
+    );
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs().len(), 4);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
