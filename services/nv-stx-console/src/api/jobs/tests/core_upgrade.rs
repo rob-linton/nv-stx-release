@@ -1228,3 +1228,37 @@ fn a_lost_start_is_reconciled_by_the_record_and_replayed_under_its_key() {
     assert_eq!(where_is(&c, &dj), st("active", None, None));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// C1 fold review HIGH (SEAM-18 INV-TEL-43): a `core_upgrade` job's `con.job.created` record names its action,
+/// `job_kind` 2, and decodes through the SEAM-18 envelope validator (`c1_view`); a `stage` job's stays 1
+/// (`tests::c1_sites`, `Site::Job`).
+#[test]
+fn a_core_upgrade_job_is_audited_with_its_own_job_kind() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let (d, c, admin) = served("core-job-kind");
+    let nd = core_device(&c, 0xCB);
+    let e = core_cache(&c, 23);
+    let dj = core_job(&c, &admin, &e.artifact, &nd, "ik_core_kind_000000000001");
+    let created: Vec<(Vec<u8>, u32)> = c
+        .store()
+        .read(|en: &Enrollment| {
+            crate::store::tests::c1_view(en)
+                .into_iter()
+                .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                    Some(Details::ConJobCreated(j)) => Some((j.job_id, j.job_kind)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap();
+    let id = nv_stx_types::id::DeploymentJobId::parse_text(&dj)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        created,
+        vec![(id, 2)],
+        "one con.job.created, kind core_upgrade"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

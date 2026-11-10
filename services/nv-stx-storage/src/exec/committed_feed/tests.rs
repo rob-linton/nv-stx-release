@@ -60,7 +60,11 @@ const TAKEN: (Delivery, &str) = (Delivery::Delivered, ACK);
 fn feed() -> (CommittedFeed, Arc<Script>) {
     let s = Arc::new(Script::default());
     (
-        CommittedFeed::new(Box::new(Port(s.clone())), Arc::default()),
+        CommittedFeed::new(
+            Box::new(Port(s.clone())),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        ),
         s,
     )
 }
@@ -317,6 +321,7 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_a_refused_one_queu
 /// naming hook `object.committed`, the package's release digest, a null binding generation, mode `async`, the outcome
 /// and the commit as its correlation; a retried event writes a line per attempt, and nothing from the event's key,
 /// bucket or metadata reaches a line. A port that names no package (no provider) writes none.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_writes_none() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-spans-{}", std::process::id()));
@@ -341,8 +346,12 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
     }
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone())
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(s.clone())),
+        sink.clone(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
     // the retry, once its `ext.job` backoff (at most 1.2 s) is due
@@ -385,7 +394,11 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     );
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink.clone());
+    let bare = CommittedFeed::new(
+        Box::new(Port(Arc::new(Script::default()))),
+        sink.clone(),
+        crate::stamp::tests::ANY,
+    );
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
     // synced first, so "no new line" is not read before a line could land
@@ -401,6 +414,7 @@ fn hex_str(b: &[u8]) -> String {
 /// WP-D1-07 task 3, interim (CT-EXT-43 functional half, the delivery side): with a bucket list, an unlisted bucket's
 /// event is consumed with no provider call and no span (the empty plan, INV-EXT-38); a listed bucket's is delivered and
 /// recorded as before.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn only_a_listed_bucket_s_events_reach_the_provider() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-only-{}", std::process::id()));
@@ -429,8 +443,12 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         });
         let only = GateBuckets::parse(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
             .unwrap();
-        let f = CommittedFeed::new(Box::new(Port(port.clone())), sink.clone())
-            .with_buckets(Some(Arc::new(only)));
+        let f = CommittedFeed::new(
+            Box::new(Port(port.clone())),
+            sink.clone(),
+            crate::stamp::tests::ANY,
+        )
+        .with_buckets(Some(Arc::new(only)));
         (f, port)
     };
     // unlisted: k1 is consumed, the provider is never called, nothing is written
@@ -539,9 +557,13 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
     });
     // the list names another bucket only: without records, this bucket's events would be consumed undelivered
     let only = GateBuckets::parse(&["other-bucket".to_string()]).unwrap();
-    let f = CommittedFeed::new(Box::new(Port(port.clone())), Arc::default())
-        .with_buckets(Some(Arc::new(only)))
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(port.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_buckets(Some(Arc::new(only)))
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the records win over the list: an active observer on this release receives k1
     observe(DEV, enabled, EffectiveState::Active);
     commit(1, b"k1");
