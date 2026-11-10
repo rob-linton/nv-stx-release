@@ -43,19 +43,10 @@
 //!   later slice, and no route sets an outcome. Cancel turns `requested` or `running` into `cancelled` (a repeat
 //!   answers the same record); a finished run is `ERR_OPERATION_NOT_CANCELLABLE`. Needs the session's `runs`
 //!   operation.
-//! - `POST /dev/v1/sessions/{ds}/faults`, `GET …/faults`, `GET …/faults/{seq}`, `DELETE …/faults/{seq}` (console
-//!   session): per SEAM-17 §3.18.5 `D/faults` create/list/detail/remove, with the fault fields of §3.18.6 (WP-D1-11).
-//!   A fault is keyed by (`ds`, `seq`) as a run is. The create records a `requested` fault: its failpoint (the form
-//!   only, see [`valid_failpoint`]), its target (a card the session pinned, else `CON_TARGET_MISMATCH`, a service and
-//!   an optional instance), its action, trigger, lifetime (at most 1 h) and cleanup (default `auto`), durable before
-//!   the 201. Nothing is armed and no route reaches the card: arming (`dev.faults.arm` over the channel) is a later
-//!   slice. Remove turns `requested` into `removed` (a repeat answers the same record and writes nothing). Needs the
-//!   session's `faults` operation. These are PDK console routes only, outside production administration (per
-//!   SEAM-17 §3.18.6).
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
-//! `artifacts`, submitting a run needs `runs` and creating a fault needs `faults` in the session's list (else
-//! `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
+//! `artifacts` and submitting a run needs `runs` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write
+//! needs a live session.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
@@ -76,9 +67,7 @@ use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
-    DevBuild, DevBundle, DevFault, DevRun, DevSession, DevSessionState, Enrollment, FaultAction,
-    FaultAfter, FaultBudget, FaultCleanup, FaultDelay, FaultError, FaultLifetime, FaultNth,
-    FaultProbability, FaultReorder, FaultState, FaultTarget, FaultTrigger, HeartbeatSource,
+    DevBuild, DevBundle, DevRun, DevSession, DevSessionState, Enrollment, HeartbeatSource,
     OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState,
 };
 
@@ -117,24 +106,6 @@ const DEFAULT_RUN_CAP_S: u32 = 600;
 const RUN_SECONDS: std::ops::RangeInclusive<u32> = 1..=1800;
 /// A scenario path's length.
 const MAX_SCENARIO_LEN: usize = 128;
-const OP_FAULTS: &str = "faults";
-/// Faults per session.
-const MAX_FAULTS: usize = 256;
-/// A failpoint name's length, and the length of each of its three parts.
-const MAX_FAILPOINT_LEN: usize = 128;
-const MAX_FAILPOINT_PART_LEN: usize = 64;
-/// The length of a target's `service` and `instance`, an `error` code and an `exhaust_budget` resource.
-const MAX_FAULT_NAME_LEN: usize = 64;
-/// A fault's bounds: `delay` ms, `reorder` window, `nth` n, `after` ms, `lifetime.max_hits` and `lifetime.expires_ms`
-/// (per SEAM-17 §3.18.6, a lifetime is "≤ 1 h").
-const FAULT_DELAY_MS: std::ops::RangeInclusive<u32> = 1..=60_000;
-const FAULT_REORDER_WINDOW: std::ops::RangeInclusive<u32> = 1..=1024;
-const FAULT_NTH: std::ops::RangeInclusive<u32> = 1..=1_000_000;
-const FAULT_AFTER_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
-const FAULT_MAX_HITS: std::ops::RangeInclusive<u32> = 1..=1_000_000;
-const FAULT_EXPIRES_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
-/// The most fraction digits a `probability` `p` may carry.
-const MAX_P_FRACTION_DIGITS: usize = 6;
 /// Core bootstrap records per session, and trust anchors per record.
 const MAX_CORE_BOOTSTRAPS: usize = 256;
 const MAX_TRUST_ANCHORS: usize = 8;
@@ -377,9 +348,8 @@ pub(crate) fn get(ds: &str, console: &Console) -> Answer {
 pub(crate) const STOP_SUFFIX: &str = "/stop";
 
 /// `POST /dev/v1/sessions/{ds}/stop` (WP-D1-04 task 2; SEAM-17 §3.18.5 session lifecycle): the session's creator ends
-/// it. `created`, `active` or `stopping` becomes `stopped`, the session's `requested` or `running` builds and runs
-/// are cancelled and its `requested` faults removed in the same store batch; a stopped or invalidated session is
-/// answered unchanged with nothing written.
+/// it. `created`, `active` or `stopping` becomes `stopped`, and the session's `requested` or `running` builds and runs
+/// are cancelled in the same store batch; a stopped or invalidated session is answered unchanged with nothing written.
 /// Another principal's session, or none, is the concealed 404 (the owner rule of `D/start`, nv-stx3's T6b ruling). A
 /// stopped session takes no new work: every `D/…` write already requires a live session.
 pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Console>) -> Answer {
@@ -395,7 +365,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
             };
             match x.state {
                 DevSessionState::Stopped | DevSessionState::Invalidated => {
-                    Ok((Vec::new(), (view(x), 0, 0, 0)))
+                    Ok((Vec::new(), (view(x), 0, 0)))
                 }
                 DevSessionState::Created | DevSessionState::Active | DevSessionState::Stopping => {
                     let stopped = DevSession {
@@ -435,22 +405,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                             }),
                     );
                     let cancelled_runs = recs.len() - cancelled;
-                    // WP-D1-11: its requested faults are removed with it, in the same batch (per SEAM-17 §3.18.6,
-                    // "disarmed on session stop", whatever their `cleanup`)
-                    recs.extend(
-                        e.faults
-                            .iter()
-                            .filter(|f| f.session == ds && f.state == FaultState::Requested)
-                            .map(|f| {
-                                Rec::Fault(DevFault {
-                                    state: FaultState::Removed,
-                                    removed_unix_ms: Some(now),
-                                    ..f.clone()
-                                })
-                            }),
-                    );
-                    let removed_faults = recs.len() - cancelled - cancelled_runs;
-                    let answer = (view(&stopped), cancelled, cancelled_runs, removed_faults);
+                    let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
                     Ok((recs, answer))
                 }
@@ -459,12 +414,11 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     })
     .await;
     match done {
-        Ok(Ok((v, cancelled, cancelled_runs, removed_faults))) => {
+        Ok(Ok((v, cancelled, cancelled_runs))) => {
             tracing::info!(
                 f.dev_session_id = %v.session_id,
                 f.cancelled_builds = cancelled,
                 f.cancelled_runs = cancelled_runs,
-                f.removed_faults = removed_faults,
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development session stopped"
             );
@@ -1127,349 +1081,6 @@ pub(crate) async fn cancel_run(
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development run cancelled"
             );
-            json(200, &v)
-        }
-        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
-        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
-    }
-}
-
-/// A `D/faults` path under `/dev/v1/sessions/{ds}`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FaultPath<'a> {
-    /// `…/faults`.
-    Collection(&'a str),
-    /// `…/faults/{seq}`.
-    Item(&'a str, u32),
-}
-
-/// Parses a `D/faults` target, or `None`.
-pub(crate) fn fault_path(target: &str) -> Option<FaultPath<'_>> {
-    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
-    let (ds, rest) = rest.split_once("/faults")?;
-    if ds.is_empty() || ds.contains('/') {
-        return None;
-    }
-    match rest {
-        "" => Some(FaultPath::Collection(ds)),
-        r => seq(r.strip_prefix('/')?).map(|n| FaultPath::Item(ds, n)),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FaultRequest {
-    failpoint: String,
-    target: FaultTarget,
-    action: FaultAction,
-    trigger: FaultTrigger,
-    lifetime: FaultLifetime,
-    #[serde(default)]
-    cleanup: FaultCleanup,
-}
-
-#[derive(Debug, Serialize)]
-struct FaultView {
-    session_id: String,
-    seq: u32,
-    failpoint: String,
-    target: FaultTarget,
-    action: FaultAction,
-    trigger: FaultTrigger,
-    lifetime: FaultLifetime,
-    cleanup: FaultCleanup,
-    state: FaultState,
-    created_at: Option<Rfc3339Millis>,
-    removed_at: Option<Rfc3339Millis>,
-}
-
-fn fault_view(x: &DevFault) -> FaultView {
-    FaultView {
-        session_id: x.session.clone(),
-        seq: x.seq,
-        failpoint: x.failpoint.clone(),
-        target: x.target.clone(),
-        action: x.action.clone(),
-        trigger: x.trigger.clone(),
-        lifetime: x.lifetime,
-        cleanup: x.cleanup,
-        state: x.state,
-        created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
-        removed_at: x.removed_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
-    }
-}
-
-/// Whether `s` is 1-[`MAX_FAULT_NAME_LEN`] bytes, its first byte passes `first` and every byte passes `rest`.
-fn fault_name(s: &str, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool) -> bool {
-    (1..=MAX_FAULT_NAME_LEN).contains(&s.len())
-        && s.bytes().next().is_some_and(first)
-        && s.bytes().all(rest)
-}
-
-/// `[a-z0-9._-]`.
-fn name_byte(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-}
-
-/// A failpoint name, `<domain>.<step>.<point>` (per SEAM-17 §3.18.6): three dot-separated parts, each 1-64 bytes of
-/// `[a-z0-9_]` starting with a letter, 1-128 bytes in all.
-///
-/// The console checks the form only. Per SEAM-17 §3.18.6 a failpoint "must exist in the registry for the loaded build
-/// digest", but that registry (`schemas/records/mgmt/failpoints.v1.json`) does not exist on main yet, and the loaded
-/// build digest is the card's: registry membership is the card's check when `dev.faults.arm` arms the fault (a later
-/// slice), so a well-formed name the build does not register is recorded here and refused there.
-pub(crate) fn valid_failpoint(s: &str) -> bool {
-    let part = |p: &str| {
-        (1..=MAX_FAILPOINT_PART_LEN).contains(&p.len())
-            && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-            && p.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    let mut parts = s.split('.');
-    (1..=MAX_FAILPOINT_LEN).contains(&s.len())
-        && matches!(
-            (parts.next(), parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), Some(c), None) if part(a) && part(b) && part(c)
-        )
-}
-
-/// A target's `service`: 1-64 bytes of `[a-z0-9._@-]` starting with a letter.
-pub(crate) fn valid_service(s: &str) -> bool {
-    fault_name(s, |b| b.is_ascii_lowercase(), |b| name_byte(b) || b == b'@')
-}
-
-/// A target's `instance`, an `exhaust_budget` resource: 1-64 bytes of `[a-z0-9._-]`.
-pub(crate) fn valid_instance(s: &str) -> bool {
-    fault_name(s, name_byte, name_byte)
-}
-
-/// An `error` action's code, in the form of a SEAM-20 code name: `[A-Z][A-Z0-9_]{0,63}`. The form only: whether the
-/// card's build registers the code is the card's check at arming.
-pub(crate) fn valid_error_code(s: &str) -> bool {
-    fault_name(
-        s,
-        |b| b.is_ascii_uppercase(),
-        |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_',
-    )
-}
-
-/// A `probability` trigger's `p`, an exact decimal string, never a float: `^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$` and
-/// strictly above 0 (so `0`, `0.0` … `0.000000` are refused; `1` and `1.0` … `1.000000` are accepted).
-pub(crate) fn valid_probability(p: &str) -> bool {
-    let (int, frac) = match p.split_once('.') {
-        None => (p, None),
-        Some((i, f)) => (i, Some(f)),
-    };
-    let digits = |f: &str| {
-        (1..=MAX_P_FRACTION_DIGITS).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())
-    };
-    match (int, frac) {
-        ("0", Some(f)) => digits(f) && f.bytes().any(|b| b != b'0'),
-        ("1", None) => true,
-        ("1", Some(f)) => digits(f) && f.bytes().all(|b| b == b'0'),
-        _ => false,
-    }
-}
-
-impl FaultRequest {
-    /// Whether every member is within its bounds (per SEAM-17 §3.18.6). The target card is checked against the
-    /// session in the store transaction; this returns its canonical text form, or `None` for a refused request.
-    fn check(&self) -> Option<String> {
-        let action = match &self.action {
-            FaultAction::Delay(FaultDelay { ms }) => FAULT_DELAY_MS.contains(ms),
-            FaultAction::Error(FaultError { code }) => valid_error_code(code),
-            FaultAction::ExhaustBudget(FaultBudget { resource }) => valid_instance(resource),
-            FaultAction::Reorder(FaultReorder { window }) => FAULT_REORDER_WINDOW.contains(window),
-            FaultAction::KillProcess
-            | FaultAction::DropConnection
-            | FaultAction::WithholdDestination
-            | FaultAction::Crash => true,
-        };
-        let trigger = match &self.trigger {
-            FaultTrigger::Always => true,
-            FaultTrigger::Nth(FaultNth { n }) => FAULT_NTH.contains(n),
-            FaultTrigger::Probability(FaultProbability { p, seed: _ }) => valid_probability(p),
-            FaultTrigger::After(FaultAfter { ms }) => FAULT_AFTER_MS.contains(ms),
-        };
-        let FaultLifetime {
-            max_hits,
-            expires_ms,
-        } = self.lifetime;
-        let ok = action
-            && trigger
-            && valid_failpoint(&self.failpoint)
-            && valid_service(&self.target.service)
-            && self.target.instance.as_deref().is_none_or(valid_instance)
-            && FAULT_MAX_HITS.contains(&max_hits)
-            && FAULT_EXPIRES_MS.contains(&expires_ms);
-        ok.then(|| NodeId::parse_text(&self.target.node_id).ok())
-            .flatten()
-            .map(|n| n.to_text())
-    }
-}
-
-/// `POST /dev/v1/sessions/{ds}/faults`: records a `requested` fault; nothing is armed and nothing reaches the card.
-pub(crate) async fn create_fault(
-    ds: &str,
-    body: &[u8],
-    session: &VerifiedSession,
-    console: &Arc<Console>,
-) -> Answer {
-    if !pdk(console) {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    }
-    let Some(req) = parse::<FaultRequest>(body) else {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
-    };
-    let Some(node_id) = req.check() else {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
-    };
-    let (c, ds, by, now) = (
-        Arc::clone(console),
-        ds.to_owned(),
-        session.principal_id.to_text(),
-        now_ms(),
-    );
-    let done = tokio::task::spawn_blocking(move || {
-        c.store.transact(|e: &Enrollment| {
-            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
-                return Err(err::ERR_CONCEALED_NOT_FOUND);
-            };
-            if !permits(x, OP_FAULTS) {
-                return Err(con::CON_ACTION_NOT_DELEGATED);
-            }
-            // per SEAM-17 §3.18.6 the target "must be owned by the session": only a card it pinned
-            if !x.cards.contains(&node_id) {
-                return Err(con::CON_TARGET_MISMATCH);
-            }
-            let n = e.faults.iter().filter(|f| f.session == ds).count();
-            if n >= MAX_FAULTS {
-                return Err(err::ERR_LIMIT_EXCEEDED);
-            }
-            let rec = DevFault {
-                session: ds.clone(),
-                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
-                failpoint: req.failpoint,
-                target: FaultTarget {
-                    node_id,
-                    ..req.target
-                },
-                action: req.action,
-                trigger: req.trigger,
-                lifetime: req.lifetime,
-                cleanup: req.cleanup,
-                state: FaultState::Requested,
-                requested_by: by,
-                created_unix_ms: now,
-                removed_unix_ms: None,
-            };
-            let answer = fault_view(&rec);
-            Ok((vec![Rec::Fault(rec)], answer))
-        })
-    })
-    .await;
-    match done {
-        Ok(Ok(v)) => {
-            tracing::info!(
-                f.dev_session_id = %v.session_id,
-                f.seq = v.seq,
-                f.failpoint = %v.failpoint,
-                f.principal_id = %session.principal_id.to_text(),
-                "console: development fault recorded"
-            );
-            json(201, &v)
-        }
-        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
-        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
-    }
-}
-
-/// `GET /dev/v1/sessions/{ds}/faults`.
-pub(crate) fn faults(ds: &str, console: &Console) -> Answer {
-    if !pdk(console) {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    }
-    match console.store.read(|e| {
-        e.session(ds).map(|_| {
-            e.faults
-                .iter()
-                .filter(|f| f.session == ds)
-                .map(fault_view)
-                .collect::<Vec<_>>()
-        })
-    }) {
-        Ok(Some(items)) => json(200, &Items { items }),
-        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
-        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
-    }
-}
-
-/// `GET /dev/v1/sessions/{ds}/faults/{seq}`.
-pub(crate) fn fault(ds: &str, n: u32, console: &Console) -> Answer {
-    if !pdk(console) {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    }
-    match console.store.read(|e| {
-        e.faults
-            .iter()
-            .find(|f| f.session == ds && f.seq == n)
-            .map(fault_view)
-    }) {
-        Ok(Some(v)) => json(200, &v),
-        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
-        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
-    }
-}
-
-/// `DELETE /dev/v1/sessions/{ds}/faults/{seq}`: a `requested` fault becomes `removed`; a repeat answers the removed
-/// record unchanged and writes nothing. The request has no body (a body is malformed).
-pub(crate) async fn remove_fault(
-    ds: &str,
-    n: u32,
-    body: &[u8],
-    session: &VerifiedSession,
-    console: &Arc<Console>,
-) -> Answer {
-    if !pdk(console) {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    }
-    if !body.is_empty() {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
-    }
-    let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
-        c.store.transact(|e: &Enrollment| {
-            if e.session(&ds).filter(|x| live(x, now)).is_none() {
-                return Err(err::ERR_CONCEALED_NOT_FOUND);
-            }
-            let Some(f) = e.faults.iter().find(|f| f.session == ds && f.seq == n) else {
-                return Err(err::ERR_CONCEALED_NOT_FOUND);
-            };
-            match f.state {
-                FaultState::Removed => Ok((Vec::new(), (fault_view(f), false))),
-                FaultState::Requested => {
-                    let rec = DevFault {
-                        state: FaultState::Removed,
-                        removed_unix_ms: Some(now),
-                        ..f.clone()
-                    };
-                    let answer = fault_view(&rec);
-                    Ok((vec![Rec::Fault(rec)], (answer, true)))
-                }
-            }
-        })
-    })
-    .await;
-    match done {
-        Ok(Ok((v, removed))) => {
-            if removed {
-                tracing::info!(
-                    f.dev_session_id = %v.session_id,
-                    f.seq = v.seq,
-                    f.principal_id = %session.principal_id.to_text(),
-                    "console: development fault removed"
-                );
-            }
             json(200, &v)
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),

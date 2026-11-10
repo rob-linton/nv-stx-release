@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::groups::{self, DeviceGroup};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT,
-    REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN,
+    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
     REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
 
@@ -361,144 +361,6 @@ pub(crate) struct DevRun {
     pub(crate) finished_unix_ms: Option<u64>,
 }
 
-/// A fault's states. WP-D1-11's console slice only records, so it writes `requested` and `removed`; arming on the
-/// card (`dev.faults.arm` over the channel) is a later slice and adds its states then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FaultState {
-    Requested,
-    Removed,
-}
-
-/// A fault's `target` (per SEAM-17 §3.18.6): a card the session pinned, one service on it and, optionally, one
-/// instance of that service.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultTarget {
-    /// `nd_…`.
-    pub(crate) node_id: String,
-    pub(crate) service: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) instance: Option<String>,
-}
-
-/// `delay{ms}`, milliseconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultDelay {
-    pub(crate) ms: u32,
-}
-
-/// `error{code}`, a SEAM-20 code name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultError {
-    pub(crate) code: String,
-}
-
-/// `exhaust_budget{resource}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultBudget {
-    pub(crate) resource: String,
-}
-
-/// `reorder{window}`, events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultReorder {
-    pub(crate) window: u32,
-}
-
-/// A fault's `action` (per SEAM-17 §3.18.6), externally tagged: a unit variant is a plain string (`"crash"`), the
-/// others one-key objects (`{"delay": {"ms": 5}}`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FaultAction {
-    Delay(FaultDelay),
-    Error(FaultError),
-    KillProcess,
-    DropConnection,
-    ExhaustBudget(FaultBudget),
-    WithholdDestination,
-    Reorder(FaultReorder),
-    Crash,
-}
-
-/// `nth{n}`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultNth {
-    pub(crate) n: u32,
-}
-
-/// `probability{p, seed}`: `p` is the exact decimal string as sent, never a float.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultProbability {
-    pub(crate) p: String,
-    pub(crate) seed: u64,
-}
-
-/// `after{ms}`, milliseconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultAfter {
-    pub(crate) ms: u32,
-}
-
-/// A fault's `trigger` (per SEAM-17 §3.18.6), externally tagged as [`FaultAction`] is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FaultTrigger {
-    Always,
-    Nth(FaultNth),
-    Probability(FaultProbability),
-    After(FaultAfter),
-}
-
-/// A fault's `lifetime` (per SEAM-17 §3.18.6, "bounded; ≤ 1 h"): both members are required.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FaultLifetime {
-    pub(crate) max_hits: u32,
-    pub(crate) expires_ms: u32,
-}
-
-/// A fault's `cleanup` (per SEAM-17 §3.18.6); `auto` when the create names none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FaultCleanup {
-    #[default]
-    Auto,
-    OnSessionStop,
-}
-
-/// One `D/faults` record (per SEAM-17 §3.18.5 and §3.18.6), keyed by (`session`, `seq`) as runs are: the fault as it
-/// was created and its state. Nothing is armed: the record is the console's only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DevFault {
-    /// `ds_…`.
-    pub(crate) session: String,
-    /// 1, 2, … within the session.
-    pub(crate) seq: u32,
-    /// `<domain>.<step>.<point>`.
-    pub(crate) failpoint: String,
-    pub(crate) target: FaultTarget,
-    pub(crate) action: FaultAction,
-    pub(crate) trigger: FaultTrigger,
-    pub(crate) lifetime: FaultLifetime,
-    pub(crate) cleanup: FaultCleanup,
-    pub(crate) state: FaultState,
-    /// The administrator who created it, `pr_…`.
-    pub(crate) requested_by: String,
-    /// Unix milliseconds (the console's system clock).
-    pub(crate) created_unix_ms: u64,
-    /// When it was removed.
-    pub(crate) removed_unix_ms: Option<u64>,
-}
-
 /// One `D/artifacts` record (SEAM-17 §3.18.5; WP-D1-05 task 4's inspection fields), keyed by (`session`,
 /// `artifact_digest`): the package digest (SEAM-19 `ArtifactDigest`, hex), the source, target, ABI and symbol
 /// identities. A development artifact is never signed or provenance-checked here (SEAM-23 §3.20.1 "Unsigned
@@ -680,8 +542,6 @@ pub(crate) enum Rec {
     Group(DeviceGroup),
     /// A `D/runs` record (`0xC017`).
     Run(DevRun),
-    /// A `D/faults` record (`0xC018`).
-    Fault(DevFault),
 }
 
 impl Rec {
@@ -699,7 +559,6 @@ impl Rec {
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
             Self::Run(x) => Some((REC_DEV_RUN, serde_json::to_vec(x).ok()?)),
-            Self::Fault(x) => Some((REC_DEV_FAULT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -721,7 +580,6 @@ impl Rec {
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
             REC_DEV_RUN => serde_json::from_slice(payload).ok().map(Self::Run),
-            REC_DEV_FAULT => serde_json::from_slice(payload).ok().map(Self::Fault),
             _ => None,
         }
     }
@@ -743,11 +601,10 @@ pub(crate) struct Enrollment {
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
     pub(crate) runs: Vec<DevRun>,
-    pub(crate) faults: Vec<DevFault>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds, runs, faults and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds, runs and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -802,17 +659,6 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.runs.push(x);
-                }
-            }
-            Rec::Fault(x) => {
-                if let Some(slot) = self
-                    .faults
-                    .iter_mut()
-                    .find(|y| y.session == x.session && y.seq == x.seq)
-                {
-                    *slot = x;
-                } else {
-                    self.faults.push(x);
                 }
             }
             Rec::Artifact(x) => {
