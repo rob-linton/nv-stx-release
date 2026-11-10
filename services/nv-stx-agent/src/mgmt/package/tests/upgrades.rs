@@ -92,6 +92,7 @@ fn stage_these(d: &Path, these: &[(ArtifactDigest, ArtifactKind, &[u8])]) {
             upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
             owner: PrincipalId::from_bytes([2; 16]).unwrap(),
             release_id: "fixture-0.3.0".to_owned(),
+            removal: None,
         };
         journal
             .append_batch(&[(

@@ -291,7 +291,9 @@ impl XfsLifecycle {
         .with_small_record_lanes(
             self.small_record_lanes
                 .unwrap_or_else(|| crate::store::default_small_record_lanes(d.media_class)),
-        );
+        )
+        // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
+        .with_segment_recycling(true);
         Ok(OpenPool { store, _lock: lock })
     }
 }
