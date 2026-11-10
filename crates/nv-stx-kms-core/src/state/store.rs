@@ -80,6 +80,9 @@ use crate::state::records::{
     StoreMetaRecord, VersionSealLog,
 };
 
+mod roots;
+pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
+
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
 /// `Meta/store_format` this binary writes and reads (SEAM-22 §5: `store_format u16 = 1`).
@@ -1513,8 +1516,9 @@ impl Store {
         })
     }
 
-    /// `EnsureKeyDomain`: creates the namespace's key domain (`Active`, or `Restoring`/`Staging`). Idempotent: an
-    /// equal record is `Ok(false)`.
+    /// `EnsureKeyDomain` with no root material ([`DomainCustody::DecisionOnly`]): creates the namespace's key domain
+    /// (`Active`, or `Restoring`/`Staging`). Idempotent: an equal record is `Ok(false)`. A `local-software` domain
+    /// goes through [`Store::ensure_key_domain`], which creates its roots or refuses.
     ///
     /// # Errors
     /// `NotFound("authority")`; `Invalid` for a foreign key reference or a creation state; `AlreadyExists` for a
@@ -1524,6 +1528,12 @@ impl Store {
         e: &EntryContext,
         rec: &NamespaceKeyDomainRecord,
     ) -> Result<bool, StoreError> {
+        self.check_new_domain(rec)?;
+        self.write(e, |txn| self.ensure_domain_in(txn, rec))
+    }
+
+    /// [`Store::ensure_domain`]'s checks before its transaction.
+    fn check_new_domain(&self, rec: &NamespaceKeyDomainRecord) -> Result<(), StoreError> {
         if *rec.nrk.authority() != self.authority || *rec.nrsk.authority() != self.authority {
             return Err(StoreError::Invalid("authority"));
         }
@@ -1537,22 +1547,29 @@ impl Store {
         if !creatable {
             return Err(StoreError::Invalid("state"));
         }
-        self.write(e, |txn| {
-            let a = Self::open_table(txn, Family::Authority)?;
-            if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
-                return Err(StoreError::NotFound("authority"));
+        Ok(())
+    }
+
+    /// [`Store::ensure_domain`]'s transaction step: `true` when it wrote the record.
+    fn ensure_domain_in(
+        &self,
+        txn: &WriteTransaction,
+        rec: &NamespaceKeyDomainRecord,
+    ) -> Result<bool, StoreError> {
+        let a = Self::open_table(txn, Family::Authority)?;
+        if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
+            return Err(StoreError::NotFound("authority"));
+        }
+        let mut t = Self::open_table(txn, Family::Domain)?;
+        let key = domain_key(&rec.scope);
+        match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
+            Some(existing) if existing == *rec => Ok(false),
+            Some(_) => Err(StoreError::AlreadyExists("domain")),
+            None => {
+                self.put_in(&mut t, &key, rec)?;
+                Ok(true)
             }
-            let mut t = Self::open_table(txn, Family::Domain)?;
-            let key = domain_key(&rec.scope);
-            match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
-                Some(existing) if existing == *rec => Ok(false),
-                Some(_) => Err(StoreError::AlreadyExists("domain")),
-                None => {
-                    self.put_in(&mut t, &key, rec)?;
-                    Ok(true)
-                }
-            }
-        })
+        }
     }
 
     /// `PutPolicy`: stores the key policy of its domain; `policy_generation` strictly increases.
@@ -2156,6 +2173,17 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             _ => {
                 n = n.saturating_add(self.check_family::<VersionSealLog>(&rtx, |_| true)?);
+            }
+        }
+        // Family 0x15 is new in S4.14 CP-022 slice 1: a store created before it has no such table.
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(
+                    self.check_family::<crate::state::records::NamespaceRootsRecord>(&rtx, |_| {
+                        true
+                    })?,
+                );
             }
         }
         n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
