@@ -221,7 +221,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets)
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only)
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

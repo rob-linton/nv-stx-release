@@ -795,6 +795,19 @@ fn cli_calls_resolve_to_their_operations() {
             client.observability_validate_head(2).unwrap(),
         ),
         ("config show", get(Command::ConfigShow)),
+        ("accounts list", get(Command::AccountsList)),
+        (
+            "accounts create",
+            client
+                .account_create_head("ik_accounts000000000000001", 2)
+                .unwrap(),
+        ),
+        (
+            "accounts disable",
+            client
+                .account_disable(PR, "ik_accounts000000000000001")
+                .unwrap(),
+        ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
         ("trust show", get(Command::TrustShow)),
@@ -3394,6 +3407,147 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+}
+
+/// A canonical principal ID.
+const PR: &str = "pr_00000000000000000000000017";
+
+/// `accounts list|create|disable` (S0.7 WP-M0-07 task 7). ALLOW: each verb parses with its options; the create's
+/// password is read from a 0600 file, its trailing newline dropped and its spaces kept; the list prints its table.
+/// DENY: a missing option, a malformed key or principal, an account option on another verb, a password file others can
+/// read, one of another owner, an empty one or one of two lines are refused before any connection.
+#[test]
+fn the_accounts_verbs() {
+    use std::os::unix::fs::PermissionsExt;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "ik_accounts000000000000001";
+    assert_eq!(parse(&["accounts", "list"]), Ok(Command::AccountsList));
+    assert_eq!(
+        parse(&[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only,node.operator",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            key
+        ]),
+        Ok(Command::AccountCreate {
+            login: "ro".to_owned(),
+            roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
+            password_file: PathBuf::from("/p"),
+            key: key.to_owned(),
+        })
+    );
+    assert_eq!(
+        parse(&["accounts", "disable", PR, "--idempotency-key", key]),
+        Ok(Command::AccountDisable {
+            principal: PR.to_owned(),
+            key: key.to_owned()
+        })
+    );
+    for u in [
+        "accounts list",
+        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>",
+        "accounts disable <principal_id> --idempotency-key <key>",
+    ] {
+        assert!(USAGE.contains(u), "{u}");
+    }
+    for bad in [
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--idempotency-key",
+            key,
+        ][..],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only,",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            key,
+        ],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            "short",
+        ],
+        &["accounts", "disable", PR],
+        &["accounts", "disable", "pr_x", "--idempotency-key", key],
+        &["accounts", "disable", "/../x", "--idempotency-key", key],
+        &["accounts", "list", "--login", "ro"],
+        &[
+            "accounts",
+            "disable",
+            PR,
+            "--idempotency-key",
+            key,
+            "--roles",
+            "node.operator",
+        ],
+        &["config", "show", "--idempotency-key", key],
+        &["accounts", "list", "extra"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = std::env::temp_dir().join(format!("nvstxctl-accounts-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let file = |name: &str, text: &str, mode: u32| {
+        let p = d.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    let mine = |_: &std::fs::Metadata| true;
+    let theirs = |_: &std::fs::Metadata| false;
+    let ok = file("ok", "correct horse battery staple\n", 0o600);
+    assert_eq!(
+        load_password(&ok, &mine).as_deref(),
+        Ok("correct horse battery staple")
+    );
+    assert!(
+        load_password(
+            &file("open", "correct horse battery staple\n", 0o644),
+            &mine
+        )
+        .is_err()
+    );
+    assert!(load_password(&ok, &theirs).is_err());
+    assert!(load_password(&file("empty", "\n", 0o600), &mine).is_err());
+    assert!(load_password(&file("two", "a\nb\n", 0o600), &mine).is_err());
+    let e = load_password(&file("cr", "secret-text\r\n", 0o600), &mine).unwrap_err();
+    assert!(!e.contains("secret-text"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+
+    let list = br#"{"accounts":[{"principal_id":"pr_00000000000000000000000017","login":"op","roles":["node.operator"],"state":"active","credential_generation":"1"},{"principal_id":"pr_00000000000000000000000018","login":"ro","roles":["node.read-only"],"state":"disabled","credential_generation":"2"}]}"#;
+    assert_eq!(
+        accounts_table(list).unwrap(),
+        "LOGIN  PRINCIPAL                      ROLES           STATE     GENERATION\n\
+         op     pr_00000000000000000000000017  node.operator   active    1\n\
+         ro     pr_00000000000000000000000018  node.read-only  disabled  2\n"
+    );
+    assert!(accounts_table(br#"{"accounts":[{"login":"x"}]}"#).is_none());
 }
 
 /// `api matrix` (S0.7 WP-M0-07 task 7). ALLOW: the verb parses, sends `GET /v1/openapi.json`, and over the committed

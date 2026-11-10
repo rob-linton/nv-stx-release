@@ -169,7 +169,9 @@ pub(crate) fn open_for_node(
         effective_staging_budget(staging_budget),
     ) {
         Ok(p) => Some(Arc::new(
-            p.with_devmode(devmode).with_builtin_trust(builtin),
+            p.with_devmode(devmode)
+                .with_builtin_trust(builtin)
+                .with_card_sources(&dir),
         )),
         Err(e) => {
             tracing::warn!(
@@ -214,8 +216,9 @@ pub(crate) struct PackageHost {
     /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
     /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
     trust_updates: Mutex<Vec<TrustReplay>>,
-    /// The core upgrade's facts (WP-D1-03 T6a): the plan checks' sources and the restart reconciliation's. The product
-    /// has none yet ([`crate::upgrade::start::NoSources`]): every plan fails closed and no restart completes.
+    /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
+    /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
+    /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
     upgrade_sources: Arc<dyn crate::upgrade::reconcile::UpgradeSources>,
     /// Where an upgrade's start queues the updater's request (`UPDATER_QUEUE_DIR`; a test's own directory).
     updater_queue: PathBuf,
@@ -1401,6 +1404,11 @@ impl PackageHost {
         if rec.kind != ArtifactKind::Core {
             return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
         }
+        // WP-D1-03 task 1: the staged core's kept manifest (digest-checked), read at every plan and start before any
+        // lock; unusable, it fails the checks that read it
+        let manifest = staged_manifest::read(&self.staged, digest)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<nv_stx_package::ArtifactManifest>(&b).ok());
         let mut rng = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
         let upgrade_id = match &planned {
             Some(p) => p.upgrade_id,
@@ -1444,6 +1452,10 @@ impl PackageHost {
                 return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
             }
         }
+        let inputs = start::PlanInputs {
+            frames: j.frames(),
+            manifest: manifest.as_ref(),
+        };
         // the plan's expected values are the node's now (SEAM-17 §3.15 revision_conflict), at the plan and its start
         if let Some(p) = &planned {
             if p.expected_development_epoch != epoch {
@@ -1453,6 +1465,7 @@ impl PackageHost {
                 p.expected_core_generation,
                 p.expected_config_generation,
                 sources,
+                &inputs,
             )
             .map_err(CoreUpdateRefusal::Code)?;
         }
@@ -1482,7 +1495,7 @@ impl PackageHost {
             planned: planned.clone(),
             pass_state,
         };
-        let (record, failure) = start::plan(&target, sources);
+        let (record, failure) = start::plan(&target, sources, &inputs);
         // a plan with a failing check creates no operation, so the POST journals nothing (SEAM-17 §3.15)
         let Some(queue) = queue else {
             if let Some(code) = failure {
@@ -1560,8 +1573,25 @@ impl PackageHost {
         }
     }
 
-    /// The core upgrade's sources and the updater queue (a test's double and directory; the product's are `NoSources`
-    /// and `UPDATER_QUEUE_DIR`).
+    /// The card's core-upgrade sources (WP-D1-03 task 1, `crate::upgrade::sources`): this store's admitted platform
+    /// facts and kept manifests, free space on the filesystem holding `root` (the packages store, on the state
+    /// filesystem), the core updater's step journal, systemd, and the running executable's SHA-256, hashed here once at
+    /// agent start.
+    pub(crate) fn with_card_sources(mut self, root: &Path) -> Self {
+        use crate::upgrade::sources::{CardSources, SELF_EXE, exe_digest};
+        self.upgrade_sources = Arc::new(CardSources::new(
+            self.platform.clone(),
+            self.staged.clone(),
+            root.to_path_buf(),
+            nv_stx_config::updater_journal::JOURNAL_DIR,
+            exe_digest(Path::new(SELF_EXE)),
+            Box::new(crate::footprint::HostSources),
+        ));
+        self
+    }
+
+    /// The core upgrade's sources and the updater queue (a test's double and directory; the product's are
+    /// [`Self::with_card_sources`] and `UPDATER_QUEUE_DIR`).
     #[cfg(test)]
     pub(crate) fn with_upgrade_sources(
         mut self,

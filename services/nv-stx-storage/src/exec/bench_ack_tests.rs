@@ -10,11 +10,18 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_fallback, versioned_buckets, writer_lock_fallback,
+    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
+    read_barrier, versioned_buckets, writer_lock_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
+
+fn scope() -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([2; 16]).unwrap(),
+    }
+}
 
 fn bucket(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -47,17 +54,20 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// Option (A)'s single-node rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: the switch on with more
-/// than one storage node in the bed source sends every PUT of the process to two-sync (no early place, for any bucket);
-/// the start is never refused.
+/// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
+/// more than one storage node the switch keeps one-sync under the cross-node window; one node needs none, and with the
+/// switch off nothing applies. ALLOW: a process with no fallback set takes an early place. DENY (kept): a process
+/// fallback for another reason (writer-lock acquire, unreadable versioning) still sends every PUT to two-sync.
 #[test]
-fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
+fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     for holders in [2, 3, 16] {
-        assert!(single_node_fallback(true, holders));
+        assert!(cluster_window(true, holders));
+        assert!(!cluster_window(false, holders));
     }
+    assert!(!cluster_window(true, 1));
     let ack = object_meta_gate(None, true).expect("on");
-    ack.two_sync_process("test: 2 storage nodes");
-    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(1), b"k").is_some());
+    ack.two_sync_process("test: another reason");
     assert!(ack.admit(bucket(2), b"other").is_none());
 }
 
@@ -78,23 +88,23 @@ fn s625_writer_lock_acquire_on_falls_back_to_two_sync() {
     assert!(default.admit(bucket(1), b"k").is_some());
 }
 
-/// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
+/// ALLOW: the switch on with one storage node (or none named) needs no cross-node window, and `object_meta_gate` then sets the
 /// 1-sync form with no ceiling and no marker: an eligible PUT takes an early place.
 #[test]
 fn option_a_on_a_single_node_bed_starts() {
     for holders in [0, 1] {
-        assert!(!single_node_fallback(true, holders));
+        assert!(!cluster_window(true, holders));
     }
     let ack = object_meta_gate(None, true).expect("on");
     assert!(ack.object_meta() && ack.one_sync());
     assert!(ack.admit(bucket(1), b"k").is_some());
 }
 
-/// ALLOW: the switch off needs no fallback on a multi-node bed, and `object_meta_gate` leaves no early answer.
+/// ALLOW: the switch off needs no window on a multi-node bed, and `object_meta_gate` leaves no early answer.
 #[test]
 fn option_a_off_on_a_multi_node_bed_starts() {
     for holders in [2, 16] {
-        assert!(!single_node_fallback(false, holders));
+        assert!(!cluster_window(false, holders));
     }
     assert!(object_meta_gate(None, false).is_none());
 }
@@ -208,7 +218,7 @@ fn held_back(k: &px::target_identity::Kind) -> bool {
     let ack = BenchAck::default();
     let t = ack.admit(bucket(9), b"k").unwrap();
     std::thread::scope(|s| {
-        let h = s.spawn(|| read_barrier(&ack, Some(k), Some(bucket(9))));
+        let h = s.spawn(|| read_barrier(&ack, Some(k), Some(bucket(9)), &scope()));
         std::thread::sleep(STILL);
         let held = !h.is_finished();
         ack.finish(&t);
@@ -260,7 +270,8 @@ fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
     assert!(read_barrier(
         &ack,
         Some(&Kind::Read(px::ReadTarget::default())),
-        None
+        None,
+        &scope()
     ));
 }
 
