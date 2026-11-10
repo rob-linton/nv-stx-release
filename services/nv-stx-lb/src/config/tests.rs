@@ -921,6 +921,79 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
     );
 }
 
+/// S2.7 `[dev_worker]` (dev-worker builds): ALLOW absolute paths and a 64-digit lower-case hex digest, which reach the
+/// config as given; absent is no worker (the zero-plugin gate). DENY a relative path, an upper-case, short or non-hex
+/// digest, and an unknown key.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
+    let ok = json!({
+        "exe": "/opt/nvstx-bed/seccomp_worker",
+        "scratch": "/var/lib/nvstx-bed/w",
+        "release_digest": "0a".repeat(32)
+    });
+    let mut v = values("dw-ok");
+    v["dev_worker"] = ok.clone();
+    let c = parse_mapped(&file(v, ROLE)).expect("ALLOW: a valid dev_worker table");
+    assert_eq!(
+        c.dev_worker,
+        Some(DevWorkerConfig {
+            exe: PathBuf::from("/opt/nvstx-bed/seccomp_worker"),
+            scratch: PathBuf::from("/var/lib/nvstx-bed/w"),
+            release_digest: [0x0A; 32],
+            slot: None,
+        })
+    );
+    // ALLOW: both edges of the lb slot range select the systemd unit route
+    for uid in [1_065_536_u32, 1_069_631] {
+        let mut w = ok.clone();
+        w["slot_uid"] = json!(uid);
+        let mut v = values(&format!("dw-slot-{uid}"));
+        v["dev_worker"] = w;
+        let c = parse_mapped(&file(v, ROLE)).expect("ALLOW: an lb slot");
+        assert_eq!(
+            c.dev_worker.and_then(|d| d.slot).map(|s| s.get()),
+            Some(uid)
+        );
+    }
+    let none = parse_mapped(&file(values("dw-none"), ROLE)).expect("valid");
+    assert_eq!(none.dev_worker, None, "PRESERVE: absent is no worker");
+    type M = fn(&mut Value);
+    #[rustfmt::skip]
+    let deny: &[(&str, M)] = &[
+        ("relative exe", |w| w["exe"] = json!("seccomp_worker")),
+        ("relative scratch", |w| w["scratch"] = json!("w")),
+        ("upper-case digest", |w| w["release_digest"] = json!("0A".repeat(32))),
+        ("short digest", |w| w["release_digest"] = json!("0a".repeat(31))),
+        ("non-hex digest", |w| w["release_digest"] = json!("zz".repeat(32))),
+        // DENY: a storage slot, root and the uids next to the lb range are not lb slots
+        ("storage slot", |w| w["slot_uid"] = json!(1_000_000)),
+        ("root slot", |w| w["slot_uid"] = json!(0)),
+        ("below the lb range", |w| w["slot_uid"] = json!(1_065_535)),
+        ("above the lb range", |w| w["slot_uid"] = json!(1_069_632)),
+    ];
+    for (what, m) in deny {
+        let mut w = ok.clone();
+        m(&mut w);
+        let mut v = values(what.replace(' ', "-").as_str());
+        v["dev_worker"] = w;
+        let e = refused(v);
+        assert!(
+            matches!(e, LbConfigError::Field { key: k, .. } if k == "dev_worker"),
+            "{what}: {e:?}"
+        );
+    }
+    let mut w = ok;
+    w["slot"] = json!(1);
+    let mut v = values("dw-unknown");
+    v["dev_worker"] = w;
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "DENY: an unknown key"
+    );
+}
+
 /// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
 #[cfg(feature = "bed-file-identity")]
 fn producer_text() -> String {
