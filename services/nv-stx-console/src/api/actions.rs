@@ -143,6 +143,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
     row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
+    // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
+    row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -213,6 +215,15 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row(
         "POST",
         "/dev/v1/sessions/*/builds/*/cancel",
+        DEV_SESSION,
+        false,
+    ),
+    row("GET", "/dev/v1/sessions/*/runs", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/runs", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/runs/*", DEV_SESSION, false),
+    row(
+        "POST",
+        "/dev/v1/sessions/*/runs/*/cancel",
         DEV_SESSION,
         false,
     ),
@@ -408,6 +419,7 @@ mod tests {
             SOURCES_ADMIN,
             false,
         ),
+        ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",
@@ -438,6 +450,15 @@ mod tests {
         (
             "POST",
             "/dev/v1/sessions/ds_x/builds/1/cancel",
+            DEV_SESSION,
+            false,
+        ),
+        ("GET", "/dev/v1/sessions/ds_x/runs", DEV_SESSION, true),
+        ("POST", "/dev/v1/sessions/ds_x/runs", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x/runs/1", DEV_SESSION, false),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/runs/1/cancel",
             DEV_SESSION,
             false,
         ),

@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+/// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
+pub mod backup_coverage;
 /// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_audit;
@@ -27,6 +29,8 @@ pub mod bed_audit;
 pub mod bed_source;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
+/// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
+pub mod catalog;
 pub mod client;
 /// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
 pub mod first_tenant;

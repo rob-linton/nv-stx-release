@@ -373,7 +373,8 @@ pub(crate) mod trace {
         });
     }
 
-    /// This thread's trace so far.
+    /// This thread's trace so far (the bed's serve tests read it).
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn get() -> Trace {
         TRACE.with_borrow(|t| *t)
     }

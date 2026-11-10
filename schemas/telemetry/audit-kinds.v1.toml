@@ -175,6 +175,19 @@ details_schema = "audit-event.v1.proto#IoObjectPublished"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
 
+# The start crash replay of option (A) quarantined an acknowledged record it cannot publish (a refusal of the record's
+# own bytes on consecutive start attempts, or a record reached by resync): its bytes are kept, never published, and its
+# segment stays off the replay floor, so every start writes this event again. No object key: the bucket is
+# target.resource_id when the record's OBJECT_META decodes, else the target is the namespace.
+[[kind]]
+code           = 0x00020002
+name           = "io.replay.record_quarantined"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoReplayRecordQuarantined"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-04 §3.19 step 3 (reported, never silently dropped)"
+
 [[kind]]
 code           = 0x000F0001
 name           = "rpc.request.rejected"
@@ -441,6 +454,19 @@ details_schema = "none"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
 
+# WP-D1-18 slice 1a (ruling D118a-R5): node-root set the node's recovery public keys over agent.mgmt.local
+# (`POST /local/v1/recovery/policy`, MGT audit_code 38), in the batch of its 0x8012 record. `from_generation` is the
+# replaced policy's generation (0: none), `key_ids` the new keys' SHA-256 digests. Never key bytes. 0x0007000A and
+# 0x0007000B are held by nv-stx4's open #1290 (mgt.session.expired, mgt.credential.rotated), so this is 0x0007000C.
+[[kind]]
+code           = 0x0007000C
+name           = "mgt.recovery.policy_set"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryPolicySet"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 (the RecoveryPolicy record, SEAM-19 0x8012, provisioned locally by node-root)"
+
 # `POST /v1/system/accounts` (`system.accounts.create`, MGT audit_code 39; S0.7 WP-M0-07 task 7): a node.admin created a
 # node-local account holding node.operator and/or node.read-only, written in the one batch of its 0x8060 record. Actor
 # the node.admin principal; target the node; details the new principal and its role set, never the login, the password or
@@ -675,3 +701,18 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConSourceChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.16.1 (PackageSource), §11 (S/package-sources)"
+
+# WP-D1-01 T3 (nv-stx3's SEAM-23 ruling of 8 November 2026 named 0x000B000E for this kind once the C1 path carries it;
+# code first): an administrator created a console administrator with a role, or changed one's role
+# (`POST /v1/system/console-administrators`, `PATCH …/{principal_id}`, SEAM-17 audit code 25), written in the console
+# store's batch with the 0xC002 administrator record, before the answer. Folds the interim v1 string-kind record.
+# Target the administrator (system scope, `console_administrator`, its `PrincipalId`); details the role codes before
+# (0 on a create) and after, never the login, the password or its verifier.
+[[kind]]
+code           = 0x000B000E
+name           = "con.admin.role_changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConAdminRoleChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §11 (console role presets)"

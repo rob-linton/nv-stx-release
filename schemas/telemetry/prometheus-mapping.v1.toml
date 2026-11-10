@@ -1,0 +1,95 @@
+x-nv-stx-seam = "SEAM-18"
+x-nv-stx-seam-version = "1.0"
+
+# The published Prometheus mapping (SEAM-18 §3.29 row "Prometheus mapping"; CPD §3 L127). `prometheus-mapping.v1.yaml`
+# in any seam document means this file (TOML, owner ruling S422-R0, the metrics.v1.toml convention).
+#
+# The mapping is rule-based, one rule per registry `type`, never a per-metric copy: every row of
+# schemas/telemetry/metrics.v1.toml is exposed by the rule of its type. Names are the registry names unchanged; they
+# are already in Prometheus form (`nvstx_<subsystem>_<name>[_<unit>][_total]`, metrics.v1.toml), so no rule renames,
+# prefixes or adds a unit suffix, and a counter is exposed under its registered `_total` name.
+#
+# Placeholders in the rules: `{name}` is the registry `name`; `{help}` is the row's HELP text (below); `{labels}` is the
+# label block of a sample (below).
+#
+# Checked by crates/nv-stx-telemetry/tests/ct_tel_20_prometheus_mapping.rs (CT-TEL-20, mapping half): it reads this
+# file, renders one registered metric of every type through nv_stx_telemetry::export::prometheus::render and compares
+# each line with these rules, so a change to the renderer or to this file alone fails it. The agent test
+# `metrics_read::tests::the_route_media_type_is_the_published_mapping` checks the route's media type against
+# `[exposition].content_type`.
+
+[exposition]
+# The Prometheus text exposition format, version 0.0.4.
+format = "text"
+format_version = "0.0.4"
+# The media type of a served exposition (`GET /v1/system/metrics`; nv_stx_mgmt_api::metrics::CONTENT_TYPE).
+content_type = "text/plain; version=0.0.4; charset=utf-8"
+# Every line, the last included, ends in a line feed; an exposition with no family is empty (zero bytes).
+line_end = "\n"
+# Families are rendered in the order given to the renderer; within a family, samples in the order given.
+family_order = "as_given"
+
+[scope]
+# One exposition is rendered for exactly one scope (SEAM-18 INV-TEL-09): system (S1, registry `sys`), opaque (S0,
+# `opq`) or one namespace (S2, `ns`).
+one_scope = true
+# A family is rendered only when its registry row's `scope` includes the exposition's scope class.
+row_scope_must_include = true
+# A row that does not include the scope, a sample of another scope, a label key the row does not declare, a label key
+# a sample carries twice, a value of another type or a histogram sample whose bucket count is not its set's refuses the
+# whole render: nothing is returned, never a partial exposition.
+on_violation = "refuse_whole_render"
+
+[help]
+# `# HELP {name} {help}`: the registry row's `basis` text, escaped (backslash as `\\`, line feed as `\n`).
+source = "basis"
+escape = [["\\", "\\\\"], ["\n", "\\n"]]
+
+[labels]
+# Keys appear in the order the registry row lists them in `labels` (registry order), whatever order a sample holds
+# them in; a key the sample does not carry is left out. A histogram's `_bucket` lines add `le` last.
+order = "registry"
+le = "last_on_bucket"
+# `{labels}` is `{k1="v1",k2="v2"}` (comma-separated, no spaces); a sample with no label renders no braces at all.
+open = "{"
+close = "}"
+separator = ","
+# Label values escape backslash, double quote and line feed, in this order.
+value_escape = [["\\", "\\\\"], ["\"", "\\\""], ["\n", "\\n"]]
+
+[value]
+# An integer value is rendered in decimal. A float is rendered as the shortest decimal that round-trips, never with an
+# exponent (`0.25`, `3.5`, `1` for 1.0, `0.0000001` for 1e-7); the non-finite values are `+Inf`, `-Inf` and `NaN`. A
+# bucket bound `le` is rendered the same way, the last bound being `+Inf`.
+integer = "decimal"
+float = "shortest_round_trip_no_exponent"
+positive_infinity = "+Inf"
+negative_infinity = "-Inf"
+nan = "NaN"
+
+# One rule per registry `type`. `type_line` is the word after `# TYPE {name}`; `samples` lists the exposed sample lines
+# of one series, in order (`{bucket}` repeats once per bound of the row's histogram set).
+
+[[rule]]
+type = "counter"
+type_line = "counter"
+samples = ["{name}{labels} {value}"]
+
+[[rule]]
+type = "gauge"
+type_line = "gauge"
+samples = ["{name}{labels} {value}"]
+
+[[rule]]
+# Cumulative buckets: each `_bucket` line counts every observation at or below its bound, the `+Inf` line counts them
+# all, and `_count` equals the `+Inf` bucket.
+type = "histogram"
+type_line = "histogram"
+samples = ["{name}_bucket{labels+le} {cumulative}", "{name}_sum{labels} {sum}", "{name}_count{labels} {count}"]
+
+[[rule]]
+# An info metric (an enum-valued state, an explicit `none`) is exposed as a gauge whose value is always 1; the state is
+# in its labels.
+type = "info"
+type_line = "gauge"
+samples = ["{name}{labels} 1"]

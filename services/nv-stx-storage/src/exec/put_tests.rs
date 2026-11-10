@@ -269,6 +269,9 @@ struct Pub {
     /// request with a gate runs it once per entry, as the real attempt loop does: every entry but the last stands for
     /// an attempt that then conflicted (rolled back, nothing written), and a refusal ends the publication there.
     attempts: RefCell<Vec<Attempt>>,
+    /// The committing attempt's bucket record said Unversioned (`PublishOutcome::unversioned`); `false` by default, a
+    /// versioned or suspended bucket.
+    unversioned: core::cell::Cell<bool>,
     /// Gate runs so far.
     gate_runs: core::cell::Cell<usize>,
 }
@@ -320,6 +323,7 @@ impl Pub {
             live: None,
             live_at_publish: RefCell::new(Vec::new()),
             attempts: RefCell::new(default_attempts()),
+            unversioned: core::cell::Cell::new(false),
             gate_runs: core::cell::Cell::new(0),
         }
     }
@@ -392,6 +396,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            unversioned: self.unversioned.get(),
         };
         match self.then {
             Then::Commit => {
@@ -687,6 +692,24 @@ fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
     assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
     assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
     assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+}
+
+/// The warp-mixed fix (b): ALLOW, a PUT whose publication read an Unversioned bucket record names no version (the
+/// client gets no `x-amz-version-id`, as AWS answers a never-versioned bucket). PRESERVE: the default publisher (a
+/// bucket that is not Unversioned) still names `null`, in `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn a_never_versioned_buckets_put_names_no_version() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    publisher.unversioned.set(true);
+    let c = completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    let o = committed_put(&c);
+    assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    assert!(o.public_version_id.is_empty(), "no version named");
+    assert_eq!(put.state(), PutState::Committed);
 }
 
 #[test]
@@ -2382,6 +2405,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 
@@ -3015,15 +3039,20 @@ mod bed_rerun {
                     answered.commit_id, version.commit_id,
                     "acked CommitId = published"
                 );
+                // the warp-mixed fix (b): a one-sync ack is of a never-versioned bucket (a versioned one is two-sync),
+                // so it names no version, as AWS answers; the event and the version row still record the null version
+                assert!(
+                    answered.public_version_id.is_empty(),
+                    "a never-versioned bucket's ack names no version"
+                );
                 assert_eq!(
-                    answered.public_version_id,
-                    details.public_version_id.as_bytes(),
-                    "acked version = the published event's version"
+                    details.public_version_id, "null",
+                    "the published event's version is the null version"
                 );
                 assert_eq!(
                     version.public_version,
                     nv_stx_metadata::records::publication::PublicVersionKind::Null as i32,
-                    "the version row is the unversioned (null) version the ack names"
+                    "the version row is the unversioned (null) version"
                 );
 
                 // a second replay: the version is current, nothing is added
@@ -3563,7 +3592,7 @@ mod bed_rerun {
                 read: &StoreScope,
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
-                quarantine: &std::collections::BTreeSet<crate::exec::bench_replay::RecordAt>,
+                quarantine: &crate::exec::bench_replay::Quarantine,
             ) -> Result<StartAttempt, crate::exec::bench_replay::ReplayFailure> {
                 let scan = crate::exec::serve::scan_replay(st, read, &live.scope, quarantine)?;
                 let listed = scan
@@ -3589,6 +3618,7 @@ mod bed_rerun {
                     },
                     &mut |_| false,
                     quarantine,
+                    &[],
                 )?;
                 Ok(StartAttempt {
                     replayed,
@@ -4493,6 +4523,15 @@ mod bed_rerun {
                         .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
                         .into_iter()
                         .filter(|e| e.r#type == class)
+                        // an E11 row is a publication's audit; a start replay's quarantine audit (same class) is not
+                        .filter(|e| {
+                            nv_stx_telemetry::audit::decode(&e.data)
+                                .map(|d| {
+                                    d.event().kind_code
+                                        != nv_stx_telemetry::audit::kinds::IO_REPLAY_RECORD_QUARANTINED
+                                })
+                                .unwrap_or(true)
+                        })
                         .collect()
                 }
 
@@ -4503,7 +4542,19 @@ mod bed_rerun {
                         self.mem
                             .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
                             .len(),
-                        self.mem.markers.lock().unwrap().len(),
+                        // a publication's markers: the start replay's quarantine audit commits a standalone one of its own
+                        self.mem
+                            .markers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|m| {
+                                matches!(
+                                    m.key(),
+                                    nv_stx_metadata::authority::PublicationMarkerKey::Object { .. }
+                                )
+                            })
+                            .count(),
                         self.e11_rows().len(),
                     )
                 }
@@ -4614,6 +4665,20 @@ mod bed_rerun {
                         &job.ctx,
                         &job.put,
                         job.commit_id,
+                    ))
+                }
+
+                /// The product's own quarantine-audit commit (`commit_quarantine_audit`) over the in-memory store: the
+                /// event lands as an `audit.required` outbox row, which [`Outbox::e11_rows`] leaves out (not a
+                /// publication's).
+                fn audit_quarantine(
+                    &self,
+                    scope_ctx: &RequestContext,
+                    draft: nv_stx_metadata::authority::OutboxEventDraft,
+                ) -> Result<(), NvStxError> {
+                    let sealer = crate::exec::audit_sealer::AuditSealer::new([1; 16], None, None);
+                    block_on(crate::exec::bench_replay::commit_quarantine_audit(
+                        &self.mem, &sealer, scope_ctx, draft,
                     ))
                 }
             }
@@ -5910,6 +5975,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        unversioned: false,
                     })
                 }
 
@@ -5988,6 +6054,71 @@ mod bed_rerun {
                         assert_eq!(ack.counts(), (0, 1), "the ceiling's named loss");
                     }
                 }
+            }
+
+            /// D36 (q66) with option (A) 1-sync on (the default of every bed-config-source build, q76): an armed
+            /// eligible PUT answered early counts its permit re-run as one awaited metadata reply, as the normal path
+            /// does, and its background publication (on its own unarmed thread) counts nothing.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_the_early_ack_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                drop(armed);
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let at_answer = w.begun();
+                assert!(at_answer >= 1, "the early-ack permit wait was not counted");
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    w.begun(),
+                    at_answer,
+                    "the background publication counted a wait"
+                );
+            }
+
+            /// The same count on the normal path (no early place: `bench` absent), so both PUT paths keep the worker
+            /// awake through their permit wait.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn the_normal_path_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(&mut s, &sync, None, &rt, RECORD_PATH).unwrap();
+                drop(armed);
+                assert_eq!(sync.count(), 1, "published on the normal path");
+                assert!(
+                    w.begun() >= 1,
+                    "the normal path's permit wait was not counted"
+                );
             }
 
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes

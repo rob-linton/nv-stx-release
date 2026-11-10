@@ -47,17 +47,24 @@ pub(crate) struct Values {
     net: Net,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
+    #[serde(default)]
+    placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
+    /// S1.23 P11 (product builds): `[metadata]`, the signed metadata catalog the endpoint directory comes from
+    /// ([`CatalogConfig`]). A bed build keeps its `identity.files.endpoints` file and refuses the table as an unknown
+    /// key (78), as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    metadata: Option<Metadata>,
     /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
-    /// is defined here. Required in a bed build, whose HELLO needs them; absent elsewhere (a production build starts no
-    /// client, XO D-R3), where the table is an unknown key.
-    #[cfg(feature = "bed-file-identity")]
+    /// is defined here. Required in every build (S1.23: a product start dials storage too, and its HELLO needs them).
     topology: Topology,
     /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
     /// [`MAX_EXEC_SESSIONS`].
@@ -74,6 +81,33 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
+    /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
+    /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
+    /// domain at load.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    metering: Option<Metering>,
+}
+
+/// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
+/// seed tool from OS entropy, never derived) and `metering.producer_index` (the SEAM-18 index, 0-65535).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metering {
+    producer_id: String,
+    producer_index: u32,
+}
+
+/// The validated `metering` table.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeteringConfig {
+    /// The SEAM-18 `ProducerId` of this lb's `LbRelay` producer.
+    pub(crate) producer_id: nv_stx_types::id::ProducerId,
+    /// Its SEAM-18 index on the node.
+    pub(crate) producer_index: u16,
 }
 
 /// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
@@ -98,12 +132,11 @@ struct Authz {
 }
 
 /// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default (T1-37's 32 concurrent requests;
-/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`).
-#[cfg(feature = "bed-file-identity")]
+/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
+/// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
-#[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Topology {
@@ -164,12 +197,138 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// P4b: the `lb.s3` endpoint certificate keys, all five or none.
+    #[serde(default)]
+    endpoint_ca_spki_sha256: Option<String>,
+    #[serde(default)]
+    endpoint_ca: Option<String>,
+    #[serde(default)]
+    endpoint_cert_chain: Option<String>,
+    #[serde(default)]
+    endpoint_key_name: Option<String>,
+    #[serde(default)]
+    endpoint_alias: Option<String>,
+}
+
+/// `[metadata]` as written (product builds): storage's three catalog keys (nv-stx-storage `config.rs`, S1.23 P6).
+#[cfg(not(feature = "bed-file-identity"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    #[serde(default)]
+    catalog: Option<String>,
+    #[serde(default)]
+    catalog_min_generation: Option<u64>,
+    #[serde(default)]
+    catalog_floor: Option<String>,
+}
+
+/// S1.23 P11: the key path of the signed metadata catalog ([`CatalogConfig`]), storage's own name.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_KEY: &str = "metadata.catalog";
+/// S1.23 P11: the key path of the catalog's configured minimum generation.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_generation";
+/// S1.23 P11: the key path of the catalog floor file.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
+
+/// S1.23 P11 (product builds): `[metadata] catalog`, `catalog_min_generation` and `catalog_floor`, all three or none,
+/// with storage's rules and refusals (nv-stx-storage `config::CatalogConfig`, S1.23 P6). The floor in force is
+/// max(`min_generation`, the floor file); the file holds the highest generation this lb has accepted, so a restart
+/// never lowers it (SEAM-13 INV-ID-12). The lb's catalog door (`pipeline::catalog_door`) reads it.
+#[cfg(not(feature = "bed-file-identity"))]
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the endpoint directory exists only with the S3 front end (CP-021)"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogConfig {
+    /// The signed catalog file (`provision-identity sign-catalog`), absolute and normalized.
+    pub(crate) path: PathBuf,
+    /// The configured minimum generation, at least 1: never defaulted.
+    pub(crate) min_generation: core::num::NonZeroU64,
+    /// The floor file the lb writes, absolute and normalized, never the catalog's own path.
+    pub(crate) floor: PathBuf,
+}
+
+/// `[metadata]`'s three keys as one [`CatalogConfig`] or none (storage's `catalog_config`, the same rules and
+/// refusals).
+#[cfg(not(feature = "bed-file-identity"))]
+fn catalog_config(m: Option<&Metadata>) -> Result<Option<CatalogConfig>, LbConfigError> {
+    let Some(m) = m else {
+        return Ok(None);
+    };
+    match (
+        m.catalog.as_deref(),
+        m.catalog_min_generation,
+        m.catalog_floor.as_deref(),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(min), Some(f)) => {
+            let path = normalized_absolute(p, CATALOG_KEY)?;
+            let floor = normalized_absolute(f, CATALOG_FLOOR_KEY)?;
+            let min_generation = core::num::NonZeroU64::new(min)
+                .ok_or_else(|| field(CATALOG_MIN_GENERATION_KEY, "must be at least 1"))?;
+            if floor == path {
+                return Err(field(CATALOG_FLOOR_KEY, "must not be the catalog file"));
+            }
+            Ok(Some(CatalogConfig {
+                path,
+                min_generation,
+                floor,
+            }))
+        }
+        _ => Err(field(
+            CATALOG_KEY,
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        )),
+    }
+}
+
+/// An absolute path with no `.` or `..` segment, normalized (storage's `normalized_absolute`).
+#[cfg(not(feature = "bed-file-identity"))]
+fn normalized_absolute(p: &str, key: &'static str) -> Result<PathBuf, LbConfigError> {
+    use std::path::Component;
+    let path = PathBuf::from(p);
+    if !path.is_absolute() {
+        return Err(field(key, "must be an absolute path"));
+    }
+    // the raw segments too: `Path::components` drops an interior `.` silently
+    if p.split('/').any(|s| s == "." || s == "..")
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(field(key, "must not contain `.` or `..`"));
+    }
+    Ok(path.components().collect())
+}
+
+/// P4b of the product data path (SEAM-13 §3.18; `nv_stx_identity::endpoint`, the interim `EndpointIdentity`): the one
+/// namespace endpoint certificate `lb.s3` serves, issued by a separately pinned endpoint CA (customer PKI, never a
+/// trust-bundle plane), its key in `identity.store.key_store`. Checked at load by [`crate::admission::load_endpoint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EndpointStore {
+    /// `identity.store.endpoint_ca_spki_sha256` (64 lowercase hex digits): SHA-256 of the endpoint CA's DER SPKI.
+    pub(crate) ca_spki_sha256: [u8; 32],
+    /// `identity.store.endpoint_ca`: the endpoint CA certificate, PEM.
+    pub(crate) ca: PathBuf,
+    /// `identity.store.endpoint_cert_chain`: PEM, leaf first.
+    pub(crate) cert_chain: PathBuf,
+    /// `identity.store.endpoint_key_name`: the endpoint key's name in the key store.
+    pub(crate) key_name: String,
+    /// `identity.store.endpoint_alias`: the alias (SNI) served, a lowercase DNS name.
+    pub(crate) alias: String,
 }
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): the lb's product identity source.
 /// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR); the key's name in the store is `service`. The bundle's
-/// held generation is not persisted yet (floor 0, a named residual). A product start refuses (78, OD-LK-25) until
-/// SEAM-06 trusted time exists (P8).
+/// held generation is not persisted yet (floor 0, a named residual). A product start (S1.23) requires it and its
+/// endpoint keys (78 without), and judges it on the synchronised kernel clock (P8, SEAM-06 OD-LK-25 widened).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdentityStore {
     /// `identity.store.root_spki_sha256` (64 lowercase hex digits): SHA-256 of the cluster root's DER SPKI.
@@ -182,6 +341,8 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: the lb's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// P4b: the `lb.s3` endpoint certificate; `None` when no `identity.store.endpoint_*` key is set.
+    pub(crate) endpoint: Option<EndpointStore>,
 }
 
 #[cfg_attr(
@@ -199,12 +360,38 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, LbConfigError> {
         }
         absolute(p, key)
     };
+    let endpoint = match (
+        &v.endpoint_ca_spki_sha256,
+        &v.endpoint_ca,
+        &v.endpoint_cert_chain,
+        &v.endpoint_key_name,
+        &v.endpoint_alias,
+    ) {
+        (None, None, None, None, None) => None,
+        (Some(pin), Some(ca), Some(chain), Some(key_name), Some(alias)) => Some(EndpointStore {
+            ca_spki_sha256: hex32(pin).ok_or(field(
+                "identity.store.endpoint_ca_spki_sha256",
+                "must be 64 lowercase hex digits",
+            ))?,
+            ca: path(ca, "identity.store.endpoint_ca")?,
+            cert_chain: path(chain, "identity.store.endpoint_cert_chain")?,
+            key_name: key_name.clone(),
+            alias: alias.clone(),
+        }),
+        _ => {
+            return Err(field(
+                "identity.store",
+                "the five identity.store.endpoint_* keys go together: name all of them or none",
+            ));
+        }
+    };
     Ok(IdentityStore {
         root_spki_sha256,
         trust_bundle: path(&v.trust_bundle, "identity.store.trust_bundle")?,
         service_cert_chain: path(&v.service_cert_chain, "identity.store.service_cert_chain")?,
         key_store: path(&v.key_store, "identity.store.key_store")?,
         admission_result: path(&v.admission_result, "identity.store.admission_result")?,
+        endpoint,
     })
 }
 
@@ -246,6 +433,8 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// Quiet placement (SEAM-19 §3.10); `None` = off.
+    pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
     pub(crate) storage_rpc_rel: &'static str,
     /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
@@ -255,11 +444,20 @@ pub(crate) struct LbConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
+    /// S1.23 P11: the signed metadata catalog of the endpoint directory (`[metadata]`); `None`: an empty directory.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the endpoint directory exists only with the S3 front end (CP-021)"
+        )
+    )]
+    pub(crate) catalog: Option<CatalogConfig>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
-    #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: Topology,
-    /// D9-4c PILOT: the exec path's storage sessions (`exec_sessions`, 1..=32, default 32).
-    #[cfg(feature = "bed-file-identity")]
+    /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
+    /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -267,6 +465,9 @@ pub(crate) struct LbConfig {
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) metering: Option<MeteringConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -512,6 +713,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         .and_then(|i| i.store.as_ref())
         .map(identity_store)
         .transpose()?;
+    #[cfg(not(feature = "bed-file-identity"))]
+    let catalog = catalog_config(v.metadata.as_ref())?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -545,7 +748,6 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         private_key_file(&f.s3_key, "identity.files.s3_key", uids)?;
         f
     };
-    #[cfg(feature = "bed-file-identity")]
     let topology = {
         let t = v.topology;
         for (s, key) in [
@@ -567,6 +769,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let exec_sessions = MAX_EXEC_SESSIONS;
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     let cp018_provider = match v.authz {
         None => None,
@@ -588,7 +792,29 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    #[cfg(feature = "bed-file-identity")]
+    let metering = match v.metering {
+        None => None,
+        Some(m) => {
+            // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
+            let producer_id =
+                nv_stx_types::id::ProducerId::parse_text(&m.producer_id).map_err(|_| {
+                    field(
+                        "metering.producer_id",
+                        "must be a canonical ProducerId (tp_ + 26 base32)",
+                    )
+                })?;
+            let producer_index = u16::try_from(m.producer_index)
+                .map_err(|_| field("metering.producer_index", "must be 0-65535"))?;
+            Some(MeteringConfig {
+                producer_id,
+                producer_index,
+            })
+        }
+    };
+    let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(LbConfig {
+        placement,
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
             interface,
@@ -609,18 +835,37 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
-        #[cfg(feature = "bed-file-identity")]
+        #[cfg(not(feature = "bed-file-identity"))]
+        catalog,
         topology,
-        #[cfg(feature = "bed-file-identity")]
         exec_sessions,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// A refused `placement` table as the field refusal it is (exit 78).
+fn placement_refused(e: nv_stx_config::placement::PlacementError) -> LbConfigError {
+    use nv_stx_config::placement::PlacementError as P;
+    match e {
+        P::TunableWithoutCpus => field(
+            "placement",
+            "quiet_threshold_count and quiet_settle_ms need quiet_cpus",
+        ),
+        P::BadCpuList => field(
+            "placement.quiet_cpus",
+            "must be an ascending, non-overlapping CPU list (a-b,c) below 1024, at most 64 bytes",
+        ),
+        P::BadThreshold => field("placement.quiet_threshold_count", "must be 1-1024"),
+        P::BadSettle => field("placement.quiet_settle_ms", "must be 10-60000"),
+    }
 }
 
 /// 64 lowercase hex digits as 32 bytes (the envelope's `release`, already checked by nv-stx-config).
