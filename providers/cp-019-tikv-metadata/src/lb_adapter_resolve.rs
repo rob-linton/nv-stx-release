@@ -5,7 +5,9 @@
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of item (c): the Lb role, the endpoint at its current generation, `ctx.scope` equal to the
 //!    endpoint's scope, the assignment (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the selector `Current` only (`ERR_FEATURE_DISABLED`, OD-MD-29);
+//! 3. the selector: S4.6 slice 3a resolves every one. `Current` reads the head's current version, `Null` the head's
+//!    null version (on a never-versioned bucket that is the current version: the warp-mixed fix of 10 November 2026,
+//!    which #1705 first gated on an Unversioned BucketRecord), and `Id` the named version under this exact key;
 //! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
 //!    `ERR_MALFORMED_MESSAGE`;
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
@@ -19,8 +21,9 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
-    PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+    BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
+    ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
+    VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -29,6 +32,7 @@ use nv_stx_metadata::lb_adapter::{
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::object_tags::ObjectTags;
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
 };
@@ -236,7 +240,7 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a selector other than `Current`, a `Folder` context guard (before any read); a
+    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read); a
     ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
     ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
     ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
@@ -321,10 +325,26 @@ where
                 )
                 .await?
                 .ok_or_else(concealed)?;
-                let selected = if req.version == PublicVersionSelector::Null {
+                let selected = if req.version != PublicVersionSelector::Null {
+                    head.current
+                } else if !head.null_version.is_empty() {
                     head.null_version
                 } else {
-                    head.current
+                    // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned bucket
+                    // (#1705's served case): there every version is the null version, so it is the current one. The
+                    // record is read in this snapshot; versioning never returns to Unversioned. On any other bucket
+                    // the empty null version stays concealed
+                    let record = read_record::<BucketRecord, _>(
+                        snap,
+                        BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
+                    )
+                    .await?
+                    .ok_or_else(concealed)?;
+                    if record.versioning == Versioning::Unversioned as i32 {
+                        head.current
+                    } else {
+                        Vec::new()
+                    }
                 };
                 if selected.is_empty() {
                     return Err(concealed());

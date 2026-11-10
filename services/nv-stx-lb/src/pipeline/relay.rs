@@ -190,6 +190,17 @@ pub(super) fn unresolved_get_code(c: ErrorCode) -> ErrorCode {
     }
 }
 
+/// The code a `ResolveRead` refusal renders with: for a `Null` selector, CP-019's `ERR_FEATURE_DISABLED` (a versioned or
+/// suspended bucket) is the `S3_OPERATION_UNSUPPORTED` 501 the request got before the null version was served, so the
+/// versioned answer is unchanged; every other code, and every code of a `Current` resolve, is as answered.
+pub(super) fn null_refusal(version: PublicVersionSelector, c: ErrorCode) -> ErrorCode {
+    if version == PublicVersionSelector::Null && c == err::ERR_FEATURE_DISABLED {
+        s3_codes::S3_OPERATION_UNSUPPORTED
+    } else {
+        c
+    }
+}
+
 pub(super) fn exec_err(e: ExecFail) -> S3Error {
     tracing::warn!(
         err.code = e.code.name(),
@@ -451,12 +462,8 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
-    fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
-        Self::resolve_request_of(r, scope, key_bytes, PublicVersionSelector::Current)
-    }
-
-    /// [`Self::resolve_request`] of the version `version` selects (S4.6 slice 3a: a GET's or HEAD's `versionId`).
+    /// The C2 `ResolveRead` of the version `version` selects (`Current`, or S4.6 slice 3a: a GET's or HEAD's
+    /// `versionId`), in the accepted decision's context.
     fn resolve_request_of(
         r: &Relay<'_, '_>,
         scope: NamespaceScope,
@@ -513,7 +520,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let resolve = Self::resolve_request_of(r, scope, key_bytes, version);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
-            let c = e.resolve_code();
+            let c = null_refusal(version, e.resolve_code());
             // SEAM-14 INV-AUZ-29: the decision's generation or a guard moved since it was read, so a cached answer for
             // this credential and bucket is dropped, and the request is refused (never served on the old answer)
             if c == auz::AUZ_POLICY_CHANGED {
@@ -712,8 +719,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
-                    // S4.6 slice 3a: the version the request names, so the kernel's resolution check (SEAM-02 0.33,
-                    // `with_resolved`) holds the bound generation to it
+                    // S4.6 slice 3a: the version the request names (`versionId=null` included: CP-019 resolves `Null`
+                    // to the key's null version and the token binds the generation it named, SEAM-07 INV-S3-32), so
+                    // the kernel's resolution check (SEAM-02 0.33, `with_resolved`) holds the bound generation to it;
+                    // the kernel's `read_from_unresolved` binds a named version's resolved generation under the
+                    // same selector
                     selector: normalized.version,
                 }),
                 authorized_range: None,
@@ -827,7 +837,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
-            let resolve = Self::resolve_request(&r, scope, key_bytes);
+            let resolve =
+                Self::resolve_request_of(&r, scope, key_bytes, PublicVersionSelector::Current);
             let deleted = || {
                 Relayed::Response(
                     self.adapter
@@ -901,6 +912,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         if get && versioned_bucket && unresolved_if_match.is_some() {
             self.resolve_current(&r, &eh, scope, key_bytes).await?;
         }
+        // SEAM-07 INV-S3-32: a GET of `versionId=null` (or of a named version) takes the resolved path below, never this
+        // unresolved one (`unresolved_if_match` is `None` unless the selector is `Current`): CP-019 names the generation,
+        // which the capability binds before any read
         if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
@@ -1243,6 +1257,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
         .with_lock_token(lock_token);
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
+        // byte; a refusal is the final answer and storage sees nothing of the PUT
+        if normalized.op == S3OperationId::PutObject {
+            super::put_admit::admit(self.gate.as_ref(), &ctx, &metadata)
+                .await
+                .map_err(code)?;
+        }
         let begun = exec
             .begin_put(
                 &eh,

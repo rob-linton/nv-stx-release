@@ -110,6 +110,24 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     }
 }
 
+/// The action a request is decided on: [`action_of`] its operation, except that a GetObject or HeadObject naming a
+/// version (`versionId`, `null` included: the SEAM-07 owner's condition 6, 10 November 2026) reads it as
+/// `s3:GetObjectVersion`, as AWS evaluates it (`OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS` holds it), never as the
+/// current version's `s3:GetObject`, so a policy or restriction granting only `s3:GetObject` does not reach older
+/// versions.
+pub(crate) fn action_for(op: S3OperationId, version_selected: bool) -> Option<&'static str> {
+    match op {
+        S3OperationId::GetObject | S3OperationId::HeadObject if version_selected => {
+            Some("s3:GetObjectVersion")
+        }
+        // S4.6 slice 3c: a DELETE naming a version removes it permanently, so it is `s3:DeleteObjectVersion` (AWS;
+        // `OWNER_OBJECT_ACTIONS` holds it), never the key DELETE's `s3:DeleteObject`, which only hides the current
+        // version behind a marker in a versioned bucket
+        S3OperationId::DeleteObject if version_selected => Some("s3:DeleteObjectVersion"),
+        op => action_of(op),
+    }
+}
+
 /// A bucket-policy operation (WP-D0-17 PR-2): served only where the namespace selects an authorization provider.
 pub(crate) fn policy_op(op: S3OperationId) -> bool {
     matches!(
@@ -1017,22 +1035,6 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) version_selected: bool,
 }
 
-/// The SEAM-14 action of `parts`: [`action_of`] its operation, except that a GET or HEAD naming a version reads it as
-/// `s3:GetObjectVersion` (AWS; `OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS` holds it), never as the current version's
-/// `s3:GetObject`, so a policy or restriction granting only `s3:GetObject` does not reach older versions.
-pub(crate) fn action_for(parts: &DecideParts<'_>) -> Option<&'static str> {
-    match parts.op {
-        S3OperationId::GetObject | S3OperationId::HeadObject if parts.version_selected => {
-            Some("s3:GetObjectVersion")
-        }
-        // S4.6 slice 3c: a DELETE naming a version removes it permanently, so it is `s3:DeleteObjectVersion` (AWS;
-        // `OWNER_OBJECT_ACTIONS` holds it), never the key DELETE's `s3:DeleteObject`, which only hides the current
-        // version behind a marker in a versioned bucket
-        S3OperationId::DeleteObject if parts.version_selected => Some("s3:DeleteObjectVersion"),
-        op => action_of(op),
-    }
-}
-
 /// Steps 6-8 over read #2's `answer`.
 ///
 /// # Errors
@@ -1052,7 +1054,8 @@ pub(crate) fn decide(
         return Err(internal("bucket"));
     };
     check_fences(parts, answer)?;
-    let action_text = action_for(parts).ok_or_else(|| internal("action"))?;
+    let action_text =
+        action_for(parts.op, parts.version_selected).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {

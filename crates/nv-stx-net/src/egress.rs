@@ -1,0 +1,765 @@
+//! Outbound connections (SEAM-12 §3.5): every dial goes through [`connect`] under an [`EgressGrant`], each resolved
+//! address is judged by an [`EgressPolicy`] before any socket is opened, and redirects are `Deny` (WP-D3-29 task 2
+//! slice 2; the SEAM-12 owner's conditions, nv-stx8, 8 November 2026). std only: resolution is a [`Resolve`] trait
+//! whose production form is std `ToSocketAddrs`, and the stream is a std `TcpStream` the caller may hand to tokio.
+//!
+//! - [`ProductionPolicy`] always refuses loopback, link-local (169.254.0.0/16 with the metadata address, fe80::/10),
+//!   multicast, unspecified, broadcast and the other non-unicast IPv4 blocks (0.0.0.0/8, 240.0.0.0/4). Private and ULA
+//!   space (RFC 1918, 100.64.0.0/10, fc00::/7, the deprecated fec0::/10) is admitted only when the grant names it
+//!   literally (`Addr` or `Cidr`), never when a `Host` name resolves there. Anything else must be public unicast.
+//!   IPv4-mapped IPv6 and NAT64 (64:ff9b::/96) addresses are judged as their IPv4 address.
+//! - [`connect`] refuses an expired grant, and a target that is not the grant's destination, before resolving; it
+//!   dials only the addresses the policy authorized, each with [`CONNECT_TIMEOUT`].
+//! - Loopback is reachable only through [`EgressGrant::loopback_for_test`], which exists in this crate's own test build
+//!   only: no configuration of any service can reach it.
+//! - Budgets ([`EgressBudget`]) are the caller's to enforce (a connection semaphore and a read throttle); this module
+//!   opens one connection per call.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use nv_stx_types::CredentialRef;
+use nv_stx_types::generation::ConfigGeneration;
+use nv_stx_types::id::EgressGrantId;
+use rustls::pki_types::ServerName;
+
+use crate::error::{EgressDenial, NetError};
+use crate::plane::NetworkPlane;
+
+/// The connect deadline of one dial attempt (R7: connect 10 s).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Who holds a grant (§3.5 `EgressOwner`; only the console's variant exists in this slice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EgressOwner {
+    /// nv-stx-console (E-17, E-18).
+    Console,
+}
+
+/// The §3.5 egress row a grant serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EgressPurpose {
+    /// E-17: nv-stx-console to a marketplace or private registry.
+    E17,
+    /// E-18: nv-stx-console's package import from a configured source.
+    E18,
+}
+
+/// An IP network: `addr` with its first `prefix` bits significant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpNet {
+    /// The network address.
+    pub addr: IpAddr,
+    /// The prefix length (0..=32 for IPv4, 0..=128 for IPv6).
+    pub prefix: u8,
+}
+
+impl IpNet {
+    /// Whether `ip` lies in this network (an address of the other family never does).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => prefix_eq(
+                u128::from(n.to_bits()),
+                u128::from(a.to_bits()),
+                32,
+                self.prefix,
+            ),
+            (IpAddr::V6(n), IpAddr::V6(a)) => prefix_eq(n.to_bits(), a.to_bits(), 128, self.prefix),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the first `prefix` of `width` bits of `a` and `b` agree; a prefix longer than the width never matches.
+fn prefix_eq(a: u128, b: u128, width: u32, prefix: u8) -> bool {
+    let prefix = u32::from(prefix);
+    if prefix > width {
+        return false;
+    }
+    let drop = width.saturating_sub(prefix);
+    a.checked_shr(drop).unwrap_or(0) == b.checked_shr(drop).unwrap_or(0)
+}
+
+/// A grant's destination (§3.5 `Destination`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// A DNS name and port: every resolved address is judged, and private space is never admitted through it.
+    Host {
+        /// The exact DNS name.
+        name: String,
+        /// The port.
+        port: u16,
+    },
+    /// One literal address.
+    Addr(SocketAddr),
+    /// A literal network and an inclusive port range.
+    Cidr {
+        /// The network.
+        net: IpNet,
+        /// The first and last port admitted.
+        ports: (u16, u16),
+    },
+}
+
+/// What a caller asks [`connect`] to dial; it must be the grant's destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A name and port (only under a `Host` grant).
+    Host {
+        /// The DNS name.
+        name: String,
+        /// The port.
+        port: u16,
+    },
+    /// A literal address (under an `Addr` or `Cidr` grant).
+    Addr(SocketAddr),
+}
+
+/// The identity the server must prove (§3.5 `ServerIdentity`): the DNS name its certificate must cover, and which trust
+/// anchors verify it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerIdentity {
+    /// The expected DNS name (the TLS server name and the SAN checked).
+    pub dns_name: String,
+    /// Which explicit anchors verify the chain (for the console, `ca_file:<name>`); never the OS store
+    /// (SEAM-01 INV-WS-53).
+    pub trust_anchor: String,
+}
+
+impl ServerIdentity {
+    /// The TLS server name for [`Self::dns_name`]; an IP literal or a malformed name is refused.
+    ///
+    /// # Errors
+    /// [`NetError::EgressDenied`] with [`EgressDenial::Mismatch`].
+    pub fn server_name(&self) -> Result<ServerName<'static>, NetError> {
+        match ServerName::try_from(self.dns_name.clone()) {
+            Ok(n @ ServerName::DnsName(_)) => Ok(n),
+            _ => Err(NetError::EgressDenied {
+                reason: EgressDenial::Mismatch,
+            }),
+        }
+    }
+}
+
+/// Redirect handling (§3.5 `RedirectPolicy`; only `Deny` exists in this slice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RedirectPolicy {
+    /// Every redirect is refused.
+    #[default]
+    Deny,
+}
+
+/// The transfer budget a grant carries (§3.5 `EgressBudget`); the caller enforces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressBudget {
+    /// The most concurrent connections under the grant.
+    pub max_connections: u32,
+    /// A read-rate ceiling in bytes per second, if any.
+    pub bytes_per_s: Option<u64>,
+}
+
+/// One outbound permission (§3.5 `EgressGrant`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressGrant {
+    /// SEAM-02 kind 0x0049 `xg` when the grant is a named, configured one. `None` for an ephemeral per-request grant
+    /// whose holder may not mint 0x0049: the console's `[mint.kinds]` row (SEAM-01 `layers.toml`) does not include it,
+    /// so its import grants are unnamed until SEAM-02 §3.2 names an issuer it may use.
+    pub grant_id: Option<EgressGrantId>,
+    /// The holder.
+    pub owner: EgressOwner,
+    /// The egress row served.
+    pub purpose: EgressPurpose,
+    /// The network plane the connection uses.
+    pub plane: NetworkPlane,
+    /// Where it may connect.
+    pub destination: Destination,
+    /// What the server must prove.
+    pub server_identity: ServerIdentity,
+    /// The client credential presented at TLS, if any.
+    pub client_identity: Option<CredentialRef>,
+    /// Redirect handling (`Deny`).
+    pub redirects: RedirectPolicy,
+    /// The budget.
+    pub budget: EgressBudget,
+    /// The configuration generation that created the grant.
+    pub enabled_by: ConfigGeneration,
+    /// Unix milliseconds after which the grant is void; `None` never expires.
+    pub expires_at: Option<u64>,
+    /// Set only by [`Self::loopback_for_test`] in this crate's own tests.
+    #[cfg(test)]
+    test_loopback: bool,
+}
+
+impl EgressGrant {
+    /// A grant with no client identity, redirects `Deny`, one connection and no rate ceiling, never expiring; the
+    /// public fields may be adjusted after.
+    pub fn new(
+        grant_id: Option<EgressGrantId>,
+        owner: EgressOwner,
+        purpose: EgressPurpose,
+        plane: NetworkPlane,
+        destination: Destination,
+        server_identity: ServerIdentity,
+        enabled_by: ConfigGeneration,
+    ) -> Self {
+        Self {
+            grant_id,
+            owner,
+            purpose,
+            plane,
+            destination,
+            server_identity,
+            client_identity: None,
+            redirects: RedirectPolicy::Deny,
+            budget: EgressBudget {
+                max_connections: 1,
+                bytes_per_s: None,
+            },
+            enabled_by,
+            expires_at: None,
+            #[cfg(test)]
+            test_loopback: false,
+        }
+    }
+
+    /// Test only: this grant's resolved addresses may be loopback. Exists in nv-stx-net's own test build only.
+    #[cfg(test)]
+    pub(crate) fn loopback_for_test(mut self) -> Self {
+        self.test_loopback = true;
+        self
+    }
+
+    fn test_loopback(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_loopback
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// What a redirect answer under this grant gets: always a refusal while only `Deny` exists.
+    ///
+    /// # Errors
+    /// [`NetError::EgressRedirectDenied`].
+    pub fn redirect(&self) -> Result<(), NetError> {
+        match self.redirects {
+            // SEAM-12 INV-NET-28: redirects default to Deny, and Deny is the only policy built
+            RedirectPolicy::Deny => Err(NetError::EgressRedirectDenied),
+        }
+    }
+}
+
+/// One resolved address under a grant, as the policy sees it. Only [`connect`] builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedDestination {
+    addr: SocketAddr,
+    literal: bool,
+    test_loopback: bool,
+}
+
+impl ResolvedDestination {
+    /// The address about to be dialled.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Whether the grant names this address literally (`Addr` or `Cidr`), not through a DNS name.
+    pub fn literal(&self) -> bool {
+        self.literal
+    }
+}
+
+/// A policy's admission of one resolved address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressPermit {
+    addr: SocketAddr,
+}
+
+impl EgressPermit {
+    /// The permit for `dest`. Only a [`ResolvedDestination`] (which only [`connect`] makes) can be admitted.
+    pub fn for_resolved(dest: &ResolvedDestination) -> Self {
+        Self { addr: dest.addr }
+    }
+
+    /// The admitted address.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+/// Judges every resolved address before it is dialled (§3.5 `EgressPolicy`).
+pub trait EgressPolicy: Send + Sync {
+    /// Admits or refuses `dest` for `owner`.
+    ///
+    /// # Errors
+    /// [`NetError::EgressDenied`].
+    fn authorize(
+        &self,
+        owner: &EgressOwner,
+        dest: &ResolvedDestination,
+    ) -> Result<EgressPermit, NetError>;
+}
+
+/// Name resolution for [`connect`].
+pub trait Resolve: Send + Sync {
+    /// The addresses of `name`, each with `port`.
+    ///
+    /// # Errors
+    /// The resolver's failure.
+    fn resolve(&self, name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
+}
+
+/// The production resolver: std `ToSocketAddrs` (the system resolver).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok((name, port).to_socket_addrs()?.collect())
+    }
+}
+
+/// How the production policy classes an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddrClass {
+    /// Never dialled: loopback, link-local, multicast, unspecified, broadcast, other non-unicast blocks.
+    Forbidden,
+    /// Private or ULA: only under a literal grant.
+    Private,
+    /// Public unicast.
+    Public,
+}
+
+/// The IPv4 address an IPv6 address stands for when it embeds one (IPv4-mapped `::ffff:0:0/96`, NAT64
+/// `64:ff9b::/96`).
+fn embedded_v4(a: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let nat64 = IpNet {
+        addr: IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0)),
+        prefix: 96,
+    };
+    nat64
+        .contains(IpAddr::V6(a))
+        .then(|| Ipv4Addr::from_bits(u32::try_from(a.to_bits() & 0xffff_ffff).unwrap_or(0)))
+}
+
+fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    IpNet { addr: net, prefix }.contains(ip)
+}
+
+fn class_v4(a: Ipv4Addr) -> AddrClass {
+    let ip = IpAddr::V4(a);
+    let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    if a.is_loopback()
+        || a.is_link_local()
+        || a.is_multicast()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || in_net(ip, v4(0, 0, 0, 0), 8)
+        || in_net(ip, v4(240, 0, 0, 0), 4)
+    {
+        AddrClass::Forbidden
+    } else if a.is_private() || in_net(ip, v4(100, 64, 0, 0), 10) {
+        AddrClass::Private
+    } else {
+        AddrClass::Public
+    }
+}
+
+fn class(ip: IpAddr) -> AddrClass {
+    match ip {
+        IpAddr::V4(a) => class_v4(a),
+        IpAddr::V6(a) => {
+            // an embedded IPv4 address is judged as itself, so ::ffff:127.0.0.1 is loopback
+            if let Some(v4) = embedded_v4(a) {
+                return class_v4(v4);
+            }
+            let v6 = |s: u16| IpAddr::V6(Ipv6Addr::new(s, 0, 0, 0, 0, 0, 0, 0));
+            if a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || in_net(ip, v6(0xfe80), 10)
+            {
+                AddrClass::Forbidden
+            } else if in_net(ip, v6(0xfc00), 7) || in_net(ip, v6(0xfec0), 10) {
+                AddrClass::Private
+            } else {
+                AddrClass::Public
+            }
+        }
+    }
+}
+
+/// The production policy: the only one a service's `main` constructs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProductionPolicy;
+
+impl EgressPolicy for ProductionPolicy {
+    fn authorize(
+        &self,
+        _owner: &EgressOwner,
+        dest: &ResolvedDestination,
+    ) -> Result<EgressPermit, NetError> {
+        let ip = dest.addr.ip();
+        if dest.test_loopback && class(ip) == AddrClass::Forbidden && ip_is_loopback(ip) {
+            return Ok(EgressPermit::for_resolved(dest));
+        }
+        // SEAM-12 INV-NET-28: each resolved address is checked against the grant after DNS, never only the name
+        let reason = match class(ip) {
+            AddrClass::Public => return Ok(EgressPermit::for_resolved(dest)),
+            AddrClass::Private if dest.literal => return Ok(EgressPermit::for_resolved(dest)),
+            AddrClass::Private => EgressDenial::PrivateByName,
+            AddrClass::Forbidden => EgressDenial::Forbidden,
+        };
+        Err(NetError::EgressDenied { reason })
+    }
+}
+
+/// Loopback in either family, an embedded IPv4 loopback included.
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_loopback(),
+        IpAddr::V6(a) => a.is_loopback() || embedded_v4(a).is_some_and(|v4| v4.is_loopback()),
+    }
+}
+
+/// The addresses `target` stands for under `grant`, and whether the grant names them literally; a target that is not
+/// the grant's destination is refused here, before any resolution.
+fn candidates(
+    grant: &EgressGrant,
+    target: &Target,
+    resolver: &dyn Resolve,
+) -> Result<(Vec<SocketAddr>, bool), NetError> {
+    let deny = |reason| NetError::EgressDenied { reason };
+    match (&grant.destination, target) {
+        (Destination::Host { name, port }, Target::Host { name: n, port: p }) => {
+            if name != n || port != p || name.is_empty() {
+                return Err(deny(EgressDenial::Mismatch));
+            }
+            // an IP literal is a literal grant's, never a name's
+            if name.parse::<IpAddr>().is_ok() {
+                return Err(deny(EgressDenial::Mismatch));
+            }
+            let addrs = resolver
+                .resolve(name, *port)
+                .map_err(|_| deny(EgressDenial::Unresolved))?;
+            // a resolver answer for another port is not the destination
+            Ok((
+                addrs.into_iter().filter(|a| a.port() == *port).collect(),
+                false,
+            ))
+        }
+        (Destination::Addr(a), Target::Addr(t)) if a == t => Ok((vec![*t], true)),
+        (Destination::Cidr { net, ports }, Target::Addr(t))
+            if net.contains(t.ip()) && (ports.0..=ports.1).contains(&t.port()) =>
+        {
+            Ok((vec![*t], true))
+        }
+        _ => Err(deny(EgressDenial::Mismatch)),
+    }
+}
+
+/// Dials `target` under `grant`: refuses an expired grant or a target outside its destination before resolving, has
+/// `policy` judge every resolved address, and connects only to authorized ones (in resolver order, each with
+/// [`CONNECT_TIMEOUT`]). `now_unix_ms` is the caller's wall clock, against which `expires_at` is judged.
+///
+/// # Errors
+/// [`NetError::EgressDenied`] when nothing may be dialled; [`NetError::EgressUnreachable`] when every authorized
+/// address failed to connect.
+pub fn connect(
+    grant: &EgressGrant,
+    target: &Target,
+    policy: &dyn EgressPolicy,
+    resolver: &dyn Resolve,
+    now_unix_ms: u64,
+) -> Result<(TcpStream, EgressPermit), NetError> {
+    if grant.expires_at.is_some_and(|t| now_unix_ms >= t) {
+        return Err(NetError::EgressDenied {
+            reason: EgressDenial::Expired,
+        });
+    }
+    let (addrs, literal) = candidates(grant, target, resolver)?;
+    let mut denial = EgressDenial::Unresolved;
+    let mut tried = false;
+    for addr in addrs {
+        let dest = ResolvedDestination {
+            addr,
+            literal,
+            test_loopback: grant.test_loopback(),
+        };
+        let permit = match policy.authorize(&grant.owner, &dest) {
+            Ok(p) if p.addr() == addr => p,
+            Ok(_) => {
+                denial = EgressDenial::Mismatch;
+                continue;
+            }
+            Err(NetError::EgressDenied { reason }) => {
+                denial = reason;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        tried = true;
+        if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            return Ok((s, permit));
+        }
+    }
+    Err(if tried {
+        NetError::EgressUnreachable
+    } else {
+        NetError::EgressDenied { reason: denial }
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A resolver that answers `ips` for any name, at the asked port, and counts its calls.
+    struct Stub {
+        ips: Vec<IpAddr>,
+        calls: AtomicUsize,
+    }
+
+    impl Resolve for Stub {
+        fn resolve(&self, _name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect())
+        }
+    }
+
+    fn stub(ips: &[&str]) -> Stub {
+        Stub {
+            ips: ips.iter().map(|s| s.parse().unwrap()).collect(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn grant(destination: Destination) -> EgressGrant {
+        EgressGrant::new(
+            Some(EgressGrantId::from_bytes([0x49; 16]).unwrap()),
+            EgressOwner::Console,
+            EgressPurpose::E18,
+            NetworkPlane::External,
+            destination,
+            ServerIdentity {
+                dns_name: "pkg.example.com".to_owned(),
+                trust_anchor: "ca_file:test".to_owned(),
+            },
+            ConfigGeneration::FIRST,
+        )
+    }
+
+    fn host(port: u16) -> (Destination, Target) {
+        (
+            Destination::Host {
+                name: "pkg.example.com".to_owned(),
+                port,
+            },
+            Target::Host {
+                name: "pkg.example.com".to_owned(),
+                port,
+            },
+        )
+    }
+
+    /// Whether a connection is waiting on `l` (non-blocking accept).
+    fn accepted(l: &TcpListener) -> bool {
+        l.set_nonblocking(true).unwrap();
+        let got = l.accept().is_ok();
+        l.set_nonblocking(false).unwrap();
+        got
+    }
+
+    /// DENY: a Host whose name resolves to loopback, the metadata address, RFC 1918 space or an IPv4-mapped loopback
+    /// is refused under the production policy, and nothing is dialled: the bound listener on the asked port accepts
+    /// no connection.
+    #[test]
+    fn a_name_resolving_to_loopback_link_local_private_or_mapped_loopback_is_never_dialled() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        for (ip, reason) in [
+            ("127.0.0.1", EgressDenial::Forbidden),
+            ("169.254.169.254", EgressDenial::Forbidden),
+            ("10.0.0.1", EgressDenial::PrivateByName),
+            ("::ffff:127.0.0.1", EgressDenial::Forbidden),
+            ("::1", EgressDenial::Forbidden),
+            ("fe80::1", EgressDenial::Forbidden),
+            ("fd00::1", EgressDenial::PrivateByName),
+            ("100.64.0.1", EgressDenial::PrivateByName),
+            ("64:ff9b::7f00:1", EgressDenial::Forbidden),
+        ] {
+            let (d, t) = host(port);
+            let r = stub(&[ip]);
+            let got = connect(&grant(d), &t, &ProductionPolicy, &r, 2);
+            assert_eq!(got.err(), Some(NetError::EgressDenied { reason }), "{ip}");
+            assert_eq!(r.calls.load(Ordering::SeqCst), 1, "{ip}: resolved once");
+            assert!(!accepted(&l), "{ip}: nothing dialled");
+        }
+    }
+
+    /// DENY before resolving: an expired grant, and a target that is not the grant's destination (another name,
+    /// another port, a literal under a Host grant, an IP literal as a Host name).
+    #[test]
+    fn an_expired_grant_or_a_foreign_target_is_refused_before_resolution() {
+        let r = stub(&["93.184.216.34"]);
+        let (d, t) = host(443);
+        let mut g = grant(d);
+        g.expires_at = Some(1);
+        assert_eq!(
+            connect(&g, &t, &ProductionPolicy, &r, 2).err(),
+            Some(NetError::EgressDenied {
+                reason: EgressDenial::Expired
+            })
+        );
+        let g = grant(host(443).0);
+        for t in [
+            Target::Host {
+                name: "other.example.com".to_owned(),
+                port: 443,
+            },
+            Target::Host {
+                name: "pkg.example.com".to_owned(),
+                port: 8443,
+            },
+            Target::Addr("93.184.216.34:443".parse().unwrap()),
+        ] {
+            assert_eq!(
+                connect(&g, &t, &ProductionPolicy, &r, 2).err(),
+                Some(NetError::EgressDenied {
+                    reason: EgressDenial::Mismatch
+                }),
+                "{t:?}"
+            );
+        }
+        let lit = Destination::Host {
+            name: "10.0.0.1".to_owned(),
+            port: 443,
+        };
+        let t = Target::Host {
+            name: "10.0.0.1".to_owned(),
+            port: 443,
+        };
+        assert!(connect(&grant(lit), &t, &ProductionPolicy, &r, 2).is_err());
+        assert_eq!(r.calls.load(Ordering::SeqCst), 0, "never resolved");
+    }
+
+    /// ALLOW: a named public destination passes authorize; a literal private Addr grant (and a Cidr grant) passes for
+    /// that address. DENY: the same private address reached by name, and loopback even when literal.
+    #[test]
+    fn a_public_name_and_a_literal_private_address_are_authorized() {
+        let p = ProductionPolicy;
+        let at = |s: &str, literal| ResolvedDestination {
+            addr: s.parse().unwrap(),
+            literal,
+            test_loopback: false,
+        };
+        for a in ["93.184.216.34:443", "[2606:2800:220:1::1]:443"] {
+            let d = at(a, false);
+            assert_eq!(
+                p.authorize(&EgressOwner::Console, &d).unwrap().addr(),
+                d.addr()
+            );
+        }
+        for a in [
+            "10.0.0.1:443",
+            "192.168.1.5:443",
+            "[fd00::5]:443",
+            "100.64.3.4:443",
+        ] {
+            assert!(
+                p.authorize(&EgressOwner::Console, &at(a, true)).is_ok(),
+                "{a}"
+            );
+            assert!(
+                p.authorize(&EgressOwner::Console, &at(a, false)).is_err(),
+                "{a}"
+            );
+        }
+        for a in [
+            "127.0.0.1:443",
+            "169.254.169.254:80",
+            "[::1]:443",
+            "255.255.255.255:1",
+        ] {
+            assert!(
+                p.authorize(&EgressOwner::Console, &at(a, true)).is_err(),
+                "{a}"
+            );
+        }
+        // the literal grants' own matching: Addr exactly, Cidr by network and port range
+        let r = stub(&[]);
+        let addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let (c, _) = candidates(&grant(Destination::Addr(addr)), &Target::Addr(addr), &r).unwrap();
+        assert_eq!(c, vec![addr]);
+        let cidr = Destination::Cidr {
+            net: IpNet {
+                addr: "10.0.0.0".parse().unwrap(),
+                prefix: 8,
+            },
+            ports: (1, 10),
+        };
+        assert!(candidates(&grant(cidr.clone()), &Target::Addr(addr), &r).is_ok());
+        let out: SocketAddr = "11.0.0.1:1".parse().unwrap();
+        assert!(candidates(&grant(cidr), &Target::Addr(out), &r).is_err());
+    }
+
+    /// ALLOW (test grant only): a loopback listener is dialled when the grant came from `loopback_for_test`, and the
+    /// permit names the dialled address; the same grant without it is refused. A redirect is always refused.
+    #[test]
+    fn only_the_test_grant_reaches_loopback_and_redirects_are_denied() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (d, t) = host(port);
+        let r = stub(&["127.0.0.1"]);
+        assert!(connect(&grant(d.clone()), &t, &ProductionPolicy, &r, 2).is_err());
+        assert!(!accepted(&l));
+        let g = grant(d).loopback_for_test();
+        let (_s, permit) = connect(&g, &t, &ProductionPolicy, &r, 2).unwrap();
+        assert_eq!(
+            permit.addr(),
+            SocketAddr::new("127.0.0.1".parse().unwrap(), port)
+        );
+        assert!(accepted(&l));
+        assert_eq!(g.redirect(), Err(NetError::EgressRedirectDenied));
+    }
+
+    /// DENY: `tls.external` with no anchor (never a fallback to any store) or a non-certificate anchor; the server name
+    /// of an IP literal is refused. ALLOW: a DNS server name.
+    #[test]
+    fn tls_external_needs_an_explicit_anchor_and_a_dns_server_name() {
+        use crate::tls::{ClientTlsPolicy, client_config};
+        assert_eq!(ClientTlsPolicy::External.as_str(), "tls.external");
+        assert!(client_config(ClientTlsPolicy::External, &[]).is_err());
+        let junk = rustls::pki_types::CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(client_config(ClientTlsPolicy::External, &[junk]).is_err());
+        let id = |n: &str| ServerIdentity {
+            dns_name: n.to_owned(),
+            trust_anchor: "ca_file:x".to_owned(),
+        };
+        assert!(id("pkg.example.com").server_name().is_ok());
+        assert!(id("10.0.0.1").server_name().is_err());
+        assert!(id("").server_name().is_err());
+    }
+}

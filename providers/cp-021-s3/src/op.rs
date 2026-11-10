@@ -193,6 +193,18 @@ fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
 }
 
+/// Exactly one parameter, `versionId`, whose value is the literal `null` as received (case-sensitive, never decoded):
+/// the null version (SEAM-07 §3.12; the warp-mixed fix, XO and the SEAM-07 owner, 10 November 2026). `Null`, `NULL`,
+/// an empty value, an encoded `%6Eull` or any other version ID is not it, and keeps the not-served answer.
+fn only_null_version(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    matches!(ps, [(n, Some(v))] if *n == b"versionId" && *v == b"null")
+}
+
+/// Whether a GetObject's or HeadObject's raw query names the null version ([`classify`] admits no other `versionId`).
+pub fn null_version_selected(query: &[u8]) -> bool {
+    only_null_version(&params(Some(query)))
+}
+
 /// Classify a request from its method, its **once-decoded** path, its raw query and whether `x-amz-copy-source` is
 /// present.
 pub fn classify<'a>(
@@ -554,6 +566,74 @@ mod tests {
                 bucket: Some(b"b"),
                 key: Some(b"a/b//c")
             }
+        );
+    }
+
+    /// The warp-mixed fix, carried over S4.6 slices 3a and 3c (#1620 supersedes #1705's interim 501s; XO ruling, 10
+    /// November 2026). ALLOW: `versionId=null` on a GET or HEAD is that operation (`x-id` dropped as ever) and selects
+    /// `Null`. Any other `versionId` on a GET, HEAD or (slice 3c) DELETE classifies as that operation too, and the
+    /// adapter judges its text. DENY: the spellings S3 refuses (capitalised `null`, empty, no value, trailing bytes,
+    /// not canonical, repeated) are 400 `DM_INVALID_ID` from `adapter::version_selector`, never read as the current
+    /// version. `versionId` beside another parameter, or on a PUT or a copy, keeps the 501.
+    #[test]
+    fn a_version_id_classifies_a_get_head_or_delete_and_bad_text_is_refused() {
+        use crate::adapter::version_selector;
+        use nv_stx_types::PublicVersionSelector;
+        for (m, q, want) in [
+            ("GET", "versionId=null", Op::GetObject),
+            ("HEAD", "versionId=null", Op::HeadObject),
+            ("GET", "versionId=null&x-id=GetObject", Op::GetObject),
+            ("DELETE", "versionId=null", Op::DeleteObject),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
+            assert!(null_version_selected(q.as_bytes()), "{q}");
+            assert_eq!(
+                version_selector(q.as_bytes()).ok(),
+                Some(PublicVersionSelector::Null),
+                "{q}"
+            );
+        }
+        // percent-encoding is decoded once, as SigV4 does: `%6Eull` is `null`
+        assert_eq!(
+            version_selector(b"versionId=%6Eull").ok(),
+            Some(PublicVersionSelector::Null)
+        );
+        for (m, q, want) in [
+            ("GET", "versionId=Null", Op::GetObject),
+            ("GET", "versionId=NULL", Op::GetObject),
+            ("HEAD", "versionId=Null", Op::HeadObject),
+            ("HEAD", "versionId=NULL", Op::HeadObject),
+            ("GET", "versionId=", Op::GetObject),
+            ("GET", "versionId", Op::GetObject),
+            ("HEAD", "versionId=", Op::HeadObject),
+            ("GET", "versionId=null%20", Op::GetObject),
+            ("GET", "versionId=1abc", Op::GetObject),
+            ("GET", "versionId=null&versionId=null", Op::GetObject),
+            ("DELETE", "versionId=NULL", Op::DeleteObject),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
+            let refused = version_selector(q.as_bytes()).expect_err(q);
+            assert_eq!(
+                refused.error().code(),
+                nv_stx_errors::dm::DM_INVALID_ID,
+                "{m} {q}"
+            );
+        }
+        for (m, q) in [
+            ("GET", "versionId=null&tagging"),
+            ("GET", "versionId=null&response-content-type=x"),
+            ("PUT", "versionId=null"),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), None, "{m} {q}");
+        }
+        assert!(!null_version_selected(b""));
+        assert!(!null_version_selected(b"versionId=NULL"));
+        // a copy source with the null version is no operation either (COPY of a version stays 501)
+        assert_eq!(op("PUT", "/b/k", Some("versionId=null"), true), None);
+        // a bucket's GET with versionId=null is not an object read
+        assert_ne!(
+            op("GET", "/b", Some("versionId=null"), false),
+            Some(Op::GetObject)
         );
     }
 
