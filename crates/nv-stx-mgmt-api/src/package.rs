@@ -19,6 +19,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
 pub const UPLOADS_PATH: &str = "/v1/system/plugin-packages/uploads";
+/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references.
+pub const STAGED_PATH: &str = "/v1/system/plugin-packages/staged";
 /// The chunk digest header: the lowercase hex SHA-256 of the chunk's bytes.
 pub const CHUNK_SHA256_HEADER: &str = "nv-stx-chunk-sha256";
 /// The largest `total_size` (SEAM-17 §3.14.2, §3.27).

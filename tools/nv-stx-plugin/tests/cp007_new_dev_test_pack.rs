@@ -1,7 +1,8 @@
 //! WP-D2-01 slice 2 (S3.1): a plugin author's loop on the reference plugin CP-007, a member of the nested `plugins/`
 //! workspace, through the real `nv-stx-plugin` binary:
-//! 1. `new nv-stx-cp-007-validator` renders exactly the checked-in `plugins/cp-007-validator` (the plugin's name is
-//!    its package name; SEAM-01 §3.1 names a `plugins/` package after its directory with the `nv-stx-` prefix);
+//! 1. `new nv-stx-cp-007-validator` renders exactly the checked-in manifest and descriptor of
+//!    `plugins/cp-007-validator` (the plugin's name is its package name; SEAM-01 §3.1 names a `plugins/` package after
+//!    its directory with the `nv-stx-` prefix); its hooks are author code (WP-D2-08);
 //! 2. `dev` invokes it;
 //! 3. `test --host-only` runs its unit tests with the workspace's lock;
 //! 4. `pack --check` derives its extension manifest, whose entry is the binary cargo builds;
@@ -56,7 +57,9 @@ fn cp007_runs_new_dev_test_and_pack_check() {
         "harness: {CP007}/Cargo.toml is missing (NO DATA)"
     );
 
-    // 1. new: the generator's files for the package name are the checked-in plugin's, byte for byte
+    // 1. new: the generator's manifest and descriptor for the package name are the checked-in plugin's, byte for
+    //    byte (MKT §11: kept as generated). src/main.rs is author code and has grown past the template's hooks
+    //    (WP-D2-08's metadata schema), so it is no longer compared; it must still start from the template's header.
     let parent = std::env::temp_dir().join(format!("nvstx-cp007-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&parent);
     std::fs::create_dir_all(&parent).unwrap();
@@ -70,11 +73,20 @@ fn cp007_runs_new_dev_test_and_pack_check() {
         parent_s,
     ]);
     assert_eq!(code, 0, "{err}");
-    for f in ["src/main.rs", "nv-stx-plugin.toml", "config.schema.json"] {
+    for f in ["nv-stx-plugin.toml", "config.schema.json"] {
         assert_eq!(
             std::fs::read(parent.join(NAME).join(f)).unwrap(),
             std::fs::read(Path::new(CP007).join(f)).unwrap(),
             "{f} is not what `new {NAME}` generates"
+        );
+    }
+    let plugin_line = format!("nv_stx_plugin_sdk::plugin!(\"{NAME}\"");
+    for main in [parent.join(NAME), PathBuf::from(CP007)] {
+        let src = std::fs::read_to_string(main.join("src/main.rs")).unwrap();
+        assert!(
+            src.contains("#![forbid(unsafe_code)]") && src.contains(&plugin_line),
+            "{}: not a worker of package {NAME}",
+            main.display()
         );
     }
     std::fs::remove_dir_all(&parent).ok();
@@ -88,6 +100,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
         "put.admit",
         "--meta",
         "dataset-id=ds-7",
+        "--meta",
+        "classification=public",
     ]);
     let j = json(&out);
     assert_eq!(code, 0, "{err}\n{j}");
@@ -100,7 +114,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    assert_eq!(host["tests_passed"], 6, "{j}");
+    // CP-007's own unit tests: 7 in main.rs (both answers of each hook) and 5 in schema.rs
+    assert_eq!(host["tests_passed"], 12, "{j}");
 
     // 4. pack --check: the extension manifest derives, and its entry is the binary cargo builds for the package
     let (code, out, err) = tool(&["pack", "--dir", CP007, "--check"]);

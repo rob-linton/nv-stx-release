@@ -47,31 +47,41 @@ use nv_stx_auth::assertion::{self as auz, AssertionScope, KmsAdminAssertion};
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
 use nv_stx_identity::cert::IssueTime;
+use nv_stx_identity::cert::dev_root::dev_svc_uri;
 use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
 use nv_stx_identity::decision::SelfApprovalGuard;
 use nv_stx_identity::decision::signer::AdmissionSigner;
 use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
 use nv_stx_identity::revocation::RevocationFeed;
 use nv_stx_identity::signing;
+use nv_stx_kms_client::lease::{Lease, LeaseRequest};
+use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_core::destroy::COOLING_DAYS_DEFAULT;
+use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::policy::{AuditIndex, AuditReserveTier};
 use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
 use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
-use nv_stx_kms_core::state::records::KeyVersionRecord;
+use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
-    self as wire, Body as _, DestroySubOp, KeyDestructionBody, STATUS_REFUSED,
+    self as wire, Body as _, DestroySubOp, KeyDestructionBody, RevokeKeyBody, RotateKeyBody,
+    STATUS_OK, STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
-use nv_stx_kms_proto::lease_types::AuthorityStamp;
-use nv_stx_kms_proto::registry::SigAlg;
+use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
+use nv_stx_kms_proto::messages::NODE_MODE_DEVELOPMENT;
+use nv_stx_kms_proto::registry::{
+    KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, SigAlg,
+};
+use nv_stx_locks::MonotonicClock;
 use nv_stx_mgmt_api::scc::{self, Hello, KmsAdmin, Role, ScBody, SccRefusal};
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::{
-    ClusterId, CredentialId, KeyAuthorityId, KeyId, KmsMemberId, NodeId, PrincipalId,
+    ClusterId, CredentialId, InstanceId, KeyAuthorityId, KeyId, KmsMemberId, NodeId, PrincipalId,
 };
 use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::scope::NamespaceScope;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use test_fixtures::{Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file};
 
@@ -234,6 +244,8 @@ struct Bed {
     /// The storage leaf that signs assertions, and its COSE key.
     signer_leaf: Vec<u8>,
     signer_key: EcdsaKeyPair,
+    /// The same leaf's PKCS#8: the storage node's `kms.local` client identity (the lease client of the revoke test).
+    signer_pkcs8: Vec<u8>,
     feed: AdmissionSigner<Ty>,
     feed_file: PathBuf,
     /// The fixed serve flags (state, TLS, sockets).
@@ -266,7 +278,7 @@ fn bed(tag: &str) -> Bed {
     .unwrap();
     let node = NodeId::from_bytes(fixture.node).unwrap();
     let (kms_leaf, _, kms_pkcs8) = leaf(&root, &node, ServiceRole::Kms);
-    let (signer_leaf, signer_key, _) = leaf(&root, &node, ServiceRole::Storage);
+    let (signer_leaf, signer_key, signer_pkcs8) = leaf(&root, &node, ServiceRole::Storage);
     let cert_chain = dir.join("chain.pem");
     write_file(&cert_chain, pem("CERTIFICATE", &kms_leaf).as_bytes(), 0o644);
     let key_file = dir.join("key.pem");
@@ -322,6 +334,7 @@ fn bed(tag: &str) -> Bed {
         root,
         signer_leaf,
         signer_key,
+        signer_pkcs8,
         feed,
         base_args,
         token: None,
@@ -506,6 +519,132 @@ impl Bed {
     /// The valid request for v1 of the genesis key.
     fn request(&self) -> Vec<u8> {
         self.request_with(self.fixture.key_id, 1, self.fixture.scope, |_| {})
+    }
+
+    /// A signed op 0x0222 `RevokeKey` request for `key_id` v`n` in `scope` (reason 2 `KeyCompromised`), with `tweak`
+    /// applied to the assertion first.
+    fn revoke_request(
+        &self,
+        key_id: KeyId,
+        n: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = RevokeKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            version: n,
+            reason: 2,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0222;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_REVOKE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// The storage node's `kms.local` client: the storage leaf, pinned to this bed's root and the genesis node's
+    /// `role/kms` identity.
+    fn client(&self) -> LocalKmsConfig {
+        LocalKmsConfig {
+            socket: self.scratch.0.join("run/kms/local.sock"),
+            pinned_root: self.root.certificate(),
+            expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
+                .unwrap(),
+            chain: vec![self.signer_leaf.clone().into()],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())),
+            io_timeout: Duration::from_secs(10),
+            call_deadline_ms: 5_000,
+        }
+    }
+
+    /// The storage session the genesis admits (its revocation sequence is genesis's one revocation, of v1).
+    fn hello(&self) -> HelloParams {
+        let f = &self.fixture;
+        HelloParams {
+            scope: f.scope,
+            role: KmsClientRole::Storage,
+            node_id: self.node(),
+            instance_id: InstanceId::from_bytes(f.instance).unwrap(),
+            instance_generation: 1,
+            admission_result: b"development-admission".to_vec(),
+            node_mode: NODE_MODE_DEVELOPMENT,
+            development_epoch: 1,
+            software_digest: [7u8; 32],
+            purposes: vec![KeyPurpose::ObjectRecord],
+            last_revocation_seq: 1,
+            lb_ingress: vec![],
+        }
+    }
+
+    /// An `object-record` wrap+unwrap lease request for exactly v`n` of the genesis key.
+    fn lease(&self, n: u64) -> LeaseRequest {
+        self.lease_for(self.exact(n), KeyOps::WRAP.union(KeyOps::UNWRAP))
+    }
+
+    /// An `object-record` lease request for `selector` with `ops`.
+    fn lease_for(&self, selector: KeySelector, ops: KeyOps) -> LeaseRequest {
+        LeaseRequest::new(
+            self.fixture.domain,
+            selector,
+            ops,
+            ReleaseMode::PrewrappedPool,
+            600_000,
+        )
+        .unwrap()
+    }
+
+    fn exact(&self, n: u64) -> KeySelector {
+        KeySelector::Exact {
+            key_id: self.fixture.key_id,
+            version: KeyVersion::new(n).unwrap(),
+        }
+    }
+
+    /// A signed op 0x0220 `RotateKey` request for lineage `key_id` in `scope`, with `tweak` applied to the assertion
+    /// first.
+    fn rotate_request(
+        &self,
+        key_id: KeyId,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = RotateKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            sub_op: wire::ROTATE_SUB_OP_ROTATE,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0220;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+}
+
+/// A manual `CLOCK_BOOTTIME` for the lease client: nothing moves it but the test.
+struct ManualClock(u64);
+
+impl MonotonicClock for ManualClock {
+    fn boottime_ns(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The lease client's refusal: serve's `KeyStatus`.
+#[track_caller]
+fn lease_refused(r: Result<Lease, ClientError>) -> KeyStatus {
+    match r {
+        Err(ClientError::Refused { status, .. }) => status,
+        other => panic!("expected serve's refusal, got {other:?}"),
     }
 }
 
@@ -1089,6 +1228,173 @@ impl Bed {
         assert_eq!(recs, want, "{why}: the version records are unchanged");
         assert_eq!(got, applied, "{why}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// op 0x0222 RevokeKey: integrate-first, the agent's SCC revoke against the storage client's lease
+
+/// Integrate-first (real binary, real lease client on the same serve): `RevokeKey` over the SCC ends every later
+/// grant of that version (SEAM-22 §3.7 "Revoke", INV-KMS-06).
+///
+/// - PRESERVE: a storage session opened before the revoke is granted v2 (genesis: v1 revoked, v2 active).
+/// - DENY: a revoke whose assertion lacks `namespace.key-admin` is `AUZ_DENIED`; one for v2 named from another tenant's
+///   namespace is `AUZ_NOT_FOUND`. Neither changes anything, and v2 is still granted after them.
+/// - ALLOW: the key admin's revoke of v2 answers status 0 at an audit index.
+/// - Then v2 is refused `KEY_REVOKED` on the session opened before the revoke and on a fresh one.
+///
+/// The oracle beside the client's view is the state store, opened by the test after serve stopped: v2 is `Revoked`.
+#[test]
+fn binary_revoke_over_scc_makes_acquire_lease_refuse_the_version() {
+    let mut b = bed("scc-revoke");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let mut early = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let granted = early.acquire(&mut b.lease(2), [1u8; 32], &clock).unwrap();
+    assert_eq!(granted.key().version().get(), 2);
+
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(
+        &b.revoke_request(b.fixture.key_id, 2, b.fixture.scope, |x| {
+            x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+        }),
+    );
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis key's v2, named from another tenant's namespace
+    let (_, r) = a.admin(&b.revoke_request(b.fixture.key_id, 2, scope_b(), |_| {}));
+    refused(&r, "AUZ_NOT_FOUND");
+    // PRESERVE: still granted after both refusals
+    early.acquire(&mut b.lease(2), [2u8; 32], &clock).unwrap();
+
+    // ALLOW
+    let (_, r) = a.admin(&b.revoke_request(b.fixture.key_id, 2, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+
+    // every later lease of v2 is refused: on the session opened before the revoke, and on a fresh one
+    assert_eq!(
+        lease_refused(early.acquire(&mut b.lease(2), [3u8; 32], &clock)),
+        KeyStatus::KeyRevoked
+    );
+    let mut fresh = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    assert_eq!(
+        lease_refused(fresh.acquire(&mut b.lease(2), [4u8; 32], &clock)),
+        KeyStatus::KeyRevoked
+    );
+    drop((early, fresh, a));
+
+    let opened = b.open_state();
+    let (recs, _) = state_of(&opened, &b.fixture);
+    assert_eq!(recs[0].state, KeyVersionState::Revoked, "v1, by genesis");
+    assert_eq!(
+        recs[1].state,
+        KeyVersionState::Revoked,
+        "v2, by the SCC revoke"
+    );
+}
+
+/// v`n` of the genesis key in an opened store, or `None` when it holds no such version.
+fn version_of(opened: &UnsealedStore, f: &Fixture, n: u64) -> Option<KeyVersionRecord> {
+    opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap()
+        .version_record(&f.scope, &f.key_id, KeyVersion::new(n).unwrap())
+        .unwrap()
+}
+
+/// Integrate-first (real binary, real lease client on the same serve): `RotateKey` over the SCC makes the lineage's
+/// next version the one a client gets for writing, and the old version follows SEAM-22 §3.7's `DecryptOnly` row
+/// (INV-KMS-20: still readable, never written).
+///
+/// - PRESERVE: before, `CurrentForWrite` is v2 (genesis: v1 revoked, v2 active).
+/// - DENY: a rotate whose assertion lacks `namespace.key-admin` is `AUZ_DENIED`; one for the genesis lineage named from
+///   another tenant's namespace is `AUZ_NOT_FOUND`. After both, `CurrentForWrite` is still v2 and no v3 exists.
+/// - ALLOW: the key admin's rotate answers status 0.
+/// - Then, on the session opened before the rotate and on a fresh one, `CurrentForWrite` is v3. On the fresh session,
+///   v2 for wrap+unwrap is refused `KEY_UNAVAILABLE` (`DecryptOnly` is not written), and v2 for unwrap only is granted
+///   (on a third session: the client ends a session at its first refusal).
+///
+/// The oracle beside the client's view is the state store, opened by the test after serve stopped: v3 `Active` with the
+/// decision-only material reference (serve releases no key bytes), v2 `DecryptOnly`.
+#[test]
+fn binary_rotate_over_scc_gives_the_new_version_and_the_old_is_decrypt_only() {
+    let mut b = bed("scc-rotate");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let rw = KeyOps::WRAP.union(KeyOps::UNWRAP);
+    let mut early = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let current = |s: &mut KmsSession, salt: u8| -> u64 {
+        s.acquire(
+            &mut b.lease_for(KeySelector::CurrentForWrite, rw),
+            [salt; 32],
+            &clock,
+        )
+        .unwrap()
+        .key()
+        .version()
+        .get()
+    };
+    assert_eq!(current(&mut early, 1), 2);
+
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis lineage, named from another tenant's namespace
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, scope_b(), |_| {}));
+    refused(&r, "AUZ_NOT_FOUND");
+    // PRESERVE: still v2 after both refusals
+    assert_eq!(current(&mut early, 2), 2);
+
+    // ALLOW
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+
+    // the new version for writing, on the earlier session and on a fresh one
+    assert_eq!(current(&mut early, 3), 3);
+    let mut fresh = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    assert_eq!(current(&mut fresh, 4), 3);
+    // the old version: DecryptOnly, so never for writing and still for reading
+    assert_eq!(
+        lease_refused(fresh.acquire(&mut b.lease_for(b.exact(2), rw), [5u8; 32], &clock)),
+        KeyStatus::KeyUnavailable
+    );
+    // the client ends a session at its first failure, a refusal included, so the read takes another fresh session
+    let mut reader = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let read = reader
+        .acquire(
+            &mut b.lease_for(b.exact(2), KeyOps::UNWRAP),
+            [6u8; 32],
+            &clock,
+        )
+        .unwrap();
+    assert_eq!(read.key().version().get(), 2);
+    drop((early, fresh, reader, a));
+
+    let opened = b.open_state();
+    let v3 = version_of(&opened, &b.fixture, 3).expect("v3, by the SCC rotate");
+    assert_eq!(v3.state, KeyVersionState::Active);
+    assert!(
+        matches!(&v3.material, KeyMaterialRef::Provider { handle, .. } if handle.as_slice() == b"nv-stx-dev:decision-only"),
+        "{:?}",
+        v3.material
+    );
+    let v2 = version_of(&opened, &b.fixture, 2).unwrap();
+    assert_eq!(v2.state, KeyVersionState::DecryptOnly);
+    assert_eq!(version_of(&opened, &b.fixture, 4), None);
 }
 
 /// A recursive copy of a state directory (directories 0700, files keep their mode).

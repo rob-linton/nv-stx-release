@@ -241,6 +241,12 @@ pub(crate) fn feed_clock_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The time of `backup restore`'s entries: the same wall-clock stand-in as a session's, labelled with the all-ones
+/// node, since a restore has no requesting node. Used only to expire, never to extend.
+pub(crate) fn restore_now() -> Result<QualifiedNow, String> {
+    qualified_now(NodeId::from_bytes([0xff; 16]).map_err(|e| format!("node: {e:?}"))?)
+}
+
 pub(crate) fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {
     let ms = wall_clock_ms()?;
     QualifiedNow::new(

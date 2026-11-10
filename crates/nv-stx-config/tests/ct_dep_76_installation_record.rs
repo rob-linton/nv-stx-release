@@ -6,10 +6,11 @@
 
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_config::installation_record::{
-    InstallationRecord, InstallationState, PAYLOAD_VERSION, RECORD_TYPE, RecordError, decode,
-    encode,
+    DesiredState, InstallationRecord, InstallationState, PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED,
+    PAYLOAD_VERSION_REMOVED, RECORD_TYPE, RELEASE_KEPT, REMOVABLE_PRIOR, RecordError, Removal,
+    Teardown, decode, decode_up_to, encode,
 };
-use nv_stx_types::id::InstallationId;
+use nv_stx_types::id::{InstallationId, PrincipalId};
 
 const VECTORS: &str = include_str!("vectors/installation-record-v1.txt");
 
@@ -62,7 +63,24 @@ fn vectors() -> Vec<Vector> {
 }
 
 fn vector(label: &str) -> Vector {
-    vectors().into_iter().find(|v| v.label == label).unwrap()
+    vectors()
+        .into_iter()
+        .find(|v| v.label == label)
+        .unwrap_or_else(|| panic!("no vector {label}"))
+}
+
+/// The uint keys of a payload's top-level map, read with the generic `nvstx-dcbor-v1` decoder, never this codec.
+fn top_level_keys(bytes: &[u8]) -> Vec<u64> {
+    match nv_stx_dcbor::decode(bytes, nv_stx_dcbor::MAX_CAP).unwrap() {
+        nv_stx_dcbor::DValue::Map(entries) => entries
+            .iter()
+            .map(|(k, _)| match k {
+                nv_stx_dcbor::DValue::Uint(n) => *n,
+                other => panic!("a non-uint key {other:?}"),
+            })
+            .collect(),
+        other => panic!("not a map: {other:?}"),
+    }
 }
 
 #[test]
@@ -130,7 +148,129 @@ fn ct_dep_76_installation_record_deny_refuse_vectors_by_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 35, "refuse vectors read");
+    // 37: S2.2 task 5b's desired-disabled-in-v1 and desired-enabled-in-v1 (key 8 is version 2's only); 39: S2.2 task
+    // 5d-a's removed-by-in-v1 and removal-in-v1 (keys 20..23 are version 3's only); 42: the SEAM-19 owner's rule (b),
+    // one vector per key (removal-key-, release-files- and teardown-in-v1); 43: key 24 (prior-state-in-v1)
+    assert_eq!(n, 43, "refuse vectors read");
+}
+
+/// S2.2 task 5b, PRESERVE: payload version 2 is a record whose desired state is `disabled` (key 8 = 2) in any
+/// effective state; it round-trips byte for byte and is the version the record names. Every version-1 accept vector
+/// is desired `enabled` and names version 1.
+#[test]
+fn ct_dep_76_installation_record_preserve_v2_desired_disabled_round_trips() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_DESIRED)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(rec.desired, DesiredState::Disabled, "{}", v.label);
+        assert_eq!(u64::from(rec.state.code()), v.arg.parse::<u64>().unwrap());
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_DESIRED);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        // DENY: key 8 is never a version-1 key
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4, "accept-v2 vectors read");
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION).unwrap();
+        assert_eq!(rec.desired, DesiredState::Enabled, "{}", v.label);
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION, "{}", v.label);
+    }
+}
+
+/// S2.2 task 5b, DENY (the SEAM-19 owner's pinned downgrade behaviour): a reader of version 1 only, as main's codec
+/// before this change and every older core, refuses each version-2 frame as `UnknownPayloadVersion(2)`, by type and
+/// before reading a byte, never skipping it (the journal store then opens `ReadOnly`, SEAM-19 §3.20). The same bytes
+/// decode under this build's gate, so only the version refused them.
+#[test]
+fn ct_dep_76_installation_record_deny_a_v1_only_reader_refuses_v2() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v2") {
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION),
+            Err(RecordError::UnknownPayloadVersion(2)),
+            "{}",
+            v.label
+        );
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_DESIRED).is_ok(),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4);
+    // PRESERVE: the version-1 reader still reads every version-1 accept vector
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION, PAYLOAD_VERSION).is_ok(),
+            "{}",
+            v.label
+        );
+    }
+}
+
+/// S2.2 task 5b, DENY: version 2 needs key 8 = 2 and keeps every version-1 key rule; state 6 does not exist.
+#[test]
+fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v2") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_DESIRED);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        n += 1;
+    }
+    // 12: S2.2 task 5d-a's teardown-in-v2 and removal-in-v2 (keys 20..23 are version 3's only); 15: the SEAM-19
+    // owner's rule (b), one vector per key (removed-by-, removal-key- and release-files-in-v2)
+    // 16: key 24 (prior-state-in-v2)
+    assert_eq!(n, 16, "refuse-v2 vectors read");
+}
+
+/// S2.2 task 5b, the SEAM-19 owner's two exact-shape rules, so a record has exactly one encoding. DENY: a version-1
+/// frame carrying key 8 (enabled or disabled) is `UnknownKey`; a version-2 frame without key 8, or with key 8 = 1
+/// (enabled), is `DesiredShape`, before any field rule (the owner's ruling: its own variant, its own class and text).
+/// PRESERVE: the same record as version 1 without key 8 decodes, as desired enabled.
+#[test]
+fn ct_dep_76_installation_record_deny_desired_has_one_encoding() {
+    assert_eq!(RecordError::DesiredShape.class(), "DesiredShape");
+    assert_eq!(
+        RecordError::DesiredShape.to_string(),
+        "0x8032 payload: `desired` (key 8) is valid only in payload_version 2 with value disabled"
+    );
+    for label in ["desired-disabled-in-v1", "desired-enabled-in-v1"] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{label}"
+        );
+    }
+    for label in [
+        "no-desired-in-v2",
+        "desired-1-in-v2",
+        "no-desired-dep-code-on-active-v2",
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_DESIRED),
+            Err(RecordError::DesiredShape),
+            "{label}"
+        );
+    }
+    // PRESERVE: the v2-without-key-8 bytes are exactly the version-1 active record, which decodes as enabled
+    assert_eq!(vector("no-desired-in-v2").bytes, vector("active").bytes);
+    let rec = decode(&vector("no-desired-in-v2").bytes, PAYLOAD_VERSION).unwrap();
+    assert_eq!(rec.desired, DesiredState::Enabled);
+    assert_eq!(rec.payload_version(), PAYLOAD_VERSION);
+    // key 8 with a value that encodes no record stays a Rule refusal
+    assert!(matches!(
+        decode(&vector("desired-3-in-v2").bytes, PAYLOAD_VERSION_DESIRED),
+        Err(RecordError::Rule(_))
+    ));
 }
 
 #[test]
@@ -189,6 +329,8 @@ fn active() -> InstallationRecord {
         state: InstallationState::Active,
         dep_code: None,
         floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
     }
 }
 
@@ -211,9 +353,20 @@ fn ct_dep_76_installation_record_deny_encode_refuses_what_decode_refuses() {
             generation: MAX_GENERATION,
             ..active()
         },
+        // S2.2 task 5b: desired disabled, in an active and a revoked record (payload version 2)
+        InstallationRecord {
+            desired: DesiredState::Disabled,
+            ..active()
+        },
+        InstallationRecord {
+            state: InstallationState::Revoked,
+            floor: Some(4),
+            desired: DesiredState::Disabled,
+            ..active()
+        },
     ] {
         assert_eq!(
-            decode(&encode(&good).unwrap(), PAYLOAD_VERSION).unwrap(),
+            decode(&encode(&good).unwrap(), good.payload_version()).unwrap(),
             good
         );
     }
@@ -304,4 +457,462 @@ fn ct_dep_76_installation_record_oracle_state_codes() {
     }
     assert_eq!(InstallationState::from_code(0), None);
     assert_eq!(InstallationState::from_code(6), None);
+}
+
+/// S2.2 task 5d-a, PRESERVE: payload version 3 is the removal record, state `removed` with keys 20..23 (the removal's
+/// principal, its `Idempotency-Key`, the release files kept with their reclaim pending, the teardown mode); it
+/// round-trips byte for byte and is the version the record names. DENY: keys 20..23 are never a version-1 or version-2
+/// key.
+#[test]
+fn ct_dep_76_installation_record_preserve_v3_removal_round_trips() {
+    let mut n = 0;
+    let mut modes = Vec::new();
+    for v in vectors().iter().filter(|v| v.kind == "accept-v3") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_REMOVED)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(rec.state, InstallationState::Removed, "{}", v.label);
+        assert_eq!(v.arg, "4", "{}", v.label);
+        let removal = rec
+            .removal
+            .as_ref()
+            .expect("a version-3 record carries its removal");
+        let want: [u8; 16] = std::array::from_fn(|i| 0x51 + u8::try_from(i).unwrap());
+        assert_eq!(removal.by.as_bytes(), &want, "{}: key 20", v.label);
+        modes.push(removal.teardown);
+        // rule (a): no key 8, so the desired state is the default the decoder derives
+        assert_eq!(rec.desired, DesiredState::Enabled, "{}", v.label);
+        assert!(!top_level_keys(&v.bytes).contains(&8), "{}", v.label);
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_REMOVED);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        for older in [PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED] {
+            assert_eq!(
+                decode(&v.bytes, older),
+                Err(RecordError::UnknownKey),
+                "{} as version {older}",
+                v.label
+            );
+        }
+        n += 1;
+    }
+    // 5: the SEAM-19 owner's rule (a) moved removed-desired-disabled to the refusals (desired-2-in-v3); 7: key 24's
+    // removed-prior-failed and removed-prior-revoked-floor
+    assert_eq!(n, 7, "accept-v3 vectors read");
+    assert!(modes.contains(&Teardown::Drain) && modes.contains(&Teardown::Cancel));
+    for label in ["removed-key-16-bytes", "removed-key-128-bytes"] {
+        let rec = decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+        let len = rec.removal.unwrap().key.len();
+        assert!(len == 16 || len == 128, "{label}: {len}");
+    }
+    for label in ["removed-by-in-v1", "removal-in-v1"] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION),
+            Err(RecordError::UnknownKey),
+            "{label}"
+        );
+    }
+    // PRESERVE: version 1's removed record (no producer writes it) still decodes, without a removal, as version 1
+    let legacy = decode(&vector("removed").bytes, PAYLOAD_VERSION).unwrap();
+    assert_eq!(legacy.removal, None);
+    assert_eq!(legacy.payload_version(), PAYLOAD_VERSION);
+}
+
+/// The SEAM-19 owner's rule (d): an older core's reader of versions 1..=`max` refuses the reference's `refuse-reader`
+/// vector for `max`, and every version-3 accept vector, as `UnknownPayloadVersion(3)` before reading a byte; the same
+/// bytes decode under this build's gate. Returns the number of `refuse-reader` lines for `max`.
+fn an_older_reader_refuses_v3(max: u16) -> usize {
+    let mut lines = 0;
+    for v in vectors()
+        .iter()
+        .filter(|v| v.kind == "refuse-reader" && v.arg.parse::<u16>().unwrap() == max)
+    {
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, max),
+            Err(RecordError::UnknownPayloadVersion(3)),
+            "{}",
+            v.label
+        );
+        assert!(decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REMOVED).is_ok());
+        lines += 1;
+    }
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v3") {
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, max),
+            Err(RecordError::UnknownPayloadVersion(3)),
+            "{} (reader of 1..{max})",
+            v.label
+        );
+        assert!(decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REMOVED).is_ok());
+        n += 1;
+    }
+    assert_eq!(n, 7);
+    lines
+}
+
+/// The SEAM-19 owner's rule (d), DENY (the downgrade: any installation removed): a reader of versions 1..2, the 5b/5c
+/// core, refuses the version-3 removal record as `UnknownPayloadVersion(3)` before reading a byte, so its journal
+/// store opens `ReadOnly`. PRESERVE: it still reads every version-1 and version-2 accept vector.
+#[test]
+fn ct_dep_76_installation_record_deny_a_v2_only_reader_refuses_v3() {
+    assert_eq!(an_older_reader_refuses_v3(PAYLOAD_VERSION_DESIRED), 1);
+    // PRESERVE: the version-2 reader still reads every version-1 and version-2 accept vector
+    for v in vectors()
+        .iter()
+        .filter(|v| v.kind == "accept" || v.kind == "accept-v2")
+    {
+        let version = if v.kind == "accept" {
+            PAYLOAD_VERSION
+        } else {
+            PAYLOAD_VERSION_DESIRED
+        };
+        assert!(
+            decode_up_to(&v.bytes, version, PAYLOAD_VERSION_DESIRED).is_ok(),
+            "{}",
+            v.label
+        );
+    }
+}
+
+/// The SEAM-19 owner's rule (d), DENY: a reader of version 1 only, the core before 5b, refuses the version-3 removal
+/// record as `UnknownPayloadVersion(3)` too, never as the version-2 refusal and never skipping it. PRESERVE: it still
+/// reads every version-1 accept vector.
+#[test]
+fn ct_dep_76_installation_record_deny_a_v1_only_reader_refuses_v3() {
+    assert_eq!(an_older_reader_refuses_v3(PAYLOAD_VERSION), 1);
+    for v in vectors().iter().filter(|v| v.kind == "accept") {
+        assert!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION, PAYLOAD_VERSION).is_ok(),
+            "{}",
+            v.label
+        );
+    }
+}
+
+/// S2.2 task 5d-a, DENY: version 3 holds only a removal record. A version-3 frame missing one of keys 20..23, or whose
+/// state is not removed, is `RemovalShape` before any field rule (the order-pin lines break a field rule too); value
+/// rules of keys 20..23 are `Rule`; keys outside 1..8 and 20..23 are `UnknownKey`.
+#[test]
+fn ct_dep_76_installation_record_deny_v3_refuse_vectors_by_class() {
+    assert_eq!(RecordError::RemovalShape.class(), "RemovalShape");
+    assert_eq!(
+        RecordError::RemovalShape.to_string(),
+        "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5, key 7 exactly with key 24 = 5, no key 8)"
+    );
+    let mut n = 0;
+    let mut shapes = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v3") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_REMOVED);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        shapes += usize::from(v.arg == "RemovalShape");
+        n += 1;
+    }
+    // (39, 26): the SEAM-19 owner's rules (a) and (c) made key 8 and every other value of keys 22 and 23 shape
+    // refusals (desired-1/2/3-in-v3, release-files-*, teardown-*, three order pins); (51, 37): key 24 and key 7's
+    // shape (11 more shape lines; floor-on-removed-v3 became floor-with-prior-active, and two key-7 Rule lines)
+    assert_eq!((n, shapes), (51, 37), "refuse-v3 vectors read");
+    // the version-1 active body, as version 3, is the shape refusal, and as version 1 the active record it is
+    assert_eq!(vector("v1-active-body-in-v3").bytes, vector("active").bytes);
+    // the version-1 removed body (no keys 20..23) is not a version-3 record either
+    assert_eq!(
+        vector("v1-removed-body-in-v3").bytes,
+        vector("removed").bytes
+    );
+}
+
+/// The SEAM-19 owner's rule (a): version 3 carries no key 8, since `removed` implies the desired state. DENY: a
+/// version-3 frame with key 8, whatever its value (1, 2 or 3), is `RemovalShape`, and before a field rule
+/// (`desired-2-removal-key-short` also breaks key 21's bound); the encoder refuses a removal with desired `disabled`
+/// rather than write key 8. PRESERVE: the encoder's removal record has no key 8 (read by the generic decoder) and
+/// decodes back to desired `enabled`, the derived default.
+#[test]
+fn ct_dep_76_installation_record_deny_v3_carries_no_key_8() {
+    for label in [
+        "desired-1-in-v3",
+        "desired-2-in-v3",
+        "desired-3-in-v3",
+        "desired-2-removal-key-short",
+    ] {
+        let v = vector(label);
+        assert!(top_level_keys(&v.bytes).contains(&8), "{label}");
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape),
+            "{label}"
+        );
+    }
+    // the same body without key 8 is the accepted removal record
+    let ok = removed_with("ik_install_remove_01");
+    let bytes = encode(&ok).unwrap();
+    assert!(!top_level_keys(&bytes).contains(&8));
+    assert_eq!(
+        top_level_keys(&bytes),
+        [1, 2, 3, 4, 5, 20, 21, 22, 23, 24],
+        "the removal record's keys"
+    );
+    let back = decode(&bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+    assert_eq!(back.desired, DesiredState::Enabled);
+    assert_eq!(back, ok);
+    // DENY: the encoder never writes key 8 in version 3
+    assert_eq!(
+        encode(&InstallationRecord {
+            desired: DesiredState::Disabled,
+            ..ok
+        }),
+        Err(RecordError::Rule(
+            "a removal carries no desired state (key 8): removed implies it"
+        ))
+    );
+}
+
+/// The SEAM-19 owner's rule (b): a version-1 or version-2 frame carrying any one of keys 20, 21, 22, 23 or 24 (with a
+/// valid version-3 value) is `UnknownKey`, one reference vector per key per version, each holding that removal key
+/// alone. PRESERVE: the same bodies without the key decode in their version.
+#[test]
+fn ct_dep_76_installation_record_deny_each_removal_key_in_v1_and_v2_is_unknown() {
+    let names = [
+        (20, "removed-by"),
+        (21, "removal-key"),
+        (22, "release-files"),
+        (23, "teardown"),
+        (24, "prior-state"),
+    ];
+    for (version, tag) in [(PAYLOAD_VERSION, "v1"), (PAYLOAD_VERSION_DESIRED, "v2")] {
+        for (key, name) in names {
+            let label = format!("{name}-in-{tag}");
+            let v = vector(&label);
+            let removal_keys: Vec<u64> = top_level_keys(&v.bytes)
+                .into_iter()
+                .filter(|k| (20..=24).contains(k))
+                .collect();
+            assert_eq!(removal_keys, [key], "{label}: the one removal key");
+            assert_eq!(
+                decode(&v.bytes, version),
+                Err(RecordError::UnknownKey),
+                "{label}"
+            );
+        }
+    }
+    assert!(decode(&vector("removed").bytes, PAYLOAD_VERSION).is_ok());
+    assert!(decode(&vector("disabled-active").bytes, PAYLOAD_VERSION_DESIRED).is_ok());
+}
+
+/// The SEAM-19 owner's rule (c): key 22 is exactly 1 ([`RELEASE_KEPT`]) and key 23 exactly 1 (drain) or 2 (cancel).
+/// DENY: any other value (0, 2 or text for key 22; 0, 3 or text for key 23) is `RemovalShape`, never `Rule`, and is
+/// checked after the key table and before the field rules (the order pins also break key 20's or key 4's rule).
+/// PRESERVE: keys 22 = 1 with 23 = 1 and 23 = 2 decode.
+#[test]
+fn ct_dep_76_installation_record_deny_v3_key_22_and_23_values_are_removal_shape() {
+    for label in [
+        "release-files-0",
+        "release-files-2",
+        "release-files-as-text",
+        "teardown-0",
+        "teardown-3",
+        "teardown-as-text",
+        "release-files-2-removed-by-zero",
+        "teardown-0-generation-0",
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape),
+            "{label}"
+        );
+    }
+    // after the key table: an unknown key beside a valid removal is still UnknownKey
+    assert_eq!(
+        decode(
+            &vector("unknown-key-25-in-v3").bytes,
+            PAYLOAD_VERSION_REMOVED
+        ),
+        Err(RecordError::UnknownKey)
+    );
+    for (label, mode) in [
+        ("removed-drain", Teardown::Drain),
+        ("removed-cancel", Teardown::Cancel),
+    ] {
+        let rec = decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+        assert_eq!(rec.removal.unwrap().teardown, mode, "{label}");
+    }
+    assert_eq!(RELEASE_KEPT, 1);
+}
+
+/// The SEAM-19 owner's ruling on key 24 and key 7: key 24 `prior_state` is required in version 3 and is one of the
+/// removable states (2 active, 3 failed, 5 revoked); key 7 `floor` is kept exactly when key 24 is revoked. DENY, each
+/// `RemovalShape` before the field rules: no key 24; key 24 = 4 (removed) or 1 (activating), 0, 6 or text; key 7 with
+/// key 24 active or failed (`floor-0-with-prior-active` also breaks key 7's value rule); key 24 revoked without key 7;
+/// key 24 removed with generation 0. A floor of 0 or text beside key 24 revoked is a field `Rule`. The encoder refuses
+/// the same records. PRESERVE: the prior-failed and prior-revoked removals decode, the latter with key 7's bytes exactly
+/// the reference's revoked floor.
+#[test]
+fn ct_dep_76_installation_record_deny_v3_prior_state_and_floor_shape() {
+    for label in [
+        "no-prior-state",
+        "prior-removed",
+        "prior-activating",
+        "prior-0",
+        "prior-6",
+        "prior-as-text",
+        "floor-with-prior-active",
+        "floor-with-prior-failed",
+        "prior-revoked-no-floor",
+        "prior-removed-generation-0",
+        "floor-0-with-prior-active",
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape),
+            "{label}"
+        );
+    }
+    assert!(!top_level_keys(&vector("no-prior-state").bytes).contains(&24));
+    for label in ["floor-0-prior-revoked", "floor-as-text-prior-revoked"] {
+        assert!(
+            matches!(
+                decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+                Err(RecordError::Rule(_))
+            ),
+            "{label}"
+        );
+    }
+    // PRESERVE: each removable prior state decodes; only the revoked one carries the floor
+    for (label, prior, floor) in [
+        ("removed-drain", InstallationState::Active, None),
+        ("removed-prior-failed", InstallationState::Failed, None),
+        (
+            "removed-prior-revoked-floor",
+            InstallationState::Revoked,
+            Some(0x0102_0304),
+        ),
+    ] {
+        let rec = decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+        assert_eq!(rec.removal.as_ref().unwrap().prior, prior, "{label}");
+        assert_eq!(rec.floor, floor, "{label}");
+    }
+    // key 7's bytes in the removal are the reference's (uint 0x01020304: 1a 01 02 03 04), kept verbatim
+    let kept = vector("removed-prior-revoked-floor").bytes;
+    assert!(
+        kept.windows(6)
+            .any(|w| w == [0x07, 0x1a, 0x01, 0x02, 0x03, 0x04])
+    );
+    // the encoder refuses what the shape refuses
+    let revoked = InstallationRecord {
+        floor: Some(9),
+        removal: Some(Removal {
+            prior: InstallationState::Revoked,
+            ..removed_with("ik_install_remove_01").removal.unwrap()
+        }),
+        ..removed_with("ik_install_remove_01")
+    };
+    assert_eq!(
+        decode(&encode(&revoked).unwrap(), PAYLOAD_VERSION_REMOVED).unwrap(),
+        revoked
+    );
+    let with_prior = |prior: InstallationState, floor: Option<u64>| InstallationRecord {
+        floor,
+        removal: Some(Removal {
+            prior,
+            ..revoked.removal.clone().unwrap()
+        }),
+        ..revoked.clone()
+    };
+    for (what, r) in [
+        (
+            "prior removed",
+            with_prior(InstallationState::Removed, None),
+        ),
+        (
+            "prior activating",
+            with_prior(InstallationState::Activating, None),
+        ),
+        (
+            "prior revoked, no floor",
+            with_prior(InstallationState::Revoked, None),
+        ),
+        (
+            "prior active, a floor",
+            with_prior(InstallationState::Active, Some(9)),
+        ),
+        (
+            "prior failed, a floor",
+            with_prior(InstallationState::Failed, Some(9)),
+        ),
+        (
+            "prior revoked, floor 0",
+            with_prior(InstallationState::Revoked, Some(0)),
+        ),
+    ] {
+        assert!(
+            matches!(encode(&r), Err(RecordError::Rule(_))),
+            "encode accepted: {what}"
+        );
+    }
+    assert_eq!(
+        REMOVABLE_PRIOR,
+        [
+            InstallationState::Active,
+            InstallationState::Failed,
+            InstallationState::Revoked
+        ]
+    );
+}
+
+fn removed_with(key: &str) -> InstallationRecord {
+    InstallationRecord {
+        state: InstallationState::Removed,
+        desired: DesiredState::Enabled,
+        removal: Some(Removal {
+            by: PrincipalId::from_bytes([7; 16]).unwrap(),
+            key: key.to_owned(),
+            teardown: Teardown::Cancel,
+            prior: InstallationState::Active,
+        }),
+        ..active()
+    }
+}
+
+/// S2.2 task 5d-a: encode refuses what decode refuses for version 3 (a removal outside state removed; a key outside
+/// the bound), and writes the bound itself.
+#[test]
+fn ct_dep_76_installation_record_deny_encode_refuses_a_bad_removal() {
+    let ok = removed_with("ik_install_remove_01");
+    assert_eq!(
+        decode(&encode(&ok).unwrap(), PAYLOAD_VERSION_REMOVED).unwrap(),
+        ok
+    );
+    for n in [16, 128] {
+        assert!(encode(&removed_with(&"k".repeat(n))).is_ok(), "{n} bytes");
+    }
+    for (what, r) in [
+        ("key of 15 bytes", removed_with(&"k".repeat(15))),
+        ("key of 129 bytes", removed_with(&"k".repeat(129))),
+        ("key with a space", removed_with("ik_install remove_01")),
+        (
+            "removal on active",
+            InstallationRecord {
+                state: InstallationState::Active,
+                ..removed_with("ik_install_remove_01")
+            },
+        ),
+        (
+            "removal on failed",
+            InstallationRecord {
+                state: InstallationState::Failed,
+                dep_code: Some("DEP_HELPER_REFUSED".into()),
+                ..removed_with("ik_install_remove_01")
+            },
+        ),
+    ] {
+        assert!(
+            matches!(encode(&r), Err(RecordError::Rule(_))),
+            "encode accepted: {what}"
+        );
+    }
+    assert_eq!(Teardown::from_code(0), None);
+    assert_eq!(Teardown::from_code(3), None);
+    assert_eq!(
+        (Teardown::Drain.code(), Teardown::Cancel.code()),
+        (1, 2),
+        "key 23's codes"
+    );
 }
