@@ -1297,43 +1297,56 @@ fn settle_with(
             // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
             // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
             Err(e) if writer_lock_refusal(&e) => {
-                match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
-                    // an earlier attempt of this job landed (the read checks its bucket, key and generation)
-                    Ok(MarkerState::Committed) => {
-                        settled(stalled, attempt);
-                        return Ok(Settled::Committed);
+                let absent = |read_failure: Option<&NvStxError>| {
+                    tracing::error!(
+                        commit_id = ?job.commit_id,
+                        bucket = ?job.put.bucket,
+                        generation = ?job.put.generation,
+                        code = %e.code(),
+                        audit_kind = "0x00020003",
+                        committed_at_ns = job.committed_at_ns,
+                        marker_read_failure = ?read_failure.map(|r| r.code()),
+                        "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
+                         answer; dropped for this process (marker absent and unwritten, head untouched, never \
+                         retried here; the next start's replay retries it)"
+                    );
+                    Ok(Settled::LockRefused(e.code()))
+                };
+                let mut reads = 0u32;
+                loop {
+                    match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+                        // an earlier attempt of this job landed (the read checks its bucket, key and generation)
+                        Ok(MarkerState::Committed) => {
+                            settled(stalled, attempt);
+                            return Ok(Settled::Committed);
+                        }
+                        Ok(MarkerState::Absent) => return absent(None),
+                        Ok(MarkerState::Abandoned) => {
+                            tracing::error!(
+                                commit_id = ?job.commit_id,
+                                bucket = ?job.put.bucket,
+                                generation = ?job.put.generation,
+                                code = %e.code(),
+                                audit_kind = "0x00020003",
+                                committed_at_ns = job.committed_at_ns,
+                                "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
+                                 was withdrawn) and a writer lock refused its publication; nothing written"
+                            );
+                            return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+                        }
+                        // a marker naming another candidate (the read's own check)
+                        Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
+                        // SEAM-05 INV-IO-44: (owner condition on ruling (c)) a failed read is only re-read, never
+                        // re-published or CASed, within the settle budget, transient or not; once it is spent the job
+                        // ends as an absent marker does (alarm, count, dropped), never an endless hold on the slot
+                        Err(r) => {
+                            if started.elapsed() >= budget {
+                                return absent(Some(&r));
+                            }
+                            reads = reads.saturating_add(1);
+                            std::thread::sleep(pause(reads));
+                        }
                     }
-                    Ok(MarkerState::Absent) => {
-                        tracing::error!(
-                            commit_id = ?job.commit_id,
-                            bucket = ?job.put.bucket,
-                            generation = ?job.put.generation,
-                            code = %e.code(),
-                            audit_kind = "0x00020003",
-                            committed_at_ns = job.committed_at_ns,
-                            "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
-                             answer; dropped for this process (marker absent and unwritten, head untouched, never \
-                             retried here; the next start's replay retries it)"
-                        );
-                        return Ok(Settled::LockRefused(e.code()));
-                    }
-                    Ok(MarkerState::Abandoned) => {
-                        tracing::error!(
-                            commit_id = ?job.commit_id,
-                            bucket = ?job.put.bucket,
-                            generation = ?job.put.generation,
-                            code = %e.code(),
-                            audit_kind = "0x00020003",
-                            committed_at_ns = job.committed_at_ns,
-                            "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
-                             was withdrawn) and a writer lock refused its publication; nothing written"
-                        );
-                        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
-                    }
-                    // a marker naming another candidate (the read's own check)
-                    Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
-                    // the read failed: retried after the pause, as below
-                    Err(r) => last = r,
                 }
             }
             Err(e) => last = e,

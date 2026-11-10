@@ -6686,6 +6686,9 @@ mod bed_rerun {
                 code: ErrorCode,
                 entered: Mutex<Vec<Entered>>,
                 reconciles: std::sync::atomic::AtomicUsize,
+                /// When set, every marker read fails transiently (`MD_AUTHORITY_UNAVAILABLE`).
+                marker_fails: std::sync::atomic::AtomicBool,
+                marker_reads: std::sync::atomic::AtomicUsize,
             }
 
             impl LockRefusing {
@@ -6695,6 +6698,8 @@ mod bed_rerun {
                         code,
                         entered: Mutex::new(Vec::new()),
                         reconciles: std::sync::atomic::AtomicUsize::new(0),
+                        marker_fails: std::sync::atomic::AtomicBool::new(false),
+                        marker_reads: std::sync::atomic::AtomicUsize::new(0),
                     }
                 }
 
@@ -6810,6 +6815,13 @@ mod bed_rerun {
                     commit_id: CommitId,
                 ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
                 {
+                    self.marker_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                    if self.marker_fails.load(AtomicOrdering::SeqCst) {
+                        return Err(NvStxError::builder(
+                            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                        )
+                        .build());
+                    }
                     crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
                         .marker(ctx, put, commit_id)
                         .await
@@ -7006,6 +7018,57 @@ mod bed_rerun {
                 assert_eq!(withdrawn.store_commits(), 0, "nothing written");
                 assert!(withdrawn.markers_of(job.commit_id).is_empty());
                 assert_eq!(withdrawn.published_rows(), (0, 0, 0), "the head untouched");
+            }
+
+            /// DENY (SEAM-05 owner condition on ruling (c)): after a post-ack lock refusal, a marker read that keeps
+            /// failing (transiently) is only re-read, never re-published, reconciled or written, and only within the
+            /// settle budget; once that is spent the job ends as an absent marker does: one alarm naming the read
+            /// failure, `Ok`, nothing written, the head untouched.
+            #[test]
+            fn s625_a_post_ack_lock_refusal_whose_marker_read_keeps_failing_ends_as_absent_within_the_budget()
+             {
+                use crate::exec::bench_ack::publish_settled_with;
+                let (_, _ack, job, _rt) = s625_lock_refused_answer();
+                let mrt = timed_runtime();
+                let refusing = LockRefusing::new(nv_stx_errors::lk::LK_LOCK_HELD);
+                refusing.marker_fails.store(true, AtomicOrdering::SeqCst);
+                let started = std::time::Instant::now();
+                let (out, log) = captured_log(|| {
+                    publish_settled_with(
+                        &refusing,
+                        mrt.handle(),
+                        &job,
+                        std::time::Duration::from_millis(60),
+                        |_| std::time::Duration::from_millis(5),
+                    )
+                });
+                assert!(out.is_ok(), "ends as an absent marker does: {out:?}");
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "bounded by the budget, never an endless hold"
+                );
+                assert!(
+                    refusing.marker_reads.load(AtomicOrdering::SeqCst) > 1,
+                    "a failed read is re-read"
+                );
+                assert_eq!(
+                    log.matches("INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm: {log}"
+                );
+                assert!(
+                    log.contains("MD_AUTHORITY_UNAVAILABLE") && log.contains("0x00020003"),
+                    "the alarm names the read failure and the audit kind: {log}"
+                );
+                assert_eq!(
+                    refusing.entered.lock().unwrap().len(),
+                    1,
+                    "never re-published"
+                );
+                assert_eq!(refusing.reconciles.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(refusing.store_commits(), 0, "nothing written");
+                assert!(refusing.markers_of(job.commit_id).is_empty());
+                assert_eq!(refusing.published_rows(), (0, 0, 0), "the head untouched");
             }
 
             /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is
