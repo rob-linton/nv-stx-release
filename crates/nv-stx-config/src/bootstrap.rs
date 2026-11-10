@@ -94,14 +94,6 @@ pub fn interim_provider_entrypoint(instance: &str) -> Option<&'static str> {
         .map(|&(_, e)| e)
 }
 
-/// The one unit the helper's `UnitControl` may act on (interim, S1.18 slice 2a, nv-stx-59's ruling (2); replaced with
-/// [`HOSTABLE_PROVIDERS`] by the system installation record). Only `Start` and `Stop`, only while `[providers] hosted`
-/// names `cp-023` and its admitted release resolves (`nv-stx-helper`'s `release.rs`).
-pub const INTERIM_UNIT_CONTROL_UNIT: &str = "nv-stx-provider@cp-023.socket";
-
-/// The provider instance [`INTERIM_UNIT_CONTROL_UNIT`] belongs to.
-pub const INTERIM_UNIT_CONTROL_INSTANCE: &str = "cp-023";
-
 /// The admitted-release rule of CP-023 (interim, S1.18 slice 2a, R-D of the SEAM-19 and SEAM-16 owners): the admitted
 /// release digest `<d>` is the final component of the resolved target of [`INTERIM_CP023_ACTIVE`], which must be
 /// exactly `../../releases/<d>` or `/var/lib/nv-stx/releases/<d>`, every directory from `/` down to `releases/<d>/`
@@ -127,8 +119,10 @@ pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 /// The service drop-in's `User=` and `Group=` per provider instance, as `(instance, user, group)` (interim, S1.18
 /// slice 2a, nv-stx-59's ruling (a)). Keyed on the exact instance name: the account is never formatted from `%i` and
 /// never taken from a request, and an instance not listed here is refused. The template unit carries no `User=`.
+/// The helper's `UnitControl` acts on `nv-stx-provider@<instance>.socket` only for the instance of the `0x8032` record
+/// its request names (S2.2 task 5d-b-1, `crate::provider_run`), so a `Start` also needs the instance listed here.
 pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 1] =
-    [(INTERIM_UNIT_CONTROL_INSTANCE, "nvstx-cp023", "nvstx-cp023")];
+    [("cp-023", "nvstx-cp023", "nvstx-cp023")];
 
 /// The `(user, group)` [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] lists for exactly `instance`, or `None`.
 #[must_use]

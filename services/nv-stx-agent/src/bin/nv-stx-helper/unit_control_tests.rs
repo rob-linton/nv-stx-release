@@ -1,7 +1,13 @@
-//! CT-DEP-40 (unit half, S1.18 slice 2a): `drain-queue`'s `UnitControl` in a temporary root laid out as a card, with a
-//! recording [`Systemctl`] and an injected persisted epoch. Every DENY asserts zero systemctl calls and, where the
-//! request parsed, a `refused` result naming the cause. ALLOW: hosted plus the admitted release gives exactly
-//! `[daemon-reload, start nv-stx-provider@cp-023.socket]`, with both drop-ins written from values the helper derived.
+//! CT-DEP-40 (unit half, S1.18 slice 2a; S2.2 task 5d-b-1): `drain-queue`'s `UnitControl` in a temporary root laid out
+//! as a card, with a recording [`Systemctl`] and the production [`JournalReader`] over a host journal written here with
+//! the shared NVJ1 encoder (`nv-stx-journal`) and the owners' codecs (`0x8050` `devmode_record`, `0x8032`
+//! `installation_record`), so the oracle is the real format. The release is a real provider manifest (built by hand as
+//! JCS in `install_tests.rs`), staged beside a `releases/<digest>/` tree named by its digest.
+//!
+//! Every DENY asserts zero systemctl calls and, where the request parsed, a `refused` result naming the cause. ALLOW:
+//! the latest `0x8032` record active, the unit its instance, gives exactly `[daemon-reload, start
+//! nv-stx-provider@cp-023.socket]`, with both drop-ins written from values the helper derived (`ExecStart=` from the
+//! release's provider entrypoint).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,22 +18,44 @@
 use super::*;
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
-use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame};
+use nv_stx_config::installation_record::{self as irec, InstallationRecord};
+use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+use nv_stx_package::artifact_digest;
+use nv_stx_package::digest::hex;
+use nv_stx_package::json::jcs;
+use nv_stx_types::id::InstallationId;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::release::tests::{D, lay_out};
+use crate::install::tests::{files, manifest};
+use crate::release::tests::lay_out_named;
 
 const OP: &str = "op_01h00000000000000000000000";
 const ND: &str = "nd_01h00000000000000000000000";
 const NODE: &str = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n[management]\nbind = [\"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n";
 
+/// CP-023's entrypoint, spelled out (the oracle does not read `INTERIM_PROVIDER_ENTRYPOINTS`).
+const EP: &str = "nv-stx-cp-023-admin";
+
+/// The development epoch the bed's journal persists: fsp01's in development mode.
+const EPOCH: u64 = 10;
+
+/// The seq of the bed's `active` record (after the header, the `0x8050` record and the `activating` record).
+const ACTIVE_SEQ: u64 = 4;
+
 /// CP-023's service account lines (§3.2 account rule: `nvstx-cp023`).
 const CP023_PW: &str = "nvstx-cp023:x:989:989:nv-stx cp-023:/nonexistent:/usr/sbin/nologin";
 const CP023_GR: &str = "nvstx-cp023:x:989:";
 
+const SOCKET: &str = "nv-stx-provider@cp-023.socket";
+const SERVICE: &str = "nv-stx-provider@cp-023.service";
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn cp023() -> HostedInstance {
+    "cp-023".parse().unwrap()
+}
 
 /// Writes `/etc/passwd` and `/etc/group` (0644) beneath the bed's root.
 fn accounts(dir: &Path, passwd_extra: &str, group_extra: &str) {
@@ -56,6 +84,9 @@ struct Bed {
     dir: PathBuf,
     state: PathBuf,
     host: Host,
+    /// The release: its manifest's digest, and that digest as its `releases/` directory name.
+    digest: ArtifactDigest,
+    name: String,
 }
 
 impl Drop for Bed {
@@ -82,9 +113,23 @@ fn own() -> (u32, u32) {
     (pm.uid(), pm.gid())
 }
 
-/// A root with node.toml (`hosted` line as given), the cp-023 release layout, the helper's runtime directories and the
-/// unit directory; owners are this process's uid and gid.
-fn bed_with(hosted: Option<&str>) -> Bed {
+/// CP-023's provider manifest: one `service` entrypoint, `bin/nv-stx-cp-023-admin`, 0555.
+fn provider_manifest() -> Vec<u8> {
+    manifest("provider", "product-service-provider", EP, &files(EP))
+}
+
+/// `m` changed by `f`, re-encoded as JCS.
+fn remanifest(m: &[u8], f: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(m).unwrap();
+    f(&mut v);
+    jcs(&v).unwrap()
+}
+
+/// A root laid out as a card: node.toml (`hosted` line as given; none by default, since the journal is the start
+/// authority), the accounts, the release of manifest `m` under its digest with `installations/cp-023/active` naming it,
+/// its staged manifest as the agent keeps it, the helper's runtime directories, the unit directory, and the host
+/// journal [`journal`]. Owners are this process's uid and gid.
+fn bed_of(hosted: Option<&str>, m: &[u8]) -> Bed {
     let dir = std::env::temp_dir().join(format!(
         "uc-{}-{}",
         std::process::id(),
@@ -99,7 +144,17 @@ fn bed_with(hosted: Option<&str>) -> Bed {
     std::fs::write(dir.join("etc/nv-stx/node.toml"), node).unwrap();
     mode(&dir.join("etc/nv-stx/node.toml"), 0o644);
     accounts(&dir, &format!("{CP023_PW}\n"), &format!("{CP023_GR}\n"));
-    let state = lay_out(&dir, &CARD_STATE);
+    let digest = artifact_digest(m);
+    let name = hex(&digest.0);
+    let state = lay_out_named(&dir, &CARD_STATE, &name);
+    // the staged manifest beside its tree, as the agent keeps it (`staged_manifest`): directories 0750, file 0640
+    let staged = state.join("packages/staged");
+    std::fs::create_dir_all(&staged).unwrap();
+    mode(&state.join("packages"), 0o755);
+    mode(&staged, 0o750);
+    let mp = staged.join(format!("{digest}.manifest.json"));
+    std::fs::write(&mp, m).unwrap();
+    mode(&mp, 0o640);
     for (rel, m) in [
         ("run/nv-stx/helper", 0o755),
         ("run/nv-stx/helper/queue", 0o770),
@@ -129,7 +184,7 @@ fn bed_with(hosted: Option<&str>) -> Bed {
         Mode::empty(),
     )
     .unwrap();
-    Bed {
+    let b = Bed {
         host: Host {
             root,
             root_path: dir.clone(),
@@ -139,25 +194,29 @@ fn bed_with(hosted: Option<&str>) -> Bed {
         },
         dir,
         state,
-    }
+        digest,
+        name,
+    };
+    write_journal(&b, &[(1, journal(&b, EPOCH))]);
+    b
+}
+
+fn bed_with(hosted: Option<&str>) -> Bed {
+    bed_of(hosted, &provider_manifest())
 }
 
 fn bed() -> Bed {
-    bed_with(Some("[\"cp-023\"]"))
+    bed_with(None)
 }
 
-fn admitted() -> String {
-    format!("sha256:{D}")
-}
-
-fn request(unit: &str, op: &str, release: &str, epoch: u64) -> serde_json::Value {
-    serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": OP, "node_id": ND, "journal_seq": 7,
+fn request(unit: &str, op: &str, release: &str, epoch: u64, seq: u64) -> serde_json::Value {
+    serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": OP, "node_id": ND, "journal_seq": seq,
         "expected_development_epoch": epoch,
         "action": {"verb": "unit_control", "unit": unit, "op": op, "expected_release": release}})
 }
 
-fn start() -> serde_json::Value {
-    request("nv-stx-provider@cp-023.socket", "start", &admitted(), 3)
+fn start(b: &Bed) -> serde_json::Value {
+    request(SOCKET, "start", &b.digest.to_string(), EPOCH, ACTIVE_SEQ)
 }
 
 fn queue_dir(b: &Bed) -> PathBuf {
@@ -194,7 +253,7 @@ struct Rec {
 impl Systemctl for Rec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.calls.push(call);
-        if call == Call::StartSocket {
+        if matches!(call, Call::StartSocket(_)) {
             self.service_dropin_at_start
                 .push(std::fs::read_to_string(&self.service_dropin).ok());
         }
@@ -209,24 +268,17 @@ impl Systemctl for Rec {
     }
 }
 
-struct Epoch(u64);
-
-impl EpochSource for Epoch {
-    fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
-        Ok(DevelopmentEpoch::new(self.0).unwrap())
-    }
-}
-
 fn rec(b: &Bed) -> Rec {
     Rec {
         queue: queue_dir(b),
-        service_dropin: dropin(b, CP023_SERVICE),
+        service_dropin: dropin(b, SERVICE),
         ..Rec::default()
     }
 }
 
+/// One run through the production journal reader.
 fn run(b: &Bed, r: &mut Rec) -> Result<Done, Refusal> {
-    drain_queue(&b.host, r, &mut Epoch(3))
+    drain_queue(&b.host, r, &mut JournalReader::new(&b.host))
 }
 
 fn result(b: &Bed) -> serde_json::Value {
@@ -254,7 +306,7 @@ fn denied(b: &Bed, cause: &str) {
     assert_eq!(res["outcome"], "refused");
     assert_eq!(res["code"], "DEP_HELPER_REFUSED");
     assert!(res["detail"].as_str().unwrap().contains(cause));
-    assert!(!dropin(b, CP023_SERVICE).exists());
+    assert!(!dropin(b, SERVICE).exists());
     assert!(
         std::fs::read_dir(queue_dir(b)).unwrap().next().is_none(),
         "the queue was not consumed"
@@ -277,341 +329,7 @@ fn denied_unparsed(b: &Bed) {
     );
 }
 
-#[test]
-fn ct_dep_40_allow_start_reloads_then_starts_with_drop_ins_the_helper_derived() {
-    let b = bed();
-    put(&b, &start());
-    let mut r = rec(&b);
-    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
-    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket]);
-    assert_eq!(
-        Call::DaemonReload.argv(),
-        ["/usr/bin/systemctl", "daemon-reload"]
-    );
-    assert_eq!(
-        Call::StartSocket.argv(),
-        [
-            "/usr/bin/systemctl",
-            "start",
-            "nv-stx-provider@cp-023.socket"
-        ]
-    );
-    // the request was unlinked before the first systemctl call
-    assert_eq!(r.drained_when_called, [true, true]);
-    let uid = b.host.agent.clone().unwrap().uid;
-    let want = format!(
-        "[Service]\nUser=nvstx-cp023\nGroup=nvstx-cp023\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n"
-    );
-    // ruling (a): when start was called, the drop-in with User= and Group= was already in place
-    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
-    assert_eq!(
-        std::fs::read_to_string(dropin(&b, CP023_SERVICE)).unwrap(),
-        want
-    );
-    assert_eq!(
-        std::fs::read_to_string(dropin(&b, "nv-stx-provider@cp-023.socket")).unwrap(),
-        "[Socket]\nSocketUser=nvstx-cp023\nSocketGroup=nvstx-agent\n"
-    );
-    for u in [CP023_SERVICE, "nv-stx-provider@cp-023.socket"] {
-        assert_eq!(
-            std::fs::metadata(dropin(&b, u)).unwrap().mode() & 0o7777,
-            0o644
-        );
-    }
-    let res = result(&b);
-    assert_eq!(res["outcome"], "executed");
-    assert_eq!(res["request_id"], OP);
-    assert!(res.get("code").is_none());
-    assert_eq!(
-        std::fs::metadata(b.dir.join(format!("run/nv-stx/helper/results/{OP}.json")))
-            .unwrap()
-            .mode()
-            & 0o7777,
-        0o640
-    );
-}
-
-#[test]
-fn ct_dep_40_stop_only_stops_and_writes_no_drop_in() {
-    let b = bed();
-    put(
-        &b,
-        &request("nv-stx-provider@cp-023.socket", "stop", &admitted(), 3),
-    );
-    let mut r = rec(&b);
-    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
-    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
-    assert_eq!(
-        Call::StopSocket.argv(),
-        [
-            "/usr/bin/systemctl",
-            "stop",
-            "nv-stx-provider@cp-023.socket"
-        ]
-    );
-    assert_eq!(
-        Call::StopService.argv(),
-        [
-            "/usr/bin/systemctl",
-            "stop",
-            "nv-stx-provider@cp-023.service"
-        ]
-    );
-    assert_eq!(r.drained_when_called, [true, true]);
-    assert!(!dropin(&b, CP023_SERVICE).exists());
-    assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
-    assert_eq!(result(&b)["outcome"], "executed");
-}
-
-/// Ruling (b): Stop needs only the exact unit and a valid request. It works with cp-023 not hosted, a release that is
-/// not the admitted one, no admitted release at all, and an epoch source that refuses; it leaves existing drop-ins
-/// alone.
-#[test]
-fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins() {
-    for hosted in [None, Some("[]")] {
-        let b = bed_with(hosted);
-        std::fs::remove_file(b.state.join("installations/cp-023/active")).unwrap();
-        put(
-            &b,
-            &request(
-                "nv-stx-provider@cp-023.socket",
-                "stop",
-                &format!("sha256:{}", "ab".repeat(32)),
-                9,
-            ),
-        );
-        let mut r = rec(&b);
-        assert_eq!(
-            drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
-            Ok(Done::Executed)
-        );
-        assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
-        assert!(!dropin(&b, CP023_SERVICE).exists());
-        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
-        assert_eq!(result(&b)["outcome"], "executed");
-    }
-    // after a Start, a Stop leaves both drop-ins byte for byte
-    let b = bed();
-    put(&b, &start());
-    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
-    let before: Vec<Vec<u8>> = [CP023_SERVICE, "nv-stx-provider@cp-023.socket"]
-        .iter()
-        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
-        .collect();
-    let mut v = request("nv-stx-provider@cp-023.socket", "stop", &admitted(), 3);
-    v["request_id"] = serde_json::json!("op_01h00000000000000000000002");
-    put_bytes(
-        &b,
-        "op_01h00000000000000000000002.json",
-        &serde_json::to_vec(&v).unwrap(),
-        0o600,
-    );
-    let mut r = rec(&b);
-    assert_eq!(
-        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
-        Ok(Done::Executed)
-    );
-    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
-    let after: Vec<Vec<u8>> = [CP023_SERVICE, "nv-stx-provider@cp-023.socket"]
-        .iter()
-        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
-        .collect();
-    assert_eq!(before, after);
-}
-
-#[test]
-fn ct_dep_40_stop_of_another_unit_is_refused() {
-    for unit in [
-        "nv-stx-provider@cp-020.socket",
-        "nv-stx-provider@cp-023.service",
-        "nv-stx-agent.service",
-    ] {
-        let b = bed();
-        put(&b, &request(unit, "stop", &admitted(), 3));
-        denied(&b, "is not nv-stx-provider@cp-023.socket");
-        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
-    }
-}
-
-/// Ruling (a): Start needs CP-023's service account from the compiled table in `/etc/passwd` and `/etc/group`, with
-/// a uid and gids other than 0; otherwise it is refused with no systemctl call and no drop-in.
-#[test]
-fn ct_dep_40_start_without_a_usable_service_account_is_refused() {
-    let base_gr = format!("{CP023_GR}\n");
-    let base_pw = format!("{CP023_PW}\n");
-    let cases = [
-        (String::new(), base_gr.clone(), "service_user_missing"),
-        (base_pw.clone(), String::new(), "service_group_missing"),
-        (
-            CP023_PW.replace(":989:989:", ":0:989:") + "\n",
-            base_gr.clone(),
-            "service_user_uid_zero",
-        ),
-        (
-            base_pw.clone(),
-            CP023_GR.replace(":989:", ":0:") + "\n",
-            "service_group_gid_zero",
-        ),
-        (
-            CP023_PW.replace(":989:989:", ":989:0:") + "\n",
-            base_gr.clone(),
-            "service_group_gid_zero",
-        ),
-        (
-            format!("{base_pw}{base_pw}"),
-            base_gr.clone(),
-            "account_duplicate",
-        ),
-    ];
-    for (pw, gr, cause) in cases {
-        let b = bed();
-        accounts(&b.dir, &pw, &gr);
-        put(&b, &start());
-        denied(&b, cause);
-        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
-    }
-    // an untrusted /etc/passwd is not read
-    let b = bed();
-    mode(&b.dir.join("etc/passwd"), 0o666);
-    put(&b, &start());
-    denied(&b, "/etc/passwd is not trusted");
-    // PRESERVE: the bed's own accounts pass
-    let b = bed();
-    let (uid, _) = own();
-    assert_eq!(
-        service_account(&b.host.root, uid, "cp-023"),
-        Ok(("nvstx-cp023", "nvstx-cp023"))
-    );
-}
-
-#[test]
-fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
-    let b = bed();
-    let (uid, _) = own();
-    // even with an account named as %i would format it
-    accounts(
-        &b.dir,
-        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp020:x:988:\n",
-    );
-    for instance in ["cp-020", "cp-0230", "CP-023", "cp-023 ", ""] {
-        let e = service_account(&b.host.root, uid, instance).unwrap_err();
-        assert!(
-            e.detail
-                .contains("no service account in the compiled table"),
-            "{instance:?}: {}",
-            e.detail
-        );
-    }
-    assert_eq!(
-        nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
-        Some(("nvstx-cp023", "nvstx-cp023"))
-    );
-    assert_eq!(
-        nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
-        None
-    );
-}
-
-#[test]
-fn ct_dep_40_another_unit_or_op_is_refused() {
-    for unit in [
-        "nv-stx-provider@cp-020.socket",
-        "nv-stx-agent.service",
-        "nv-stx-provider@cp-023.service",
-    ] {
-        let b = bed();
-        put(&b, &request(unit, "start", &admitted(), 3));
-        denied(&b, "is not nv-stx-provider@cp-023.socket");
-    }
-    for op in ["restart", "reload", "reload_dropins"] {
-        let b = bed();
-        put(
-            &b,
-            &request("nv-stx-provider@cp-023.socket", op, &admitted(), 3),
-        );
-        denied(&b, "is not start or stop");
-    }
-    let b = bed();
-    let mut v = start();
-    v["action"]["instance_token"] = serde_json::json!("tok");
-    put(&b, &v);
-    denied(&b, "instance_token");
-}
-
-#[test]
-fn ct_dep_40_cp023_not_hosted_is_refused() {
-    for hosted in [None, Some("[]")] {
-        let b = bed_with(hosted);
-        put(&b, &start());
-        denied(&b, "not in [providers] hosted");
-    }
-    // a node.toml others can write is not read
-    let b = bed();
-    mode(&b.dir.join("etc/nv-stx/node.toml"), 0o666);
-    put(&b, &start());
-    denied(&b, "node.toml is not trusted");
-}
-
-#[test]
-fn ct_dep_40_a_release_other_than_the_admitted_one_is_refused() {
-    let b = bed();
-    put(
-        &b,
-        &request(
-            "nv-stx-provider@cp-023.socket",
-            "start",
-            &format!("sha256:{}", "ab".repeat(32)),
-            3,
-        ),
-    );
-    denied(&b, "is not the admitted release");
-    // Stop does not need it (ruling (b)): ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins
-}
-
-#[test]
-fn ct_dep_40_an_unadmitted_release_layout_is_refused() {
-    let relink = |b: &Bed, t: &str| {
-        let l = b.state.join("installations/cp-023/active");
-        std::fs::remove_file(&l).unwrap();
-        std::os::unix::fs::symlink(t, &l).unwrap();
-    };
-    for t in ["/tmp/x", "../../../../..", "../../releases/../releases/x"] {
-        let b = bed();
-        relink(&b, t);
-        put(&b, &start());
-        denied(&b, "no admitted release");
-    }
-    let b = bed();
-    mode(&b.state.join(format!("releases/{D}")), 0o775);
-    put(&b, &start());
-    denied(&b, "group- or other-writable");
-    let b = bed();
-    let exe = b
-        .state
-        .join(format!("releases/{D}/bin/nv-stx-cp-023-admin"));
-    std::fs::remove_file(&exe).unwrap();
-    std::os::unix::fs::symlink("/bin/true", &exe).unwrap();
-    put(&b, &start());
-    denied(&b, "no admitted release");
-}
-
-#[test]
-fn ct_dep_40_a_stale_epoch_is_refused_and_production_fails_closed() {
-    let b = bed();
-    put(
-        &b,
-        &request("nv-stx-provider@cp-023.socket", "start", &admitted(), 2),
-    );
-    denied(&b, "is not the persisted epoch 3");
-    // the production source over a root with no host journal refuses, never guesses
-    let b = bed();
-    put(&b, &start());
-    journal_denied(&b, "the host journal is missing", false);
-}
-
-// The production epoch source over a host journal built with the shared NVJ1 encoder (`nv-stx-journal`) and the
-// shared `0x8050` codec (`nv_stx_config::devmode_record`), so the oracle is the real format.
+// The host journal, built with the shared NVJ1 encoder and the owners' codecs.
 
 const NODE_ID: [u8; 16] = [0x42; 16];
 
@@ -667,24 +385,61 @@ fn other_record(seq: u64) -> Vec<u8> {
     )
 }
 
+/// A one-frame batch holding `instance`'s `0x8032` record of `state` for `artifact`, through the one codec.
+fn install_of(seq: u64, instance: &str, artifact: [u8; 32], state: InstallationState) -> Vec<u8> {
+    let r = InstallationRecord {
+        installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
+        instance: instance.parse().unwrap(),
+        artifact,
+        generation: 1,
+        state,
+        dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
+        floor: (state == InstallationState::Revoked).then_some(1),
+    };
+    encode(
+        seq,
+        FLAG_BATCH_START | FLAG_BATCH_END,
+        irec::RECORD_TYPE,
+        irec::PAYLOAD_VERSION,
+        irec::encode(&r).unwrap(),
+    )
+}
+
+/// CP-023's `0x8032` record of `state` for the bed's release.
+fn install(b: &Bed, seq: u64, state: InstallationState) -> Vec<u8> {
+    install_of(seq, "cp-023", b.digest.0, state)
+}
+
+/// The bed's journal: the header, `0x8050` at `epoch`, then cp-023 `activating` and `active` (seq [`ACTIVE_SEQ`]).
+fn journal(b: &Bed, epoch: u64) -> Vec<u8> {
+    [
+        header(1),
+        mode_record(2, epoch, 1),
+        install(b, 3, InstallationState::Activating),
+        install(b, ACTIVE_SEQ, InstallationState::Active),
+    ]
+    .concat()
+}
+
 fn journal_dir(b: &Bed) -> PathBuf {
     b.state.join("agent/journal")
 }
 
-/// Writes the agent's journal directory with one `log-<seq>.nvj` per segment (named by its first seq).
+/// Replaces the agent's journal directory with one `log-<seq>.nvj` per segment (named by its first seq).
 fn write_journal(b: &Bed, segments: &[(u64, Vec<u8>)]) {
     let d = journal_dir(b);
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     for (seq, bytes) in segments {
         std::fs::write(d.join(format!("log-{seq:016x}.nvj")), bytes).unwrap();
     }
 }
 
-/// A Start through the production epoch source is refused: zero systemctl calls, the cause and the class in the
-/// refusal and the recorded result, no drop-in.
+/// A Start refused by the journal read: zero systemctl calls, the cause and the class in the refusal and the recorded
+/// result, no drop-in.
 fn journal_denied(b: &Bed, cause: &str, transient: bool) {
     let mut r = rec(b);
-    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)).unwrap_err();
+    let e = run(b, &mut r).unwrap_err();
     assert_eq!(e.code, "DEP_HELPER_REFUSED");
     assert!(
         e.detail.contains(cause),
@@ -696,7 +451,159 @@ fn journal_denied(b: &Bed, cause: &str, transient: bool) {
     let res = result(b);
     assert_eq!(res["outcome"], "refused");
     assert!(res["detail"].as_str().unwrap().contains(cause));
-    assert!(!dropin(b, CP023_SERVICE).exists());
+    assert!(!dropin(b, SERVICE).exists());
+}
+
+/// The card-absolute `ExecStart=` of the bed's release: written out here, not taken from `exec_start.rs`.
+fn exec_start_of(b: &Bed, path: &str) -> String {
+    format!("/var/lib/nv-stx/releases/{}/{path}", b.name)
+}
+
+// ALLOW
+
+/// S2.2 5d-b-1 ALLOW: the latest `0x8032` record (seq 4) is cp-023's, active; the request names it and its unit. The
+/// helper reads the epoch (fsp01's development epoch 10) and the record from the same journal read, and starts the
+/// socket once, after writing both drop-ins: the service's `ExecStart=` is the release's provider entrypoint, with no
+/// argument. node.toml hosts nothing: the journal is the start authority.
+#[test]
+fn s22_5db1_allow_start_on_the_latest_active_record_with_exec_start_from_the_release() {
+    let b = bed();
+    put(&b, &start(&b));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(cp023())]);
+    assert_eq!(
+        Call::DaemonReload.argv(),
+        ["/usr/bin/systemctl", "daemon-reload"]
+    );
+    assert_eq!(
+        Call::StartSocket(cp023()).argv(),
+        ["/usr/bin/systemctl", "start", SOCKET]
+    );
+    // the request was unlinked before the first systemctl call
+    assert_eq!(r.drained_when_called, [true, true]);
+    let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nExecStart={}\nUser=nvstx-cp023\nGroup=nvstx-cp023\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n",
+        exec_start_of(&b, &format!("bin/{EP}")),
+        b.name
+    );
+    // ruling (a), A3: when start was called, the drop-in with ExecStart=, User= and Group= was already in place
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
+    assert_eq!(std::fs::read_to_string(dropin(&b, SERVICE)).unwrap(), want);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, SOCKET)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-cp023\nSocketGroup=nvstx-agent\n"
+    );
+    for u in [SERVICE, SOCKET] {
+        assert_eq!(
+            std::fs::metadata(dropin(&b, u)).unwrap().mode() & 0o7777,
+            0o644
+        );
+    }
+    let res = result(&b);
+    assert_eq!(res["outcome"], "executed");
+    assert_eq!(res["request_id"], OP);
+    assert!(res.get("code").is_none());
+    assert_eq!(
+        std::fs::metadata(b.dir.join(format!("run/nv-stx/helper/results/{OP}.json")))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o640
+    );
+    // the journal was only read
+    assert_eq!(
+        std::fs::read(journal_dir(&b).join("log-0000000000000001.nvj")).unwrap(),
+        journal(&b, EPOCH)
+    );
+    // the dev epoch passes through the reader itself
+    let mut reader = JournalReader::new(&b.host);
+    assert_eq!(reader.persisted().unwrap().get(), EPOCH);
+    assert_eq!(read_journal_epoch(&b.host).unwrap().get(), EPOCH);
+}
+
+/// S2.2 5d-b-1 ALLOW: Stop on a latest record that is not active (removed, failed, revoked, activating) stops the
+/// socket then the service and writes no drop-in. It needs neither node.toml, nor the admitted release, nor the epoch.
+#[test]
+fn s22_5db1_allow_stop_on_a_latest_record_that_is_not_active() {
+    for (state, hosted) in [
+        (InstallationState::Removed, None),
+        (InstallationState::Failed, Some("[]")),
+        (InstallationState::Revoked, Some("[\"cp-023\"]")),
+        (InstallationState::Activating, None),
+    ] {
+        let b = bed_with(hosted);
+        write_journal(
+            &b,
+            &[(1, [journal(&b, EPOCH), install(&b, 5, state)].concat())],
+        );
+        std::fs::remove_file(b.state.join("installations/cp-023/active")).unwrap();
+        put(
+            &b,
+            &request(SOCKET, "stop", &format!("sha256:{}", "ab".repeat(32)), 9, 5),
+        );
+        let mut r = rec(&b);
+        assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{state:?}");
+        assert_eq!(
+            r.calls,
+            [Call::StopSocket(cp023()), Call::StopService(cp023())]
+        );
+        assert_eq!(
+            Call::StopSocket(cp023()).argv(),
+            ["/usr/bin/systemctl", "stop", SOCKET]
+        );
+        assert_eq!(
+            Call::StopService(cp023()).argv(),
+            ["/usr/bin/systemctl", "stop", SERVICE]
+        );
+        assert_eq!(r.drained_when_called, [true, true]);
+        assert!(!dropin(&b, SERVICE).exists());
+        assert!(!dropin(&b, SOCKET).exists());
+        assert_eq!(result(&b)["outcome"], "executed");
+    }
+}
+
+/// After a Start, a removal record and a Stop at its seq leave both drop-ins byte for byte.
+#[test]
+fn ct_dep_40_stop_keeps_existing_drop_ins() {
+    let b = bed();
+    put(&b, &start(&b));
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    let before: Vec<Vec<u8>> = [SERVICE, SOCKET]
+        .iter()
+        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
+        .collect();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                journal(&b, EPOCH),
+                install(&b, 5, InstallationState::Removed),
+            ]
+            .concat(),
+        )],
+    );
+    let mut v = request(SOCKET, "stop", &b.digest.to_string(), EPOCH, 5);
+    v["request_id"] = serde_json::json!("op_01h00000000000000000000002");
+    put_bytes(
+        &b,
+        "op_01h00000000000000000000002.json",
+        &serde_json::to_vec(&v).unwrap(),
+        0o600,
+    );
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [Call::StopSocket(cp023()), Call::StopService(cp023())]
+    );
+    let after: Vec<Vec<u8>> = [SERVICE, SOCKET]
+        .iter()
+        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
+        .collect();
+    assert_eq!(before, after);
 }
 
 /// ALLOW: epochs 3 then 5 (in two segments) read 5, and a Start expecting 5 starts the socket once; a journal with no
@@ -708,58 +615,670 @@ fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
         &b,
         &[
             (1, [header(1), mode_record(2, 3, 1)].concat()),
-            (3, [header(3), mode_record(4, 5, 1)].concat()),
+            (
+                3,
+                [
+                    header(3),
+                    mode_record(4, 5, 1),
+                    install(&b, 5, InstallationState::Active),
+                ]
+                .concat(),
+            ),
         ],
     );
     assert_eq!(read_journal_epoch(&b.host).unwrap().get(), 5);
-    put(
-        &b,
-        &request("nv-stx-provider@cp-023.socket", "start", &admitted(), 5),
-    );
+    put(&b, &request(SOCKET, "start", &b.digest.to_string(), 5, 5));
     let mut r = rec(&b);
-    assert_eq!(
-        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
-        Ok(Done::Executed)
-    );
-    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket]);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(cp023())]);
     assert_eq!(result(&b)["outcome"], "executed");
-    // the journal was only read
-    assert_eq!(
-        std::fs::read(journal_dir(&b).join("log-0000000000000003.nvj")).unwrap(),
-        [header(3), mode_record(4, 5, 1)].concat()
-    );
 
     let b = bed();
     write_journal(&b, &[(1, [header(1), other_record(2)].concat())]);
     assert_eq!(read_journal_epoch(&b.host), Ok(DevelopmentEpoch::FIRST));
 }
 
+// DENY: the unit and the record
+
+/// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
+/// record), for Start and Stop.
+#[test]
+fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
+    for op in ["start", "stop"] {
+        let b = bed();
+        put(
+            &b,
+            &request(
+                "nv-stx-provider@cp-020.socket",
+                op,
+                &b.digest.to_string(),
+                EPOCH,
+                ACTIVE_SEQ,
+            ),
+        );
+        denied(&b, "unit instance cp-020 is not the instance cp-023");
+    }
+    // a cp-020 record at the seq does not let the cp-023 unit act either
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                journal(&b, EPOCH),
+                install_of(5, "cp-020", b.digest.0, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    put(
+        &b,
+        &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 5),
+    );
+    denied(&b, "unit instance cp-023 is not the instance cp-020");
+}
+
+/// S2.2 5d-b-1 DENY: a non-template unit, the template itself, a `root` or unknown instance, the service, another
+/// template: none is `nv-stx-provider@<hostable>.socket`.
+#[test]
+fn s22_5db1_deny_a_non_template_or_root_unit() {
+    for unit in [
+        "nv-stx-agent.service",
+        "nv-stx-helper.service",
+        "nv-stx-updater.service",
+        "nv-stx-provider@.socket",
+        "nv-stx-provider@root.socket",
+        "nv-stx-provider@cp-005.socket",
+        SERVICE,
+        "nv-stx-provider-mgmt@cp-020.socket",
+    ] {
+        for op in ["start", "stop"] {
+            let b = bed();
+            put(
+                &b,
+                &request(unit, op, &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+            );
+            denied(&b, "is not nv-stx-provider@<instance>.socket");
+        }
+    }
+}
+
+/// S2.2 5d-b-1 DENY: Start on a record that is not active (activating, failed, removed, revoked).
+#[test]
+fn s22_5db1_deny_start_on_a_record_that_is_not_active() {
+    for state in [
+        InstallationState::Activating,
+        InstallationState::Failed,
+        InstallationState::Removed,
+        InstallationState::Revoked,
+    ] {
+        let b = bed();
+        write_journal(
+            &b,
+            &[(1, [journal(&b, EPOCH), install(&b, 5, state)].concat())],
+        );
+        put(
+            &b,
+            &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 5),
+        );
+        denied(&b, &format!("the record at seq 5 is {}", state.name()));
+    }
+}
+
+/// S2.2 5d-b-1 DENY: a desired-disabled record (`0x8032` payload version 2, S2.2 task 5b) is not read by this helper
+/// as enabled: the whole read fails closed for Start. Stop on the same journal passes (a provider can always be
+/// stopped; [`s22_5db1_allow_stop_with_an_unreadable_journal`]).
+#[test]
+fn s22_5db1_deny_a_desired_disabled_record_fails_closed() {
+    for op in ["start", "stop"] {
+        let b = bed();
+        // the version-1 payload under payload_version 2, framed by the encoder (its CRC is the encoder's)
+        let r = InstallationRecord {
+            installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
+            instance: cp023(),
+            artifact: b.digest.0,
+            generation: 1,
+            state: InstallationState::Active,
+            dep_code: None,
+            floor: None,
+        };
+        let v2 = encode(
+            5,
+            FLAG_BATCH_START | FLAG_BATCH_END,
+            irec::RECORD_TYPE,
+            2,
+            irec::encode(&r).unwrap(),
+        );
+        write_journal(&b, &[(1, [journal(&b, EPOCH), v2].concat())]);
+        put(
+            &b,
+            &request(SOCKET, op, &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+        );
+        if op == "start" {
+            denied(&b, "unknown payload_version 2");
+        } else {
+            let mut r = rec(&b);
+            assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+            assert_eq!(
+                r.calls,
+                [Call::StopSocket(cp023()), Call::StopService(cp023())]
+            );
+        }
+    }
+}
+
+/// S2.2 5d-b-1 A2 DENY: a Start whose record was superseded after it was queued (a removal appended at seq 5) is
+/// refused at the old seq; Stop at a superseded seq too. PRESERVE: the same Start before the removal starts.
+#[test]
+fn s22_5db1_deny_start_whose_record_was_superseded() {
+    let b = bed();
+    put(&b, &start(&b));
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    for (later, op) in [
+        (InstallationState::Removed, "start"),
+        (InstallationState::Activating, "start"),
+        (InstallationState::Removed, "stop"),
+    ] {
+        let b = bed();
+        write_journal(
+            &b,
+            &[(1, [journal(&b, EPOCH), install(&b, 5, later)].concat())],
+        );
+        put(
+            &b,
+            &request(SOCKET, op, &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+        );
+        denied(
+            &b,
+            "the 0x8032 record at journal_seq 4 is superseded by the record at seq 5",
+        );
+    }
+    // a newer active record (the next generation) also supersedes the old seq
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                journal(&b, EPOCH),
+                install(&b, 5, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    put(&b, &start(&b));
+    denied(&b, "superseded by the record at seq 5");
+}
+
+/// S2.2 5d-b-1 DENY: a `journal_seq` that names no frame, or a frame of another type (the header, the `0x8050`
+/// record), names no installation record.
+#[test]
+fn s22_5db1_deny_a_missing_or_foreign_journal_seq() {
+    for seq in [99, 1, 2] {
+        for op in ["start", "stop"] {
+            let b = bed();
+            put(&b, &request(SOCKET, op, &b.digest.to_string(), EPOCH, seq));
+            denied(
+                &b,
+                &format!("journal_seq {seq} names no 0x8032 installation record"),
+            );
+        }
+    }
+}
+
+/// S2.2 5d-b-1 DENY: Stop while the latest record is active and enabled (the provider is meant to run).
+#[test]
+fn s22_5db1_deny_stop_while_the_latest_record_is_active() {
+    let b = bed();
+    put(
+        &b,
+        &request(SOCKET, "stop", &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+    );
+    denied(&b, "is active and enabled");
+}
+
+/// DENY: an instance token on a provider unit, and every op but start and stop.
+#[test]
+fn s22_5db1_deny_an_instance_token_or_another_op() {
+    let b = bed();
+    let mut v = start(&b);
+    v["action"]["instance_token"] = serde_json::json!("tok");
+    put(&b, &v);
+    denied(&b, "instance_token");
+    for op in ["restart", "reload", "reload_dropins"] {
+        let b = bed();
+        put(
+            &b,
+            &request(SOCKET, op, &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+        );
+        denied(&b, "is not start or stop");
+    }
+}
+
+// DENY: the release and ExecStart= (A3)
+
+/// DENY: `expected_release` other than the record's artifact, and a record whose artifact is not the admitted
+/// release.
+#[test]
+fn ct_dep_40_a_release_other_than_the_records_or_the_admitted_one_is_refused() {
+    let b = bed();
+    put(
+        &b,
+        &request(
+            SOCKET,
+            "start",
+            &format!("sha256:{}", "ab".repeat(32)),
+            EPOCH,
+            ACTIVE_SEQ,
+        ),
+    );
+    denied(&b, "is not the release of the 0x8032 record at seq 4");
+    // the record and the request agree on a release, but the active link names another
+    let b = bed();
+    let other = [0xab; 32];
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                journal(&b, EPOCH),
+                install_of(5, "cp-023", other, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    put(
+        &b,
+        &request(
+            SOCKET,
+            "start",
+            &format!("sha256:{}", "ab".repeat(32)),
+            EPOCH,
+            5,
+        ),
+    );
+    denied(&b, "is not the admitted release");
+}
+
+/// S2.2 5d-b-1 A3 DENY: a provider entrypoint that leaves the release tree. The manifest's service entrypoint is
+/// `bin/provider-main` (the interim `bin/nv-stx-cp-023-admin` stays a regular `tool`, so the admitted-release walk
+/// passes and only the `ExecStart=` derivation sees the escape): a symlink out of the tree, a symlink inside it, and a
+/// symlinked directory on the way are each refused; a missing file is refused.
+#[test]
+fn s22_5db1_deny_an_entrypoint_outside_the_release_tree() {
+    let m = remanifest(&provider_manifest(), |v| {
+        v["entrypoints"] = serde_json::json!([
+            {"name": EP, "path": format!("bin/{EP}"), "kind": "tool"},
+            {"name": "provider-main", "path": "bin/sub/provider-main", "kind": "service"}
+        ]);
+        v["files"].as_array_mut().unwrap().push(serde_json::json!({
+            "path": "bin/sub/provider-main", "size": 3,
+            "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "mode": "0555",
+            "encoding": "none"}));
+    });
+    let place = |b: &Bed| {
+        let sub = b.state.join(format!("releases/{}/bin/sub", b.name));
+        std::fs::create_dir_all(&sub).unwrap();
+        mode(&sub, 0o755);
+        sub
+    };
+    // PRESERVE: the regular file in place starts, with that path as ExecStart=
+    let b = bed_of(None, &m);
+    let sub = place(&b);
+    std::fs::write(sub.join("provider-main"), b"abc").unwrap();
+    mode(&sub.join("provider-main"), 0o555);
+    put(&b, &start(&b));
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    assert!(
+        std::fs::read_to_string(dropin(&b, SERVICE))
+            .unwrap()
+            .contains(&format!(
+                "ExecStart={}\n",
+                exec_start_of(&b, "bin/sub/provider-main")
+            ))
+    );
+    // DENY: a symlink out of the tree, and one to a file inside it: seen as a symlink, never followed
+    for target in ["/bin/true".to_owned(), "../nv-stx-cp-023-admin".to_owned()] {
+        let b = bed_of(None, &m);
+        let sub = place(&b);
+        std::os::unix::fs::symlink(&target, sub.join("provider-main")).unwrap();
+        put(&b, &start(&b));
+        denied(&b, "is a symlink in releases/");
+    }
+    // DENY: the directory on the way is a symlink to a directory outside the tree
+    let b = bed_of(None, &m);
+    let outside = b.dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("provider-main"), b"abc").unwrap();
+    mode(&outside.join("provider-main"), 0o555);
+    std::os::unix::fs::symlink(
+        &outside,
+        b.state.join(format!("releases/{}/bin/sub", b.name)),
+    )
+    .unwrap();
+    put(&b, &start(&b));
+    denied(&b, "leaves releases/");
+    // DENY: the file is not in the installed tree
+    let b = bed_of(None, &m);
+    place(&b);
+    put(&b, &start(&b));
+    denied(&b, "is missing from releases/");
+    // DENY: in the tree, but writable by others
+    let b = bed_of(None, &m);
+    let sub = place(&b);
+    std::fs::write(sub.join("provider-main"), b"abc").unwrap();
+    mode(&sub.join("provider-main"), 0o777);
+    put(&b, &start(&b));
+    denied(&b, "is not a root-owned 0555 regular file");
+}
+
+/// S2.2 5d-b-1 A3 DENY: no provider entrypoint (only a `tool`), two of them, one outside `bin/`, and one outside the
+/// closed charset (a `+` the manifest admits but systemd would read as a prefix elsewhere).
+#[test]
+fn s22_5db1_deny_a_missing_or_ambiguous_provider_entrypoint() {
+    let tool = remanifest(&provider_manifest(), |v| {
+        v["entrypoints"][0]["kind"] = serde_json::json!("tool");
+    });
+    let b = bed_of(None, &tool);
+    put(&b, &start(&b));
+    denied(&b, "has 0 service entrypoints");
+    let two = remanifest(&provider_manifest(), |v| {
+        let e = v["entrypoints"][0].clone();
+        let mut e2 = e.clone();
+        e2["name"] = serde_json::json!("second");
+        v["entrypoints"] = serde_json::json!([e, e2]);
+    });
+    let b = bed_of(None, &two);
+    put(&b, &start(&b));
+    denied(&b, "has 2 service entrypoints");
+    // only a bin/ entrypoint, never one under lib/ or elsewhere in the tree (SEAM-16 §3.6.1, nv-stx6's ack)
+    for (path, cause) in [
+        ("lib/deep/run", "is not bin/<"),
+        ("share/run", "is not bin/<"),
+        ("run", "is not bin/<"),
+        ("bin/nv+x", "is not bin/<"),
+    ] {
+        let m = remanifest(&provider_manifest(), |v| {
+            v["entrypoints"] = serde_json::json!([
+                {"name": EP, "path": format!("bin/{EP}"), "kind": "tool"},
+                {"name": "p", "path": path, "kind": "service"}
+            ]);
+            v["files"].as_array_mut().unwrap().push(serde_json::json!({
+                "path": path, "size": 3,
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "mode": "0555",
+                "encoding": "none"}));
+        });
+        let b = bed_of(None, &m);
+        put(&b, &start(&b));
+        denied(&b, cause);
+    }
+}
+
+/// A Start refused before any drop-in was rendered: the `code`, a detail naming `cause`, zero calls, no drop-in, a
+/// consumed queue.
+fn refused_before_rendering(b: &Bed, code: &str, cause: &str) {
+    let mut r = rec(b);
+    let e = run(b, &mut r).unwrap_err();
+    assert_eq!(e.code, code, "{}", e.detail);
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    assert_eq!(result(b)["outcome"], "refused");
+    assert!(!dropin(b, SERVICE).exists());
+    assert!(!dropin(b, SOCKET).exists());
+    assert!(
+        std::fs::read_dir(queue_dir(b)).unwrap().next().is_none(),
+        "the queue was not consumed"
+    );
+}
+
+/// S2.2 5d-b-1 A3 DENY (SEAM-16 §3.6.1, nv-stx6's ack): a `bin/` service entrypoint that the release's `files[]` does
+/// not list is refused before rendering, though the file is laid out 0555 under `bin/`. The staged manifest's own
+/// step-3 references refuse it first (`DEP_MANIFEST_UNKNOWN_REQUIRED`); the helper's own check is
+/// `exec_start::tests::s22_5db1_deny_an_entrypoint_not_listed_in_files`.
+#[test]
+fn s22_5db1_deny_an_entrypoint_not_listed_in_files() {
+    let m = remanifest(&provider_manifest(), |v| {
+        v["entrypoints"] = serde_json::json!([
+            {"name": EP, "path": format!("bin/{EP}"), "kind": "tool"},
+            {"name": "p", "path": "bin/unlisted", "kind": "service"}
+        ]);
+    });
+    let b = bed_of(None, &m);
+    let bin = b.state.join(format!("releases/{}/bin", b.name));
+    std::fs::copy(bin.join(EP), bin.join("unlisted")).unwrap();
+    put(&b, &start(&b));
+    refused_before_rendering(
+        &b,
+        "DEP_MANIFEST_UNKNOWN_REQUIRED",
+        "is not listed in files",
+    );
+}
+
+/// S2.2 5d-b-1 A3 DENY (SEAM-16 §3.6.1): a `bin/` service entrypoint listed in `files[]` with a mode other than 0555
+/// is refused before rendering. As above, the manifest's step-3 references refuse it first; the helper's own check is
+/// `exec_start::tests::s22_5db1_deny_an_entrypoint_listed_with_a_mode_other_than_0555`.
+#[test]
+fn s22_5db1_deny_an_entrypoint_listed_with_a_mode_other_than_0555() {
+    let m = remanifest(&provider_manifest(), |v| {
+        for f in v["files"].as_array_mut().unwrap() {
+            if f["path"] == format!("bin/{EP}") {
+                f["mode"] = serde_json::json!("0444");
+            }
+        }
+    });
+    let b = bed_of(None, &m);
+    put(&b, &start(&b));
+    refused_before_rendering(&b, "DEP_MANIFEST_UNKNOWN_REQUIRED", "is not 0555");
+}
+
+/// S2.2 5d-b-1 A3 DENY: the request can carry no entrypoint, path or argument: any such member is refused before it
+/// is read, and nothing runs.
+#[test]
+fn s22_5db1_deny_a_request_carrying_an_entrypoint() {
+    for (member, value) in [
+        ("entrypoint", serde_json::json!("/bin/sh")),
+        ("exec_start", serde_json::json!("/bin/sh -c id")),
+        ("path", serde_json::json!("bin/nv-stx-cp-023-admin")),
+        ("args", serde_json::json!(["--x"])),
+    ] {
+        let b = bed();
+        let mut v = start(&b);
+        v["action"][member] = value;
+        put(&b, &v);
+        denied_unparsed(&b);
+        assert!(!dropin(&b, SERVICE).exists());
+    }
+}
+
+/// DENY: a staged manifest whose bytes are not the record's release is refused (the manifest is bound to the digest).
+#[test]
+fn s22_5db1_deny_a_staged_manifest_that_is_not_the_release() {
+    let b = bed();
+    let mp = b
+        .state
+        .join(format!("packages/staged/{}.manifest.json", b.digest));
+    std::fs::write(
+        &mp,
+        remanifest(&provider_manifest(), |v| {
+            v["version"] = serde_json::json!("0.1.1")
+        }),
+    )
+    .unwrap();
+    put(&b, &start(&b));
+    let mut r = rec(&b);
+    let e = run(&b, &mut r).unwrap_err();
+    assert_eq!(e.code, "DEP_ARTIFACT_DIGEST_MISMATCH");
+    assert!(r.calls.is_empty());
+    assert!(!dropin(&b, SERVICE).exists());
+}
+
+// The journal read: Start fails closed on the binding; Stop passes on the unit rule alone
+
+/// The ways the bed's journal cannot be read whole, each with the cause the reader names and whether it is transient.
+const UNREADABLE: [(&str, &str, bool); 4] = [
+    ("missing", "the host journal is missing", false),
+    ("undecodable 0x8032", "the 0x8032 record at seq 5", false),
+    ("torn tail", "torn tail at offset", true),
+    ("compacted", "a snapshot exists", false),
+];
+
+/// Breaks the bed's journal the way `kind` names (an [`UNREADABLE`] entry).
+fn break_journal(b: &Bed, kind: &str) {
+    match kind {
+        "missing" => std::fs::remove_dir_all(journal_dir(b)).unwrap(),
+        "undecodable 0x8032" => write_journal(
+            b,
+            &[(
+                1,
+                [
+                    journal(b, EPOCH),
+                    encode(
+                        5,
+                        FLAG_BATCH_START | FLAG_BATCH_END,
+                        irec::RECORD_TYPE,
+                        irec::PAYLOAD_VERSION,
+                        vec![0xff],
+                    ),
+                ]
+                .concat(),
+            )],
+        ),
+        "torn tail" => {
+            let mut seg = [journal(b, EPOCH), install(b, 5, InstallationState::Active)].concat();
+            seg.truncate(seg.len() - 5);
+            write_journal(b, &[(1, seg)]);
+        }
+        "compacted" => {
+            std::fs::write(journal_dir(b).join("snapshot-0000000000000002.nvj"), b"").unwrap();
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// S2.2 5d-b-1 DENY: Start with a journal that cannot be read whole fails closed (missing, an undecodable `0x8032`
+/// frame, a torn tail, compacted). A failed read fails the epoch gate and the binding together; an undecodable
+/// `0x8032` frame fails the binding (A1) while the `0x8050` epoch still reads.
+#[test]
+fn s22_5db1_deny_start_with_an_unreadable_journal() {
+    for (kind, cause, transient) in UNREADABLE {
+        let b = bed();
+        break_journal(&b, kind);
+        put(&b, &start(&b));
+        journal_denied(&b, cause, transient);
+        let mut reader = JournalReader::new(&b.host);
+        if kind == "undecodable 0x8032" {
+            assert!(reader.persisted().is_ok(), "{kind}");
+        } else {
+            assert_eq!(
+                reader.persisted().unwrap_err().transient,
+                transient,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            reader.installations().unwrap_err().transient,
+            transient,
+            "{kind}"
+        );
+    }
+}
+
+/// S2.2 5d-b-1 ALLOW (SEAM-19, A2: a provider can always be stopped): Stop with a journal that cannot be read whole
+/// still stops the socket then the service, without the record binding or the epoch (a `journal_seq` naming nothing,
+/// a stale epoch and another release do not matter), and writes no drop-in.
+#[test]
+fn s22_5db1_allow_stop_with_an_unreadable_journal() {
+    for (kind, _, _) in UNREADABLE {
+        for (seq, epoch, release) in [
+            (ACTIVE_SEQ, EPOCH, None),
+            (99, 9, Some(format!("sha256:{}", "ab".repeat(32)))),
+        ] {
+            let b = bed();
+            break_journal(&b, kind);
+            let release = release.unwrap_or_else(|| b.digest.to_string());
+            put(&b, &request(SOCKET, "stop", &release, epoch, seq));
+            let mut r = rec(&b);
+            assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{kind}");
+            assert_eq!(
+                r.calls,
+                [Call::StopSocket(cp023()), Call::StopService(cp023())],
+                "{kind}"
+            );
+            assert!(!dropin(&b, SERVICE).exists());
+            assert!(!dropin(&b, SOCKET).exists());
+            assert_eq!(result(&b)["outcome"], "executed");
+        }
+    }
+}
+
+/// S2.2 5d-b-1 DENY: Stop with an unreadable journal still needs the unit rule: a non-template or foreign unit, a
+/// `root` or unknown instance, the service, and an instance token are each refused with no systemctl call.
+#[test]
+fn s22_5db1_deny_stop_with_an_unreadable_journal_on_a_non_template_or_foreign_unit() {
+    for (kind, _, _) in UNREADABLE {
+        for unit in [
+            "nv-stx-agent.service",
+            "nv-stx-helper.service",
+            "nv-stx-provider@.socket",
+            "nv-stx-provider@root.socket",
+            "nv-stx-provider@cp-005.socket",
+            SERVICE,
+            "nv-stx-provider-mgmt@cp-020.socket",
+        ] {
+            let b = bed();
+            break_journal(&b, kind);
+            put(
+                &b,
+                &request(unit, "stop", &b.digest.to_string(), EPOCH, ACTIVE_SEQ),
+            );
+            denied(&b, "is not nv-stx-provider@<instance>.socket");
+        }
+        let b = bed();
+        break_journal(&b, kind);
+        let mut v = request(SOCKET, "stop", &b.digest.to_string(), EPOCH, ACTIVE_SEQ);
+        v["action"]["instance_token"] = serde_json::json!("tok");
+        put(&b, &v);
+        denied(&b, "instance_token");
+    }
+}
+
+/// DENY: a stale epoch is refused (fsp01's epoch 10 persisted, the request 9).
+#[test]
+fn ct_dep_40_a_stale_epoch_is_refused() {
+    let b = bed();
+    put(
+        &b,
+        &request(
+            SOCKET,
+            "start",
+            &b.digest.to_string(),
+            EPOCH - 1,
+            ACTIVE_SEQ,
+        ),
+    );
+    denied(&b, "is not the persisted epoch 10");
+}
+
 /// DENY: no journal directory, or a directory with no `log-` segment, is refused (the epoch is unknown).
 #[test]
 fn ct_dep_40_journal_epoch_refuses_a_missing_journal() {
     let b = bed();
-    put(&b, &start());
+    std::fs::remove_dir_all(journal_dir(&b)).unwrap();
+    put(&b, &start(&b));
     journal_denied(&b, "the host journal is missing", false);
     let b = bed();
-    std::fs::create_dir_all(journal_dir(&b)).unwrap();
-    put(&b, &start());
+    write_journal(&b, &[]);
+    put(&b, &start(&b));
     journal_denied(&b, "holds no log- segment", false);
     // an all-empty segment (no frame at all) is damage, not the floor reading of epoch 1 (pilot review M1)
     let b = bed();
     write_journal(&b, &[(1, Vec::new())]);
-    put(&b, &start());
+    put(&b, &start(&b));
     journal_denied(&b, "holds no JournalHeader first frame", false);
-}
-
-/// DENY: a torn last frame (cut mid-frame) is transient, and the earlier `0x8050` record is never used instead.
-#[test]
-fn ct_dep_40_journal_epoch_a_torn_last_frame_is_transient() {
-    let b = bed();
-    let mut seg = [header(1), mode_record(2, 3, 1), mode_record(3, 5, 1)].concat();
-    seg.truncate(seg.len() - 5);
-    write_journal(&b, &[(1, seg)]);
-    put(&b, &start());
-    journal_denied(&b, "torn tail at offset", true);
 }
 
 /// DENY: a CRC-bad frame (one flipped payload byte, with more frames after it) is transient; no earlier frame is used.
@@ -769,50 +1288,83 @@ fn ct_dep_40_journal_epoch_a_crc_bad_frame_is_transient() {
     let mut bad = mode_record(2, 3, 1);
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
-    write_journal(&b, &[(1, [header(1), bad, mode_record(3, 5, 1)].concat())]);
-    put(&b, &start());
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                bad,
+                mode_record(3, EPOCH, 1),
+                install(&b, 4, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    put(&b, &start(&b));
     journal_denied(&b, "fails its CRC", true);
 }
 
 /// DENY: a newer journal format (a `JournalHeader` of format 2, or of payload_version 2) or an unknown critical record
-/// type is refused, never read as epoch 1.
+/// type is refused, never read as epoch 1 or as no installation.
 #[test]
 fn ct_dep_40_journal_epoch_refuses_a_newer_journal_or_header_version() {
     let mut format2 = header_payload(&NODE_ID, 1);
     assert_eq!(&format2[..3], [0xa3, 0x01, 0x01]);
     format2[2] = 0x02;
-    let cases: [(Vec<u8>, &str); 3] = [
+    /// The segment around a header, the header, and the cause.
+    type Case = (fn(&Bed, Vec<u8>) -> Vec<u8>, Vec<u8>, &'static str);
+    let cases: [Case; 3] = [
         (
-            [encode(1, 0, JOURNAL_HEADER, 1, format2), other_record(2)].concat(),
+            |b, h| {
+                [
+                    h,
+                    mode_record(2, EPOCH, 1),
+                    install(b, 3, InstallationState::Active),
+                ]
+                .concat()
+            },
+            encode(1, 0, JOURNAL_HEADER, 1, format2),
             "is not format 1",
         ),
         (
-            [
-                encode(1, 0, JOURNAL_HEADER, 2, header_payload(&NODE_ID, 1)),
-                other_record(2),
-            ]
-            .concat(),
+            |b, h| {
+                [
+                    h,
+                    mode_record(2, EPOCH, 1),
+                    install(b, 3, InstallationState::Active),
+                ]
+                .concat()
+            },
+            encode(1, 0, JOURNAL_HEADER, 2, header_payload(&NODE_ID, 1)),
             "is not format 1",
         ),
         (
-            [
-                header(1),
-                encode(
-                    2,
-                    FLAG_BATCH_START | FLAG_BATCH_END,
-                    0x80FE,
-                    1,
-                    b"x".to_vec(),
-                ),
-            ]
-            .concat(),
+            |b, h| {
+                [
+                    h,
+                    encode(
+                        2,
+                        FLAG_BATCH_START | FLAG_BATCH_END,
+                        0x80FE,
+                        1,
+                        b"x".to_vec(),
+                    ),
+                    install(b, 3, InstallationState::Active),
+                ]
+                .concat()
+            },
+            header(1),
             "critical record type 0x80fe is newer",
         ),
     ];
-    for (seg, cause) in cases {
+    for (seg, head, cause) in cases {
         let b = bed();
-        write_journal(&b, &[(1, seg)]);
-        put(&b, &start());
+        write_journal(&b, &[(1, seg(&b, head))]);
+        put(
+            &b,
+            &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 3),
+        );
         journal_denied(&b, cause, false);
     }
 }
@@ -825,10 +1377,16 @@ fn ct_dep_40_journal_epoch_refuses_an_unknown_0x8050_payload_version() {
         &b,
         &[(
             1,
-            [header(1), mode_record(2, 3, 1), mode_record(3, 5, 2)].concat(),
+            [
+                header(1),
+                mode_record(2, EPOCH, 1),
+                mode_record(3, EPOCH, 2),
+                install(&b, 4, InstallationState::Active),
+            ]
+            .concat(),
         )],
     );
-    put(&b, &start());
+    put(&b, &start(&b));
     journal_denied(&b, "unknown payload_version 2", false);
 }
 
@@ -836,38 +1394,159 @@ fn ct_dep_40_journal_epoch_refuses_an_unknown_0x8050_payload_version() {
 #[test]
 fn ct_dep_40_journal_epoch_refuses_an_oversized_or_compacted_journal() {
     let b = bed();
-    write_journal(&b, &[(1, [header(1), mode_record(2, 3, 1)].concat())]);
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open(journal_dir(&b).join("log-0000000000000001.nvj"))
         .unwrap();
     f.set_len(MAX_JOURNAL_BYTES + 1).unwrap();
-    put(&b, &start());
+    put(&b, &start(&b));
     journal_denied(&b, "exceed", false);
     let b = bed();
-    write_journal(&b, &[(1, [header(1), mode_record(2, 3, 1)].concat())]);
     std::fs::write(journal_dir(&b).join("snapshot-0000000000000002.nvj"), b"").unwrap();
-    put(&b, &start());
+    put(&b, &start(&b));
     journal_denied(&b, "a snapshot exists", false);
+}
+
+// DENY: accounts, layout, request shape and queue (unchanged rules)
+
+/// Ruling (a): Start needs CP-023's service account from the compiled table in `/etc/passwd` and `/etc/group`, with
+/// a uid and gids other than 0; otherwise it is refused with no systemctl call and no drop-in.
+#[test]
+fn ct_dep_40_start_without_a_usable_service_account_is_refused() {
+    let base_gr = format!("{CP023_GR}\n");
+    let base_pw = format!("{CP023_PW}\n");
+    let cases = [
+        (String::new(), base_gr.clone(), "service_user_missing"),
+        (base_pw.clone(), String::new(), "service_group_missing"),
+        (
+            CP023_PW.replace(":989:989:", ":0:989:") + "\n",
+            base_gr.clone(),
+            "service_user_uid_zero",
+        ),
+        (
+            base_pw.clone(),
+            CP023_GR.replace(":989:", ":0:") + "\n",
+            "service_group_gid_zero",
+        ),
+        (
+            CP023_PW.replace(":989:989:", ":989:0:") + "\n",
+            base_gr.clone(),
+            "service_group_gid_zero",
+        ),
+        (
+            format!("{base_pw}{base_pw}"),
+            base_gr.clone(),
+            "account_duplicate",
+        ),
+    ];
+    for (pw, gr, cause) in cases {
+        let b = bed();
+        accounts(&b.dir, &pw, &gr);
+        put(&b, &start(&b));
+        denied(&b, cause);
+        assert!(!dropin(&b, SOCKET).exists());
+    }
+    // an untrusted /etc/passwd is not read
+    let b = bed();
+    mode(&b.dir.join("etc/passwd"), 0o666);
+    put(&b, &start(&b));
+    denied(&b, "/etc/passwd is not trusted");
+    // PRESERVE: the bed's own accounts pass
+    let b = bed();
+    let (uid, _) = own();
+    assert_eq!(
+        service_account(&b.host.root, uid, "cp-023"),
+        Ok(("nvstx-cp023", "nvstx-cp023"))
+    );
+}
+
+#[test]
+fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
+    let b = bed();
+    let (uid, _) = own();
+    // even with an account named as %i would format it
+    accounts(
+        &b.dir,
+        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp020:x:988:\n",
+    );
+    for instance in ["cp-020", "cp-0230", "CP-023", "cp-023 ", ""] {
+        let e = service_account(&b.host.root, uid, instance).unwrap_err();
+        assert!(
+            e.detail
+                .contains("no service account in the compiled table"),
+            "{instance:?}: {}",
+            e.detail
+        );
+    }
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
+        Some(("nvstx-cp023", "nvstx-cp023"))
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
+        None
+    );
+}
+
+/// The journal is the start authority: node.toml's `hosted` neither gates a Start nor is read (an untrusted node.toml
+/// is not refused). PRESERVE for decision 1.
+#[test]
+fn s22_5db1_node_toml_does_not_gate_a_journal_start() {
+    for hosted in [None, Some("[]"), Some("[\"cp-020\"]")] {
+        let b = bed_with(hosted);
+        put(&b, &start(&b));
+        assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed), "{hosted:?}");
+    }
+    let b = bed();
+    mode(&b.dir.join("etc/nv-stx/node.toml"), 0o666);
+    put(&b, &start(&b));
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+}
+
+#[test]
+fn ct_dep_40_an_unadmitted_release_layout_is_refused() {
+    let relink = |b: &Bed, t: &str| {
+        let l = b.state.join("installations/cp-023/active");
+        std::fs::remove_file(&l).unwrap();
+        std::os::unix::fs::symlink(t, &l).unwrap();
+    };
+    for t in ["/tmp/x", "../../../../..", "../../releases/../releases/x"] {
+        let b = bed();
+        relink(&b, t);
+        put(&b, &start(&b));
+        denied(&b, "no admitted release");
+    }
+    let b = bed();
+    mode(&b.state.join(format!("releases/{}", b.name)), 0o775);
+    put(&b, &start(&b));
+    denied(&b, "group- or other-writable");
+    let b = bed();
+    let exe = b.state.join(format!("releases/{}/bin/{EP}", b.name));
+    std::fs::remove_file(&exe).unwrap();
+    std::os::unix::fs::symlink("/bin/true", &exe).unwrap();
+    put(&b, &start(&b));
+    denied(&b, "no admitted release");
 }
 
 #[test]
 fn ct_dep_40_an_unknown_verb_member_or_schema_is_refused() {
+    let b0 = bed();
     let mut cases = Vec::new();
-    let mut v = start();
+    let mut v = start(&b0);
     v["action"]["verb"] = serde_json::json!("remove_release");
     cases.push(v);
     // a known verb with unit_control's members is still the wrong shape
-    let mut v = start();
+    let mut v = start(&b0);
     v["action"]["verb"] = serde_json::json!("install_release");
     cases.push(v);
-    let mut v = start();
+    let mut v = start(&b0);
     v["action"]["force"] = serde_json::json!(true);
     cases.push(v);
-    let mut v = start();
+    let mut v = start(&b0);
     v["extra"] = serde_json::json!(1);
     cases.push(v);
-    let mut v = start();
+    let mut v = start(&b0);
     v["schema"] = serde_json::json!("nv-stx.helper-request.v2");
     cases.push(v);
     for v in cases {
@@ -884,14 +1563,14 @@ fn ct_dep_40_an_untrusted_request_file_is_refused() {
     put_bytes(
         &b,
         &format!("{OP}.json"),
-        &serde_json::to_vec(&start()).unwrap(),
+        &serde_json::to_vec(&start(&b)).unwrap(),
         0o644,
     );
     denied_unparsed(&b);
     // a symlink to a well-formed request elsewhere
     let b = bed();
     let real = b.dir.join("elsewhere.json");
-    std::fs::write(&real, serde_json::to_vec(&start()).unwrap()).unwrap();
+    std::fs::write(&real, serde_json::to_vec(&start(&b)).unwrap()).unwrap();
     mode(&real, 0o600);
     std::os::unix::fs::symlink(&real, queue_dir(&b).join(format!("{OP}.json"))).unwrap();
     denied_unparsed(&b);
@@ -903,35 +1582,35 @@ fn ct_dep_40_an_untrusted_request_file_is_refused() {
         uid: uid.wrapping_add(1),
         gid,
     });
-    put(&b, &start());
+    put(&b, &start(&b));
     denied_unparsed(&b);
     // a file named other than <request_id>.json
     let b = bed();
     put_bytes(
         &b,
         "op_01h00000000000000000000001.json",
-        &serde_json::to_vec(&start()).unwrap(),
+        &serde_json::to_vec(&start(&b)).unwrap(),
         0o600,
     );
     denied_unparsed(&b);
     // the queue directory not 0770: drained, nothing run
     let b = bed();
     mode(&queue_dir(&b), 0o777);
-    put(&b, &start());
+    put(&b, &start(&b));
     denied_unparsed(&b);
 }
 
 #[test]
 fn ct_dep_40_a_duplicate_request_id_returns_the_recorded_result_and_acts_zero_times() {
     let b = bed();
-    put(&b, &start());
+    put(&b, &start(&b));
     let mut r = rec(&b);
     assert_eq!(run(&b, &mut r), Ok(Done::Executed));
     assert_eq!(r.calls.len(), 2);
     let first = std::fs::read(b.dir.join(format!("run/nv-stx/helper/results/{OP}.json"))).unwrap();
     std::fs::remove_file(b.dir.join(format!("run/nv-stx/helper/results/{OP}.json"))).unwrap();
     // delivered again, even for an op that would otherwise be refused
-    put(&b, &start());
+    put(&b, &start(&b));
     let mut again = rec(&b);
     assert_eq!(run(&b, &mut again), Ok(Done::Duplicate));
     assert!(
@@ -945,15 +1624,16 @@ fn ct_dep_40_a_duplicate_request_id_returns_the_recorded_result_and_acts_zero_ti
     );
     // a refused request is recorded too, and replays its refusal
     let b = bed();
-    put(
-        &b,
-        &request("nv-stx-agent.service", "start", &admitted(), 3),
+    let agent = request(
+        "nv-stx-agent.service",
+        "start",
+        &b.digest.to_string(),
+        EPOCH,
+        ACTIVE_SEQ,
     );
-    denied(&b, "is not nv-stx-provider@cp-023.socket");
-    put(
-        &b,
-        &request("nv-stx-agent.service", "start", &admitted(), 3),
-    );
+    put(&b, &agent);
+    denied(&b, "is not nv-stx-provider@<instance>.socket");
+    put(&b, &agent);
     let mut again = rec(&b);
     assert_eq!(run(&b, &mut again), Ok(Done::Duplicate));
     assert!(again.calls.is_empty());
@@ -963,7 +1643,7 @@ fn ct_dep_40_a_duplicate_request_id_returns_the_recorded_result_and_acts_zero_ti
 #[test]
 fn ct_dep_40_the_drain_consumes_everything_but_json_tmp_before_acting() {
     let b = bed();
-    put(&b, &start());
+    put(&b, &start(&b));
     put_bytes(
         &b,
         "op_01h00000000000000000000009.json.tmp",
@@ -990,7 +1670,7 @@ fn ct_dep_40_the_drain_consumes_everything_but_json_tmp_before_acting() {
 #[test]
 fn ct_dep_40_a_failed_systemctl_is_reported_never_executed() {
     let b = bed();
-    put(&b, &start());
+    put(&b, &start(&b));
     let mut r = rec(&b);
     r.status = 1;
     let e = run(&b, &mut r).unwrap_err();

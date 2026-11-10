@@ -1,6 +1,10 @@
 //! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2):
 //! SEAM-19 §3.17 steps 1-4 of a provider installation, through the helper's `InstallRelease` and `ActivateGeneration`
-//! verbs (S1.7 PR-1). The provider's `UnitControl` start is not part of this route.
+//! verbs (S1.7 PR-1), then the provider's start (S2.2 task 5d-b-1): after `active` is journalled, the agent queues the
+//! helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
+//! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
+//! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
+//! then the outcome).
 //!
 //! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13); the cluster listener never
 //!   reaches here (`session::route` answers it first).
@@ -34,9 +38,10 @@ use std::sync::Arc;
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_config::helper::{
-    self, ActivationTarget, HelperAction, HelperRequest, HostedInstance, Outcome,
+    self, ActivationTarget, HelperAction, HelperRequest, HostedInstance, Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::{self as irec, InstallationRecord, InstallationState};
+use nv_stx_config::provider_run;
 use nv_stx_errors::{ErrorCode, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::installation::{
@@ -529,8 +534,10 @@ fn name(code: ErrorCode) -> String {
     code.name().unwrap_or("ERR_INTERNAL").to_owned()
 }
 
-/// SEAM-19 §3.17 steps 2-4 of `s`.
+/// SEAM-19 §3.17 steps 2-4 of `s`, then the provider's start (module doc).
 fn run(p: &PackageHost, s: &Started) {
+    // plan decision 1: the `activating` record was just appended; the instance leaves the run set until it is active
+    p.reconcile_providers();
     let step = match ask(
         p,
         s,
@@ -549,7 +556,51 @@ fn run(p: &PackageHost, s: &Started) {
         ),
         other => other,
     };
-    finish(p, s, step);
+    if let Some(active_seq) = finish(p, s, step) {
+        start_unit(p, s, active_seq);
+    }
+    p.reconcile_providers();
+}
+
+/// The helper `UnitControl Start` of `s`'s provider socket, authorized by the `active` record at `active_seq` (S2.2
+/// task 5d-b-1). The helper reads that record itself; its answer is logged, and the effective state comes from the
+/// supervisor's HELLO, never from this answer.
+fn start_unit(p: &PackageHost, s: &Started, active_seq: u64) {
+    let unit = provider_run::provider_socket(s.instance);
+    let Ok(unit) = unit.parse() else {
+        tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");
+        return;
+    };
+    let authorized = Started {
+        seq: active_seq,
+        ..s.clone()
+    };
+    let step = ask(
+        p,
+        &authorized,
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Start,
+            expected_release: s.artifact,
+            // SEAM-19 INV-DEP-34: a provider unit takes no instance token
+            instance_token: None,
+        },
+    );
+    match step {
+        Step::Executed => tracing::info!(
+            f.installation_id = %s.installation_id.to_text(),
+            f.instance = s.instance.as_str(),
+            f.journal_seq = active_seq,
+            "plugin installation: the provider socket started"
+        ),
+        other => tracing::warn!(
+            f.installation_id = %s.installation_id.to_text(),
+            f.instance = s.instance.as_str(),
+            f.journal_seq = active_seq,
+            outcome = ?other,
+            "plugin installation: the provider socket did not start; the provider stays unavailable"
+        ),
+    }
 }
 
 /// Queues one helper request for `s` and waits for its result, through [`helper::submit`]: one request in the helper
@@ -612,8 +663,9 @@ fn queued_ever(e: &std::io::Error) -> bool {
 }
 
 /// Journals the outcome of `s` in one batch: the `0x8032` record, the operation's next rev and the audit record (an
-/// unknown outcome writes only the operation's `awaiting_reconciliation` rev).
-fn finish(p: &PackageHost, s: &Started, step: Step) {
+/// unknown outcome writes only the operation's `awaiting_reconciliation` rev). Returns the seq of the `active` record
+/// once it is durable, `None` for every other outcome.
+fn finish(p: &PackageHost, s: &Started, step: Step) -> Option<u64> {
     let done = p.install_txn(|t| {
         let prev = t
             .ops
@@ -669,21 +721,35 @@ fn finish(p: &PackageHost, s: &Started, step: Step) {
             .append_batch(&batch)
             .map_err(|e| e.code(PersistPhase::Append))?;
         t.ops.apply(op);
-        Ok(())
+        // the `active` record's seq: the start's journal_seq (the batch's only 0x8032 frame, now the newest)
+        Ok((step == Step::Executed).then(|| {
+            t.journal
+                .frames()
+                .iter()
+                .rev()
+                .find(|f| f.record_type == irec::RECORD_TYPE)
+                .map(|f| f.seq)
+        }))
     });
     match done {
-        Ok(()) => tracing::info!(
-            f.installation_id = %s.installation_id.to_text(),
-            f.instance = s.instance.as_str(),
-            f.generation = s.from.saturating_add(1),
-            outcome = ?step,
-            "plugin installation settled"
-        ),
-        Err(code) => tracing::error!(
-            f.installation_id = %s.installation_id.to_text(),
-            f.code = code.name().unwrap_or("?"),
-            outcome = ?step,
-            "installations: the outcome was not journalled; a restart leaves the operation awaiting reconciliation"
-        ),
+        Ok(active_seq) => {
+            tracing::info!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.instance = s.instance.as_str(),
+                f.generation = s.from.saturating_add(1),
+                outcome = ?step,
+                "plugin installation settled"
+            );
+            active_seq.flatten()
+        }
+        Err(code) => {
+            tracing::error!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.code = code.name().unwrap_or("?"),
+                outcome = ?step,
+                "installations: the outcome was not journalled; a restart leaves the operation awaiting reconciliation"
+            );
+            None
+        }
     }
 }

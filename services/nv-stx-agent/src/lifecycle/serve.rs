@@ -549,22 +549,39 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
     // root (the test-only bed-probe-root build)
     #[cfg(feature = "bed-probe-root")]
-    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
-        a.state_root.as_ref().map_or_else(
-            || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
-            |s| {
-                let uid = std::fs::metadata(s)
-                    .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
-                mgmt::providers::SupervisorConfig::bed(s, uid, spec)
-            },
-        )
+    let provider_cfg: mgmt::providers::ConfigFor = {
+        let (state_root, runtime_dir) = (a.state_root.clone(), runtime_dir.clone());
+        Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            state_root.as_ref().map_or_else(
+                || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
+                |s| {
+                    let uid = std::fs::metadata(s)
+                        .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+                    mgmt::providers::SupervisorConfig::bed(s, uid, spec)
+                },
+            )
+        })
     };
     #[cfg(not(feature = "bed-probe-root"))]
-    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
-        mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+    let provider_cfg: mgmt::providers::ConfigFor = {
+        let runtime_dir = runtime_dir.clone();
+        Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+        })
     };
-    let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+    // S2.2 task 5d-b-1: the run set (journal first, node.toml's hosted only for an instance with no 0x8032 record;
+    // nothing new on an unreadable journal, A1) at start, and after every 0x8032 append through the packages store
+    let provider_set = std::sync::Arc::new(mgmt::providers::ProviderSet::new(
+        providers.clone(),
+        provider_cfg,
+    ));
+    let provider_journal: std::sync::Arc<std::sync::Mutex<dyn crate::bootstrap_store::Journal>> =
+        node.journal.clone();
+    provider_set.reconcile(&provider_journal);
+    if let Some(p) = &packages {
+        p.set_providers(std::sync::Arc::clone(&provider_set));
+    }
+    let [cp023_status, cp020_status] = provider_set.statuses();
     let claim_host = claim_host
         .with_provider(cp023_status)
         .with_cp020_provider(cp020_status);
@@ -756,9 +773,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     }
                 }
                 // S1.18 slice 1: the provider supervisors end off the runtime, sending SHUTDOWN on an open session
-                for sup in std::mem::take(&mut provider_supervisors) {
-                    let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
-                }
+                let set = std::sync::Arc::clone(&provider_set);
+                let _ = tokio::task::spawn_blocking(move || set.stop_all()).await;
                 return stop(event, &notifier, watchdog);
             }
         }

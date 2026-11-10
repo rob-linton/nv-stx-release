@@ -114,13 +114,28 @@ fn fast(b: &Bed, uid: u32) -> SupervisorConfig {
 }
 
 fn fast_for(b: &Bed, uid: u32, spec: &'static ProviderSpec) -> SupervisorConfig {
+    fast_at(&b.0, uid, spec)
+}
+
+fn fast_at(dir: &Path, uid: u32, spec: &'static ProviderSpec) -> SupervisorConfig {
     SupervisorConfig {
         backoff: Backoff {
             initial: Duration::from_millis(50),
             cap: Duration::from_millis(400),
         },
-        ..SupervisorConfig::bed(&b.0, uid, spec)
+        ..SupervisorConfig::bed(dir, uid, spec)
     }
+}
+
+/// A [`ProviderSet`] over the bed, node.toml hosting `hosted`, with the fast backoff.
+fn provider_set(b: &Bed, uid: u32, hosted: &[&str]) -> ProviderSet {
+    let dir = b.0.clone();
+    ProviderSet::new(
+        Providers {
+            hosted: hosted.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        Box::new(move |spec| fast_at(&dir, uid, spec)),
+    )
 }
 
 /// CP-023's serve loop on a thread at the bed's socket path.
@@ -872,19 +887,18 @@ fn cp020_another_digest_or_account_is_never_running() {
     assert!(p.finish() >= 1);
 }
 
-/// Both hosted (`start_hosted`, the call the service main makes): two supervisors, each `running` against its own
-/// provider. Stopping CP-020 leaves CP-023 `running`, and stopping CP-023 leaves CP-020 `running`.
+/// Both in the run set (`ProviderSet`, which the service main drives; here node.toml hosts both and the journal has
+/// no record): two supervisors, each `running` against its own provider. Stopping CP-020 leaves CP-023 `running`, and
+/// stopping CP-023 leaves CP-020 `running`.
 #[test]
 fn both_hosted_are_independent_both_ways() {
     let b = bed("both");
     let uid = own_uid(&b);
     let p23 = cp023_killable(&b, exe_digest(), uid);
     let p20 = Cp020::start(&b, exe020_digest(), uid);
-    let ([s23, s20], sups) = start_hosted(
-        |i| i == "cp-023" || i == "cp-020",
-        |spec| fast_for(&b, uid, spec),
-    );
-    assert_eq!(sups.len(), 2);
+    let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
+    set.reconcile(&journal_of(Vec::new(), false));
+    let [s23, s20] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -917,22 +931,223 @@ fn both_hosted_are_independent_both_ways() {
         Duration::from_secs(5)
     ));
     assert_eq!(s20.get(), ProviderState::Running);
-    for s in sups {
-        s.stop();
-    }
+    set.stop_all();
     assert!(p20.finish() >= 1);
     // only CP-023 hosted: CP-020 not installed, one supervisor
     let p23 = Provider::start(&b, exe_digest(), uid);
-    let ([s23, s20], sups) = start_hosted(|i| i == "cp-023", |spec| fast_for(&b, uid, spec));
-    assert_eq!(sups.len(), 1);
+    let set = provider_set(&b, uid, &["cp-023"]);
+    set.reconcile(&journal_of(Vec::new(), false));
+    let [s23, s20] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
         Duration::from_secs(5)
     ));
     assert_eq!(s20.get(), ProviderState::NotInstalled);
-    for s in sups {
-        s.stop();
-    }
+    set.stop_all();
     assert!(p23.finish() >= 1);
+}
+
+// S2.2 task 5d-b-1: the run set over a journal, and the supervisors that follow it.
+
+/// A journal double holding `frames`, read-only when `read_only`.
+struct Frames(Vec<nv_stx_journal::frame::Frame>, bool);
+
+impl Journal for Frames {
+    fn append_batch(
+        &mut self,
+        _: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, crate::journal::store::PersistError> {
+        panic!("the run set never appends");
+    }
+    fn frames(&self) -> &[nv_stx_journal::frame::Frame] {
+        &self.0
+    }
+    fn read_only(&self) -> bool {
+        self.1
+    }
+}
+
+fn journal_of(
+    frames: Vec<nv_stx_journal::frame::Frame>,
+    read_only: bool,
+) -> Arc<Mutex<dyn Journal>> {
+    Arc::new(Mutex::new(Frames(frames, read_only)))
+}
+
+/// A `0x8032` frame at `seq` of `instance` in `state`, through the one codec (`payload_version` as given).
+fn install_frame(
+    seq: u64,
+    instance: &str,
+    state: nv_stx_config::installation_record::InstallationState,
+    payload_version: u16,
+) -> nv_stx_journal::frame::Frame {
+    use nv_stx_config::installation_record::{self as irec, InstallationRecord, InstallationState};
+    let r = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x17; 16]).unwrap(),
+        instance: instance.parse().unwrap(),
+        artifact: exe_digest(),
+        generation: 1,
+        state,
+        dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
+        floor: (state == InstallationState::Revoked).then_some(1),
+    };
+    nv_stx_journal::frame::Frame {
+        flags: 0,
+        seq,
+        record_type: irec::RECORD_TYPE,
+        payload_version,
+        payload: irec::encode(&r).unwrap(),
+    }
+}
+
+/// Plan decision 1, over the agent's journal: the journal wins (an active record runs with node.toml hosting nothing;
+/// a later removal stops it with node.toml hosting it); no record ever falls back to node.toml. A1: a read-only
+/// journal, or an undecodable `0x8032` frame, yields no run set.
+#[test]
+fn s22_5db1_the_run_set_takes_the_journal_over_node_toml() {
+    use nv_stx_config::installation_record::InstallationState::{Activating, Active, Removed};
+    let none = Providers::default();
+    let both = Providers {
+        hosted: vec!["cp-023".to_owned(), "cp-020".to_owned()],
+    };
+    let rs = |frames: Vec<nv_stx_journal::frame::Frame>, ro: bool, h: &Providers| {
+        run_set(&Frames(frames, ro), h)
+    };
+    assert_eq!(
+        rs(
+            vec![
+                install_frame(3, "cp-023", Activating, 1),
+                install_frame(4, "cp-023", Active, 1)
+            ],
+            false,
+            &none
+        ),
+        Ok(RunSet::from([("cp-023", RunSource::Journal { seq: 4 })]))
+    );
+    assert_eq!(
+        rs(
+            vec![
+                install_frame(4, "cp-023", Active, 1),
+                install_frame(5, "cp-023", Removed, 1)
+            ],
+            false,
+            &both
+        ),
+        Ok(RunSet::from([("cp-020", RunSource::NodeToml)]))
+    );
+    assert_eq!(
+        rs(Vec::new(), false, &both),
+        Ok(RunSet::from([
+            ("cp-020", RunSource::NodeToml),
+            ("cp-023", RunSource::NodeToml)
+        ]))
+    );
+    // A1 DENY: never the node.toml fallback
+    assert!(
+        rs(Vec::new(), true, &both)
+            .unwrap_err()
+            .contains("read-only")
+    );
+    let mut bad = install_frame(4, "cp-023", Active, 1);
+    bad.payload = vec![0xff];
+    assert!(rs(vec![bad], false, &both).unwrap_err().contains("seq 4"));
+}
+
+/// Plan decision 1: supervisors are added and removed to match the run set. An instance entering it is supervised
+/// (`running` once its provider answers); leaving it ends supervision (`not_installed`); entering again resumes.
+#[test]
+fn s22_5db1_the_provider_set_follows_the_run_set() {
+    let b = bed("runset");
+    let uid = own_uid(&b);
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let set = provider_set(&b, uid, &[]);
+    let [s23, s20] = set.statuses();
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    set.apply(&Ok(RunSet::from([(
+        "cp-023",
+        RunSource::Journal { seq: 4 },
+    )])));
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(set.state("cp-023"), ProviderState::Running);
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    // the same run set again changes nothing
+    set.apply(&Ok(RunSet::from([(
+        "cp-023",
+        RunSource::Journal { seq: 4 },
+    )])));
+    assert_eq!(s23.get(), ProviderState::Running);
+    // out of the run set: supervision ends
+    set.apply(&Ok(RunSet::new()));
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    // back in: supervised again
+    set.apply(&Ok(RunSet::from([("cp-023", RunSource::NodeToml)])));
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    set.stop_all();
+    assert!(p23.finish() >= 1);
+}
+
+/// A1: an undecodable `0x8032` frame plus a node.toml-hosted CP-023 does not start CP-023 (nothing is dialled: the
+/// provider's serve loop sees no session); and on a running set, an unreadable journal keeps what runs and starts
+/// nothing new.
+#[test]
+fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let b = bed("a1");
+    let uid = own_uid(&b);
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let mut bad = install_frame(4, "cp-020", Active, 1);
+    bad.payload = vec![0xff];
+    let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
+    set.reconcile(&journal_of(vec![bad.clone()], false));
+    let [s23, s20] = set.statuses();
+    assert!(never_running(&s23, Duration::from_millis(600)));
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    // a 0x8032 frame of a newer payload version (S2.2 5b's desired-disabled v2) is the same refusal
+    set.reconcile(&journal_of(
+        vec![install_frame(4, "cp-023", Active, 2)],
+        false,
+    ));
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    // PRESERVE: the clean journal starts it
+    set.reconcile(&journal_of(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    ));
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // the clean journal has no cp-020 record, so node.toml's hosted decides for it: supervised, with no provider up
+    assert_eq!(s20.get(), ProviderState::Unavailable);
+    // A1 on a running set: an unreadable journal (an undecodable frame, a read-only store) stops nothing
+    set.reconcile(&journal_of(
+        vec![install_frame(4, "cp-023", Active, 1), bad],
+        false,
+    ));
+    set.reconcile(&journal_of(Vec::new(), true));
+    assert_eq!(s23.get(), ProviderState::Running);
+    assert_eq!(s20.get(), ProviderState::Unavailable);
+    // ... and starts nothing: a set that was empty stays empty
+    let fresh = provider_set(&b, uid, &["cp-023", "cp-020"]);
+    fresh.reconcile(&journal_of(Vec::new(), true));
+    assert_eq!(
+        fresh.statuses().map(|s| s.get()),
+        [ProviderState::NotInstalled, ProviderState::NotInstalled]
+    );
+    set.stop_all();
+    assert!(
+        p23.finish() >= 1,
+        "the clean journal's supervisor never reached the provider"
+    );
 }

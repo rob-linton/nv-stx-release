@@ -238,6 +238,9 @@ pub(crate) struct PackageHost {
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
+    /// S2.2 task 5d-b-1 (`super::installations`): the provider supervisors the run set drives, reconciled after every
+    /// `0x8032` append. Unset (a test's store): no supervisor is started or stopped.
+    providers: std::sync::OnceLock<Arc<super::providers::ProviderSet>>,
     inner: Mutex<Inner>,
 }
 
@@ -782,6 +785,7 @@ impl PackageHost {
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
                 HELPER_WAIT,
             ),
+            providers: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1794,6 +1798,25 @@ impl PackageHost {
     /// The node and footprint host the channel's `GET /v1/system/config` reads (set once, at agent start).
     pub(crate) fn set_channel_config(&self, c: ChannelConfig) {
         let _ = self.channel_config.set(c);
+    }
+
+    /// S2.2 task 5d-b-1: the provider supervisors an installation's `0x8032` appends reconcile (set once at start).
+    pub(crate) fn set_providers(&self, set: Arc<super::providers::ProviderSet>) {
+        let _ = self.providers.set(set);
+    }
+
+    /// See [`Self::set_providers`].
+    #[cfg(test)]
+    pub(crate) fn providers(&self) -> Option<&Arc<super::providers::ProviderSet>> {
+        self.providers.get()
+    }
+
+    /// Recomputes the run set from the host journal and matches the supervisors to it (plan decision 1; A1 on an
+    /// unreadable journal). Takes the journal's lock alone, never under `inner`. Blocking when a supervisor stops.
+    pub(crate) fn reconcile_providers(&self) {
+        if let Some(set) = self.providers.get() {
+            set.reconcile(&self.journal);
+        }
     }
 
     /// See [`Self::set_channel_config`].

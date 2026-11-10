@@ -155,6 +155,16 @@ impl FakeHelper {
             .map(|r| r.action.verb())
             .collect()
     }
+
+    /// The verbs once at least `n` requests were taken (or after 10 s, whatever they are then): an installation's
+    /// `UnitControl` start is queued after its operation settles (S2.2 task 5d-b-1).
+    fn verbs_after(&self, n: usize) -> Vec<&'static str> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.seen.lock().unwrap().len() < n && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.verbs()
+    }
 }
 
 impl Drop for FakeHelper {
@@ -389,7 +399,10 @@ fn the_idempotency_key_is_required_and_a_replay_never_mints_again() {
         assert_eq!(detail(&r), "ERR_IDEMPOTENCY_KEY_REUSED", "{s} {r}");
     }
     assert_eq!(journal_frames(&h).len(), journalled);
-    assert_eq!(helper.verbs(), ["install_release", "activate_generation"]);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
     drop(helper);
     // ALLOW across a restart: the journalled key replays the same installation ID
     drop(h);
@@ -453,9 +466,13 @@ fn an_install_journals_activating_then_active() {
             (kinds::EXT_INSTALLATION_ACTIVATED, String::new())
         ]
     );
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
     {
         let seen = helper.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert_eq!(
             seen[0].action,
             HelperAction::InstallRelease {
@@ -476,8 +493,10 @@ fn an_install_journals_activating_then_active() {
             .find(|f| f.record_type == irec::RECORD_TYPE)
             .unwrap()
             .seq;
-        assert!(seen.iter().all(|r| r.journal_seq == seq));
+        assert!(seen[..2].iter().all(|r| r.journal_seq == seq));
     }
+    // the next generation's three requests are taken before any count below is read
+    let asked_first = helper.verbs().len();
     assert!(
         d.0.join("packages/staged")
             .join(provider().to_string())
@@ -499,6 +518,7 @@ fn an_install_journals_activating_then_active() {
         (InstallationState::Active, 2)
     );
     assert_ne!(recs[3].installation_id, recs[0].installation_id);
+    assert_eq!(helper.verbs_after(asked_first + 3).len(), asked_first + 3);
     // DENY: a stale expected generation
     let (journalled, asked) = (journal_frames(&h).len(), helper.verbs().len());
     let (_, _, r) = create(
@@ -510,6 +530,120 @@ fn an_install_journals_activating_then_active() {
     assert_eq!(detail(&r), "DEP_GENERATION_CONFLICT", "{r}");
     assert_eq!(journal_frames(&h).len(), journalled);
     assert_eq!(helper.verbs().len(), asked);
+}
+
+/// S2.2 task 5d-b-1. After `active` is journalled the agent queues exactly one `UnitControl Start` of
+/// `nv-stx-provider@cp-023.socket`: `journal_seq` is the `active` record's seq (not the `activating` one the install
+/// verbs carried), `expected_release` the installed artifact, no instance token, the installation's epoch. The run set
+/// then adds CP-023's supervisor: its state leaves `not_installed` (here `unavailable`: no provider answers in the bed).
+/// DENY: a failed installation queues no start and adds no supervisor.
+#[test]
+fn s22_5db1_after_active_a_start_is_queued_with_the_active_records_seq() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let set_for = |d: &Path| {
+        let (dir, uid) = (d.to_path_buf(), fs::metadata(d).unwrap().uid());
+        Arc::new(ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        ))
+    };
+    let d = tmp("install-start");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let set = set_for(&d.0);
+    h.packages.as_ref().unwrap().set_providers(Arc::clone(&set));
+    assert!(h.packages.as_ref().unwrap().providers().is_some());
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let seqs: Vec<(u64, InstallationState)> = journal_frames(&h)
+        .iter()
+        .filter(|f| f.record_type == irec::RECORD_TYPE)
+        .map(|f| {
+            (
+                f.seq,
+                irec::decode(&f.payload, f.payload_version).unwrap().state,
+            )
+        })
+        .collect();
+    let [
+        (activating, InstallationState::Activating),
+        (active, InstallationState::Active),
+    ] = seqs[..]
+    else {
+        panic!("{seqs:?}");
+    };
+    {
+        let seen = helper.seen.lock().unwrap();
+        let start = &seen[2];
+        assert_eq!(start.journal_seq, active);
+        assert_ne!(start.journal_seq, activating);
+        assert_eq!(
+            start.expected_development_epoch,
+            seen[0].expected_development_epoch
+        );
+        assert_eq!(start.node_id, seen[0].node_id);
+        assert_ne!(start.request_id, seen[1].request_id);
+        match &start.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                assert_eq!(*op, nv_stx_config::helper::UnitOp::Start);
+                assert_eq!(*expected_release, provider());
+                assert_eq!(*instance_token, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // the request the helper reads is the wire form, with no entrypoint or path member
+        let wire: serde_json::Value = serde_json::from_slice(&start.to_json()).unwrap();
+        let mut keys: Vec<&str> = wire["action"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["expected_release", "op", "unit", "verb"]);
+    }
+    // the run set took the active record: CP-023 is supervised
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") == ProviderState::NotInstalled && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Unavailable);
+    assert_eq!(set.state("cp-020"), ProviderState::NotInstalled);
+    set.stop_all();
+    drop(helper);
+
+    // DENY: a refused install is failed{1}: no start is queued, no supervisor added
+    let d = tmp("install-start-failed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let set = set_for(&d.0);
+    h.packages.as_ref().unwrap().set_providers(Arc::clone(&set));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs(), ["install_release"]);
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
 }
 
 fn refuses_install(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
@@ -597,7 +731,10 @@ fn a_helper_refusal_journals_failed_and_a_new_create_mints_a_fresh_id() {
         ),
         (InstallationState::Active, 1, fresh)
     );
-    assert_eq!(helper.verbs(), ["install_release", "activate_generation"]);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
 }
 
 /// Refused before any queue write, each with nothing journalled: a `plugin` release for cp-023 is
