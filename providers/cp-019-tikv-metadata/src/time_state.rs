@@ -19,7 +19,10 @@
 //! [`TikvAuthority::put_node_time_status`] publishes this node's NodeTimeStatus `0x18` under the same rules: the key
 //! and the body's `node_id` are the authority's writer node (a status naming another node is refused, and an
 //! authority without a writer refuses), a test-clock status only in the bed build, and the record revision advances
-//! from the stored one in one optimistic transaction.
+//! from the stored one in one optimistic transaction. nv-stx's conditions for 0x18 (11 November 2026): a stored value
+//! is never overwritten unless it decodes at this build's version (an undecodable or newer record, own node included,
+//! is an operator alarm, never self-repaired), and readers fail closed through
+//! `records::time_state::qualified_node_status`, so a stuck record goes stale instead of holding its node Qualified.
 
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::MdError;
@@ -488,5 +491,31 @@ mod tests {
         };
         assert!(decide_node_status_put(&key, None, &broken, &ME, false).is_err());
         assert!(decide_node_status_put(&key, Some(b"junk"), &st(ME), &ME, false).is_err());
+    }
+
+    /// DENY (nv-stx's condition, 11 November 2026: never overwrite a stored value, own node included): a stored
+    /// status from a newer build (schema_version 2) is refused, not downgraded, as is an undecodable one. The v1 value
+    /// it was made from is still overwritten (PRESERVE).
+    #[test]
+    fn deny_overwriting_a_newer_version_status_even_on_the_own_node() {
+        use nv_stx_metadata::key::read_header;
+        use nv_stx_metadata::value::{decode_value, encode_value};
+        let key = node_time_status_key(&ME).unwrap();
+        let v1 = encode_time_record(&key, &st(ME), 4).unwrap();
+        let (kh, _) = read_header(&key).unwrap();
+        let mut d = decode_value(&kh, &v1, &[]).unwrap();
+        d.header.schema_version = 2;
+        let v2 = encode_value(&kh, &d.header, &d.body).unwrap();
+        let refused = decide_node_status_put(&key, Some(&v2), &st(ME), &ME, false).unwrap_err();
+        assert_eq!(
+            refused.code(),
+            MdError::from(MdCodecError::ValueMalformed("x")).code()
+        );
+        assert_eq!(
+            decide_node_status_put(&key, Some(&v1), &st(ME), &ME, false)
+                .unwrap()
+                .1,
+            5
+        );
     }
 }

@@ -514,6 +514,32 @@ pub fn check_frontier_advance(
     Ok(())
 }
 
+/// A stored NodeTimeStatus as every reader must take it (nv-stx's condition for 0x18, 11 November 2026: readers fail
+/// closed). The answer is `Some` only for a record at `key` that decodes at this build's schema version (an
+/// undecodable or newer-version value counts as not qualified), passes the production rule unless
+/// `allow_test_clock`, is Qualified, and is fresh: the reader's own qualified `now_lower_ms` is at most `max_age_ms`
+/// past the status's `upper_ms`, its interval at publication. Readers pass the policy's `evidence_max_age_ms`. A record
+/// no publisher can replace (a writer refuses to overwrite a stored value it cannot decode) therefore goes stale and
+/// never holds its node Qualified.
+#[must_use]
+pub fn qualified_node_status(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    now_lower_ms: i64,
+    max_age_ms: u32,
+    allow_test_clock: bool,
+) -> Option<NodeTimeStatus> {
+    let (s, _) = decode_time_record::<NodeTimeStatus>(key, stored?).ok()?;
+    if !allow_test_clock && s.check_production().is_err() {
+        return None;
+    }
+    if s.state != NodeTimeState::Qualified as i32 {
+        return None;
+    }
+    let age = now_lower_ms.checked_sub(s.upper_ms)?;
+    (age <= i64::from(max_age_ms)).then_some(s)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -905,5 +931,70 @@ mod tests {
         long.push(0);
         assert!(encode_time_record(&long, &status(7), 1).is_err());
         assert!(encode_time_record(k7.split_last().unwrap().1, &status(7), 1).is_err());
+    }
+
+    /// `v` re-encoded with `schema_version` 2: a record from a newer build.
+    fn newer_version(key: &[u8], v: &[u8]) -> Vec<u8> {
+        let (kh, _) = read_header(key).unwrap();
+        let mut d = decode_value(&kh, v, &[]).unwrap();
+        d.header.schema_version = 2;
+        encode_value(&kh, &d.header, &d.body).unwrap()
+    }
+
+    /// nv-stx's reader condition. ALLOW: a fresh Qualified status reads as qualified (up to exactly `max_age_ms`).
+    /// DENY (fail closed): absent, undecodable, a newer schema version, stale, Degraded, Blocked, Unqualified, a test
+    /// clock outside the bed, and a status under another node's key.
+    #[test]
+    fn a_stale_or_undecodable_node_status_reads_as_not_qualified() {
+        let k7 = node_time_status_key(&[7; 16]).unwrap();
+        let s = status(7);
+        let v = encode_time_record(&k7, &s, 3).unwrap();
+        let up = s.upper_ms;
+        let q = |stored: Option<&[u8]>, now: i64| {
+            qualified_node_status(&k7, stored, now, 300_000, false)
+        };
+        assert_eq!(q(Some(&v), up + 1_000), Some(s.clone()));
+        assert_eq!(q(Some(&v), up + 300_000), Some(s.clone()));
+        assert_eq!(q(Some(&v), up - 5), Some(s.clone()));
+        assert_eq!(q(Some(&v), up + 300_001), None, "stale");
+        assert_eq!(q(None, up), None);
+        assert_eq!(q(Some(b"junk"), up), None, "undecodable");
+        assert_eq!(q(Some(&newer_version(&k7, &v)), up), None, "newer version");
+        for state in [
+            NodeTimeStatus {
+                state: NodeTimeState::Degraded as i32,
+                ..s.clone()
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Blocked as i32,
+                block_reason: TimeBlockReason::PeerDisagreement as i32,
+                ..s.clone()
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Unqualified as i32,
+                lower_ms: 0,
+                upper_ms: 0,
+                uncertainty_ms: 0,
+                ..s.clone()
+            },
+        ] {
+            let sv = encode_time_record(&k7, &state, 1).unwrap();
+            assert_eq!(q(Some(&sv), up), None, "{state:?}");
+        }
+        let tc = NodeTimeStatus {
+            test_clock: true,
+            ..s.clone()
+        };
+        let tv = encode_time_record(&k7, &tc, 1).unwrap();
+        assert_eq!(q(Some(&tv), up), None, "test clock in production");
+        assert_eq!(
+            qualified_node_status(&k7, Some(&tv), up, 300_000, true),
+            Some(tc)
+        );
+        let k8 = node_time_status_key(&[8; 16]).unwrap();
+        assert_eq!(
+            qualified_node_status(&k8, Some(&v), up, 300_000, false),
+            None
+        );
     }
 }

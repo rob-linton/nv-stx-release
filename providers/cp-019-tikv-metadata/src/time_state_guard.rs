@@ -2,7 +2,7 @@
 //! (`read_time_state`, `cas_time_frontier`, `with_time_writer`, and `put_node_time_status` under the same rules) are
 //! CP-019-internal, and only nv-stx-storage calls them.
 //! No source outside this crate and `services/nv-stx-storage/` names them, and no source anywhere gives the time bodies
-//! a `Record` impl (which would open a scoped, typed path to families 0x0F and 0x16).
+//! a `Record` impl (which would open a scoped, typed path to families 0x0F, 0x16 and 0x18).
 //!
 //! A method cannot be re-exported under another name, so a caller elsewhere has to name it; nv-stx-storage has no
 //! library target, so a storage wrapper cannot hand it on. The scan covers every non-test `.rs` file of the
