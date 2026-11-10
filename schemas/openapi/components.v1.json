@@ -314,7 +314,7 @@
         "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
         "properties": {
           "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-          "kind": { "type": "string", "enum": ["upload_complete"] },
+          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation"] },
           "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
           "target": {
             "type": "object",
@@ -352,6 +352,40 @@
         "required": ["operations"],
         "properties": {
           "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/Operation" } }
+        }
+      },
+      "InstallationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "properties": {
+          "release": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_digest"],
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "package_id": { "description": "Refused (unsupported_feature): registration is not served" },
+              "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
+            }
+          },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "expected_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "desired_state": { "type": "string" },
+          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "resources": { "description": "Refused (unsupported_feature)" }
+        }
+      },
+      "InstallationAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "required": ["installation_id", "operation", "warnings"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },
       "KeyView": {

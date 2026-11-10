@@ -474,8 +474,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
                 "DEP_",
                 0x13,
-                // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25, then DEP_MODE_EPOCH_STALE (27), code first
-                27,
+                // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25, then DEP_MODE_EPOCH_STALE (27), code first,
+                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5)
+                28,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),

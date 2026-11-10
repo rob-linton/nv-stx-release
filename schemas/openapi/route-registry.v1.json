@@ -1016,6 +1016,41 @@
       }
     },
     {
+      "operation": "system.plugin_installations.create",
+      "method": "POST",
+      "path_template": "/v1/system/plugin-installations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 25,
+      "request_schema": "InstallationCreate",
+      "response_schema": "InstallationAccepted",
+      "openapi": {
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "success": {
+          "status": 202,
+          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 422, 500, 501, 503]
+      }
+    },
+    {
       "operation": "operations.list",
       "method": "GET",
       "path_template": "/v1/operations",

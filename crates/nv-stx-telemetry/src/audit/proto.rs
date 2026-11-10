@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 786435, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -570,6 +570,15 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00080004 `ext.installation.activating` (SEAM-16).
+        #[prost(message, tag = "524292")]
+        ExtInstallationActivating(super::ExtInstallationChange),
+        /// 0x00080005 `ext.installation.activated` (SEAM-16).
+        #[prost(message, tag = "524293")]
+        ExtInstallationActivated(super::ExtInstallationChange),
+        /// 0x00080006 `ext.installation.failed` (SEAM-16).
+        #[prost(message, tag = "524294")]
+        ExtInstallationFailed(super::ExtInstallationChange),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -1050,6 +1059,24 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
+/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationChange {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` (SHA-256 of the canonical manifest).
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation being activated.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
+    #[prost(string, tag = "4")]
+    pub code: String,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

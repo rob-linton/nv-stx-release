@@ -72,6 +72,12 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
+//! - `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
+//!   S1.7 PR-2): `POST /v1/system/plugin-installations` with the v1 `InstallationCreate` body (desired state
+//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance must be a SEAM-19
+//!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
+//!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
+//!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
 //! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
 //!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
@@ -95,6 +101,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -164,6 +171,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
+     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
@@ -252,6 +260,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "plugins uploads delete",
         "system.plugin_packages.uploads.delete",
     ),
+    ("plugins install", "system.plugin_installations.create"),
     ("console bindings show", "system.console_bindings.get"),
     ("login", "auth.sessions.create"),
     ("logout", "auth.sessions.delete_current"),
@@ -286,6 +295,18 @@ pub(crate) enum Command {
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
+    /// PR-2): `POST /v1/system/plugin-installations`.
+    Install {
+        /// The staged artifact, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// A `HOSTABLE_PROVIDERS` entry.
+        instance: String,
+        /// The generation the caller expects current (default 0).
+        expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `capabilities show` (S6-R5): `GET /v1/capabilities`.
@@ -893,6 +914,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
+        | Command::Install { .. }
         | Command::Search(_)
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
@@ -1082,6 +1104,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
+    let (mut instance, mut expected_generation) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -1131,6 +1155,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--instance" => &mut instance,
+            "--expected-generation" => &mut expected_generation,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1145,23 +1171,31 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             return Err(format!("{a} given twice"));
         }
     }
+    let installing = matches!(words.as_slice(), ["plugins", "install", _]);
+    if !installing && (instance, expected_generation) != (None, None) {
+        return Err(
+            "--instance and --expected-generation belong to `plugins install` only".to_owned(),
+        );
+    }
     let update = (file, if_match, key);
-    // WP-D3-22 task 3: `system observability validate` takes --file; S0.7 WP-M0-07 task 7: the account verbs take the key
+    // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
+    // account verbs take the key
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
     // S4.22 S1: `system observability apply` takes all three
     let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
-    let account_verb = matches!(
-        words.as_slice(),
-        ["accounts", "create"] | ["accounts", "disable", _]
-    );
+    let keyed_verb = installing
+        || matches!(
+            words.as_slice(),
+            ["accounts", "create"] | ["accounts", "disable", _]
+        );
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
-        && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !account_verb))
+        && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
              `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `accounts create` and `accounts disable`"
+             `plugins install`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
@@ -1343,6 +1377,51 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["plugins", "install", artifact], None) => {
+            let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string();
+            let Some(i) = instance else {
+                return Err("plugins install needs --instance <cp-NNN>".to_owned());
+            };
+            // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
+            let instance = nv_stx_config::helper::HostedInstance::from_str(i)
+                .map_err(|_| format!("--instance {i} is not a hosted provider instance"))?
+                .as_str()
+                .to_owned();
+            // the SEAM-17 owner's ruling of 10 November 2026: absent is 0; a canonical decimal otherwise
+            let expected_generation = match expected_generation {
+                None => 0,
+                Some(g) => g
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| {
+                        g.bytes().all(|b| b.is_ascii_digit()) && (g == "0" || !g.starts_with('0'))
+                    })
+                    .ok_or_else(|| {
+                        format!("--expected-generation {g} is not a decimal generation")
+                    })?,
+            };
+            let key = update
+                .2
+                .map(|k| {
+                    nv_stx_mgmt_api::package::idempotency(k)
+                        .map(str::to_owned)
+                        .map_err(|_| {
+                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                                .to_owned()
+                        })
+                })
+                .transpose()?;
+            Command::Install {
+                artifact,
+                instance,
+                expected_generation,
+                key,
+            }
+        }
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
@@ -1378,7 +1457,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system observability show`, `config show`, `me show`, `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
-                 `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
+                 `plugins uploads show|delete <upload_id>`, \
+                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -2128,6 +2208,32 @@ pub(crate) fn run_paced(
         }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
+        // S1.7 PR-2: the v1 InstallationCreate body, under the caller's key or one from the OS CSPRNG
+        Command::Install {
+            artifact,
+            instance,
+            expected_generation,
+            key,
+        } => {
+            payload = match install_body(artifact, instance, *expected_generation) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(install_replay_line(
+                &key,
+                artifact,
+                instance,
+                *expected_generation,
+            ));
+            (client.install_head(&key, payload.len()), true)
+        }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }
@@ -2216,6 +2322,34 @@ pub(crate) fn run_paced(
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.
+pub(crate) fn install_body(
+    artifact: &str,
+    instance: &str,
+    expected_generation: u64,
+) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "release": {"artifact_digest": artifact},
+        "target_instance": instance,
+        "expected_generation": expected_generation.to_string(),
+        "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
+    }))
+    .ok()
+}
+
+/// The stderr line a failed `plugins install` ends with: the key and the command that replays it (SEAM-20 §3.26).
+pub(crate) fn install_replay_line(
+    key: &str,
+    artifact: &str,
+    instance: &str,
+    expected_generation: u64,
+) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
+         --expected-generation {expected_generation} --idempotency-key {key})"
+    )
 }
 
 /// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the
