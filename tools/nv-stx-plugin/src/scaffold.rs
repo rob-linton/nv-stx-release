@@ -914,18 +914,21 @@ mod tests {
             );
         }
         let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
-        let hooks: Vec<&str> = file(&f, "src/main.rs")
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("#[hook("))
-            .collect();
-        assert!(!hooks.is_empty(), "harness: the template declares hooks");
-        for h in hooks {
-            assert!(
-                source.lines().any(|l| l.trim() == h),
-                "plugins/cp-007-validator/src/main.rs no longer declares the template's {h}"
-            );
-        }
+        let hooks = |text: &str| -> std::collections::BTreeSet<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("#[hook("))
+                .map(str::to_owned)
+                .collect()
+        };
+        let rendered = hooks(file(&f, "src/main.rs"));
+        assert!(!rendered.is_empty(), "harness: the template declares hooks");
+        // exactly the template's hooks: none dropped, and none the manifest does not list
+        assert_eq!(
+            hooks(&source),
+            rendered,
+            "plugins/cp-007-validator/src/main.rs declares other hooks than the template's"
+        );
     }
 
     #[test]
