@@ -58,6 +58,7 @@ use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId, UploadId,
 };
+use nv_stx_types::io_capability::IoCapabilityFields;
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::InstanceRef;
@@ -125,6 +126,8 @@ pub(crate) mod writer_lock;
 mod credits;
 mod currency;
 pub(crate) mod entropy;
+// S4.6 slice 3: fingerprint first, the proof that alone opens a presented writer-lock token (SEAM-06 INV-LK-17)
+pub(crate) mod lock_fp;
 // D9 S1.13 bed evidence: SEAM-05 §3.29 W6 failpoints that leave a PUT or DELETE commit undetermined, armed by key prefix
 // (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
 #[cfg(feature = "data-path")]
@@ -312,6 +315,10 @@ pub(crate) enum AdmitCheck {
     ClaimDecode,
     /// b.
     Capability,
+    /// b1: the verified token's SEAM-05 `io` did not decode (S4.6 slice 3).
+    IoFields,
+    /// b2: a PUT's presented lock token and the token's io fingerprint do not match (S4.6 slice 3).
+    LockToken,
     /// d.
     Revalidate,
     /// d2.
@@ -619,6 +626,12 @@ pub(crate) struct Admitted {
     /// The `Dispatch`'s `TransportPlan.digest_alg` (validate_dispatch held CRC-32C to a Put target with eligible
     /// evidence, and validate_envelope to bit 18 negotiated): the permit's algorithm must be it.
     pub(crate) digest_alg: u32,
+    /// S4.6 slice 3: a PUT's presented lock token, matched by fingerprint with the token's io before anything opened
+    /// it; `None` for an unlocked PUT and every other target.
+    pub(crate) lock: Option<lock_fp::LockFpMatched>,
+    /// S4.6 slice 3: the writer lock the PUT publishes under, set by the handler once it opened `lock` (SEAM-06 §3.9);
+    /// `None` until then and for an unlocked PUT.
+    pub(crate) writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
 }
 
 /// The target an admitted `Dispatch` names, by kind (D9-3 plan §4). Not `Copy`: a PUT carries its metadata.
@@ -1116,6 +1129,13 @@ pub(crate) fn admit(
         Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_DELETE_TAGGING => {
             Some(authority::op::DELETE_OBJECT_TAGGING)
         }
+        // S4.6 Object Lock slice 1: PutObjectLegalHold 44, GetObjectLegalHold 45
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_LEGAL_HOLD => {
+            Some(authority::op::PUT_OBJECT_LEGAL_HOLD)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+            Some(authority::op::GET_OBJECT_LEGAL_HOLD)
+        }
         Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
@@ -1165,8 +1185,18 @@ pub(crate) fn admit(
     // grant
     // S4.6: a tag write carries an ObjectMetadata token, ops exactly TAG (SEAM-14 kind 14, nv-stx7's OK), paid from a
     // Write grant
+    // S4.6 Object Lock slice 1: a legal-hold write carries an ObjectMetadata token of exactly LEGAL_HOLD (Write grant),
+    // its read an ObjectRead token of READ (Read grant; the SEAM-14 owner's condition 3)
+    let meta_op = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Metadata(t)) => t.op,
+        _ => 0,
+    };
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_PUT_LEGAL_HOLD {
+        (CapOps::LEGAL_HOLD, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        (CapOps::READ, CreditClass::Read)
     } else if metadata {
         (CapOps::TAG, CreditClass::Write)
     } else if complete {
@@ -1205,9 +1235,44 @@ pub(crate) fn admit(
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
-    if metadata && cap.header().kind != CapKind::ObjectMetadata {
+    // S4.6 Object Lock slice 1: a legal-hold read only with an ObjectRead token, never a LEGAL_HOLD (or TAG) one
+    let metadata_kind = if meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        CapKind::ObjectRead
+    } else {
+        CapKind::ObjectMetadata
+    };
+    if metadata && cap.header().kind != metadata_kind {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
+    // S4.6 slice 3 (SEAM-05 io, struct 0x0501): the verified token's io is decoded strictly, so an unknown code or
+    // version, a bad presence byte or a short or trailing form is refused here, before any token work
+    let io_fields = match cap.body().io.as_deref() {
+        None => None,
+        Some(bytes) => Some(
+            IoCapabilityFields::from_cbe_slice(bytes)
+                .map_err(|_| capability_invalid(AdmitCheck::IoFields))?,
+        ),
+    };
+    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token is compared in
+    // constant time with the io fingerprint before anything opens it; any other target presents none
+    let presented_token: &[u8] = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Put(t)) => &t.lock_token,
+        _ => &[],
+    };
+    let lock = lock_fp::match_put_lock(
+        presented_token,
+        io_fields.as_ref().and_then(|f| f.lock_token_fp.as_ref()),
+    )
+    .map_err(|case| {
+        // SEAM-18 INV-TEL-10: only the case, never the token, a fingerprint or a hash
+        tracing::debug!(case = case.case(), "exec: PUT lock token refused");
+        refused(
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+            false,
+        )
+    })?;
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
     let token = d.capability.clone();
     // SEAM-02 INV-DM-09: (d) a claim is re-validated and a fresh context minted, never converted
@@ -1462,5 +1527,7 @@ pub(crate) fn admit(
             .transport
             .as_ref()
             .map_or(nv_stx_rpc::exec::DIGEST_SHA256, |p| p.digest_alg),
+        lock,
+        writer: None,
     })))
 }

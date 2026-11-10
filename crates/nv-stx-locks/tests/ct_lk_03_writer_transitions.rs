@@ -1,5 +1,6 @@
-// CT-LK-03 of SEAM-06 (writer-lock transition table, §3.7, unit; the acquire/heartbeat/release rows of this slice) and
-// the unit part of CT-LK-08 (an orphaned lock is never reactivated by a heartbeat; INV-LK-06, INV-LK-07). Each
+// CT-LK-03 of SEAM-06 (writer-lock transition table, §3.7, unit; the acquire/heartbeat/release rows, and slice 3's
+// orphaning, owner reconcile and administrative break) and the unit part of CT-LK-08 (an orphaned lock is never
+// reactivated by a heartbeat, and orphaning needs an unchanged seq over local elapsed time; INV-LK-06, -07, -36). Each
 // refusal is compared with its registered LK_* code (SEAM-06 §6.2).
 #![allow(
     clippy::unwrap_used,
@@ -12,7 +13,8 @@ use nv_stx_locks::time::UnixMillis;
 use nv_stx_locks::writer::FORMAT_VERSION;
 use nv_stx_locks::{
     AcquireRequest, ClientSessionLabel, LkRefusal, LockIdentity, LockKind, LockTokenPayload,
-    Transition, WriterLockRecord, WriterLockState, acquire, heartbeat, release,
+    ReconcileRequest, Transition, WriterLockRecord, WriterLockState, acquire, break_lock,
+    heartbeat, orphan, reconcile, release,
 };
 use nv_stx_types::generation::{LockPolicyGeneration, LockTokenKeyGeneration, NamespaceEpoch};
 use nv_stx_types::id::{BucketId, LockSessionId, NamespaceId, PrincipalId, TenantId};
@@ -392,6 +394,224 @@ fn ct_lk_03_client_session_label_is_bounded_and_redacted() {
     let dbg = format!("{l:?}");
     assert!(!dbg.contains("secret-host"));
     assert!(dbg.contains("len=11"));
+}
+
+// ---- slice 3: orphaning by observation, owner reconcile and administrative break (§3.7, §3.11) ----
+
+const ORPHAN_AFTER: u64 = 60_000;
+
+/// The lock after `orphan` with an observation of its own seq and revision, `ORPHAN_AFTER` ms old.
+fn orphaned(who: u8, sess: u8) -> WriterLockRecord {
+    let rec = acquired(who, sess);
+    let t = orphan(
+        &rec,
+        rec.heartbeat_seq,
+        rec.record_revision,
+        ORPHAN_AFTER,
+        at(5_000),
+    )
+    .unwrap();
+    assert!(t.changed);
+    t.record
+}
+
+fn reconcile_req<'a>(who: u8, presented: &'a LockTokenPayload, sess: u8) -> ReconcileRequest<'a> {
+    ReconcileRequest {
+        caller: principal(who),
+        presented,
+        session: session(sess),
+        idempotency_key_digest: [0xEE; 32],
+        namespace_epoch: epoch(EPOCH),
+        lock_policy_generation: LockPolicyGeneration::FIRST,
+        token_key_generation: LockTokenKeyGeneration::FIRST,
+        now: at(6_000),
+    }
+}
+
+/// CT-LK-08 (INV-LK-36): ALLOW an active lock seen at the same `heartbeat_seq` and revision for at least
+/// `orphan_after_ms` of local elapsed time becomes orphaned with its counter and session kept. DENY (unchanged, nothing
+/// to write): too early by 1 ms, another seq (a heartbeat since), another revision (any other write since), a lock
+/// that is not active.
+#[test]
+fn ct_lk_08_orphan_needs_an_unchanged_seq_and_revision_for_orphan_after() {
+    let rec = acquired(ALICE, 1);
+    let t = orphan(&rec, 0, rec.record_revision, ORPHAN_AFTER, at(5_000)).unwrap();
+    assert!(t.changed);
+    assert_eq!(t.record.state, WriterLockState::Orphaned);
+    assert_eq!(t.record.fencing_counter, rec.fencing_counter);
+    assert_eq!(t.record.owner_session, rec.owner_session);
+    assert_eq!(t.record.record_revision, rec.record_revision + 1);
+    assert_eq!(t.record.state_changed_at, at(5_000));
+    for (seq, rev, elapsed, why) in [
+        (0, rec.record_revision, ORPHAN_AFTER - 1, "too early"),
+        (1, rec.record_revision, ORPHAN_AFTER, "a heartbeat since"),
+        (
+            0,
+            rec.record_revision + 1,
+            ORPHAN_AFTER,
+            "another write since",
+        ),
+    ] {
+        let t = orphan(&rec, seq, rev, elapsed, at(5_000)).unwrap();
+        assert!(!t.changed, "{why}");
+        assert_eq!(t.record, rec, "{why}");
+    }
+    let o = t.record;
+    let again = orphan(&o, o.heartbeat_seq, o.record_revision, u64::MAX, at(6_000)).unwrap();
+    assert!(!again.changed, "an orphaned lock is not orphaned again");
+    let mut released = rec.clone();
+    released.state = WriterLockState::Released;
+    assert!(
+        !orphan(&released, 0, released.record_revision, u64::MAX, at(6_000))
+            .unwrap()
+            .changed
+    );
+}
+
+/// CT-LK-03 row "orphaned → reconcile reactivate": ALLOW the owner presenting the old token reactivates: active,
+/// counter + 1, the new session, seq reset, the old token no longer heartbeats (fenced) and the new one does; the same
+/// idempotency key again is a replay. DENY: another principal (held), the old token with another session, counter or
+/// epoch (fenced), an active lock (held), a released lock (fenced), a recovery-blocked one.
+#[test]
+fn ct_lk_03_owner_reconciles_an_orphaned_lock_and_nobody_else_can() {
+    let rec = orphaned(ALICE, 1);
+    let old = token_of(&rec);
+    let t = reconcile(&rec, &reconcile_req(ALICE, &old, 9)).unwrap();
+    assert!(t.changed);
+    let r = &t.record;
+    assert_eq!(r.state, WriterLockState::Active);
+    assert_eq!(r.fencing_counter.get(), rec.fencing_counter.get() + 1);
+    assert_eq!(r.owner_session, session(9));
+    assert_eq!(r.owner_principal, principal(ALICE));
+    assert_eq!(r.heartbeat_seq, 0);
+    assert_eq!(r.record_revision, rec.record_revision + 1);
+    // INV-LK-07: the old token is fenced on the reactivated lock; the new one heartbeats
+    expect_err(
+        heartbeat(r, &old, principal(ALICE), epoch(EPOCH), at(7_000)),
+        LkRefusal::Fenced,
+        "LK_FENCED",
+    );
+    assert!(heartbeat(r, &token_of(r), principal(ALICE), epoch(EPOCH), at(7_000)).is_ok());
+    // the same request again is a replay of the reactivated lock, nothing to write
+    let replay = reconcile(r, &reconcile_req(ALICE, &old, 10)).unwrap();
+    assert!(!replay.changed);
+    assert_eq!(&replay.record, r);
+
+    // DENY: another principal presenting the owner's token
+    expect_err(
+        reconcile(&rec, &reconcile_req(BOB, &old, 9)),
+        LkRefusal::LockHeld,
+        "LK_LOCK_HELD",
+    );
+    // DENY: the old token with another session, counter or epoch
+    let mut other_session = old;
+    other_session.lock_session_id = session(2);
+    let mut other_counter = old;
+    other_counter.fencing_counter = nv_stx_types::generation::FencingCounter::new(5).unwrap();
+    let mut other_epoch = old;
+    other_epoch.namespace_epoch = epoch(EPOCH + 1);
+    for bad in [other_session, other_counter, other_epoch] {
+        expect_err(
+            reconcile(&rec, &reconcile_req(ALICE, &bad, 9)),
+            LkRefusal::Fenced,
+            "LK_FENCED",
+        );
+    }
+    // DENY: an active (not orphaned) lock is held, even for its owner with its own token
+    let active = acquired(ALICE, 1);
+    expect_err(
+        reconcile(&active, &reconcile_req(ALICE, &token_of(&active), 9)),
+        LkRefusal::LockHeld,
+        "LK_LOCK_HELD",
+    );
+    let mut released = rec.clone();
+    released.state = WriterLockState::Released;
+    expect_err(
+        reconcile(&released, &reconcile_req(ALICE, &old, 9)),
+        LkRefusal::Fenced,
+        "LK_FENCED",
+    );
+    let mut blocked = rec.clone();
+    blocked.state = WriterLockState::RecoveryBlocked;
+    expect_err(
+        reconcile(&blocked, &reconcile_req(ALICE, &old, 9)),
+        LkRefusal::LockRecoveryBlocked,
+        "LK_LOCK_RECOVERY_BLOCKED",
+    );
+}
+
+/// CT-LK-03 row "orphaned → administrative-break" (INV-LK-08): ALLOW a break naming the current counter releases the
+/// orphaned lock with counter + 1; the next acquire starts above it and the broken owner's token is fenced. DENY: another
+/// expected counter (fenced), an active lock (held), a released one (fenced), a recovery-blocked one.
+#[test]
+fn ct_lk_03_break_releases_an_orphaned_lock_naming_its_counter_only() {
+    let rec = orphaned(ALICE, 1);
+    let c = rec.fencing_counter.get();
+    let t = break_lock(&rec, c, at(6_000)).unwrap();
+    assert!(t.changed);
+    assert_eq!(t.record.state, WriterLockState::Released);
+    assert_eq!(t.record.fencing_counter.get(), c + 1);
+    assert_eq!(t.record.record_revision, rec.record_revision + 1);
+    let next = acquire(Some(&t.record), 0, &req(BOB, 2, 2)).unwrap();
+    assert_eq!(next.record.fencing_counter.get(), c + 2);
+    expect_err(
+        release(
+            &t.record,
+            &token_of(&rec),
+            principal(ALICE),
+            epoch(EPOCH),
+            at(7_000),
+        ),
+        LkRefusal::Fenced,
+        "LK_FENCED",
+    );
+    for wrong in [c - 1, c + 1, 0] {
+        expect_err(
+            break_lock(&rec, wrong, at(6_000)),
+            LkRefusal::Fenced,
+            "LK_FENCED",
+        );
+    }
+    let active = acquired(ALICE, 1);
+    expect_err(
+        break_lock(&active, active.fencing_counter.get(), at(6_000)),
+        LkRefusal::LockHeld,
+        "LK_LOCK_HELD",
+    );
+    expect_err(
+        break_lock(&t.record, t.record.fencing_counter.get(), at(7_000)),
+        LkRefusal::Fenced,
+        "LK_FENCED",
+    );
+    let mut blocked = rec.clone();
+    blocked.state = WriterLockState::RecoveryBlocked;
+    expect_err(
+        break_lock(&blocked, c, at(6_000)),
+        LkRefusal::LockRecoveryBlocked,
+        "LK_LOCK_RECOVERY_BLOCKED",
+    );
+}
+
+/// CT-LK-34: an unknown record is held for orphan, reconcile and break alike.
+#[test]
+fn ct_lk_34_unknown_record_is_held_for_orphan_reconcile_and_break() {
+    let mut rec = orphaned(ALICE, 1);
+    let tok = token_of(&rec);
+    rec.state = WriterLockState::Unknown(9);
+    assert_eq!(
+        orphan(&rec, 0, rec.record_revision, u64::MAX, at(1)).unwrap_err(),
+        LkRefusal::UnsupportedRecord
+    );
+    expect_err(
+        reconcile(&rec, &reconcile_req(ALICE, &tok, 9)),
+        LkRefusal::UnsupportedRecord,
+        "LK_UNSUPPORTED_RECORD",
+    );
+    expect_err(
+        break_lock(&rec, rec.fencing_counter.get(), at(1)),
+        LkRefusal::UnsupportedRecord,
+        "LK_UNSUPPORTED_RECORD",
+    );
 }
 
 #[test]

@@ -38,7 +38,7 @@ use nv_stx_locks::TimeQuality;
 use nv_stx_types::id::KeyAuthorityId;
 use zeroize::Zeroizing;
 
-use super::layout::{InfraLayoutV1, LineageV1, NamespaceLayoutV1};
+use super::layout::{InfraLayoutV1, LineageV1, NamespaceLayoutV1, RecordBytes};
 use super::{
     BUNDLE_MAX, BundleEncodeError, BundleHeader, MAX_SECTIONS, SCOPE_AUTHORITY, SCOPE_NAMESPACE,
     SECTION_ESCROW, SECTION_INFRA, SECTION_NAMESPACE, SectionEntry, assemble_bundle, seal_section,
@@ -53,6 +53,8 @@ use crate::seal::manifest::{
 use crate::seal::shamir::{self, MAX_SHARES, SHARE_LEN, ShamirError, Share};
 use crate::secret_memory::{FdReadError, SecretArena, SecretSlot, read_inherited_fd_into};
 use crate::state::ausk::{AUSK_SLOT_LEN, AuthoritySigner};
+use crate::state::codec::Record as _;
+use crate::state::families::{Family, authority_key};
 use crate::state::store::{OpenOptions, STORE_FILE, SekSource, Store, StoreError};
 
 /// Why an export was refused: a stable class ([`ExportRefusalKind::as_str`]).
@@ -354,11 +356,11 @@ impl fmt::Debug for ExportedBundle {
 
 /// One SEK generation, in a slot of the export's locked, non-dumpable SEK arena (SEAM-22 INV-KMS-31; the slot keeps
 /// the mapping alive and is zeroized when it drops).
-type SekKey = (u32, SecretSlot);
+pub(super) type SekKey = (u32, SecretSlot);
 
 /// The SEK generations opened from the manifest's escrow under ARR: the newest and the older ones.
-struct EscrowedSek {
-    newest: SekKey,
+pub(super) struct EscrowedSek {
+    pub(super) newest: SekKey,
     older: Vec<SekKey>,
 }
 
@@ -383,7 +385,7 @@ impl SekSource for EscrowedSek {
 }
 
 /// Runs `f` on the 32-byte key in `slot`.
-fn with_key<R>(
+pub(super) fn with_key<R>(
     slot: &SecretSlot,
     f: impl FnOnce(&[u8; KEY_LEN]) -> Result<R, ExportRefusal>,
 ) -> Result<R, ExportRefusal> {
@@ -396,7 +398,7 @@ fn with_key<R>(
 
 /// Decodes the shares, refuses a repeated index or too few of them, and rebuilds ARR into a slot of `arena`. The
 /// commitment check is the existing `combine_verified` one against the manifest's `arr_commitment`.
-fn rebuild_arr(
+pub(super) fn rebuild_arr(
     m: &UnsealManifest,
     shares: &[SecretSlot],
     arena: &SecretArena,
@@ -516,7 +518,10 @@ fn open_escrow(
 
 /// Every SEK escrow and the canary, opened under ARR; the newest generation is current. Each SEK generation is
 /// unwrapped straight into a slot of a locked arena of its own (SEAM-22 INV-KMS-31).
-fn open_seks(arr: &SecretSlot, m: &UnsealManifest) -> Result<EscrowedSek, ExportRefusal> {
+pub(super) fn open_seks(
+    arr: &SecretSlot,
+    m: &UnsealManifest,
+) -> Result<EscrowedSek, ExportRefusal> {
     // SEAM-22 INV-KMS-31: the SEK arena is locked before any SEK byte exists; refused, the export holds no SEK.
     let sek_arena = SecretArena::new(m.sek_escrows.len().max(1).saturating_mul(KEY_LEN), KEY_LEN)
         .map_err(|e| internal(&format!("SEK arena: {e}")))?;
@@ -593,7 +598,8 @@ fn entry(kind: u16, scope: u16, tenant: Id16, namespace: Id16) -> SectionEntry {
     }
 }
 
-/// The namespace plaintexts of the snapshot, layout 1, with their table entries.
+/// The namespace plaintexts of the snapshot, layout 2 (layout 1's summary body, then the namespace's store records,
+/// which a restore re-seals), with their table entries.
 fn namespace_sections(
     snap: &crate::state::store::BackupSnapshot,
 ) -> Result<Vec<(SectionEntry, Vec<u8>)>, ExportRefusal> {
@@ -610,25 +616,15 @@ fn namespace_sections(
         let scope = ns.domain.scope;
         let tenant = Id16(*scope.tenant.as_bytes());
         let namespace = Id16(*scope.namespace.as_bytes());
-        // Layout 1 carries one security domain per namespace; a namespace-wide purpose names none (SEAM-15 §3.3), so
-        // a restore re-derives each lineage's domain from its purpose and this field.
+        // The summary body names one security domain, or none (all zero) when the namespace has none or several; in
+        // layout 2 the records carry every lineage's own domain, so a restore never derives one from this field.
         let mut sds = ns.domain.security_domains.iter();
-        let sd = sds.next().copied();
-        if sds.next().is_some() {
-            return Err(refuse(
-                Layout,
-                "a namespace with more than one security domain needs layout 2",
-            ));
-        }
+        let sd = match (sds.next().copied(), sds.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        };
         let mut lineages = Vec::with_capacity(ns.lineages.len());
         for (lineage, versions) in &ns.lineages {
-            if lineage.domain.security_domain().is_some() && lineage.domain.security_domain() != sd
-            {
-                return Err(refuse(
-                    Layout,
-                    "a lineage outside the namespace's security domain",
-                ));
-            }
             let mut vs = Vec::with_capacity(versions.len());
             for v in versions {
                 vs.push((v.key.version().get(), v.state as u16));
@@ -644,6 +640,7 @@ fn namespace_sections(
             namespace_id: namespace,
             security_domain_id: sd.map_or(Id16::ZERO, |s| Id16(*s.as_bytes())),
             lineages,
+            records: ns.records.clone(),
         }
         .encode()
         .map_err(|e| internal(&format!("namespace plaintext: {e}")))?;
@@ -778,6 +775,15 @@ pub fn export_bundle(
         // The store has no member family (0x02) yet: no member history to carry.
         members: Vec::new(),
         revocation_seq: snap.revocation_seq,
+        // layout 2: the authority's own fields (trust domain, custody, admitted transport) travel with it
+        records: vec![RecordBytes {
+            family: Family::Authority.code(),
+            key: authority_key(),
+            value: Zeroizing::new(
+                a.to_record_bytes()
+                    .map_err(|e| internal(&format!("authority record: {e}")))?,
+            ),
+        }],
     }
     .encode()
     .map_err(|e| internal(&format!("infrastructure plaintext: {e}")))?;
@@ -865,4 +871,4 @@ pub fn export_bundle(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

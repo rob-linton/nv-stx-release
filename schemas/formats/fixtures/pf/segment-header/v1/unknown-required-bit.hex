@@ -1,7 +1,7 @@
-# required_features bit 0: no segment bit is defined in v1
+# required_features bit 1: bit 0 (RECYCLED) is the only segment bit defined
 # expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 53 45 47                            # magic
-01 00 C0 00 01 00 00 00 00 00 00 00                # segment_format_version 1, fixed_len 192, required_features 0x00000001, optional_features 0
+01 00 C0 00 02 00 00 00 00 00 00 00                # segment_format_version 1, fixed_len 192, required_features 0x00000002, optional_features 0
 00 10 00 00 00 00 01 00 00 00 00 00                # record_alignment 4096, check_block_size 65536, reserved 0
 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03    # pool_id
@@ -259,4 +259,4 @@
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
 00 00 00 00 00 00 00 00 00 00 00 00                #   (cont.)
-07 9D BC 7C                                        # crc32c over bytes 0..4092
+C3 ED 47 72                                        # crc32c over bytes 0..4092

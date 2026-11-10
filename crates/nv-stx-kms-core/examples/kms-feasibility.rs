@@ -3686,6 +3686,8 @@ fn infra_plaintext(
         // Members, history only: this single-member tool has one.
         members: vec![(member, node)],
         revocation_seq: ks.revocation_seq,
+        // layout 1: the tool carries no store records
+        records: Vec::new(),
     }
     .encode()
     .map_err(|e| e.to_string())
@@ -3708,6 +3710,7 @@ fn namespace_plaintext(ks: &KeyState) -> Result<Vec<u8>, String> {
             purpose: KeyPurpose::ObjectRecord.code(),
             versions,
         }],
+        records: Vec::new(),
     }
     .encode()
     .map_err(|e| e.to_string())
