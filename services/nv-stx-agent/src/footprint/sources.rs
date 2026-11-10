@@ -97,8 +97,9 @@ pub(super) fn parse_io_wbytes(text: &str) -> Reading<u64> {
     Ok(total)
 }
 
-/// One `smaps_rollup` line (`Rss:` or `Pss:`), `<n> kB`, in bytes.
-pub(super) fn parse_smaps_bytes(text: &str, key: &str) -> Reading<u64> {
+/// One `smaps_rollup` line (`Rss:` or `Pss:`), `<n> kB`, in bytes. Also read by `GET /v1/system/metrics`
+/// (`crate::mgmt::metrics_read`), so the footprint and the exposition parse one way.
+pub(crate) fn parse_smaps_bytes(text: &str, key: &str) -> Reading<u64> {
     let mut found = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(key) {

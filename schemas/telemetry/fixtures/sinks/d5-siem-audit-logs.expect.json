@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"TEL_AUDIT_SINK_UNQUALIFIED","path":"sinks[0]","basis":"S2 (iii): audit (P2) never shares a sink with a best-effort plane, here logs (SEAM-18 §3.29), even on a durable R2 kind"}
