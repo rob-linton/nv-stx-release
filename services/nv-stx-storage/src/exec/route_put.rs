@@ -593,12 +593,12 @@ where
 {
     use super::bench_ack::READ_BARRIER;
     use super::put::Early;
-    let (_, bucket) = put.read_scope();
+    let (scope, bucket) = put.read_scope();
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
     put.set_object_meta(bench.ack.object_meta());
     let eligible = put.early_eligible();
     let slot = if eligible {
-        bench.start(bucket, put.key_bytes(), put.staging_lease())
+        bench.start(&scope, bucket, put.key_bytes(), put.staging_lease())
     } else {
         None
     };
@@ -607,8 +607,12 @@ where
         bench.ack.fell_back();
     }
     let Some(slot) = slot else {
-        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
-        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key); q90 Q3
+        // review HIGH: and after the other nodes' answered PUTs of its bucket, so a conditional PUT decides on their
+        // heads (If-None-Match / If-Match on another node), never on a view missing them
+        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER)
+            && super::bench_ack::cross_node_barrier(&bench.ack, &scope, bucket)
+        {
             return BenchStep::Normal;
         }
         return BenchStep::Done(Err(failure(
@@ -994,6 +998,9 @@ pub(crate) fn tso_ns(ts: u64) -> i64 {
 pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
     let at = tso_ns(ts);
     COMMIT_CLOCK.observe(at);
+    // q90 Q2: every order stamp raises the floor of the places taken after it
+    #[cfg(feature = "bed-config-source")]
+    super::node_window::saw_tso(ts);
     at
 }
 

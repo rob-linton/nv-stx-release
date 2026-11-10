@@ -83,6 +83,13 @@ mod bench_ack_tests;
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
 mod bench_replay_tests;
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
+// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod node_window;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
@@ -96,6 +103,10 @@ pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "data-path")]
 pub(crate) mod jobs;
+// S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
+// OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
+#[cfg(feature = "data-path")]
+pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key

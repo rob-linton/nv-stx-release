@@ -771,8 +771,8 @@ fn a_production_build_takes_the_topology_table_under_the_label_rules() {
     );
 }
 
-/// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
-/// the seam document must name exactly the constants storage binds. A seam edit turns this red.
+/// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
+/// independent source: the 0x0021 and 0x0022 rows of the seam document must name exactly what storage binds.
 #[test]
 fn the_local_sockets_are_the_seam_12_rows() {
     let doc = std::fs::read_to_string(
@@ -787,20 +787,16 @@ fn the_local_sockets_are_the_seam_12_rows() {
             .unwrap_or_else(|| panic!("SEAM-12 §3.3 has no row {id}"));
         line.split('|').map(|c| c.trim().to_owned()).collect()
     };
-    for (id, name, path, kind) in [
-        (
-            "0x0021",
-            "storage.rpc.local",
-            STORAGE_RPC_SOCKET,
-            STORAGE_RPC_KIND,
-        ),
+    for (id, name, listener, kind) in [
+        ("0x0021", "storage.rpc.local", STORAGE_RPC, STORAGE_RPC_KIND),
         (
             "0x0022",
             "storage.payload.local",
-            STORAGE_PAYLOAD_SOCKET,
+            STORAGE_PAYLOAD,
             STORAGE_PAYLOAD_KIND,
         ),
     ] {
+        let path = registry_socket(listener, kind).expect("the generated registry has the row");
         let cells = row(id);
         // | id | name | binder | plane | transport | path ... |
         assert_eq!(cells[2], format!("`{name}`"), "{id} name");
@@ -817,6 +813,20 @@ fn the_local_sockets_are_the_seam_12_rows() {
             cells[6]
         );
     }
+}
+
+/// `registry_socket` serves a row only as the socket type storage's binder opens, and only a registered row.
+#[test]
+fn a_registry_row_of_another_type_or_id_is_refused() {
+    assert_eq!(registry_socket(STORAGE_RPC, LocalKind::Stream), None);
+    assert_eq!(registry_socket(STORAGE_PAYLOAD, LocalKind::Seqpacket), None);
+    // 0x0010 `lb.s3` is a TCP row of nv-stx-lb, never a storage socket
+    assert_eq!(registry_socket(ListenerId(0x0010), LocalKind::Stream), None);
+    assert_eq!(registry_socket(ListenerId(0xFFFF), LocalKind::Stream), None);
+    assert_eq!(
+        registry_socket(STORAGE_RPC, STORAGE_RPC_KIND),
+        Some("storage/rpc.sock")
+    );
 }
 
 #[test]
@@ -1215,18 +1225,18 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     );
 }
 
-/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
-/// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
-/// keeps one-sync.
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
+/// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
+/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
 #[cfg(feature = "data-path")]
 #[test]
-fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
+fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
         .expect("valid")
         .object_meta_one_sync;
     assert!(on, "q76: absent is on");
-    assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
-    assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
+    assert!(crate::exec::bench_ack::cluster_window(on, 2));
+    assert!(!crate::exec::bench_ack::cluster_window(on, 1));
 }
 
 /// S1.23 P3b-2 S6, ALLOW: a product build (`default`, `generic`: `data-path` without the bed's file identity) takes

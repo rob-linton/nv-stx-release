@@ -4,8 +4,9 @@
 //!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
 //!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
 //!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
-//!   storage node and unversioned buckets only: elsewhere PUTs take two-sync automatically ([`single_node_fallback`],
-//!   [`versioned_buckets`]; S6.19, never a refused start).
+//!   storage node (q90: a bed with more than one, under its cross-node window, [`cluster_window`]; a product start on
+//!   more than one takes two-sync) and unversioned buckets only: elsewhere PUTs take two-sync automatically
+//!   ([`OneSyncFallback`], [`versioned_buckets`]; S6.19, never a refused start).
 //! - BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; §4 item 1): the answer before publication with no
 //!   OBJECT_META. Compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor
 //!   `generic` reaches (`main.rs` `bench_ack_feature_is_never_in_a_release_set`) and which `xtask dist` refuses in every
@@ -105,6 +106,9 @@ struct State {
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
+    /// q90 Q2: each unfinished place's bucket and floor (`node_window::floor_now` when it was taken).
+    #[cfg(feature = "bed-config-source")]
+    floors: HashMap<u64, (BucketId, u64)>,
     total: usize,
     next: u64,
 }
@@ -131,6 +135,25 @@ pub(crate) struct BenchAck {
     /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     replayed: std::sync::atomic::AtomicBool,
+    /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
+    #[cfg(feature = "bed-config-source")]
+    window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl super::node_window::PendingPlaces for BenchAck {
+    fn pending_in(&self, buckets: &BTreeSet<BucketId>) -> (BTreeSet<BucketId>, Option<u64>) {
+        let s = self.lock();
+        let mut busy = BTreeSet::new();
+        let mut floor: Option<u64> = None;
+        for (b, f) in s.floors.values() {
+            if buckets.contains(b) {
+                busy.insert(*b);
+                floor = Some(floor.map_or(*f, |x| x.min(*f)));
+            }
+        }
+        (busy, floor)
+    }
 }
 
 /// Option (A) 1-sync (small-put-parity.md option (A) = F2; XO, 9 November 2026): the start's gate of the config key
@@ -149,22 +172,24 @@ pub(crate) fn object_meta_gate(
     tracing::warn!(
         form = "1-sync",
         "OPTION (A): each eligible PUT's data record carries its OBJECT_META (metadata + commit mark) and is answered \
-         after its fdatasync; the index is published in the background and replayed at start; single storage node only"
+         after its fdatasync; the index is published in the background and replayed at start; with more than one \
+         storage node under the q90 cross-node window"
     );
     Some(ack)
 }
 
-/// Option (A)'s single-node rule (XO, 9 November 2026). The read barrier that hides an answered PUT's background
-/// publication ([`BenchAck::wait_bucket`], [`BenchAck::meta_barrier`]) lives in this process only: a GET or LIST that
-/// another storage node serves does not wait for it, so with more than one storage node a client could miss an
-/// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
-/// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
-/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`, or a product start's signed catalog's
-/// `Catalog::holder_count`, S1.23 P3b-2 S6). S6.19 (XO GO 9 November 2026; MASTER_PLAN
-/// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
-/// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
-/// one-sync (S6.23); `true` means that fallback applies.
-pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
+/// Option (A) on more than one storage node (q90, XO ruling under the operator's standing order, 10 November 2026,
+/// amending MASTER_PLAN §9.12 A3; Rob may reverse). The per-process read barrier ([`BenchAck::wait_bucket`],
+/// [`BenchAck::meta_barrier`]) cannot see another node's answered PUTs, so with more than one storage node (`holders`,
+/// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`, or a product start's signed catalog's,
+/// `Catalog::holder_count`, S1.23 P3b-2 S6) this node keeps its NodeWindow rows (`super::node_window`) and every read,
+/// DELETE, Complete and DeleteBucket also waits on the other nodes' rows ([`cross_node_barrier`]). `true` means that
+/// window is needed. Until q90 Q3 this was S6.19's automatic two-sync fallback, which still applies where no window is
+/// kept: the window is a bed's only (CP-019's bed-only NodeWindow calls), so a product start on a multi-holder catalog
+/// takes two-sync ([`OneSyncFallback::of_holders`]). Every one-sync write is single-holder: an eligible PUT holds
+/// exactly one record, on this node's pool (`PutExec::early_eligible`); a replicated profile (S6.22 slices B and C) has
+/// no one-sync writer.
+pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
@@ -210,12 +235,23 @@ pub(crate) struct OneSyncFallback {
 }
 
 impl OneSyncFallback {
-    /// The single-node rule ([`single_node_fallback`]): with one-sync on and more than one storage node in `source`'s
-    /// `holders[]`, every PUT of the process takes two-sync.
-    pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str) -> Self {
-        let process = single_node_fallback(one_sync, holders).then(|| {
+    /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
+    /// `source`'s `holders[]`, a start that keeps this node's NodeWindow rows (`window`: a bed's, whose exec host
+    /// installs them) goes on one-sync under the cross-node barrier, and one that keeps none (a product start: the
+    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start).
+    pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
+        let multi = cluster_window(one_sync, holders);
+        if multi && window {
+            tracing::info!(
+                key = crate::config::OBJECT_META_ONE_SYNC_KEY,
+                holders,
+                "one-sync on a multi-node cluster: every read waits on the other nodes' window rows"
+            );
+        }
+        let process = (multi && !window).then(|| {
             format!(
-                "{}: {source} names {holders} storage nodes (holders[]); multi-node one-sync is S6.23",
+                "{}: {source} names {holders} storage nodes (holders[]) and this start keeps no NodeWindow rows \
+                 (q90's cross-node window is a bed's only)",
                 crate::config::OBJECT_META_ONE_SYNC_KEY
             )
         });
@@ -279,8 +315,9 @@ impl OneSyncFallback {
     }
 }
 
-/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): the single-node rule
-/// over the catalog's `holders[]` (CP-019 `Catalog::holder_count`), then the versioning rule over every namespace the
+/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): the multi-node rule
+/// over the catalog's `holders[]` (CP-019 `Catalog::holder_count`; a product start keeps no q90 NodeWindow rows, so more
+/// than one holder sends every PUT to two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
 /// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
@@ -301,7 +338,13 @@ where
             buckets: Vec::new(),
         };
     };
-    let mut f = OneSyncFallback::of_holders(one_sync, catalog.holder_count(), "the signed catalog");
+    // q90: a product start keeps no NodeWindow rows, so more than one holder still takes two-sync
+    let mut f = OneSyncFallback::of_holders(
+        one_sync,
+        catalog.holder_count(),
+        "the signed catalog",
+        false,
+    );
     f.read_versioning(one_sync, &catalog.namespaces(), bound, read)
         .await;
     f
@@ -340,6 +383,10 @@ impl BenchAck {
             .entry((bucket, key.to_vec()))
             .or_default()
             .push_back(seq);
+        // q90 Q2 (H4): the place's floor, a TSO completed before it was taken, so at most its own order TSO
+        #[cfg(feature = "bed-config-source")]
+        s.floors
+            .insert(seq, (bucket, super::node_window::floor_now()));
         Some(Ticket {
             bucket,
             key: key.to_vec(),
@@ -380,9 +427,28 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        #[cfg(feature = "bed-config-source")]
+        s.floors.remove(&t.seq);
         drop(s);
         self.changed.notify_all();
         self.cleared.notify_waiters();
+        // q90 Q2: the row's next rewrite reflects it (never under the state lock: the rows lock is taken first elsewhere)
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.window.get() {
+            w.finished();
+        }
+    }
+
+    /// q90 Q2: this node's window rows; listing runs in [`BenchPut::start`] from now on. Set once, at the start, after
+    /// the crash replay.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_window(&self, w: Arc<super::node_window::NodeWindows>) {
+        let _ = self.window.set(w);
+    }
+
+    /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
+    pub(crate) fn two_sync_everywhere(&self) -> bool {
+        self.process_two_sync.load(Ordering::Acquire)
     }
 
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync from now on (no early place), with one WARN
@@ -581,7 +647,24 @@ impl BenchAck {
         match meta_bucket(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
-            Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
+            Some(b) => {
+                let bound = bound.min(READ_BARRIER);
+                if !self.wait_bucket_async(b, bound).await {
+                    return false;
+                }
+                // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread); a
+                // bed's only: a product start keeps no window (its multi-holder one-sync falls back to two-sync)
+                #[cfg(feature = "bed-config-source")]
+                if let (Some(w), Some(ns)) = (self.window.get(), meta_scope(method, body)) {
+                    let w = Arc::clone(w);
+                    return tokio::task::spawn_blocking(move || {
+                        w.hold_for(&ns, b, bound, &std::thread::sleep)
+                    })
+                    .await
+                    .unwrap_or(false);
+                }
+                true
+            }
             None => true,
         }
     }
@@ -689,6 +772,51 @@ pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
     }
 }
 
+/// q90 Q3: the namespace a bucket-scoped META read names (its verified context's scope), for the cross-node barrier.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn meta_scope(method: u16, body: &[u8]) -> Option<nv_stx_types::NamespaceScope> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::lb_adapter::wire;
+    match method {
+        m::RESOLVE_READ => wire::decode_resolve_read(body).ok().map(|r| r.ctx.scope),
+        m::LIST_OBJECTS => wire::decode_list_objects(body).ok().map(|r| r.ctx.scope),
+        m::LIST_UPLOADS => wire::decode_list_uploads(body).ok().map(|r| r.ctx.scope),
+        m::LIST_PARTS => wire::decode_list_parts(body).ok().map(|r| r.ctx.scope),
+        _ => None,
+    }
+}
+
+/// q90 Q3: the cross-node half of a barrier on this node: `true` when no other node's window holds `bucket` past the
+/// request's arrival, or when there is no window (one storage node, or a product start, which keeps none).
+pub(crate) fn cross_node_barrier(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+) -> bool {
+    #[cfg(feature = "bed-config-source")]
+    {
+        ack.window
+            .get()
+            .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    {
+        let _ = (ack, scope, bucket);
+        true
+    }
+}
+
+/// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
+/// `holders` but this one; `None` without a window (one node, or two-sync), where nothing is fenced.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn fence_nodes(
+    ack: &BenchAck,
+    holders: Vec<nv_stx_types::id::NodeId>,
+) -> Option<Vec<nv_stx_types::id::NodeId>> {
+    let me = ack.window.get()?.node();
+    Some(holders.into_iter().filter(|n| *n != me).collect())
+}
+
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background
 /// publications answered before it arrived ([`READ_BARRIER`]; E4: never for the whole bucket, and never for PUTs
 /// answered after it); `false` when the bound ran out (refused as unavailable). Other kinds do not wait. Called before
@@ -697,6 +825,7 @@ pub(crate) fn read_barrier(
     ack: &BenchAck,
     target: Option<&px::target_identity::Kind>,
     bucket: Option<BucketId>,
+    scope: &nv_stx_types::NamespaceScope,
 ) -> bool {
     use px::target_identity::Kind;
     // E4: a key's reads and writes wait for that key's earlier answered PUTs only, never for the bucket to drain
@@ -707,7 +836,8 @@ pub(crate) fn read_barrier(
         _ => return true,
     };
     match bucket {
-        Some(b) => ack.wait_key(b, key, READ_BARRIER),
+        // q90 Q3: then the cross-node half (a DELETE commits only after the writer's mark passed its arrival)
+        Some(b) => ack.wait_key(b, key, READ_BARRIER) && cross_node_barrier(ack, scope, b),
         None => true,
     }
 }
@@ -1158,8 +1288,12 @@ impl BenchPut {
     /// Takes `(bucket, key)`'s next place (answer order) and starts the publication's thread, which holds `lease` live
     /// before this returns, so CP-017 never takes the records as orphans between the request's return and the commit.
     /// `None` (nothing started, nothing counted): [`MAX_PENDING`] reached or no thread; the PUT takes the normal path.
+    ///
+    /// q90 Q2: with this node's window rows set, the bucket is listed in `scope`'s row (a committed write) after the
+    /// place is taken and before the caller reads its order TSO; a failed listing releases the place and returns `None`.
     pub(crate) fn start(
         &self,
+        scope: &nv_stx_types::NamespaceScope,
         bucket: BucketId,
         key: &[u8],
         lease: StagingLeaseId,
@@ -1169,6 +1303,15 @@ impl BenchPut {
             ack: Arc::clone(&self.ack),
             ticket,
         };
+        // q90 Q2: listed before the stamp; the place (taken above) keeps the bucket in every rewrite until it finishes
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.ack.window.get()
+            && !w.ensure_listed(scope, bucket, &*self.ack)
+        {
+            return None;
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
         let (jobs, rx) = mpsc::sync_channel::<Box<Job>>(1);
         let publisher = Arc::clone(&self.publisher);

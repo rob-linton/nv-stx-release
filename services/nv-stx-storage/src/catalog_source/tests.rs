@@ -264,8 +264,8 @@ fn allow_a_product_exec_source_serves_the_catalogs_rows() {
 }
 
 /// S1.23 P3b-2 S6, DENY: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two
-/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`, the bed's single-node rule
-/// over the product catalog): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
+/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`: a product start keeps no
+/// q90 NodeWindow rows, so the multi-node rule falls back where a bed's window would not): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
 /// an early place; the start is never refused. PRESERVE: the same catalog with one `holders[]` row keeps one-sync, after
 /// reading the versioning of every namespace the catalog lists.
 #[cfg(feature = "data-path")]

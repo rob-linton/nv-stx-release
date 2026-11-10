@@ -27,6 +27,7 @@ use nv_stx_metadata::authority::{
     ambiguous_commit, check_scan_limit, conflict,
 };
 use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+use nv_stx_metadata::scope_gate::ScopeGate;
 use nv_stx_telemetry::audit::batch::source_range::Range;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
@@ -267,6 +268,8 @@ pub(crate) struct MemTxn<'a> {
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// The record type of each `put`, applied to [`Mem`]'s type map at commit.
     typed: Vec<(Vec<u8>, &'static str)>,
+    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
+    gate: ScopeGate,
 }
 
 impl MetadataAuthority for Mem {
@@ -285,14 +288,15 @@ impl MetadataAuthority for Mem {
         _opts: TxnOptions,
     ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
         self.begins.fetch_add(1, Ordering::SeqCst);
-        let t = MemTxn {
+        let t = ScopeGate::new(scope).map(|gate| MemTxn {
             mem: self,
             scope: scope.clone(),
             reads: vec![],
             writes: vec![],
             typed: vec![],
-        };
-        async move { Ok(t) }
+            gate,
+        });
+        async move { t }
     }
     async fn resolve(
         &self,
@@ -306,16 +310,29 @@ impl MetadataAuthority for Mem {
 impl MemTxn<'_> {
     fn read<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         let key = k.encode(&self.scope)?;
+        // S6.25 (F) D3: the purpose's family gate, before the rows are asked
+        self.gate.get::<R>(&key)?;
         let found = self.mem.rows.lock().unwrap().get(&key).cloned();
-        self.reads.push((key, found.as_ref().map(|(r, _)| *r)));
-        found
+        self.reads
+            .push((key.clone(), found.as_ref().map(|(r, _)| *r)));
+        let got = found
             .map(|(revision, body)| {
-                Ok(Versioned {
+                Ok::<_, MdError>(Versioned {
                     record: R::decode_body(&body, R::SCHEMA_VERSION)?,
                     revision,
                 })
             })
-            .transpose()
+            .transpose()?;
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
+    }
+
+    fn write<R: Record>(&mut self, key: Vec<u8>, v: &R) -> Result<(), MdError> {
+        let mut body = Vec::new();
+        v.encode_body(&mut body)?;
+        self.typed.push((key.clone(), core::any::type_name::<R>()));
+        self.writes.push((key, Some(body)));
+        Ok(())
     }
 }
 
@@ -349,6 +366,8 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
+            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it
+            self.gate.scan_of::<R>()?;
             let b = r.bounds(&self.scope)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
@@ -367,12 +386,9 @@ impl GuardedTxn for MemTxn<'_> {
         async move { got }
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
-        let mut body = Vec::new();
-        v.encode_body(&mut body)?;
         let key = k.encode(&self.scope)?;
-        self.typed.push((key.clone(), core::any::type_name::<R>()));
-        self.writes.push((key, Some(body)));
-        Ok(())
+        self.gate.put(&key, v, None)?;
+        self.write(key, v)
     }
     fn put_if_revision<R: Record>(
         &mut self,
@@ -380,22 +396,26 @@ impl GuardedTxn for MemTxn<'_> {
         v: &R,
         expected: Option<u64>,
     ) -> Result<(), MdError> {
-        self.reads.push((k.encode(&self.scope)?, expected));
-        self.put(k, v)
+        let key = k.encode(&self.scope)?;
+        self.gate.put(&key, v, Some(expected))?;
+        self.reads.push((key.clone(), expected));
+        self.write(key, v)
     }
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
-        self.writes.push((k.encode(&self.scope)?, None));
+        let key = k.encode(&self.scope)?;
+        self.gate.delete::<R>(&key)?;
+        self.writes.push((key, None));
         Ok(())
     }
     async fn guard(&mut self, _g: Guard) -> Result<(), MdError> {
-        Ok(())
+        self.gate.unchecked()
     }
     fn get_fenced<R: Record>(
         &mut self,
         k: &R::Key,
         _expected: NamespaceEpoch,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
-        let r = self.read(k);
+        let r = self.gate.unchecked().and_then(|()| self.read(k));
         async move { r }
     }
     fn outbox_after(
@@ -404,16 +424,21 @@ impl GuardedTxn for MemTxn<'_> {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
-        let page: Vec<_> = self
-            .mem
-            .outbox
-            .lock()
-            .unwrap()
-            .range((partition, after + 1)..=(partition, u64::MAX))
-            .take(usize::try_from(limit).unwrap())
-            .map(|(_, v)| v.clone())
-            .collect();
-        async move { Ok(page) }
+        // S6.25 (F) D3: the range read through the purpose's family gate (OutboxEvent 0x70)
+        let page = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)
+            .map(|()| {
+                self.mem
+                    .outbox
+                    .lock()
+                    .unwrap()
+                    .range((partition, after + 1)..=(partition, u64::MAX))
+                    .take(usize::try_from(limit).unwrap())
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>()
+            });
+        async move { page }
     }
     fn heads_after(
         &mut self,
@@ -429,6 +454,10 @@ impl GuardedTxn for MemTxn<'_> {
             MdError,
         >,
     > + Send {
+        // S6.25 (F) D3: the range read through the purpose's family gate (ObjectHead 0x10)
+        let gate = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_OBJECT_HEAD);
         let r =
             nv_stx_metadata::authority::heads_after_range(&self.scope, &bucket, after.as_deref())
                 .unwrap();
@@ -450,7 +479,7 @@ impl GuardedTxn for MemTxn<'_> {
                 )
             })
             .collect();
-        async move { Ok(rows) }
+        async move { gate.map(|()| rows) }
     }
     fn index_definitions_after(
         &mut self,
@@ -466,6 +495,10 @@ impl GuardedTxn for MemTxn<'_> {
         >,
     > + Send {
         type Def = nv_stx_metadata::records::index::IndexDefinition;
+        // S6.25 (F) D3: the range read through the purpose's family gate (IndexDefinition 0x51)
+        let gate = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_INDEX_DEFINITION);
         let r =
             nv_stx_metadata::authority::index_definitions_after_range(&self.scope, after.as_ref())
                 .unwrap();
@@ -484,7 +517,7 @@ impl GuardedTxn for MemTxn<'_> {
                 )
             })
             .collect();
-        async move { Ok(rows) }
+        async move { gate.map(|()| rows) }
     }
     fn job_queue_after(
         &mut self,
@@ -500,8 +533,14 @@ impl GuardedTxn for MemTxn<'_> {
             MdError,
         >,
     > + Send {
-        // the committed rows of the one state's range, in key order (WP-D2-04 task 2, slice 2)
-        let page = nv_stx_metadata::authority::job_queue_range(&self.scope, state, after.as_ref())
+        // the committed rows of the one state's range, in key order (WP-D2-04 task 2, slice 2); S6.25 (F) D3: through
+        // the purpose's family gate (JobQueueIndex 0x83)
+        let page = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_JOB_QUEUE_INDEX)
+            .and_then(|()| {
+                nv_stx_metadata::authority::job_queue_range(&self.scope, state, after.as_ref())
+            })
             .map(|r| {
                 self.mem
                     .rows
@@ -531,7 +570,11 @@ impl GuardedTxn for MemTxn<'_> {
         stream_kind: u8,
         partition: u16,
     ) -> impl Future<Output = Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError>> + Send {
-        // the test chains stay short: the newest of the first 64 sequence numbers
+        // the test chains stay short: the newest of the first 64 sequence numbers; S6.25 (F) D3: through the purpose's
+        // family gate (AuditBatch 0x90)
+        let gate = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH);
         let rows = self.mem.rows.lock().unwrap();
         let r = (1..=64u64)
             .rev()
@@ -549,13 +592,17 @@ impl GuardedTxn for MemTxn<'_> {
                     )
                 })
             });
-        async move { Ok(r) }
+        async move { gate.map(|()| r) }
     }
     fn commit(
         self,
         marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
+            // S6.25 (F) D3: the marker (0x16) through the purpose's gate
+            if let Some(m) = &marker {
+                self.gate.marker(m)?;
+            }
             let mut rows = self.mem.rows.lock().unwrap();
             for (k, rev) in &self.reads {
                 if rows.get(k).map(|(r, _)| *r) != *rev {

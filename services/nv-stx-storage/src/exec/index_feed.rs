@@ -34,6 +34,11 @@
 //! resolve each hit's generation). As the feed's: a namespace is drained (and its `Building` definitions picked up)
 //! only after a PUT notes it in this process (the first note queues all its partitions), so after a restart an
 //! interrupted backfill waits for one PUT into its namespace.
+//!
+//! S6.25 (F) residual (SEAM-14 ruling 2 Q2, 10 November 2026): this feed stays commit-driven. Unlike the committed feed
+//! it has no outbox-grant path for an idle namespace: its IndexEntry `0x50` and IndexDefinition `0x51` writes are
+//! admitted under neither `OutboxScan` nor `FeedDelivery`, so an idle namespace's undelivered index events wait for its
+//! next PUT. A later slice brings its own grant purpose for them.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

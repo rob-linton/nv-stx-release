@@ -330,6 +330,35 @@ pub fn verify_bootstrap(
     bundle: &VerifiedTrustBundle,
     now_ms: u64,
 ) -> Result<VerifiedBootstrap, BootstrapError> {
+    let v = verify_signed(bytes, bundle)?;
+    if now_ms < v.statement.issued_at_ms {
+        return Err(BootstrapError::NotYetValid);
+    }
+    if now_ms >= v.statement.not_after_ms {
+        return Err(BootstrapError::Expired);
+    }
+    Ok(v)
+}
+
+/// (P9 9b-2; XO ruling of 10 November 2026) The payload digest of a statement that passes every check of
+/// [`verify_bootstrap`] except the validity window, for one use only: an expired statement is a no-op at a storage
+/// start when the ClusterBootstrap latch already records this digest, and refused otherwise. It is not a
+/// [`VerifiedBootstrap`], so nothing can act on an expired statement's fields.
+///
+/// # Errors
+/// [`BootstrapError`], never `NotYetValid` or `Expired`.
+pub fn verify_bootstrap_digest(
+    bytes: &[u8],
+    bundle: &VerifiedTrustBundle,
+) -> Result<[u8; 32], BootstrapError> {
+    Ok(verify_signed(bytes, bundle)?.payload_digest)
+}
+
+/// Every check of [`verify_bootstrap`] but the window.
+fn verify_signed(
+    bytes: &[u8],
+    bundle: &VerifiedTrustBundle,
+) -> Result<VerifiedBootstrap, BootstrapError> {
     if bytes.len() > BOOTSTRAP_CAP {
         return Err(BootstrapError::TooLarge);
     }
@@ -392,12 +421,6 @@ pub fn verify_bootstrap(
         || statement.cluster_id != bundle.cluster_id()
     {
         return Err(BootstrapError::TrustDomainMismatch);
-    }
-    if now_ms < statement.issued_at_ms {
-        return Err(BootstrapError::NotYetValid);
-    }
-    if now_ms >= statement.not_after_ms {
-        return Err(BootstrapError::Expired);
     }
     // verify1 decoded the payload under nvstx-dcbor-v1, which admits only the deterministic form, so re-encoding it
     // gives exactly the signed payload bytes.
