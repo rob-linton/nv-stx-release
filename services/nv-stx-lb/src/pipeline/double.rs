@@ -158,6 +158,8 @@ pub(crate) struct Double {
     pub(crate) list_requests: Mutex<Vec<ListRequest>>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
+    /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
+    pub(crate) not_after_ms: Option<u64>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -453,6 +455,7 @@ impl Double {
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
             policy_document: None,
+            not_after_ms: None,
         }
     }
 
@@ -658,7 +661,7 @@ impl Double {
                         actions.clone(),
                     )
                 }),
-            not_after_ms: NOT_AFTER_MS,
+            not_after_ms: self.not_after_ms.unwrap_or(NOT_AFTER_MS),
             // the principal's facts (#719): the double's membership (Active unless a test says otherwise), read at
             // PrincipalMirror generation 1, which ReadPolicyState below answers unless `mirror_generation` moved it
             principal_kind: PrincipalKind::LocalUser,

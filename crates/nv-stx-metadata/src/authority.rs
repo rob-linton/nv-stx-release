@@ -15,7 +15,9 @@
 use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
-use nv_stx_types::context::{OperationCode, RequestContext};
+use nv_stx_types::context::{
+    ClusterBootstrapGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
@@ -255,6 +257,18 @@ pub enum ScopePurpose {
     BucketAdmin = 10,
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
+    /// (S6.25 (F), SEAM-14 ruling of 9 November 2026, item 3) A storage instance's read-only scan of one idle
+    /// namespace's outbox under its sealed grant ([`MetadataScope::for_outbox_scan`]): reads of the outbox events and
+    /// the cursor rows only; every other family and every write is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    OutboxScan = 12,
+    /// (S6.25 (F), ruling D2 = R1) The delivery step of one page under that grant
+    /// ([`MetadataScope::for_feed_delivery`]): the scan's reads, the job rows and the feed's own cursor, written
+    /// forward only by compare-and-set ([`crate::scope_gate`]).
+    FeedDelivery = 13,
+    /// (P9 9b-1) The first-tenant bootstrap's system-scope administrative step: in 9b-1 it reads and writes only the
+    /// ClusterBootstrap `0x2B` latch ([`crate::scope_gate`]). It has no tenant or namespace, and its product
+    /// constructor arrives with 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1).
+    ClusterBootstrap = 14,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -308,12 +322,20 @@ pub const OBJECT_IO_BUDGET: QueryBudget = QueryBudget {
 /// built only from a kernel-minted `RequestContext` ([`MetadataScope::from_verified`]), never from a request field
 /// (INV-MD-02). `capability` and `restore_id` are deferred (§3.7a). There is no `trace` field: CP-019 parents its spans
 /// from the current `tracing` span, because the kernel → CP-019 hop is in-process (§3.7a 0.11; SEAM-18 §3.13).
+///
+/// (P9 9b-1) A `ClusterBootstrap` scope is the system-scope administrative variant §3.3 sketches: domain
+/// `Administrative`, no tenant and no namespace. Every namespace key path refuses it with `MD_SCOPE_VIOLATION` (the
+/// header is a fallible accessor, so nothing builds a key from a zero ID), and it carries its own reconcile identity
+/// ([`MetadataScope::self_marked_commit`]): the latch it writes records that CommitId, so its commit needs no marker row.
 #[derive(Clone, Debug)]
 pub struct MetadataScope {
     domain: DomainClass,
-    tenant: TenantId,
-    namespace: NamespaceId,
-    principal: PrincipalContext,
+    tenant: Option<TenantId>,
+    namespace: Option<NamespaceId>,
+    /// The context's principal; `None` only for a scope built from an outbox grant (S6.25 (F)), which names none.
+    principal: Option<PrincipalContext>,
+    /// (S6.25 (F)) A `FeedDelivery` scope's own consumer ID: the only cursor rows it may read or write.
+    delivery_consumer: Option<String>,
     authority: AuthorityKind,
     purpose: ScopePurpose,
     policy_generation: PolicyGeneration,
@@ -322,13 +344,16 @@ pub struct MetadataScope {
     deadline: Deadline,
     /// The context's SEAM-07 §3.9 operation (`None` only for a `for_test` `ObjectIo` scope, which no context made).
     operation: Option<OperationCode>,
+    /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, recorded in the row it writes (that row is its marker); `None`
+    /// for every other scope.
+    self_marked: Option<CommitId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
 struct ScopeParts {
     tenant: TenantId,
     namespace: NamespaceId,
-    principal: PrincipalContext,
+    principal: Option<PrincipalContext>,
     policy_generation: PolicyGeneration,
     namespace_epoch: NamespaceEpoch,
     deadline: Deadline,
@@ -426,13 +451,63 @@ impl MetadataScope {
         Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
     }
 
+    /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
+    /// tenant, namespace, epoch and policy generation, no principal (an event carries its own), the earlier of
+    /// `deadline` and the grant's. The store admits under it reads of the namespace's outbox events and cursor rows
+    /// only ([`crate::scope_gate`]); every other family and every write is `MD_SCOPE_VIOLATION` (INV-MD-02).
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted grant only; SEAM-14: never a principal's authority
+    pub fn for_outbox_scan(grant: &OutboxScanGrant, deadline: Deadline) -> Self {
+        Self::build(
+            Self::parts_of_grant(grant, deadline),
+            ScopePurpose::OutboxScan,
+            None,
+        )
+    }
+
+    /// (S6.25 (F), ruling D2 = R1, condition 1) The `FeedDelivery` scope of ONE page: built only from the
+    /// [`OutboxScanPass`] the kernel's revalidation of the grant answered for that page, which it consumes, so each
+    /// page's delivery scope follows that page's own revalidation. `consumer` is the feed's own consumer ID, the only
+    /// cursor rows it reaches. The store admits under it exactly the ruled set ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when `consumer` is not a valid consumer ID (1..=64 printable ASCII bytes).
+    // SEAM-03 INV-MD-02: scope comes from the kernel's per-page pass only; SEAM-14 (S6.25 (F) condition 1)
+    pub fn for_feed_delivery(
+        pass: OutboxScanPass<'_>,
+        consumer: &str,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        if !outbox::consumer_id_ok(consumer) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut s = Self::build(
+            Self::parts_of_grant(pass.grant(), deadline),
+            ScopePurpose::FeedDelivery,
+            None,
+        );
+        s.delivery_consumer = Some(consumer.to_owned());
+        Ok(s)
+    }
+
+    /// The fields a grant-built scope takes from the grant: no principal.
+    fn parts_of_grant(grant: &OutboxScanGrant, deadline: Deadline) -> ScopeParts {
+        ScopeParts {
+            tenant: grant.tenant(),
+            namespace: grant.namespace(),
+            principal: None,
+            policy_generation: grant.policy_generation(),
+            namespace_epoch: grant.namespace_epoch(),
+            deadline: deadline.earliest(grant.deadline()),
+        }
+    }
+
     /// The fields every product scope takes from a kernel-minted context.
     fn parts_of(ctx: &RequestContext) -> ScopeParts {
         let s = ctx.scope();
         ScopeParts {
             tenant: s.tenant,
             namespace: s.namespace,
-            principal: *ctx.principal(),
+            principal: Some(*ctx.principal()),
             policy_generation: ctx.policy_generation(),
             namespace_epoch: ctx.fencing().namespace_epoch,
             deadline: ctx.deadline(),
@@ -457,7 +532,7 @@ impl MetadataScope {
             ScopeParts {
                 tenant: p.tenant,
                 namespace: p.namespace,
-                principal: p.principal,
+                principal: Some(p.principal),
                 policy_generation: p.policy_generation,
                 namespace_epoch: p.namespace_epoch,
                 deadline: p.deadline,
@@ -465,6 +540,85 @@ impl MetadataScope {
             purpose,
             p.bucket_admin,
         )
+    }
+
+    /// (S6.25 (F)) This crate's and CP-019's tests: a grant-purpose scope with no grant and no principal (neither crate
+    /// can reach the kernel's seal); the kernel's and nv-stx-storage's tests build the real ones from a minted grant.
+    /// Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_grant_test(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        purpose: ScopePurpose,
+        consumer: Option<&str>,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            None,
+        );
+        s.delivery_consumer = consumer.map(str::to_owned);
+        s
+    }
+
+    /// (P9 9b-1) A test `ClusterBootstrap` scope that no kernel minted: system-scope administrative, no tenant or
+    /// namespace, `commit` its reconcile identity. `test-doubles` only, like [`MetadataScope::for_test`]; the product
+    /// constructor takes 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1). The generations are their
+    /// first values: a system-scope write reads no namespace policy or fence.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_bootstrap(
+        principal: PrincipalContext,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: None,
+            namespace: None,
+            principal: Some(principal),
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ClusterBootstrap,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+        }
+    }
+
+    /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
+    /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
+    /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
+    /// the ClusterBootstrap `0x2B` latch only ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_bootstrap(grant: ClusterBootstrapGrant, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: None,
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ClusterBootstrap,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline: deadline.earliest(grant.deadline()),
+            operation: None,
+            self_marked: Some(grant.commit()),
+        }
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -477,9 +631,10 @@ impl MetadataScope {
     fn build(p: ScopeParts, purpose: ScopePurpose, operation: Option<OperationCode>) -> Self {
         Self {
             domain: DomainClass::Namespace,
-            tenant: p.tenant,
-            namespace: p.namespace,
+            tenant: Some(p.tenant),
+            namespace: Some(p.namespace),
             principal: p.principal,
+            delivery_consumer: None,
             authority: AuthorityKind::Kernel,
             purpose,
             policy_generation: p.policy_generation,
@@ -487,6 +642,7 @@ impl MetadataScope {
             budget: OBJECT_IO_BUDGET,
             deadline: p.deadline,
             operation,
+            self_marked: None,
         }
     }
 
@@ -499,13 +655,34 @@ impl MetadataScope {
         self.domain
     }
     pub fn tenant_id(&self) -> Option<TenantId> {
-        Some(self.tenant)
+        self.tenant
     }
     pub fn namespace_id(&self) -> Option<NamespaceId> {
-        Some(self.namespace)
+        self.namespace
     }
-    pub fn principal(&self) -> &PrincipalContext {
-        &self.principal
+    /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, which the row it writes records; `None` for every other scope.
+    pub fn self_marked_commit(&self) -> Option<&CommitId> {
+        self.self_marked.as_ref()
+    }
+
+    /// The `(tenant, namespace)` header of a namespace scope.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a scope with no namespace (a system-scope administrative scope): no key is ever built
+    /// from a zero ID.
+    fn ns_header(&self) -> Result<(&TenantId, &NamespaceId), MdCodecError> {
+        match (self.domain, &self.tenant, &self.namespace) {
+            (DomainClass::Namespace, Some(t), Some(n)) => Ok((t, n)),
+            _ => Err(MdCodecError::ScopeViolation("not a namespace scope")),
+        }
+    }
+    /// The context's principal; `None` for a scope built from an outbox grant (S6.25 (F)), which names none.
+    pub fn principal(&self) -> Option<&PrincipalContext> {
+        self.principal.as_ref()
+    }
+    /// (S6.25 (F)) A `FeedDelivery` scope's own consumer ID; `None` for every other scope.
+    pub fn delivery_consumer(&self) -> Option<&str> {
+        self.delivery_consumer.as_deref()
     }
     pub fn authority(&self) -> AuthorityKind {
         self.authority
@@ -528,7 +705,8 @@ impl MetadataScope {
 
     /// A key builder under this scope's `(tenant, namespace)` header (INV-MD-02, -04, -06).
     fn key(&self, family: u8) -> Result<KeyBuf, MdCodecError> {
-        KeyBuf::namespace(self.tenant.as_bytes(), self.namespace.as_bytes(), family)
+        let (t, n) = self.ns_header()?;
+        KeyBuf::namespace(t.as_bytes(), n.as_bytes(), family)
     }
 }
 
@@ -799,9 +977,10 @@ impl ReadSetKey for ObjectVersionKey {
 
 impl RecordKey for ObjectVersionOrderKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let (t, n) = scope.ns_header()?;
         let mut k = group_start(
-            scope.tenant.as_bytes(),
-            scope.namespace.as_bytes(),
+            t.as_bytes(),
+            n.as_bytes(),
             &self.bucket,
             &self.key,
             FAMILY_OBJECT_VERSION_ORDER,
@@ -821,9 +1000,10 @@ impl RecordKey for PublicationMarkerKey {
                 key,
                 commit,
             } => {
+                let (t, n) = scope.ns_header()?;
                 let mut k = group_start(
-                    scope.tenant.as_bytes(),
-                    scope.namespace.as_bytes(),
+                    t.as_bytes(),
+                    n.as_bytes(),
                     bucket,
                     key,
                     FAMILY_PUBLICATION_MARKER,
@@ -884,7 +1064,8 @@ macro_rules! read_set_key {
     ($($key:ty),* $(,)?) => {$(
         impl RecordKey for $key {
             fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-                let mut k = self.start(scope.tenant.as_bytes(), scope.namespace.as_bytes())?;
+                let (t, n) = scope.ns_header()?;
+                let mut k = self.start(t.as_bytes(), n.as_bytes())?;
                 self.tail(&mut k)?;
                 Ok(k.finish()?)
             }
@@ -1534,6 +1715,51 @@ impl object_tags::ObjectTags {
     }
 }
 
+/// (P9 9b-1) The administrative ClusterBootstrap family tag: the system-scope first-tenant bootstrap latch (tag
+/// cleared with nv-stx5 and nv-stx, 10 Nov 2026; the §3.4.6 row follows in the daily docs PR).
+pub const FAMILY_CLUSTER_BOOTSTRAP: u8 = 0x2B;
+
+/// (P9 9b-1) ClusterBootstrap `0x2B` key: system scope, tuple none, so exactly `01 20 00 2B`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterBootstrapKey;
+
+impl RecordKey for ClusterBootstrapKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: only the system-scope bootstrap scope reaches the latch; a namespace scope never builds
+        // a system administrative key (nv-stx5, Q1)
+        if scope.purpose != ScopePurpose::ClusterBootstrap
+            || scope.domain != DomainClass::Administrative
+            || scope.tenant.is_some()
+            || scope.namespace.is_some()
+        {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(
+            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_CLUSTER_BOOTSTRAP)?
+                .finish()?,
+        )
+    }
+}
+
+impl Record for crate::records::cluster_bootstrap::ClusterBootstrap {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_CLUSTER_BOOTSTRAP;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::cluster_bootstrap::CLUSTER_BOOTSTRAP_SCHEMA_VERSION;
+    type Key = ClusterBootstrapKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::cluster_bootstrap::CLUSTER_BOOTSTRAP_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
 pub const FAMILY_DESTINATION_GRANT: u8 = 0x44;
 
@@ -1593,6 +1819,85 @@ impl crate::records::destination_grant::DestinationGrant {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
         })
+    }
+}
+
+/// The NodeWindow family tag (q90 Q1; the §3.4.4 row follows in the daily docs PR).
+pub const FAMILY_NODE_WINDOW: u8 = 0x1B;
+
+/// NodeWindow `0x1B` key: `(node_id)`, one row per storage node in the scope's namespace. A barrier reads them all
+/// with [`GuardedTxn::scan`] over `ScopedRange::<NodeWindow>::family()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeWindowKey {
+    pub node: nv_stx_types::id::NodeId,
+}
+
+impl ReadSetKey for NodeWindowKey {
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.node.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(NodeWindowKey);
+
+impl ScanKey for NodeWindowKey {
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let node = nv_stx_types::id::NodeId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("node_id is not a NodeId"))?;
+        Ok(Self { node })
+    }
+}
+
+impl Record for crate::records::node_window::NodeWindow {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::node_window::NODE_WINDOW_SCHEMA_VERSION;
+    type Key = NodeWindowKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::node_window::NODE_WINDOW_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<NodeWindowKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the node it is stored under, so one node's window is never read as
+        // another's (a reader that lifted the wait on the wrong node's mark would serve stale data)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::node_window::NodeWindow {
+    fn own_key(&self) -> Result<NodeWindowKey, MdError> {
+        let id: [u8; 16] = self
+            .node
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("node is not 16 bytes"))?;
+        Ok(NodeWindowKey {
+            node: nv_stx_types::id::NodeId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("node is not a NodeId"))?,
+        })
+    }
+
+    /// The row's key: the node it names.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a node that is not a 16-byte non-zero id.
+    pub fn key(&self) -> Result<NodeWindowKey, MdError> {
+        self.own_key()
     }
 }
 
@@ -2004,12 +2309,8 @@ fn tail_under<'a>(
     family: u8,
     key: &'a [u8],
 ) -> Result<crate::key::KeyReader<'a>, MdError> {
-    tail_in(
-        scope.tenant.as_bytes(),
-        scope.namespace.as_bytes(),
-        family,
-        key,
-    )
+    let (t, n) = scope.ns_header()?;
+    tail_in(t.as_bytes(), n.as_bytes(), family, key)
 }
 
 /// [`tail_under`] for a `(tenant, namespace)` with no `MetadataScope` (an endpoint's or a bed reader's
@@ -3526,8 +3827,8 @@ pub fn snapshot_key<R: SnapshotRecord>(
     let in_scope = R::DOMAIN == scope.domain
         && h.domain == scope.domain
         && h.record_family == R::FAMILY
-        && h.tenant == Some(*scope.tenant.as_bytes())
-        && h.namespace == Some(*scope.namespace.as_bytes());
+        && h.tenant == scope.tenant.map(|t| *t.as_bytes())
+        && h.namespace == scope.namespace.map(|n| *n.as_bytes());
     if !in_scope {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
@@ -3695,6 +3996,7 @@ fn version_view(
     };
     let public_version =
         PublicVersionKind::try_from(v.public_version).map_err(|_| value_malformed())?;
+    let (owner_tenant, owner_namespace) = scope.ns_header()?;
     Ok(VersionRecordView {
         bucket_id: bucket,
         key: key.clone(),
@@ -3710,8 +4012,8 @@ fn version_view(
         user_metadata: metadata_pairs(kind, &v.user_metadata),
         inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
         manifest_root: v.manifest_root,
-        owner_tenant: scope.tenant,
-        owner_namespace: scope.namespace,
+        owner_tenant: *owner_tenant,
+        owner_namespace: *owner_namespace,
     })
 }
 

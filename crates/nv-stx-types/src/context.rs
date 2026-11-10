@@ -1286,3 +1286,244 @@ impl Cbe for ContextClaim {
         Ok(c)
     }
 }
+
+/// (S6.25 (F); SEAM-14 ruling of 9 November 2026, D1) A storage instance's read-only authority over one namespace's
+/// outbox, for delivering events of an idle namespace after a restart, when no commit hands the feed a context. It is
+/// NOT a [`RequestContext`] and names no principal: an event carries its own recorded namespace and data, and the actor
+/// in logs is [`OutboxScanGrant::minted_by`], the storage instance. The fields are private and the one constructor
+/// takes the kernel's [`crate::MintToken`] behind `mint-context` (only nv-stx-kernel enables it), exactly as
+/// [`RequestContext::mint`]; the kernel mints it from its live view only (`nv_stx_kernel::authority::
+/// mint_outbox_scan_grant`, kernel feature `outbox-scan-mint`) and re-checks that view before every page.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and its `Debug` prints the namespace and the
+/// epoch only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{OutboxScanGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &OutboxScanGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel (private fields):
+/// ```compile_fail
+/// use nv_stx_types::context::OutboxScanGrant;
+/// fn forge(t: nv_stx_types::id::TenantId) -> OutboxScanGrant {
+///     OutboxScanGrant { tenant: t, ..unreachable!() }
+/// }
+/// ```
+/// ```compile_fail
+/// use nv_stx_types::context::OutboxScanGrant;
+/// let _ = OutboxScanGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::OutboxScanGrant>();
+/// ```
+/// Not serialisable (no DM-CBE form):
+/// ```compile_fail
+/// fn needs_cbe<T: nv_stx_types::Cbe>() {}
+/// needs_cbe::<nv_stx_types::context::OutboxScanGrant>();
+/// ```
+/// The paired positive (same paths, so each failure above is the missing impl or field, not a typo):
+/// ```
+/// use nv_stx_types::context::{OutboxScanGrant, OutboxScanPass, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// fn needs_clone<T: Clone>() {}
+/// fn needs_cbe<T: nv_stx_types::Cbe>() {}
+/// needs_debug::<OutboxScanGrant>();
+/// needs_debug::<OutboxScanPass<'static>>();
+/// needs_clone::<RequestContext>();
+/// needs_cbe::<nv_stx_types::context::ContextClaim>();
+/// fn tenant(g: &OutboxScanGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct OutboxScanGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// The values of an [`OutboxScanGrant`], for the kernel's constructor. Building one is harmless: only
+/// [`OutboxScanGrant::mint`] (kernel-only) turns it into a grant.
+#[derive(Clone, Copy, Debug)]
+pub struct OutboxScanGrantParts {
+    /// The namespace's tenant and ID.
+    pub scope: NamespaceScope,
+    /// The live namespace epoch the grant was minted at.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The live policy generation the grant was minted at.
+    pub policy_generation: PolicyGeneration,
+    /// The storage instance that minted it (the actor in logs and audit).
+    pub minted_by: ServiceInstanceRef,
+    /// Past this the grant is refused at its next revalidation.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl OutboxScanGrant {
+    /// The kernel's constructor (S6.25 (F) D1). The values are the kernel's live view's (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: OutboxScanGrantParts) -> Self {
+        Self {
+            tenant: p.scope.tenant,
+            namespace: p.scope.namespace,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The grant's tenant.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The grant's namespace.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The storage instance that minted it: the actor of everything done under it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for OutboxScanGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // S6.25 (F) ruling 1 (SEAM-14): the namespace and the epoch only
+        f.debug_struct("OutboxScanGrant")
+            .field("namespace", &self.namespace)
+            .field("namespace_epoch", &self.namespace_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S6.25 (F); SEAM-14 ruling condition 1) Proof that the kernel re-checked an [`OutboxScanGrant`] against its live
+/// view for ONE page: the only input of `MetadataScope::for_feed_delivery`. Built only by the kernel
+/// (`revalidate_outbox_scan`) with its token; not `Clone` or `Copy`, and consumed by the scope it builds, so a delivery
+/// scope is built afresh for each page after that page's own revalidation.
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::OutboxScanPass<'static>>();
+/// ```
+pub struct OutboxScanPass<'g> {
+    grant: &'g OutboxScanGrant,
+}
+
+impl<'g> OutboxScanPass<'g> {
+    /// The kernel's constructor, after its revalidation of `grant` passed.
+    // SEAM-02 INV-DM-32: only the kernel attests a revalidation; the token is the seal
+    #[cfg(feature = "mint-context")]
+    pub fn new(_seal: &crate::MintToken, grant: &'g OutboxScanGrant) -> Self {
+        Self { grant }
+    }
+    /// The grant the pass is for.
+    pub fn grant(&self) -> &'g OutboxScanGrant {
+        self.grant
+    }
+}
+
+impl core::fmt::Debug for OutboxScanPass<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("OutboxScanPass").field(self.grant).finish()
+    }
+}
+
+/// (P9 9b-2) A storage instance's authority for the cluster's first-tenant bootstrap: the system-scope administrative
+/// steps that claim and read the ClusterBootstrap latch (SEAM-03 administrative `0x2B`). It is NOT a
+/// [`RequestContext`] and names no principal: the actor is [`ClusterBootstrapGrant::minted_by`], the storage instance,
+/// acting for the verified statement whose payload digest it carries. The fields are private and the one constructor
+/// takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it only for an admitted storage
+/// instance (`nv_stx_kernel::bootstrap::mint_cluster_bootstrap_grant`, kernel feature `bootstrap-mint`).
+///
+/// Neither `Clone` nor `Copy`, with no serde, DM-CBE or prost form.
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ClusterBootstrapGrant>();
+/// ```
+/// ```compile_fail
+/// use nv_stx_types::context::ClusterBootstrapGrant;
+/// let _ = ClusterBootstrapGrant::default();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ClusterBootstrapGrant>();
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ClusterBootstrapGrant {
+    statement_digest: [u8; 32],
+    commit: crate::id::CommitId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl ClusterBootstrapGrant {
+    /// The kernel's constructor (P9 9b-2); its caller checked that `minted_by` is an admitted storage instance.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        statement_digest: [u8; 32],
+        commit: crate::id::CommitId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            statement_digest,
+            commit,
+            minted_by,
+            deadline,
+        }
+    }
+    /// The verified statement's payload digest (nv-stx-identity `payload_digest`) the steps act for.
+    pub fn statement_digest(&self) -> [u8; 32] {
+        self.statement_digest
+    }
+    /// The CommitId the latch records (the scope's reconcile identity).
+    pub fn commit(&self) -> crate::id::CommitId {
+        self.commit
+    }
+    /// The storage instance that minted it (the actor in logs and audit).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ClusterBootstrapGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClusterBootstrapGrant")
+            .field("minted_by", &self.minted_by)
+            .finish_non_exhaustive()
+    }
+}
