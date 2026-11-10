@@ -955,3 +955,174 @@ fn destination_grant_successes_render() {
     let r = a.render_success(SuccessOutcome::RevokeDestinationGrant, &rid());
     assert_eq!((r.status, r.body.len()), (204, 0));
 }
+
+/// S4.6 Object Lock slice 2: the `ObjectLockConfiguration` document. Oracle: the AWS PutObjectLockConfiguration
+/// request shape written as literals. PRESERVE: Object Lock enabled alone; a GOVERNANCE rule in Days and a COMPLIANCE
+/// rule in Years at their bounds; whitespace and the XML declaration. DENY: each on the same document, one change at
+/// a time: no body, no `ObjectLockEnabled`, `Disabled`, both Days and Years, neither, 0, a leading zero, past the
+/// bound, a second Rule, an unknown element, another mode, a DTD, and a body past 1 KiB.
+#[test]
+fn parse_object_lock_configuration_preserve_and_deny() {
+    let ns = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"";
+    let doc =
+        |inner: &str| format!("<ObjectLockConfiguration {ns}>{inner}</ObjectLockConfiguration>");
+    let enabled = "<ObjectLockEnabled>Enabled</ObjectLockEnabled>";
+    let rule = |r: &str| format!("{enabled}<Rule><DefaultRetention>{r}</DefaultRetention></Rule>");
+    let parse = |s: &str| parse_object_lock_configuration(s.as_bytes());
+    let malformed = |s: &str| assert_eq!(code(parse(s)), codes::S3_XML_MALFORMED, "{s}");
+
+    assert_eq!(
+        parse(&doc(enabled)).expect("enabled only"),
+        ObjectLockConfiguration {
+            default_retention: None
+        }
+    );
+    let gov = parse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+        doc(&format!(
+            "\n  {}\n",
+            rule("<Mode>GOVERNANCE</Mode>\n<Days>36500</Days>")
+        ))
+    ))
+    .expect("GOVERNANCE, Days at the bound");
+    assert_eq!(
+        gov.default_retention,
+        Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(36_500)
+        })
+    );
+    let comp = parse(&doc(&rule("<Years>100</Years><Mode>COMPLIANCE</Mode>")))
+        .expect("COMPLIANCE, Years at the bound, either order");
+    assert_eq!(
+        comp.default_retention,
+        Some(DefaultRetention {
+            mode: RetentionMode::Compliance,
+            period: RetentionPeriod::Years(100)
+        })
+    );
+    assert!(parse(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>1</Days>"))).is_ok());
+
+    assert_eq!(code(parse("")), codes::S3_MISSING_BODY);
+    malformed(&doc(""));
+    malformed(&doc("<ObjectLockEnabled>Disabled</ObjectLockEnabled>"));
+    malformed(&doc(&format!("{enabled}{enabled}")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Days>1</Days><Years>1</Years>",
+    )));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode>")));
+    malformed(&doc(&rule("<Days>1</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>0</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>01</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>36501</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Years>101</Years>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>-1</Days>")));
+    malformed(&doc(&rule("<Mode>governance</Mode><Days>1</Days>")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Mode>COMPLIANCE</Mode><Days>1</Days>",
+    )));
+    malformed(&doc(&format!(
+        "{}<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention></Rule>",
+        rule("<Mode>GOVERNANCE</Mode><Days>1</Days>")
+    )));
+    malformed(&doc(&format!("{enabled}<Rule></Rule>")));
+    malformed(&doc(&format!("{enabled}<Token>x</Token>")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Days>1</Days><Expiration>1</Expiration>",
+    )));
+    malformed(&format!(
+        "<!DOCTYPE x [<!ENTITY e \"Enabled\">]>{}",
+        doc(enabled)
+    ));
+    let long = doc(&format!("{enabled}{}", " ".repeat(1_024)));
+    malformed(&long);
+}
+
+/// S4.6 Object Lock slice 2: the GET document renders the configuration the parser reads back unchanged (round
+/// trip), with Object Lock always `Enabled`.
+#[test]
+fn render_object_lock_configuration_round_trips() {
+    for c in [
+        ObjectLockConfiguration {
+            default_retention: None,
+        },
+        ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Governance,
+                period: RetentionPeriod::Days(30),
+            }),
+        },
+        ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        },
+    ] {
+        let body = render_object_lock_configuration(&c);
+        assert!(body.starts_with(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert_eq!(
+            parse_object_lock_configuration(&body).expect("round trip"),
+            c
+        );
+    }
+    assert_eq!(
+        render_object_lock_configuration(&ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        }),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration \
+          xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule>\
+          <DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule>\
+          </ObjectLockConfiguration>"
+            .to_vec()
+    );
+}
+
+/// S4.6 Object Lock slice 2: PutObjectLockConfiguration's head. PRESERVE: a body with an SDK's Content-MD5, and with
+/// none. DENY on the same request: `x-amz-bucket-object-lock-token` and `x-amz-mfa` (501, refused, never ignored),
+/// an empty body, a body over 1 KiB (from its declared length), a bad bucket name.
+#[test]
+fn put_object_lock_configuration_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_object_lock_configuration_args(&req(
+            S3OperationId::PutObjectLockConfiguration,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(200);
+    assert_eq!(put(b"photos", n, vec![]).expect("no digest").body_len, 200);
+    assert!(matches!(
+        put(
+            b"photos",
+            n,
+            vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]
+        )
+        .map(|a| a.digest),
+        Ok(Some(BodyDigest::Md5(_)))
+    ));
+    for h in [&b"x-amz-bucket-object-lock-token"[..], b"x-amz-mfa"] {
+        assert_eq!(
+            code(put(b"photos", n, vec![(h, b"token")])),
+            codes::S3_HEADER_UNSUPPORTED
+        );
+    }
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![])),
+        codes::S3_MISSING_BODY
+    );
+    assert_eq!(
+        code(put(
+            b"photos",
+            Framing::Length(OBJECT_LOCK_BODY_MAX + 1),
+            vec![]
+        )),
+        codes::S3_XML_MALFORMED
+    );
+    assert!(put(b"photos", Framing::Length(OBJECT_LOCK_BODY_MAX), vec![]).is_ok());
+    assert_eq!(code(put(b"Bad_Name", n, vec![])), dm::DM_INVALID_NAME);
+}

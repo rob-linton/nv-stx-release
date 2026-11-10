@@ -343,6 +343,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
         Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
         Op::PutBucketVersioning => S3OperationId::PutBucketVersioning,
+        Op::PutObjectLockConfiguration => S3OperationId::PutObjectLockConfiguration,
+        Op::GetObjectLockConfiguration => S3OperationId::GetObjectLockConfiguration,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
@@ -2705,7 +2707,7 @@ pub fn upload_id_in_query(raw_query: &[u8]) -> Result<UploadId, S3Error> {
 }
 
 /// The XML declaration every result document starts with (as the error document, §3.22).
-const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+pub(crate) const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 /// The S3 document namespace.
 const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 

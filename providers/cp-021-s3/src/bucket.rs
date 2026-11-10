@@ -277,6 +277,209 @@ pub fn parse_versioning(body: &[u8]) -> Result<VersioningStatus, S3Error> {
     status.ok_or_else(malformed)
 }
 
+/// The largest `ObjectLockConfiguration` CP-021 reads, in bytes (S4.6 Object Lock slice 2).
+pub const OBJECT_LOCK_BODY_MAX: u64 = 1_024;
+
+/// The longest default retention in `Days` (100 years), the S3 reference bound.
+pub const DEFAULT_RETENTION_DAYS_MAX: u32 = 36_500;
+
+/// The longest default retention in `Years`, the S3 reference bound.
+pub const DEFAULT_RETENTION_YEARS_MAX: u32 = 100;
+
+/// An Object Lock retention mode (SEAM-06 §3.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionMode {
+    /// `GOVERNANCE`: removable early only with `s3:BypassGovernanceRetention` and the bypass header.
+    Governance,
+    /// `COMPLIANCE`: never shortened or removed by any API.
+    Compliance,
+}
+
+/// A default retention period: exactly one of `Days` or `Years`, each at least 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPeriod {
+    /// `Days`, 1..=[`DEFAULT_RETENTION_DAYS_MAX`].
+    Days(u32),
+    /// `Years`, 1..=[`DEFAULT_RETENTION_YEARS_MAX`].
+    Years(u32),
+}
+
+/// A bucket's default retention: `Rule/DefaultRetention`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultRetention {
+    /// The mode new versions get.
+    pub mode: RetentionMode,
+    /// How long from publication.
+    pub period: RetentionPeriod,
+}
+
+/// A bucket's Object Lock configuration as S3 states it. Object Lock is always `Enabled` in it (the only value S3
+/// accepts, and it is never turned off); the default retention rule is optional.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectLockConfiguration {
+    /// `Rule/DefaultRetention`, if the configuration names one.
+    pub default_retention: Option<DefaultRetention>,
+}
+
+/// PutObjectLockConfiguration's head checks (S4.6 Object Lock slice 2), before any lookup: PutBucketPolicy's, with a
+/// body of 1..=[`OBJECT_LOCK_BODY_MAX`] bytes. `x-amz-bucket-object-lock-token` (enabling Object Lock on a bucket that
+/// was created without it, SEAM-06 OD-LK-12) and `x-amz-mfa` are refused, never ignored.
+///
+/// # Errors
+/// As [`put_bucket_policy_args`], with `S3_XML_MALFORMED` for a body over the bound; `S3_HEADER_UNSUPPORTED` for
+/// `x-amz-bucket-object-lock-token` or `x-amz-mfa`.
+pub fn put_object_lock_configuration_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3Error> {
+    // SEAM-07 INV-S3-22: enabling Object Lock on an existing bucket and MFA are not served; refused, never ignored
+    if req.headers().iter().any(|&(n, _)| {
+        n.eq_ignore_ascii_case(b"x-amz-bucket-object-lock-token")
+            || n.eq_ignore_ascii_case(b"x-amz-mfa")
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let (body_len, digest) = config_body_head(req, OBJECT_LOCK_BODY_MAX, codes::S3_XML_MALFORMED)?;
+    Ok(PolicyArgs { body_len, digest })
+}
+
+/// A positive decimal of at most `max`, with no sign, space or leading zero.
+fn retention_count(c: &mut crate::complete::Cursor<'_>, max: u32) -> Result<u32, S3Error> {
+    let t = c.text(10)?;
+    let n = match t.as_slice() {
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => core::str::from_utf8(&t)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok()),
+        _ => None,
+    };
+    n.filter(|n| *n <= max)
+        .ok_or_else(|| fail(codes::S3_XML_MALFORMED))
+}
+
+/// A PutObjectLockConfiguration body: exactly one `ObjectLockConfiguration` root (optionally after the XML
+/// declaration, with at most the S3 namespace attribute) holding one `ObjectLockEnabled` of `Enabled` and at most one
+/// `Rule`. A `Rule` holds exactly one `DefaultRetention`, which holds one `Mode` (`GOVERNANCE` or `COMPLIANCE`) and
+/// exactly one of `Days` (1..=36,500) or `Years` (1..=100). Any other element is refused (SEAM-07 §3.17: fields
+/// outside the baseline are rejected explicitly), as is a DTD, comment or CDATA section (INV-S3-08).
+///
+/// # Errors
+/// `S3_MISSING_BODY` for an empty body; `S3_XML_MALFORMED` for anything else outside that form, including no
+/// `ObjectLockEnabled` (Object Lock is never turned off, and nothing to change is refused, never a silent success).
+pub fn parse_object_lock_configuration(body: &[u8]) -> Result<ObjectLockConfiguration, S3Error> {
+    let malformed = || fail(codes::S3_XML_MALFORMED);
+    if body.is_empty() {
+        return Err(fail(codes::S3_MISSING_BODY));
+    }
+    if u64::try_from(body.len()).map_or(true, |n| n > OBJECT_LOCK_BODY_MAX) {
+        return Err(malformed());
+    }
+    let mut c = crate::complete::Cursor::new(body);
+    c.prolog()?;
+    c.open("ObjectLockConfiguration", true)?;
+    let mut enabled = false;
+    let mut rule = None;
+    loop {
+        c.ws();
+        if c.at(b"</") {
+            c.close("ObjectLockConfiguration")?;
+            break;
+        }
+        let name = c.open_any()?;
+        c.attributes(false)?;
+        match name.as_slice() {
+            b"ObjectLockEnabled" if !enabled => {
+                if c.text(7)?.as_slice() != b"Enabled" {
+                    return Err(malformed());
+                }
+                enabled = true;
+                c.close("ObjectLockEnabled")?;
+            }
+            b"Rule" if rule.is_none() => {
+                c.ws();
+                c.open("DefaultRetention", false)?;
+                let (mut mode, mut period) = (None, None);
+                loop {
+                    c.ws();
+                    if c.at(b"</") {
+                        c.close("DefaultRetention")?;
+                        break;
+                    }
+                    let name = c.open_any()?;
+                    c.attributes(false)?;
+                    match name.as_slice() {
+                        b"Mode" if mode.is_none() => {
+                            mode = Some(match c.text(10)?.as_slice() {
+                                b"GOVERNANCE" => RetentionMode::Governance,
+                                b"COMPLIANCE" => RetentionMode::Compliance,
+                                _ => return Err(malformed()),
+                            });
+                            c.close("Mode")?;
+                        }
+                        b"Days" if period.is_none() => {
+                            period = Some(RetentionPeriod::Days(retention_count(
+                                &mut c,
+                                DEFAULT_RETENTION_DAYS_MAX,
+                            )?));
+                            c.close("Days")?;
+                        }
+                        b"Years" if period.is_none() => {
+                            period = Some(RetentionPeriod::Years(retention_count(
+                                &mut c,
+                                DEFAULT_RETENTION_YEARS_MAX,
+                            )?));
+                            c.close("Years")?;
+                        }
+                        // a second Mode, both Days and Years, or any other element
+                        _ => return Err(malformed()),
+                    }
+                }
+                c.ws();
+                c.close("Rule")?;
+                rule = Some(DefaultRetention {
+                    mode: mode.ok_or_else(malformed)?,
+                    period: period.ok_or_else(malformed)?,
+                });
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    c.ws();
+    if !c.at_end() || !enabled {
+        return Err(malformed());
+    }
+    Ok(ObjectLockConfiguration {
+        default_retention: rule,
+    })
+}
+
+/// GetObjectLockConfiguration's answer document for `config`, the form [`parse_object_lock_configuration`] reads.
+#[must_use]
+pub fn render_object_lock_configuration(config: &ObjectLockConfiguration) -> Vec<u8> {
+    let mut body = String::from(crate::adapter::XML_DECL);
+    body.push_str("<ObjectLockConfiguration xmlns=\"");
+    body.push_str(S3_XMLNS);
+    body.push_str("\"><ObjectLockEnabled>Enabled</ObjectLockEnabled>");
+    if let Some(r) = config.default_retention {
+        body.push_str("<Rule><DefaultRetention><Mode>");
+        body.push_str(match r.mode {
+            RetentionMode::Governance => "GOVERNANCE",
+            RetentionMode::Compliance => "COMPLIANCE",
+        });
+        body.push_str("</Mode>");
+        let (name, n) = match r.period {
+            RetentionPeriod::Days(n) => ("Days", n),
+            RetentionPeriod::Years(n) => ("Years", n),
+        };
+        body.push('<');
+        body.push_str(name);
+        body.push('>');
+        body.push_str(&n.to_string());
+        body.push_str("</");
+        body.push_str(name);
+        body.push('>');
+        body.push_str("</DefaultRetention></Rule>");
+    }
+    body.push_str("</ObjectLockConfiguration>");
+    body.into_bytes()
+}
+
 /// A bucket-configuration write's shared head checks: a valid bucket name; no header this version cannot honour; a
 /// plain body of 1..=`max` bytes (`over` past it, from the declared length); at most one body digest, and an
 /// `x-amz-sdk-checksum-algorithm` only naming the checksum header sent.
