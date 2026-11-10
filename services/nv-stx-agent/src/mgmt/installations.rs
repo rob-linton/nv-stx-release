@@ -12,6 +12,9 @@
 //!      the `0x8032` record are journalled, so a replay after a restart still returns the stored ID and mints nothing;
 //!   2. no installation may be in flight on the node (an instance whose latest `0x8032` record is `activating`):
 //!      `ERR_FAILED_PREREQUISITE`. The helper drains one request at a time;
+//!      then (nv-stx6's SEAM-16 ruling on 5d-a) a release any `0x8032` record revoked, a `revoked` record or the
+//!      version-3 removal of one, is `DEP_ARTIFACT_REVOKED` (403), with nothing journalled, on every instance. Key 7
+//!      has no comparable release ordinal yet, so the match is the exact artifact digest (never the generation);
 //!   3. `expected_generation` must be the instance's current generation `n` (the newest `active` record's, else 0):
 //!      otherwise `DEP_GENERATION_CONFLICT`, with nothing journalled;
 //!   4. the artifact must be a served, eligible staged record (`ERR_CONCEALED_NOT_FOUND`, `DEP_DEV_ONLY_ARTIFACT`),
@@ -403,6 +406,19 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
     {
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
+    // 2b. SEAM-16 owner ruling (5d-a opens the path): a revoked release never installs again, on any instance, whether
+    // its revoked installation was removed (the v3 record keeps key 7) or not. Key 7 has no comparable release ordinal
+    // yet, so the refusal is by the revoked record's exact artifact digest, never by the instance generation
+    if let Some(floor) = revoked_floor(&records, &a.artifact.0) {
+        tracing::info!(
+            f.instance = a.instance.as_str(),
+            f.artifact = %a.artifact,
+            f.package = t.staged.get(&a.artifact.0).map_or("", |r| r.name.as_str()),
+            f.floor = floor,
+            "installations: create refused, the release was revoked"
+        );
+        return Err(dep::DEP_ARTIFACT_REVOKED);
+    }
     // 3. SEAM-19 §3.17: the caller's n is the instance's current generation
     let current = records
         .iter()
@@ -623,6 +639,23 @@ pub(crate) fn created_by(frames: &[Frame], principal: PrincipalId, id: &Installa
                 rec.installation_id == *id && rec.state == InstallationState::Activating
             })
     })
+}
+
+/// The highest revocation floor (key 7) of the `0x8032` records that revoked release `digest`: a `revoked` record, or
+/// the version-3 removal of one (key 24 `revoked`, its key 7 kept). `None` when the release was never revoked.
+fn revoked_floor(records: &[InstallationRecord], digest: &[u8; 32]) -> Option<u64> {
+    records
+        .iter()
+        .filter(|r| {
+            r.artifact == *digest
+                && (r.state == InstallationState::Revoked
+                    || r.removal
+                        .as_ref()
+                        .is_some_and(|m| m.prior == InstallationState::Revoked))
+        })
+        // the codec guarantees key 7 in both; a missing one still refuses (fail closed)
+        .map(|r| r.floor.unwrap_or_default())
+        .max()
 }
 
 /// The installation and desired state an update's batch journalled for operation `op`; `None` when `op` was not an

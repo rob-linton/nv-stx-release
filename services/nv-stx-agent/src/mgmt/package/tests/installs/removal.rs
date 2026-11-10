@@ -676,6 +676,122 @@ fn the_removal_record_holds_the_principal_and_the_key_as_received_within_seam_17
     }
 }
 
+/// nv-stx6's SEAM-16 ruling on 5d-a: a revoked release never installs again. Key 7 has no comparable release ordinal
+/// (no revoke writer defines one), so the refusal matches the revoked record's exact artifact digest. DENY, each 403
+/// `DEP_ARTIFACT_REVOKED` with nothing journalled: the revoked digest, while its installation is revoked (on its own
+/// instance and on another), and after that installation is removed (the v3 record keeps key 7), whatever generation
+/// the create expects. ALLOW: a newer release of the same package (another digest) installs on the instance, and a
+/// different package installs on the other; the revoked digest is still refused afterwards.
+#[test]
+fn a_revoked_release_is_never_installed_again_even_after_its_removal() {
+    let d = tmp("install-remove-revoked-reinstall");
+    stage(&d.0);
+    let newer = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","version":"0.4.0"}"#,
+        "nv-stx-fixture",
+        "0.4.0",
+    );
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other"}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (id, _) = installed_with_op(&h, &admin);
+    let revoked = InstallationRecord {
+        state: InstallationState::Revoked,
+        floor: Some(7),
+        ..installs(&h).last().cloned().unwrap()
+    };
+    append_record(&h, &revoked);
+    let refused_everywhere = |h: &Arc<ClaimHost>, keys: [&str; 3]| {
+        let before = journal_frames(h).len();
+        for (key, instance, expected) in [
+            (keys[0], "cp-023", "1"),
+            (keys[1], "cp-023", "0"),
+            (keys[2], "cp-020", "0"),
+        ] {
+            let (s, _, r) = create(h, &admin, key, &body(&provider(), instance, expected));
+            assert_eq!(
+                (s, detail(&r)),
+                (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+                "{instance} expecting {expected}: {r}"
+            );
+            assert_eq!(journal_frames(h).len(), before, "nothing journalled");
+        }
+    };
+    // DENY: revoked, not removed
+    refused_everywhere(
+        &h,
+        [
+            "ik_reinstall_revoked_01",
+            "ik_reinstall_revoked_02",
+            "ik_reinstall_revoked_03",
+        ],
+    );
+    // the revoked installation is removed; its v3 record keeps key 7
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
+    assert_eq!(s, 200, "{r}");
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.floor, last.artifact),
+        (InstallationState::Removed, Some(7), provider().0)
+    );
+    // DENY: removed after the revocation, the same digest is refused, whatever generation is expected
+    refused_everywhere(
+        &h,
+        [
+            "ik_reinstall_removed_01",
+            "ik_reinstall_removed_02",
+            "ik_reinstall_removed_03",
+        ],
+    );
+    // ALLOW: a newer release of the same package installs on the instance (the generation it had, 1)
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_reinstall_newer_01",
+        &body(&newer, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.artifact, last.generation),
+        (InstallationState::Active, newer.0, 2)
+    );
+    // ALLOW: a different package is unaffected
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_reinstall_other_01",
+        &body(&other, "cp-020", "0"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    drop(helper);
+    // DENY still: the revoked digest, after both
+    let before = journal_frames(&h).len();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_reinstall_revoked_04",
+        &body(&provider(), "cp-020", "1"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before);
+}
+
 /// Condition 3: the release directory is keyed by digest and kept, so a re-install of the same digest after the
 /// removal works: from the generation the removed installation had (1), it mints a new installation ID and reaches
 /// `active{2}` through `InstallRelease` and `ActivateGeneration`. DENY: a create still expecting 0 is
