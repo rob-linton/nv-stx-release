@@ -59,6 +59,11 @@
 //!   so a core dump taken meanwhile can be scanned: the heap canary must be in it (the dump is real), the arena
 //!   canary must not (SEAM-22 INV-KMS-31). The arena canary's descriptor buffer is zeroized before `ready`.
 //!
+//! - `memlock-check [--arena-bytes N]` and `zeroize-check` (CT-KMS-30, the memlock-limit and zeroization halves;
+//!   S0.19): the preset arena locked within the host's limit and an arena over a lowered limit refused; canaries held
+//!   by a child (`zeroize-hold`, internal) present in its arena and gone from its whole address space after evict, seal
+//!   and removal, read through `/proc/<pid>/mem` of that child (no privilege, no dump). Sections below.
+//!
 //! Every argument is checked before anything runs: one that looks like a secret is refused (exit 2), following SEAM-22
 //! §3.14 ("a secret-looking argument is rejected"). This tool's rule: a run of 64 or more hex digits, or, within one
 //! path component, a run of 20 or more `[A-Za-z0-9+]` characters that has a digit, an upper-case and a lower-case
@@ -122,7 +127,7 @@ use nv_stx_kms_core::seal::manifest::{
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
 use nv_stx_kms_core::seal::unseal::{SekKeys, UnsealedStore, open_store};
-use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
+use nv_stx_kms_core::secret_memory::{ArenaError, SecretArena, SecretSlot};
 use nv_stx_kms_core::state::ausk::AUSK_SLOT_LEN;
 use nv_stx_kms_core::state::records::{
     AdmissionFeedRecord, AssignmentRecord, AuthorityRecord, KeyClass, KeyMaterialRef,
@@ -214,6 +219,9 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "export" => cmd_export(rest),
         Some((cmd, rest)) if cmd == "verify-bundle" => cmd_verify_bundle(rest),
         Some((cmd, rest)) if cmd == "canary-hold" => cmd_canary_hold(rest),
+        Some((cmd, rest)) if cmd == "memlock-check" => cmd_memlock_check(rest),
+        Some((cmd, rest)) if cmd == "zeroize-check" => cmd_zeroize_check(rest),
+        Some((cmd, rest)) if cmd == "zeroize-hold" && rest.is_empty() => zeroize_hold(false),
         _ => {
             eprintln!(
                 "usage: kms-feasibility status [--profile development] [--arena-bytes N]\n       \
@@ -228,7 +236,9 @@ fn main() -> ExitCode {
                  kms-feasibility key-revoke --state-dir D --version N --ausk-public P --share-fd F...\n       \
                  kms-feasibility export --state-dir D --ausk-public P --share-fd F... --out B\n       \
                  kms-feasibility verify-bundle --in B --ausk-public P\n       \
-                 kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H"
+                 kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H\n       \
+                 kms-feasibility memlock-check [--arena-bytes N]\n       \
+                 kms-feasibility zeroize-check"
             );
             EXIT_REFUSED
         }
@@ -504,6 +514,663 @@ fn cmd_canary_hold(args: &[String]) -> u8 {
             EXIT_REFUSED
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// memlock-check, zeroize-check, zeroize-hold (CT-KMS-30, the memlock and zeroization halves; S0.19)
+
+/// The `dev-combined-kms` preset's locked secret memory (SEAM-22 §3.25 budget row: 64 MiB).
+const PRESET_ARENA_BYTES: usize = 64 << 20;
+
+/// One `/proc/<pid>/smaps` entry: address range, permissions, path or pseudo-name, `Locked:` kB and `VmFlags` words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapEntry {
+    start: u64,
+    end: u64,
+    perms: String,
+    name: String,
+    locked_kb: u64,
+    flags: Vec<String>,
+}
+
+impl MapEntry {
+    /// The kernel's view of a secret arena: locked (`lo`) and excluded from dumps (`dd`).
+    fn is_arena(&self) -> bool {
+        self.flags.iter().any(|f| f == "lo") && self.flags.iter().any(|f| f == "dd")
+    }
+    fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// Parses smaps text. A header line is `start-end perms offset dev inode [name]`; `Locked:` and `VmFlags:` belong to
+/// the entry above them.
+fn parse_smaps(text: &str) -> Vec<MapEntry> {
+    let mut out: Vec<MapEntry> = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        if let Some((a, b)) = first.split_once('-')
+            && let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16))
+        {
+            let perms = words.next().unwrap_or_default().to_owned();
+            let name = words.nth(3).unwrap_or_default().to_owned();
+            out.push(MapEntry {
+                start,
+                end,
+                perms,
+                name,
+                locked_kb: 0,
+                flags: Vec::new(),
+            });
+        } else if let Some(e) = out.last_mut() {
+            match first {
+                "Locked:" => e.locked_kb = words.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                "VmFlags:" => e.flags = words.map(str::to_owned).collect(),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn read_smaps(pid: &str) -> Result<Vec<MapEntry>, String> {
+    fs::read_to_string(format!("/proc/{pid}/smaps"))
+        .map(|t| parse_smaps(&t))
+        .map_err(|e| format!("/proc/{pid}/smaps: {e}"))
+}
+
+/// Whether this process holds `CAP_IPC_LOCK` (bit 14 of `CapEff`), which lets `mlock` ignore `RLIMIT_MEMLOCK`.
+fn has_cap_ipc_lock() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        })
+        .is_some_and(|caps| caps & (1 << 14) != 0)
+}
+
+/// `memlock-check [--arena-bytes N]` (CT-KMS-30, memlock half). In this process only, unprivileged:
+/// 1. reads the memlock soft and hard limits;
+/// 2. locks one arena of N bytes (default the `dev-combined-kms` preset, 64 MiB) and checks the kernel's view: exactly
+///    one new `lo dd` mapping, `Locked:` equal to its size; releases it (the mapping must be gone);
+/// 3. lowers its **own** soft limit to two pages (hard unchanged) and asks for four: the arena must be refused
+///    (`LockFailed`, the kernel's `mlock` refusal, not this tool's pre-check) with no mapping left behind;
+/// 4. the paired positive: one page under the lowered limit is locked; then the soft limit is put back.
+///
+/// `Pass` (exit 0), `Fail` (exit 1), `NoData` (exit 3: root or `CAP_IPC_LOCK`, which bypass the limit, or an unlimited
+/// soft limit, or unreadable smaps). One `key=value` line, then `ct-kms-30-memlock result=…`.
+fn cmd_memlock_check(args: &[String]) -> u8 {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let run = || -> Result<(u8, String, String), String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["arena-bytes"])?;
+        if !pos.is_empty() {
+            return Err("memlock-check takes no positional arguments".to_owned());
+        }
+        let bytes: usize = match one(&opts, "arena-bytes")? {
+            Some(v) => v.parse().map_err(|_| "--arena-bytes is not a number")?,
+            None => PRESET_ARENA_BYTES,
+        };
+        let page = rustix::param::page_size();
+        let host = getrlimit(Resource::Memlock);
+        let mut facts = format!(
+            "memlock_soft={} memlock_hard={} page_size={page} preset_bytes={bytes}",
+            limit_text(host.current),
+            limit_text(host.maximum)
+        );
+        type Out = Result<(u8, String, String), String>;
+        let nodata =
+            |why: &str, facts: String| -> Out { Ok((EXIT_NO_DATA, facts, why.to_owned())) };
+        let fail = |why: String, facts: String| -> Out { Ok((EXIT_FOUND_OR_FAILED, facts, why)) };
+        if rustix::process::geteuid().is_root() || has_cap_ipc_lock() {
+            return nodata(
+                "root or CAP_IPC_LOCK: the memlock limit does not bind here",
+                facts,
+            );
+        }
+        let Some(soft) = host.current else {
+            return nodata(
+                "memlock soft limit unlimited: no limit to check against",
+                facts,
+            );
+        };
+        let me = std::process::id().to_string();
+        if read_smaps(&me)?.iter().any(MapEntry::is_arena) {
+            return nodata(
+                "a locked non-dumpable mapping existed before the check",
+                facts,
+            );
+        }
+        // 2. the preset arena within the card's limit
+        if let Err(e) = arena_fits(bytes, page, Some(soft)) {
+            return fail(
+                format!("the preset arena does not fit the soft limit: {e}"),
+                facts,
+            );
+        }
+        {
+            let arena = match SecretArena::new(bytes, 32) {
+                Ok(a) => a,
+                Err(e) => return fail(format!("preset arena refused: {e}"), facts),
+            };
+            let arenas: Vec<MapEntry> = read_smaps(&me)?
+                .into_iter()
+                .filter(MapEntry::is_arena)
+                .collect();
+            let [m] = arenas.as_slice() else {
+                return fail(
+                    format!(
+                        "{} lo+dd mappings after the preset arena, want 1",
+                        arenas.len()
+                    ),
+                    facts,
+                );
+            };
+            facts.push_str(&format!(
+                " preset_mapping_bytes={} preset_locked_kb={} preset_flags_lo_dd=yes",
+                m.len(),
+                m.locked_kb
+            ));
+            if m.len() < bytes as u64 || m.locked_kb.saturating_mul(1024) != m.len() {
+                return fail("the preset arena is not wholly locked".to_owned(), facts);
+            }
+            drop(arena);
+        }
+        if read_smaps(&me)?.iter().any(MapEntry::is_arena) {
+            return fail(
+                "the preset arena's mapping outlived the arena".to_owned(),
+                facts,
+            );
+        }
+        // 3. over a lowered limit: refused by the kernel, nothing left behind
+        let lowered = (2 * page) as u64;
+        setrlimit(
+            Resource::Memlock,
+            Rlimit {
+                current: Some(lowered),
+                maximum: host.maximum,
+            },
+        )
+        .map_err(|e| format!("lowering the own soft memlock limit: {e}"))?;
+        let restore = || setrlimit(Resource::Memlock, host);
+        facts.push_str(&format!(" lowered_soft={lowered}"));
+        let before = read_smaps(&me)?;
+        let over = SecretArena::new(4 * page, 32).map(|_| ());
+        let after = read_smaps(&me)?;
+        let left = after
+            .iter()
+            .filter(|e| e.len() == (4 * page) as u64 && !before.contains(e))
+            .count();
+        facts.push_str(&format!(
+            " over_limit={} leftover_mappings={left}",
+            match over {
+                Ok(()) => "locked".to_owned(),
+                Err(e) => format!("{e:?}"),
+            }
+        ));
+        // 4. the paired positive under the same lowered limit
+        let within = SecretArena::new(page, 32);
+        let within_lo_dd =
+            within.is_ok() && read_smaps(&me)?.iter().filter(|e| e.is_arena()).count() == 1;
+        facts.push_str(&format!(
+            " within_limit={}",
+            if within_lo_dd { "locked" } else { "refused" }
+        ));
+        drop(within);
+        restore().map_err(|e| format!("restoring the soft memlock limit: {e}"))?;
+        // SEAM-22 INV-KMS-31: beyond the limit there is no arena at all, never an unlocked one.
+        if over != Err(ArenaError::LockFailed) {
+            return fail(
+                "an arena over the lowered limit was not refused with LockFailed".to_owned(),
+                facts,
+            );
+        }
+        if left != 0 {
+            return fail("the refused arena left a mapping behind".to_owned(), facts);
+        }
+        if !within_lo_dd {
+            return fail(
+                "one page under the lowered limit was not locked (paired positive)".to_owned(),
+                facts,
+            );
+        }
+        Ok((
+            EXIT_OK,
+            facts,
+            "preset locked within the limit; over the limit refused; within it locked".to_owned(),
+        ))
+    };
+    match run() {
+        Ok((code, facts, why)) => {
+            println!("{facts}");
+            println!(
+                "ct-kms-30-memlock result={} reason={why}",
+                verdict_word(code)
+            );
+            code
+        }
+        Err(e) => {
+            eprintln!("kms-feasibility memlock-check: {e}");
+            EXIT_REFUSED
+        }
+    }
+}
+
+fn verdict_word(code: u8) -> &'static str {
+    match code {
+        EXIT_OK => "Pass",
+        EXIT_FOUND_OR_FAILED => "Fail",
+        EXIT_NO_DATA => "NoData",
+        _ => "Refused",
+    }
+}
+
+/// The zeroize holder's commands (one byte each on its stdin) and its replies.
+const HOLD_EVICT: u8 = b'E';
+const HOLD_SEAL: u8 = b'S';
+const HOLD_REMOVE: u8 = b'R';
+const HOLD_QUIT: u8 = b'Q';
+
+/// `zeroize-hold` (the child of `zeroize-check`; not for direct use). Reads four 32-byte canaries from stdin, a pipe
+/// from its parent (never argv): A into one slot, B into two slots (the SEK generations `SekKeys` holds, released
+/// together at seal), C into one slot, all in one locked `MADV_DONTDUMP` arena; H stays in ordinary heap as the control.
+/// Prints `ready pid=<pid>`, then on `E` drops A's slot (evict), on `S` both B slots (seal), on `R` C's slot and the
+/// arena (removal), answering `done <event>` after each; `Q` or end of input ends it. `leak_on_evict` (tests only)
+/// keeps an unzeroized heap copy of A, so the check can be shown to catch a leak.
+fn zeroize_hold(leak_on_evict: bool) -> u8 {
+    let run = || -> Result<(), String> {
+        let mut input = File::open("/dev/fd/0").map_err(|e| format!("stdin: {e}"))?;
+        let arena =
+            SecretArena::new(rustix::param::page_size(), CANARY_LEN).map_err(|e| e.to_string())?;
+        let mut slots: [Option<SecretSlot>; 4] = [None, None, None, None];
+        {
+            let mut buf = Zeroizing::new([0u8; CANARY_LEN]);
+            for (i, fills) in [(0usize, 1usize), (1, 2), (3, 1)] {
+                input
+                    .read_exact(buf.as_mut_slice())
+                    .map_err(|e| format!("canary: {e}"))?;
+                for k in i..i + fills {
+                    let mut slot = arena.alloc().map_err(|e| e.to_string())?;
+                    slot.fill(|b| b.copy_from_slice(buf.as_slice()))
+                        .ok_or("slot fill")?;
+                    if let Some(s) = slots.get_mut(k) {
+                        *s = Some(slot);
+                    }
+                }
+            }
+            // `buf` (Zeroizing) is wiped here: from now on the arena holds the only copies of A, B and C
+        }
+        let mut heap = vec![0u8; CANARY_LEN];
+        input
+            .read_exact(&mut heap)
+            .map_err(|e| format!("heap canary: {e}"))?;
+        let mut leaked: Vec<u8> = Vec::new();
+        let mut arena = Some(arena);
+        println!("ready pid={}", std::process::id());
+        io::Write::flush(&mut io::stdout()).map_err(|e| e.to_string())?;
+        let mut cmd = [0u8; 1];
+        loop {
+            if input.read(&mut cmd).map_err(|e| e.to_string())? == 0 {
+                return Ok(());
+            }
+            let event = match cmd[0] {
+                HOLD_EVICT => {
+                    if leak_on_evict && let Some(Some(s)) = slots.first() {
+                        let _ = s.expose(|b| leaked.extend_from_slice(b));
+                    }
+                    slots[0] = None;
+                    "evict"
+                }
+                HOLD_SEAL => {
+                    slots[1] = None;
+                    slots[2] = None;
+                    "seal"
+                }
+                HOLD_REMOVE => {
+                    slots[3] = None;
+                    arena = None;
+                    "remove"
+                }
+                HOLD_QUIT => return Ok(()),
+                other => return Err(format!("unknown command byte {other}")),
+            };
+            std::hint::black_box((&heap, &leaked, &arena));
+            println!("done {event}");
+            io::Write::flush(&mut io::stdout()).map_err(|e| e.to_string())?;
+        }
+    };
+    match run() {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            eprintln!("kms-feasibility zeroize-hold: {e}");
+            EXIT_REFUSED
+        }
+    }
+}
+
+/// How often `needle` occurs in the readable memory of process `pid`, inside and outside `arena` (address ranges).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Hits {
+    in_arena: usize,
+    outside: usize,
+}
+
+impl Hits {
+    fn total(self) -> usize {
+        self.in_arena + self.outside
+    }
+}
+
+/// Reads every readable mapping of `pid` through `/proc/<pid>/mem` (the kernel's view, not the arena's accessors) in
+/// 64 KiB chunks with an overlap carry, counting each needle. Returns the counts per needle, the bytes of the arena
+/// mappings, and the number of readable mappings the kernel refused (`[vvar]` and the like).
+fn scan_process(
+    pid: &str,
+    maps: &[MapEntry],
+    needles: &[&[u8]],
+) -> Result<(Vec<Hits>, Vec<u8>, usize), String> {
+    use std::os::unix::fs::FileExt;
+    let mem =
+        File::open(format!("/proc/{pid}/mem")).map_err(|e| format!("/proc/{pid}/mem: {e}"))?;
+    let longest = needles.iter().map(|n| n.len()).max().unwrap_or(1).max(1);
+    let mut hits = vec![Hits::default(); needles.len()];
+    let mut arena_bytes = Vec::new();
+    let mut refused = 0usize;
+    for m in maps.iter().filter(|m| m.perms.starts_with('r')) {
+        let in_arena = m.is_arena();
+        let mut carry: Vec<u8> = Vec::new();
+        let mut at = m.start;
+        let mut chunk = vec![0u8; CHUNK];
+        while at < m.end {
+            let want = usize::try_from(m.end - at).unwrap_or(CHUNK).min(CHUNK);
+            let got = match mem.read_at(chunk.get_mut(..want).unwrap_or_default(), at) {
+                Ok(0) | Err(_) if in_arena => {
+                    return Err(format!("the arena mapping at {at:#x} could not be read"));
+                }
+                Ok(0) | Err(_) => {
+                    refused += 1;
+                    break;
+                }
+                Ok(n) => n,
+            };
+            let data = chunk.get(..got).unwrap_or_default();
+            if in_arena {
+                arena_bytes.extend_from_slice(data);
+            }
+            let mut window = std::mem::take(&mut carry);
+            window.extend_from_slice(data);
+            for (n, h) in needles.iter().zip(hits.iter_mut()) {
+                // count only matches that end inside the new data, so the carry is never counted twice
+                let fresh = window.len().saturating_sub(data.len());
+                let c = window
+                    .windows(n.len())
+                    .enumerate()
+                    .filter(|(i, w)| i + n.len() > fresh && w == n)
+                    .count();
+                if in_arena {
+                    h.in_arena += c;
+                } else {
+                    h.outside += c;
+                }
+            }
+            let keep = window.len().saturating_sub(longest - 1);
+            carry = window.split_off(keep);
+            window.fill(0);
+            at += got as u64;
+        }
+        chunk.fill(0);
+    }
+    Ok((hits, arena_bytes, refused))
+}
+
+/// Whether `bytes` is all zero once every occurrence of each of `keep` is blanked (the slots still in use).
+fn zero_but(bytes: &[u8], keep: &[&[u8]]) -> bool {
+    let mut b = bytes.to_vec();
+    for k in keep {
+        let mut i = 0;
+        while i + k.len() <= b.len() {
+            if b.get(i..i + k.len()) == Some(*k) {
+                b.get_mut(i..i + k.len()).unwrap_or_default().fill(0);
+                i += k.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    b.iter().all(|&x| x == 0)
+}
+
+/// `zeroize-check` (CT-KMS-30, zeroization half; method §4 step 8 and F17 "after evict, read the arena page and show
+/// zeros"). Spawns `holder` (this binary's `zeroize-hold`), sends it four fresh random canaries over its stdin, and
+/// after `ready`, evict, seal and removal reads the holder's memory through `/proc/<pid>/mem` (a descendant, so
+/// `ptrace_scope` 1 allows it; no privilege, no dump). The arena mapping is the one smaps marks `lo` and `dd`.
+///
+/// Each phase records `key=value` facts; the verdict:
+/// - `NoData` when the reader cannot show it sees the memory: not exactly one arena mapping at `ready`, A, B (twice) or
+///   C not found in it, H (heap control) missing in any phase, or an arena canary already outside the arena at `ready`
+///   (a harness copy);
+/// - `Fail` when the arena is not wholly locked at `ready`, or a canary is still anywhere in the process after its
+///   event, or the arena holds anything but the live canaries after evict and seal, or the arena mapping outlives
+///   removal;
+/// - otherwise `Pass`.
+fn zeroize_check(mut holder: std::process::Command) -> (Vec<String>, u8) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut lines: Vec<String> = Vec::new();
+    let rng = SystemRandom::new();
+    let mut canaries = [[0u8; CANARY_LEN]; 4];
+    for c in canaries.iter_mut() {
+        if rng.fill(c).is_err() {
+            lines.push("reason=random canaries unavailable".to_owned());
+            return (lines, EXIT_NO_DATA);
+        }
+    }
+    let distinct = (0..4).all(|i| (i + 1..4).all(|j| canaries[i] != canaries[j]));
+    let [a, b, c, h] = canaries;
+    let mut child = match holder.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            lines.push(format!("reason=holder did not start: {e}"));
+            return (lines, EXIT_NO_DATA);
+        }
+    };
+    let pid = child.id().to_string();
+    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        lines.push("reason=holder pipes missing".to_owned());
+        return (lines, EXIT_NO_DATA);
+    };
+    let code = {
+        let mut from = BufReader::new(from).lines();
+        let mut wait_for = |prefix: &str| -> bool {
+            from.by_ref()
+                .map_while(Result::ok)
+                .any(|l| l.contains(prefix))
+        };
+        let mut verdict = |lines: &mut Vec<String>| -> u8 {
+            if !distinct {
+                lines.push("reason=two canaries are equal: hits cannot be attributed".to_owned());
+                return EXIT_NO_DATA;
+            }
+            let mut send = |bytes: &[u8]| {
+                io::Write::write_all(&mut to, bytes).and_then(|()| io::Write::flush(&mut to))
+            };
+            if send(&[a, b, c, h].concat()).is_err() || !wait_for("ready pid=") {
+                lines.push("reason=holder never reported ready".to_owned());
+                return EXIT_NO_DATA;
+            }
+            let needles: [&[u8]; 4] = [&a, &b, &c, &h];
+            let mut worst = EXIT_OK;
+            for phase in ["ready", "evict", "seal", "remove"] {
+                if phase != "ready" {
+                    let byte = match phase {
+                        "evict" => HOLD_EVICT,
+                        "seal" => HOLD_SEAL,
+                        _ => HOLD_REMOVE,
+                    };
+                    if send(&[byte]).is_err() || !wait_for(&format!("done {phase}")) {
+                        lines.push(format!("reason=holder did not finish {phase}"));
+                        return EXIT_NO_DATA;
+                    }
+                }
+                let maps = match read_smaps(&pid) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        lines.push(format!("reason={e}"));
+                        return EXIT_NO_DATA;
+                    }
+                };
+                let arenas: Vec<&MapEntry> = maps.iter().filter(|m| m.is_arena()).collect();
+                let (hits, arena_bytes, refused) = match scan_process(&pid, &maps, &needles) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        lines.push(format!("reason={e}"));
+                        return EXIT_NO_DATA;
+                    }
+                };
+                let [ha, hb, hc, hh] = [hits[0], hits[1], hits[2], hits[3]];
+                let rest_zero = match phase {
+                    "evict" => zero_but(&arena_bytes, &[&b, &c]),
+                    "seal" => zero_but(&arena_bytes, &[&c]),
+                    _ => true,
+                };
+                lines.push(format!(
+                "phase={phase} arena_mappings={} arena_bytes={} arena_locked_kb={} A={}/{} B={}/{} C={}/{} H={}/{} \
+                 unreadable_mappings={refused} arena_rest_zero={rest_zero}",
+                arenas.len(),
+                arena_bytes.len(),
+                arenas.iter().map(|m| m.locked_kb).sum::<u64>(),
+                ha.in_arena,
+                ha.outside,
+                hb.in_arena,
+                hb.outside,
+                hc.in_arena,
+                hc.outside,
+                hh.in_arena,
+                hh.outside,
+            ));
+                // the control: the reader sees the holder's ordinary memory in every phase
+                if hh.outside == 0 {
+                    lines.push(format!(
+                        "reason=heap control not found at {phase}: the reader proves nothing"
+                    ));
+                    return EXIT_NO_DATA;
+                }
+                let (nodata, fail): (Option<&str>, Option<&str>) = match phase {
+                    "ready" => (
+                        if arenas.len() != 1 {
+                            Some("not exactly one lo+dd mapping")
+                        } else if (ha.in_arena, hb.in_arena, hc.in_arena) != (1, 2, 1) {
+                            Some(
+                                "the arena canaries are not where they were put: the reader cannot see the arena",
+                            )
+                        } else if ha.outside + hb.outside + hc.outside != 0 {
+                            Some(
+                                "an arena canary was outside the arena before any event (a harness copy)",
+                            )
+                        } else {
+                            None
+                        },
+                        arenas
+                            .first()
+                            .filter(|m| m.locked_kb.saturating_mul(1024) != m.len())
+                            .map(|_| "the arena is not wholly locked"),
+                    ),
+                    "evict" => (
+                        ((hb.in_arena, hc.in_arena) != (2, 1)).then_some(
+                            "the live canaries vanished: the reader cannot see the arena",
+                        ),
+                        if ha.total() != 0 {
+                            Some("A is still in the process after evict")
+                        } else if !rest_zero {
+                            Some("the evicted slot is not zero")
+                        } else {
+                            None
+                        },
+                    ),
+                    "seal" => (
+                        (hc.in_arena != 1).then_some(
+                            "C vanished before removal: the reader cannot see the arena",
+                        ),
+                        if hb.total() != 0 {
+                            Some("B is still in the process after seal")
+                        } else if !rest_zero {
+                            Some("the sealed slots are not zero")
+                        } else {
+                            None
+                        },
+                    ),
+                    _ => (
+                        None,
+                        if hc.total() != 0 {
+                            Some("C is still in the process after removal")
+                        } else if !arenas.is_empty() {
+                            Some("the arena mapping outlived removal")
+                        } else {
+                            None
+                        },
+                    ),
+                };
+                if let Some(why) = nodata {
+                    lines.push(format!("reason={phase}: {why}"));
+                    return EXIT_NO_DATA;
+                }
+                if let Some(why) = fail {
+                    lines.push(format!("reason={phase}: {why}"));
+                    worst = EXIT_FOUND_OR_FAILED;
+                }
+            }
+            let _ = send(&[HOLD_QUIT]);
+            worst
+        };
+        let code = verdict(&mut lines);
+        if code == EXIT_OK {
+            // the holder has quit: read its output to the end, so nothing it still writes meets a closed pipe
+            from.by_ref().for_each(drop);
+        }
+        code
+    };
+    // closing the pipe ends the holder (end of input) on every path; a phase that stopped early also kills it
+    drop(to);
+    if code != EXIT_OK {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    if code == EXIT_OK {
+        match status {
+            Ok(s) if s.success() => {
+                lines.push("reason=every canary present before its event and gone after it; arena zero; mapping released".to_owned());
+            }
+            _ => {
+                lines.push("reason=the holder did not exit cleanly".to_owned());
+                return (lines, EXIT_NO_DATA);
+            }
+        }
+    }
+    (lines, code)
+}
+
+fn cmd_zeroize_check(args: &[String]) -> u8 {
+    if !args.is_empty() {
+        eprintln!("kms-feasibility zeroize-check: takes no arguments");
+        return EXIT_REFUSED;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kms-feasibility zeroize-check: own path: {e}");
+            return EXIT_NO_DATA;
+        }
+    };
+    let mut holder = std::process::Command::new(exe);
+    holder.arg("zeroize-hold");
+    let (lines, code) = zeroize_check(holder);
+    lines.iter().for_each(|l| println!("{l}"));
+    println!("ct-kms-30-zeroize result={}", verdict_word(code));
+    code
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -5681,6 +6348,131 @@ mod tests {
                 &fd(&ok2)
             ]))
             .is_ok()
+        );
+    }
+
+    // --- CT-KMS-30 memlock and zeroization halves (S0.19) ---------------------------------------------------------
+
+    /// The variable that turns [`s019_child_entry`] into a child process: `hold`, `leak` or `memlock`.
+    const CHILD_VAR: &str = "NVSTX_S019_CHILD";
+
+    /// This test binary started again with only [`s019_child_entry`] (`--ignored --exact`), as role `role`. Each run
+    /// gets its own process, so the lowered memlock limit and the arena counts never meet a concurrent test.
+    fn child(role: &str) -> std::process::Command {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "--exact",
+            "tests::s019_child_entry",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+        ])
+        .env(CHILD_VAR, role);
+        c
+    }
+
+    /// Not a test: the child entry point that the CT-KMS-30 tests below start in a process of their own (role from
+    /// [`CHILD_VAR`]); the process exits 0 only when the role's code is `EXIT_OK` (otherwise this entry fails and the
+    /// harness exits non-zero; the parent reads the role's own lines for the reason). Ignored, so a normal test run
+    /// never executes it.
+    #[test]
+    #[ignore = "child entry point of the ct_kms_30_*_child tests; started only by them"]
+    fn s019_child_entry() {
+        let code = match std::env::var(CHILD_VAR).as_deref() {
+            Ok("hold") => zeroize_hold(false),
+            Ok("leak") => zeroize_hold(true),
+            Ok("memlock") => cmd_memlock_check(&["--arena-bytes".to_owned(), "65536".to_owned()]),
+            _ => return,
+        };
+        assert_eq!(code, EXIT_OK, "child role exit code");
+    }
+
+    #[test]
+    fn ct_kms_30_parse_smaps_reads_ranges_locked_and_flags() {
+        let text = "\
+7f00a0000000-7f00a0001000 rw-p 00000000 00:00 0
+Size:                  4 kB
+Locked:                4 kB
+VmFlags: rd wr mr mw me lo dd ac
+7f00a0001000-7f00a0003000 r--p 00000000 103:02 1234                       /usr/lib/libc.so.6
+Locked:                0 kB
+VmFlags: rd mr mw me sd
+";
+        let m = parse_smaps(text);
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            (m[0].start, m[0].end, m[0].len()),
+            (0x7f00_a000_0000, 0x7f00_a000_1000, 4096)
+        );
+        assert_eq!((m[0].perms.as_str(), m[0].locked_kb), ("rw-p", 4));
+        assert!(m[0].is_arena());
+        assert_eq!(m[1].name, "/usr/lib/libc.so.6");
+        assert!(!m[1].is_arena(), "dd and lo are both required");
+    }
+
+    #[test]
+    fn ct_kms_30_zero_but_blanks_only_the_live_canaries() {
+        let (b, c) = ([7u8; 32], [9u8; 32]);
+        let mut arena = vec![0u8; 256];
+        arena[32..64].copy_from_slice(&b);
+        arena[128..160].copy_from_slice(&c);
+        assert!(zero_but(&arena, &[&b, &c]));
+        assert!(!zero_but(&arena, &[&c]), "B is not blanked");
+        arena[200] = 1;
+        assert!(!zero_but(&arena, &[&b, &c]), "a stray byte");
+    }
+
+    /// CT-KMS-30 zeroization half, both ways (S0.19). PRESERVE: the holder's canaries are found in its locked
+    /// non-dumpable arena before each event and nowhere in its address space after it; the freed slots read zero; the
+    /// mapping is released at removal. DENY: a holder that keeps one unzeroized copy of the evicted canary is caught
+    /// (`Fail`, "A is still in the process after evict").
+    #[test]
+    fn ct_kms_30_zeroize_check_child_pass_and_leak_caught() {
+        let (lines, code) = zeroize_check(child("hold"));
+        assert_eq!(code, EXIT_OK, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("phase=ready arena_mappings=1 "),
+            "{lines:#?}"
+        );
+        assert!(lines[0].contains(" A=1/0 B=2/0 C=1/0 "), "{lines:#?}");
+        assert!(
+            lines[1].contains(" A=0/0 B=2/0 C=1/0 ") && lines[1].ends_with("arena_rest_zero=true")
+        );
+        assert!(
+            lines[2].contains(" A=0/0 B=0/0 C=1/0 ") && lines[2].ends_with("arena_rest_zero=true")
+        );
+        assert!(
+            lines[3].starts_with("phase=remove arena_mappings=0 ") && lines[3].contains(" C=0/0 ")
+        );
+        let (lines, code) = zeroize_check(child("leak"));
+        assert_eq!(code, EXIT_FOUND_OR_FAILED, "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "reason=evict: A is still in the process after evict"),
+            "{lines:#?}"
+        );
+    }
+
+    /// CT-KMS-30 memlock half on this host, in a process of its own: an arena within the soft limit is locked, one over
+    /// a lowered soft limit is refused with nothing left behind, one page under it is locked. `NoData` only for root or
+    /// `CAP_IPC_LOCK` (the limit does not bind then), which the line says.
+    #[test]
+    fn ct_kms_30_memlock_check_child() {
+        let out = child("memlock").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains("ct-kms-30-memlock result=NoData") {
+            // the only NoData this host may give: the limit does not bind a privileged process
+            assert!(text.contains("root or CAP_IPC_LOCK"), "{text}");
+            return;
+        }
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("ct-kms-30-memlock result=Pass"), "{text}");
+        assert!(text.contains(" preset_flags_lo_dd=yes"), "{text}");
+        assert!(
+            text.contains(" over_limit=LockFailed leftover_mappings=0 within_limit=locked"),
+            "{text}"
         );
     }
 }
