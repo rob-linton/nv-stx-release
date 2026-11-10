@@ -465,6 +465,12 @@ struct Sock {
     poll_until: AtomicU64,
     /// How long the window stays open with no answer ([`POLL_WINDOW`]; a test sets its own).
     poll_window: Duration,
+    /// Whether the open window is a body-phase tail ([`arm_tail`](Self::arm_tail)): a receive in it yields between
+    /// tries, and a tail that passes with nothing leaves [`waiting`](Self::waiting).
+    tail: AtomicBool,
+    /// How long a tail stays open with no packet ([`POLL_TAIL`]; 0 when [`POLL_TAIL_ENV`] switches it off; a test
+    /// sets its own).
+    tail_window: Duration,
     /// Whether this session counts in [`waiting`](Self::waiting): a Dispatch sent, no packet received since.
     awaiting: AtomicBool,
     /// The sessions of this process waiting on storage's answer ([`WAITING`]; a test gives its own).
@@ -482,6 +488,45 @@ const POLL_WINDOW: Duration = Duration::from_micros(500);
 /// lb is mostly idle (its cores would sleep into C6); under concurrency the cores stay awake anyway, and a spinning
 /// worker would take CPU from the other requests (option (b)'s A/B: 64 KiB c32 lost 11 % to a poll at any load).
 const POLL_MAX_WAITING: usize = 2;
+
+/// How long after a packet from storage that leaves one of the lb's streams open (a GET's next window, a PUT's next
+/// release) a receive may poll instead of parking: [`POLL_WINDOW`] extended into the body phase (ab31, XO 9 November
+/// 2026: a 1 ms yield-poll on every receive gave x86 512 KiB GET c1 +12-23 % but, unbounded, cost 512 KiB c32
+/// 10.5 %; so it counts in [`WAITING`] and stops above [`POLL_MAX_WAITING`] like the Dispatch window).
+const POLL_TAIL: Duration = Duration::from_millis(1);
+
+/// The tail's switch: `NVSTX_POLL_TAIL` = `0` off, `1` on; unset, on for x86_64 and off elsewhere, from the A/Bs
+/// (9 November 2026, MinIO beside, C6 on): x86 ab33 512 KiB GET c1 +19 % (0.81x -> 0.97x MinIO) with every c32 cell
+/// flat; arm64 ab34 c1 +1-3 % for about 45 % more lb CPU, already 1.2-1.5x MinIO, c32 flat. Any other value keeps the
+/// default, logged once. Read once per process.
+const POLL_TAIL_ENV: &str = "NVSTX_POLL_TAIL";
+
+/// The tail window this process uses: [`POLL_TAIL`], or 0 (no tail) when [`POLL_TAIL_ENV`] switches it off.
+fn tail_window() -> Duration {
+    static WINDOW: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        let on = tail_wanted(std::env::var_os(POLL_TAIL_ENV).as_deref());
+        tracing::info!(
+            on,
+            "lb: storage session body-phase poll tail ({POLL_TAIL_ENV})"
+        );
+        if on { POLL_TAIL } else { Duration::ZERO }
+    });
+    *WINDOW
+}
+
+/// Whether the tail is on for this value of [`POLL_TAIL_ENV`].
+fn tail_wanted(v: Option<&std::ffi::OsStr>) -> bool {
+    let default = cfg!(target_arch = "x86_64");
+    match v.map(|v| v.to_str()) {
+        None => default,
+        Some(Some("0")) => false,
+        Some(Some("1")) => true,
+        Some(other) => {
+            tracing::warn!(value = ?other, "lb: {POLL_TAIL_ENV} is not 0 or 1; the default holds");
+            default
+        }
+    }
+}
 
 /// The process's sessions waiting on storage's answer ([`Sock::waiting`]).
 static WAITING: std::sync::LazyLock<Arc<AtomicUsize>> =
@@ -635,6 +680,8 @@ impl Sock {
             epoch: Instant::now(),
             poll_until: AtomicU64::new(0),
             poll_window: POLL_WINDOW,
+            tail: AtomicBool::new(false),
+            tail_window: tail_window(),
             awaiting: AtomicBool::new(false),
             waiting: Arc::clone(&WAITING),
         })
@@ -655,7 +702,10 @@ impl Sock {
     /// While the poll window of a Dispatch is open (until storage's first packet back, at most
     /// [`poll_window`](Self::poll_window)) and at most [`POLL_MAX_WAITING`] sessions of the process wait on storage, it
     /// first spins on the socket ([`spin`](Self::spin)) instead of parking its worker; else, and once the window has
-    /// passed with nothing, it waits for readiness. Cancel-safe: the only await is the readiness wait, and a packet
+    /// passed with nothing, it waits for readiness. A body-phase tail ([`arm_tail`](Self::arm_tail)) polls the same
+    /// way, yielding between tries ([`tail_poll`](Self::tail_poll)); a receive that parks while a tail is still open
+    /// (over the bound) leaves [`waiting`](Self::waiting) when the tail's window ends, so a stalled stream never keeps
+    /// the count up. Cancel-safe: the awaits are the yield, the readiness wait and the tail's deadline, and a packet
     /// received is returned with no await after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
@@ -666,13 +716,29 @@ impl Sock {
                 return Rx::Failed;
             }
             if self.may_spin() {
-                if let Some(ev) = self.spin() {
+                let got = if self.tail.load(Ordering::Relaxed) {
+                    self.tail_poll().await
+                } else {
+                    self.spin()
+                };
+                if let Some(ev) = got {
                     return ev;
                 }
                 // the window passed with nothing, or more sessions now wait: wait for readiness, as before
                 continue;
             }
-            let Ok(mut ready) = self.fd.readable().await else {
+            let ready = match self.tail_left() {
+                // a tail still open but over the bound: park, and leave the count when its window ends
+                Some(left) => tokio::select! {
+                    r = self.fd.readable() => r,
+                    () = tokio::time::sleep(left) => {
+                        self.settle();
+                        continue;
+                    }
+                },
+                None => self.fd.readable().await,
+            };
+            let Ok(mut ready) = ready else {
                 self.done.store(true, Ordering::Relaxed);
                 return Rx::Failed;
             };
@@ -732,6 +798,37 @@ impl Sock {
         }
     }
 
+    /// How long the open tail has left; `None` with no tail. A tail that passed with nothing leaves the count here:
+    /// storage owes nothing yet.
+    fn tail_left(&self) -> Option<Duration> {
+        if !self.tail.load(Ordering::Relaxed) {
+            return None;
+        }
+        let left = self
+            .poll_until
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.since_epoch());
+        if left == 0 {
+            self.settle();
+            return None;
+        }
+        Some(Duration::from_nanos(left))
+    }
+
+    /// A tail's poll: like [`spin`](Self::spin), but it yields to the runtime between tries, because the packet that
+    /// armed the tail woke a request onto this worker (tokio's LIFO slot, which no other worker steals), and that
+    /// request must run while the session waits for storage's next packet. Cancel-safe: the only await is the yield.
+    async fn tail_poll(&self) -> Option<Rx> {
+        loop {
+            match self.try_take() {
+                Take::Got(ev) => return Some(ev),
+                Take::Retry => {}
+                Take::Empty if self.may_spin() => tokio::task::yield_now().await,
+                Take::Empty => return None,
+            }
+        }
+    }
+
     /// Whether a receive may spin now: the poll window is open and at most [`POLL_MAX_WAITING`] sessions of the
     /// process wait on storage (checked on every try, so a spin stops as soon as the lb gets busy).
     fn may_spin(&self) -> bool {
@@ -742,6 +839,7 @@ impl Sock {
     /// runtime and the request it woke runs, and the session leaves [`waiting`](Self::waiting).
     fn settle(&self) {
         self.poll_until.store(0, Ordering::Relaxed);
+        self.tail.store(false, Ordering::Relaxed);
         if self.awaiting.swap(false, Ordering::Relaxed) {
             self.waiting.fetch_sub(1, Ordering::Relaxed);
         }
@@ -775,7 +873,31 @@ impl Sock {
     /// After a Dispatch's REQUEST: opens the poll window, and the session waits on storage's answer until a packet
     /// comes.
     fn arm_poll(&self) {
-        let until = self.since_epoch().saturating_add(nanos(self.poll_window));
+        self.open_window(self.poll_window, false);
+    }
+
+    /// After a packet from storage (a stream's window, or its end, after which the client's next request is likely
+    /// soon): the window opens again for [`tail_window`](Self::tail_window), as a tail ([`tail_poll`](Self::tail_poll)),
+    /// and the session counts in [`waiting`](Self::waiting) until the next packet or until the tail passes, polling or
+    /// parked. Nothing when the tail is off, and never over an open Dispatch window (its spin and count stay as they
+    /// are).
+    fn arm_tail(&self) {
+        if self.tail_window.is_zero() || (self.polling() && !self.tail.load(Ordering::Relaxed)) {
+            return;
+        }
+        // a tail over the bound would not poll: arm none, so a busy lb pays one load per packet and no count or timer
+        // (ab36: arming every packet at 64 KiB c32 cost 1.5 %)
+        if !self.awaiting.load(Ordering::Relaxed)
+            && self.waiting.load(Ordering::Relaxed) >= POLL_MAX_WAITING
+        {
+            return;
+        }
+        self.open_window(self.tail_window, true);
+    }
+
+    fn open_window(&self, window: Duration, tail: bool) {
+        let until = self.since_epoch().saturating_add(nanos(window));
+        self.tail.store(tail, Ordering::Relaxed);
         self.poll_until.store(until, Ordering::Relaxed);
         if !self.awaiting.swap(true, Ordering::Relaxed) {
             self.waiting.fetch_add(1, Ordering::Relaxed);
