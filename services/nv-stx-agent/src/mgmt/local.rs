@@ -119,6 +119,9 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
+    /// route answers 503, never an empty exposition.
+    pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -255,6 +258,7 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                metrics: None,
                 ownership: None,
                 topology: None,
                 resource_policy: None,
@@ -317,6 +321,15 @@ impl ClaimHost {
         footprint: Option<Arc<crate::footprint::FootprintHost>>,
     ) -> Self {
         self.footprint = footprint;
+        self
+    }
+
+    /// The host with its system-scope metric source (S4.22 step 2).
+    pub(crate) fn with_metrics(
+        mut self,
+        metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    ) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -1502,7 +1515,7 @@ pub(crate) fn problem_body_reconciled(
                 vec![FieldError {
                     code: entry.name().to_owned(),
                     field_id: f.to_owned(),
-                    pointer: format!("/{f}"),
+                    pointer: field_pointer(f),
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
@@ -1540,9 +1553,10 @@ pub(crate) fn problem_body_reconciled(
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()
                         }
-                        _ => {
-                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
-                        }
+                        // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
+                        _ => nv_stx_telemetry::export::sink::field_constraint(f)
+                            .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
+                            .to_owned(),
                     },
                     correction: String::new(),
                 }]
@@ -1554,6 +1568,19 @@ pub(crate) fn problem_body_reconciled(
         vendor: None,
     };
     Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`.
+fn field_pointer(f: &str) -> String {
+    if f.contains('[') {
+        format!(
+            "/{}",
+            f.replace('[', "/").replace("].", "/").replace(']', "")
+        )
+    } else {
+        format!("/{f}")
+    }
 }
 
 #[cfg(test)]

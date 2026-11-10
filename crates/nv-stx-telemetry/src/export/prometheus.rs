@@ -1,9 +1,11 @@
-//! The Prometheus text exposition format 0.0.4 for ONE export scope (SEAM-18 §3.11; owner ruling S422-R6).
+//! The Prometheus text exposition format 0.0.4 for ONE export scope (SEAM-18 §3.11, §3.29; owner rulings S422-R6,
+//! S422-R0). The published mapping is `schemas/telemetry/prometheus-mapping.v1.toml` (`prometheus-mapping.v1.yaml` in
+//! the seam document); `tests/ct_tel_20_prometheus_mapping.rs` checks this renderer against it.
 //!
-//! - Names are the registry names unchanged (`prometheus-mapping.v1.yaml` is "names unchanged"; there is no separate
-//!   mapping file). Counters keep their `_total` name.
+//! - Names are the registry names unchanged. Counters keep their `_total` name.
 //! - Each family renders `# HELP` (the registry basis) and `# TYPE`; a histogram renders cumulative `_bucket{le=…}`
 //!   lines ending in `+Inf`, then `_sum` and `_count`; an `info` metric renders as a gauge of value 1.
+//! - Label keys render in the registry row's order whatever the sample's order, `le` last on a bucket line.
 //! - Label values are escaped (`\\`, `\"`, `\n`); HELP text escapes `\\` and `\n`.
 //! - A sample of another scope, or a metric the registry does not export in this scope's class, is refused: the whole
 //!   render fails and nothing of it is returned, so a foreign series can never leave in this scope's text.
@@ -64,7 +66,7 @@ pub enum Value {
 pub struct Sample {
     /// The scope the sample belongs to.
     pub scope: ExportScope,
-    /// Labels, rendered in this order (keys declared on the metric's row; never `le`).
+    /// Labels (keys declared on the metric's row, each at most once; never `le`). They render in the row's order.
     pub labels: Vec<(&'static str, String)>,
     /// The value.
     pub value: Value,
@@ -94,6 +96,13 @@ pub enum RenderError {
     },
     /// A label key the metric's row does not declare.
     UndeclaredLabel {
+        /// The metric.
+        metric: &'static str,
+        /// The key.
+        key: &'static str,
+    },
+    /// A label key a sample carries twice.
+    DuplicateLabel {
         /// The metric.
         metric: &'static str,
         /// The key.
@@ -138,9 +147,12 @@ fn escape_help(v: &str) -> String {
     v.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-fn label_block(labels: &[(&'static str, String)], le: Option<&str>) -> String {
-    let mut parts: Vec<String> = labels
+/// The label block of a sample of `d`: keys in the registry row's order (a key the sample lacks is left out), then `le`.
+fn label_block(d: &MetricDesc, labels: &[(&'static str, String)], le: Option<&str>) -> String {
+    let mut parts: Vec<String> = d
+        .labels
         .iter()
+        .filter_map(|l| labels.iter().find(|(k, _)| *k == l.key))
         .map(|(k, v)| format!("{k}=\"{}\"", escape_label(v)))
         .collect();
     if let Some(le) = le {
@@ -165,6 +177,19 @@ fn check(scope: &ExportScope, f: &Family) -> Result<(), RenderError> {
         }
         if let Some((k, _)) = s.labels.iter().find(|(k, _)| d.label(k).is_none()) {
             return Err(RenderError::UndeclaredLabel {
+                metric: d.name,
+                key: k,
+            });
+        }
+        // Registry-order rendering keeps one value per key, so a second value of a key is refused, never dropped.
+        if let Some(k) = s.labels.iter().enumerate().find_map(|(i, (k, _))| {
+            s.labels
+                .iter()
+                .skip(i.saturating_add(1))
+                .any(|(o, _)| o == k)
+                .then_some(*k)
+        }) {
+            return Err(RenderError::DuplicateLabel {
                 metric: d.name,
                 key: k,
             });
@@ -213,22 +238,26 @@ pub fn render(scope: &ExportScope, families: &[Family]) -> Result<String, Render
                     out.push_str(&format!(
                         "{}{} {}\n",
                         d.name,
-                        label_block(&s.labels, None),
+                        label_block(d, &s.labels, None),
                         fmt_number(*n)
                     ));
                 }
                 Value::Info => {
-                    out.push_str(&format!("{}{} 1\n", d.name, label_block(&s.labels, None)));
+                    out.push_str(&format!(
+                        "{}{} 1\n",
+                        d.name,
+                        label_block(d, &s.labels, None)
+                    ));
                 }
                 Value::Histogram { buckets, sum } => {
                     let mut cum: u64 = 0;
                     for (bound, c) in d.buckets.iter().zip(buckets) {
                         cum = cum.saturating_add(*c);
                         let le = fmt_f64(*bound);
-                        let block = label_block(&s.labels, Some(&le));
+                        let block = label_block(d, &s.labels, Some(&le));
                         out.push_str(&format!("{}_bucket{block} {cum}\n", d.name));
                     }
-                    let block = label_block(&s.labels, None);
+                    let block = label_block(d, &s.labels, None);
                     out.push_str(&format!("{}_sum{block} {}\n", d.name, fmt_f64(*sum)));
                     out.push_str(&format!("{}_count{block} {cum}\n", d.name));
                 }

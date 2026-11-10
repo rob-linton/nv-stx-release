@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks[1].endpoint","basis":"S3: the whole document is checked for well-formedness before S2, so the ill-formed endpoint of sink 1 wins over the unqualified OTLP audit sink at index 0"}
