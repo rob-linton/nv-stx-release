@@ -111,7 +111,15 @@ thread_local! {
 }
 
 impl WarmWorker {
-    /// [`Self::start`] when [`OFF_ENV`] asks for it, else as [`DEFAULT_ON`] says.
+    /// [`Self::start`] with the default ceiling and tail when [`DEFAULT_ON`] says so: a product host's (P3b-2 S4, F5),
+    /// which reads no environment variable.
+    pub(crate) fn product(rt: &Handle) -> Option<Self> {
+        wanted(None, DEFAULT_ON).then(|| Self::start(rt, SPIN_CEILING, SPIN_TAIL))
+    }
+
+    /// [`Self::start`] when [`OFF_ENV`] asks for it, else as [`DEFAULT_ON`] says, with [`TAIL_ENV`]'s tail. A bed build
+    /// only.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env(rt: &Handle) -> Option<Self> {
         let value = std::env::var(OFF_ENV).ok();
         if !wanted(value.as_deref(), DEFAULT_ON) {

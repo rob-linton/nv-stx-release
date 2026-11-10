@@ -230,8 +230,8 @@ impl core::fmt::Debug for CreatedPrincipalCredential {
 }
 
 /// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
-/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire only, the token's 280-character
-/// text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
+/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire and reconcile only, the token's
+/// 280-character text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
 pub struct WriterLockGranted {
     state: &'static str,
     fencing_counter: u64,
@@ -322,8 +322,8 @@ pub enum SuccessOutcome<'a> {
         /// The new principal and its first credential.
         created: &'a CreatedPrincipalCredential,
     },
-    /// The three S4.6 writer-lock operations (58-60; pilot, SEAM-07 text owed in the docs PR): `200` with the
-    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's carries the lock token.
+    /// The five S4.6 writer-lock operations (58-62; pilot, SEAM-07 text owed in the docs PR): `200` with the
+    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's and reconcile's carry the lock token.
     WriterLock {
         /// The lock's state after the operation.
         result: &'a WriterLockGranted,
@@ -420,6 +420,14 @@ pub enum SuccessOutcome<'a> {
     DeleteObjectTagging {
         /// The public version ID of the version untagged; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
+    },
+    /// `PutObjectLegalHold` (S4.6 Object Lock slice 1): `200` with no body, once the version's hold is committed.
+    PutObjectLegalHold,
+    /// `GetObjectLegalHold` (S4.6 Object Lock slice 1): `200` with a `LegalHold` document whose `Status` is `ON` or
+    /// `OFF` (a version that never had a hold is `OFF`).
+    GetObjectLegalHold {
+        /// The hold is `ON`.
+        on: bool,
     },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
@@ -525,9 +533,29 @@ pub enum SuccessOutcome<'a> {
     /// `VersioningConfiguration` (no `Status`), as S3 answers it. With no versioning provider every bucket is
     /// unversioned (operator directive, 3 November 2026: versioning is a SEAM-16 provider).
     GetBucketVersioningUnversioned,
+    /// `GetBucketVersioning` (§3.8 row 6, S4.6 slice 2) of a bucket the version-lifecycle provider has versioned:
+    /// `200` with `<Status>Enabled</Status>` (`true`) or `<Status>Suspended</Status>` (`false`).
+    GetBucketVersioningStatus {
+        /// Enabled (`true`) or Suspended (`false`).
+        enabled: bool,
+    },
     /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
     /// for a key that did not exist (S3 semantics).
     DeleteObject,
+    /// `DeleteObject` that wrote a delete marker (S4.6 slice 2): `204` with `x-amz-delete-marker: true` and the
+    /// marker's `x-amz-version-id` (SEAM-02 text, checked by the lb before it reaches here).
+    DeleteMarker {
+        /// The marker's public version ID (`null` or `1` plus 26 digits).
+        version_id: &'a [u8],
+    },
+    /// `DeleteObject` naming a version (S4.6 slice 3c, SEAM-07 §3.12): that version was removed. `204` with the removed
+    /// version's `x-amz-version-id`, and `x-amz-delete-marker: true` when it was a delete marker.
+    DeleteVersion {
+        /// The removed version's public version ID, exactly as the request named it (SEAM-02 text).
+        version_id: &'a [u8],
+        /// The removed version was a delete marker.
+        delete_marker: bool,
+    },
     /// `CopyObject` (§3.16, same namespace): `200` with the `CopyObjectResult` document (the destination's ETag and
     /// time), sent only once the destination is committed.
     CopyObject {
@@ -818,7 +846,11 @@ impl ErrorTarget {
             // WP-D2-05 task 2 PR-2: a revoke names a grant, so an absent one (or another bucket's, concealed alike) is
             // `NoSuchKey`, never a hint that the bucket exists
             S3OperationId::RevokeDestinationGrant => S3Resource::Object,
-            S3OperationId::GetObject | S3OperationId::HeadObject if self.version_selected => {
+            // S4.6 slice 3c: a DELETE naming a version is about that version too (SEAM-07 §3.12: an unknown versionId for
+            // an existing key is 404 NoSuchVersion)
+            S3OperationId::GetObject | S3OperationId::HeadObject | S3OperationId::DeleteObject
+                if self.version_selected =>
+            {
                 S3Resource::Version
             }
             S3OperationId::GetObject
@@ -833,7 +865,9 @@ impl ErrorTarget {
             // S4.6 writer locks: a lock is on the object key, including a key not yet created (SEAM-06 §3.5)
             | S3OperationId::WriterLockAcquire
             | S3OperationId::WriterLockHeartbeat
-            | S3OperationId::WriterLockRelease => S3Resource::Object,
+            | S3OperationId::WriterLockRelease
+            | S3OperationId::WriterLockReconcile
+            | S3OperationId::WriterLockBreak => S3Resource::Object,
             S3OperationId::UploadPart
             | S3OperationId::UploadPartCopy
             | S3OperationId::CompleteMultipartUpload
