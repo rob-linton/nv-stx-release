@@ -57,11 +57,11 @@ use crate::state::families::{
     ordered_i64,
 };
 use crate::state::records::{
-    AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
-    DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
-    KeyVersionRecord, MAX_SEAL_NONCES, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool,
-    PolicyRate, PolicySignature, RevocationClass, RevocationReason, RevocationRecord,
-    StoreMetaRecord, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
+    AdminNonceRecord, AdminReplayMark, AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord,
+    AuthorityRecord, BepRecord, DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord,
+    KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord, MAX_SEAL_NONCES, NamespaceKeyDomainRecord,
+    OfficerPolicy, PolicyPool, PolicyRate, PolicySignature, RevocationClass, RevocationReason,
+    RevocationRecord, StoreMetaRecord, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
@@ -946,6 +946,21 @@ fn small_record_codecs() {
         valid_until: UnixMillis::from_millis(T0),
     };
     common_refusals::<AdmissionFeedRecord>(&round_trip(&feed));
+
+    // family 0x41 (slice 3b): the admitted nonce and the replay high-water mark
+    let nonce = AdminNonceRecord {
+        nonce: [0x6e; 16],
+        expires_ms: 1_793_577_660_000,
+    };
+    let bytes = round_trip(&nonce);
+    assert_eq!(&bytes[..2], &[0x22, 0x41]);
+    common_refusals::<AdminNonceRecord>(&bytes);
+    let mark = AdminReplayMark {
+        high_water_ms: 1_793_577_601_500,
+    };
+    let bytes = round_trip(&mark);
+    assert_eq!(&bytes[..2], &[0x22, 0x42]);
+    common_refusals::<AdminReplayMark>(&bytes);
 
     let meta = StoreMetaRecord {
         min_software: software(5),

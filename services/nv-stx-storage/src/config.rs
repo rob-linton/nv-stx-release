@@ -74,6 +74,9 @@ pub(crate) struct Values {
     metadata: Metadata,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
+    #[serde(default)]
+    placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -424,6 +427,15 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// S1.23 P6: [`CATALOG_KEY`], every build.
+    #[serde(default)]
+    catalog: Option<String>,
+    /// S1.23 P6: [`CATALOG_MIN_GENERATION_KEY`].
+    #[serde(default)]
+    catalog_min_generation: Option<u64>,
+    /// S1.23 P6: [`CATALOG_FLOOR_KEY`].
+    #[serde(default)]
+    catalog_floor: Option<String>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -479,6 +491,13 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
+    #[serde(default)]
+    metadata_trust_bundle: Option<String>,
+    #[serde(default)]
+    metadata_cert_chain: Option<String>,
+    #[serde(default)]
+    metadata_key: Option<String>,
     /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
     #[serde(default)]
     secret_rings: Option<SecretRingValues>,
@@ -488,6 +507,20 @@ struct StoreValues {
     /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
     #[serde(default)]
     bootstrap_statement: Option<String>,
+}
+
+/// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
+/// `nv_stx_identity::meta_identity`), keys `identity.store.metadata_trust_bundle` (the CA file, exactly the bundle's
+/// `meta` plane), `identity.store.metadata_cert_chain` and `identity.store.metadata_key` (0600). All three or none:
+/// without them storage builds no product META host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetaStore {
+    /// `identity.store.metadata_trust_bundle`.
+    pub(crate) ca: PathBuf,
+    /// `identity.store.metadata_cert_chain`.
+    pub(crate) cert_chain: PathBuf,
+    /// `identity.store.metadata_key`.
+    pub(crate) key: PathBuf,
 }
 
 /// `[identity.store.secret_rings]` as written.
@@ -534,6 +567,8 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
+    pub(crate) meta: Option<MetaStore>,
     /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
     pub(crate) secret_rings: Option<SecretRings>,
     /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
@@ -572,6 +607,25 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        meta: match (
+            v.metadata_trust_bundle.as_deref(),
+            v.metadata_cert_chain.as_deref(),
+            v.metadata_key.as_deref(),
+        ) {
+            (None, None, None) => None,
+            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
+                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
+                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
+                key: normalized_absolute(key, "identity.store.metadata_key")?,
+            }),
+            _ => {
+                return Err(field(
+                    "identity.store.metadata_trust_bundle",
+                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
+                     not at all",
+                ));
+            }
+        },
         secret_rings: match &v.secret_rings {
             None => None,
             Some(r) => Some(SecretRings {
@@ -729,6 +783,8 @@ impl MetadataTrustBundle {
 pub(crate) struct StorageConfig {
     /// The CP-014 pool roots, absolute and normalized, none inside another (SEAM-04).
     pub(crate) pools: Vec<PathBuf>,
+    /// Quiet placement (SEAM-19 §3.10); `None` = off.
+    pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
     pub(crate) pd_endpoints: Vec<SocketAddr>,
     /// S6.12: CP-019's gRPC connections per TiKV store ([`TIKV_CONNECTIONS_KEY`]), 1-16. Read where storage connects
@@ -802,9 +858,32 @@ pub(crate) struct StorageConfig {
     /// provider.
     #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
+    /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
+    /// product start loads it (P7b).
+    pub(crate) catalog: Option<CatalogConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
+
+/// S1.23 P6 (the keys told to nv-stx8 for P10): `[metadata] catalog`, `catalog_min_generation` and `catalog_floor`,
+/// all three or none. The floor in force is max(`min_generation`, the floor file); the file holds the highest
+/// generation storage has accepted, so a restart never lowers it (SEAM-13 INV-ID-12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogConfig {
+    /// The signed catalog file (`provision-identity sign-catalog`), absolute and normalized.
+    pub(crate) path: PathBuf,
+    /// The configured minimum generation, at least 1: never defaulted.
+    pub(crate) min_generation: std::num::NonZeroU64,
+    /// The floor file storage writes, absolute and normalized, never the catalog's own path.
+    pub(crate) floor: PathBuf,
+}
+
+/// S1.23 P6: the key path of the signed metadata catalog ([`CatalogConfig`]).
+pub(crate) const CATALOG_KEY: &str = "metadata.catalog";
+/// S1.23 P6: the key path of the catalog's configured minimum generation.
+pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_generation";
+/// S1.23 P6: the key path of the catalog floor file.
+pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
 
 impl StorageConfig {
     /// `<runtime_dir>/<0x0021's registry socket>` (SEAM-12 0x0021, `storage/rpc.sock`).
@@ -861,6 +940,23 @@ impl core::fmt::Display for StorageConfigError {
 
 fn field(key: &'static str, rule: &'static str) -> StorageConfigError {
     StorageConfigError::Field { key, rule }
+}
+
+/// A refused `placement` table as the field refusal it is (exit 78).
+fn placement_refused(e: nv_stx_config::placement::PlacementError) -> StorageConfigError {
+    use nv_stx_config::placement::PlacementError as P;
+    match e {
+        P::TunableWithoutCpus => field(
+            "placement",
+            "quiet_threshold_count and quiet_settle_ms need quiet_cpus",
+        ),
+        P::BadCpuList => field(
+            "placement.quiet_cpus",
+            "must be an ascending, non-overlapping CPU list (a-b,c) below 1024, at most 64 bytes",
+        ),
+        P::BadThreshold => field("placement.quiet_threshold_count", "must be 1-1024"),
+        P::BadSettle => field("placement.quiet_settle_ms", "must be 10-60000"),
+    }
 }
 
 /// An absolute path made only of the root and normal components: no `.`, no `..`, so two spellings of one directory
@@ -1148,6 +1244,25 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
+    let catalog = catalog_config(&v.metadata)?;
+    // S1.23 P5b (#1837 review MED-1): the floor outlives a reboot, so it never sits on the runtime tmpfs (`/run` or
+    // `runtime_dir`), where a reboot would reset it to the configured minimum (SEAM-13 INV-ID-12)
+    if let Some(c) = &catalog
+        && (c.floor.starts_with("/run") || c.floor.starts_with(&runtime_dir))
+    {
+        return Err(field(
+            CATALOG_FLOOR_KEY,
+            "must be on persistent storage, never under /run or runtime_dir",
+        ));
+    }
+    #[cfg(feature = "bed-config-source")]
+    if catalog.is_some() && bed_source.is_some() {
+        return Err(field(
+            CATALOG_KEY,
+            "must not be set with metadata.bed_source",
+        ));
+    }
     #[cfg(feature = "bed-config-source")]
     let get_whole_digest_on = {
         let on = &v.namespace_profiles.get_whole_digest_on;
@@ -1189,8 +1304,10 @@ fn parse_inner(
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
+        placement,
         pd_endpoints,
         tikv_connections_per_store,
         tikv_loopback_plaintext,
@@ -1231,8 +1348,38 @@ fn parse_inner(
         object_meta_one_sync: v.object_meta_one_sync,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
         cp018_provider,
+        catalog,
         generation: eff.generation,
     })
+}
+
+/// S1.23 P6: the three catalog keys, all or none; the floor is never defaulted to 0 and never the catalog file.
+fn catalog_config(m: &Metadata) -> Result<Option<CatalogConfig>, StorageConfigError> {
+    match (
+        m.catalog.as_deref(),
+        m.catalog_min_generation,
+        m.catalog_floor.as_deref(),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(min), Some(f)) => {
+            let path = normalized_absolute(p, CATALOG_KEY)?;
+            let floor = normalized_absolute(f, CATALOG_FLOOR_KEY)?;
+            let min_generation = std::num::NonZeroU64::new(min)
+                .ok_or_else(|| field(CATALOG_MIN_GENERATION_KEY, "must be at least 1"))?;
+            if floor == path {
+                return Err(field(CATALOG_FLOOR_KEY, "must not be the catalog file"));
+            }
+            Ok(Some(CatalogConfig {
+                path,
+                min_generation,
+                floor,
+            }))
+        }
+        _ => Err(field(
+            CATALOG_KEY,
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        )),
+    }
 }
 
 /// Reads the file at `path`, bounded (SEAM-19 §3.10), then [`parse`].

@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use nv_stx_cp_020_rack_telemetry::baseline::{Baseline, BaselineConfig, Resume, Scope, View};
+use nv_stx_cp_020_rack_telemetry::baseline::{
+    Baseline, BaselineConfig, ResetReason, Resume, Scope, View,
+};
 use nv_stx_telemetry::live::frames::{
     ClockState, Coverage, Entry, EntryKind, NVTC_FLAG_LAST_SUBSET, NvtbFrame, NvtcFrame, NvtfFrame,
     ProducerBlock, Section, Unit,
@@ -127,6 +129,32 @@ pub(crate) fn checkpoint(collector: [u8; 16], k: u64, scopes: &[Scope]) -> Vec<u
     nvtc_frame(collector, k, scopes, 1).encode().unwrap()
 }
 
+/// `collector`'s checkpoint for `k` with one block of `n` distinct counters in `scope`: a view of `n` edges.
+pub(crate) fn wide(collector: [u8; 16], k: u64, scope: &Scope, n: u16) -> Vec<u8> {
+    let mut f = nvtc_frame(collector, k, &[*scope], 1);
+    let template = block(collector, scope, k, 1);
+    let e = template.entries[0];
+    let entries = (0..n)
+        .map(|i| Entry {
+            key: CounterKey {
+                src_ix: i,
+                dst_ix: i.wrapping_add(1),
+                ..e.key
+            },
+            ..e
+        })
+        .collect();
+    f.sections = vec![Section {
+        tenant_id: scope.tenant,
+        namespace_id: scope.namespace,
+        blocks: vec![ProducerBlock {
+            entries,
+            ..template
+        }],
+    }];
+    f.encode().unwrap()
+}
+
 /// An NVTB batch carrying the same sections a checkpoint would.
 pub(crate) fn nvtb(collector: [u8; 16], k: u64, scopes: &[Scope]) -> Vec<u8> {
     NvtbFrame {
@@ -194,17 +222,35 @@ pub(crate) fn run(
 
 /// The resumed entries, or a panic naming the reset.
 pub(crate) fn resumed(r: Resume) -> (Option<(u64, u64)>, Vec<View>, String) {
+    let (retained, entries, next_cursor, _more) = page(r);
+    (retained, entries, next_cursor)
+}
+
+/// One resumed page with its `more` flag, or a panic naming the reset.
+pub(crate) fn page(r: Resume) -> (Option<(u64, u64)>, Vec<View>, String, bool) {
     match r {
         Resume::Resumed {
             retained,
             entries,
             next_cursor,
+            more,
         } => (
             retained,
             entries.iter().map(|v| (**v).clone()).collect(),
             next_cursor,
+            more,
         ),
         Resume::Reset(reason) => panic!("expected a resume, got reset {reason:?}"),
+    }
+}
+
+/// The reset reason, or a panic naming the resume.
+pub(crate) fn reset(r: Resume) -> ResetReason {
+    match r {
+        Resume::Reset(reason) => reason,
+        Resume::Resumed { entries, .. } => {
+            panic!("expected a reset, got {} entries", entries.len())
+        }
     }
 }
 

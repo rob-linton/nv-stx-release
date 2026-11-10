@@ -810,6 +810,156 @@
         "required": ["type", "title", "status", "code"],
         "type": "object"
       },
+      "RecoveryChallenge": {
+        "additionalProperties": false,
+        "properties": {
+          "audience": { "description": "`nv-stx-recovery:node:<node_id>`", "type": "string" },
+          "challenge": {
+            "description": "unpadded base64url of the 32-byte nonce; single use, at most 60 s",
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "display only; the host's monotonic clock decides",
+            "format": "date-time",
+            "type": "string"
+          },
+          "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "node_id": { "type": "string" }
+        },
+        "required": ["challenge", "key_id", "node_id", "audience", "expires_at"],
+        "type": "object"
+      },
+      "RecoveryChallengeRequest": {
+        "additionalProperties": false,
+        "properties": { "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" } },
+        "required": ["key_id"],
+        "type": "object"
+      },
+      "RecoveryPolicyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alg": { "enum": ["ed25519"], "type": "string" },
+                "public_key": {
+                  "description": "unpadded base64url of the raw 32-byte public key",
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "type": "string"
+                }
+              },
+              "required": ["alg", "public_key"],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["keys"],
+        "type": "object"
+      },
+      "RecoveryPolicyView": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "description": "decimal; \"0\" when no policy is set",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alg": { "enum": ["ed25519"], "type": "string" },
+                "key_generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+                "public_key": { "pattern": "^[A-Za-z0-9_-]{43}$", "type": "string" }
+              },
+              "required": ["key_id", "alg", "public_key", "key_generation"],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "type": "array"
+          }
+        },
+        "required": ["generation", "keys"],
+        "type": "object"
+      },
+      "RecoverySessionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": { "type": "string" },
+          "key_id": { "type": "string" },
+          "signature": {
+            "description": "unpadded base64url of the Ed25519 signature over \"nv-stx/recovery-login/v1\" 0x00 audience 0x00 nonce SHA-256(public_key)",
+            "type": "string"
+          }
+        },
+        "required": ["key_id", "challenge", "signature"],
+        "type": "object"
+      },
+      "RecoverySessionResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "recovery_token": {
+            "description": "`nvx1v_...`, returned once; 10 minutes, never refreshed",
+            "type": "string"
+          },
+          "session": { "$ref": "#/components/schemas/SessionView" }
+        },
+        "required": ["recovery_token", "session"],
+        "type": "object"
+      },
+      "RecoveryStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "audience": { "type": "string" },
+          "journal": {
+            "additionalProperties": false,
+            "properties": {
+              "audit_tier": {
+                "enum": ["normal", "warn", "mutation_floor", "recovery_floor", "unknown"],
+                "type": "string"
+              },
+              "writable": { "type": "boolean" }
+            },
+            "required": ["writable", "audit_tier"],
+            "type": "object"
+          },
+          "node_id": { "type": "string" },
+          "operations": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "method": { "type": "string" },
+                "operation": { "type": "string" },
+                "path": { "type": "string" },
+                "possible": { "type": "boolean" },
+                "reason": { "description": "a registered code name, when not possible", "type": "string" }
+              },
+              "required": ["operation", "method", "path", "possible"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "policy_generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "session": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": { "format": "date-time", "type": "string" },
+              "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+              "session_id": { "type": "string" }
+            },
+            "required": ["session_id", "key_id", "expires_at"],
+            "type": "object"
+          }
+        },
+        "required": ["node_id", "audience", "policy_generation", "session", "journal", "operations"],
+        "type": "object"
+      },
       "RegisterConsoleAccepted": {
         "additionalProperties": false,
         "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
@@ -1493,6 +1643,11 @@
         "in": "header",
         "name": "x-nv-stx-local-peer",
         "type": "apiKey"
+      },
+      "recoverySession": {
+        "description": "A recovery token `nvx1v_...` for this node (SEAM-17 §3.19), on agent.recovery.local only; the socket's uid confers nothing (§3.10.4).",
+        "scheme": "bearer",
+        "type": "http"
       },
       "session": {
         "description": "A node-realm access token `nvx1a_...` (SEAM-17 §3.10.2).",
@@ -2696,7 +2851,8 @@
         "summary": "The package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): source operator, builtin or none, the generation, the roots, publishers and builders as key_id/alg/fingerprint (never the public key bytes), freshness and anti-rollback; ETag is the generation when a policy is present. Needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.trust.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",

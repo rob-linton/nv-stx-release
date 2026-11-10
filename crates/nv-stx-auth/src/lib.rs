@@ -8,12 +8,15 @@
 //! `decision` (§3.11, the authorization-provider trait and the zero-provider `OwnerOnlyEvaluator`; 0.14), and
 //! `token`, `realm` and `session` (§3.7, opaque tokens, the session `Audience` and node-scope sessions; WP-D0-05
 //! slice S3c), and `node::bootstrap` (§3.19, the node activation claim consumed once; WP-D0-05 slice S3d), and
-//! `windows` (§3.14, the Windows descriptor types and lossless self-relative codec; 0.23, WP-D3-07 S1).
+//! `windows` (§3.14, the Windows descriptor types and lossless self-relative codec; 0.23, WP-D3-07 S1), and
+//! `assertion` (§3.20.1, the `KmsAdminAssertion` payload codec and payload checks; WP-D3-14 task 6 slice 3a).
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod assertion;
 pub mod capability;
 pub mod decision;
+pub mod ed25519;
 pub mod error;
 pub mod guard;
 pub mod local;

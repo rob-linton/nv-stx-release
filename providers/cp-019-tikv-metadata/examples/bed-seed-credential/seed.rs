@@ -12,7 +12,8 @@
 //!    64 lowercase hex characters. All three are 0600, owned by this uid and not symlinks; the operator fills them by
 //!    SSM parameter name
 //!    (`ssm-secrets.py get <name> --out <file>`).
-//! 4. **Records.** The tool mints the tenant, namespace, principal and credential IDs and the access key ID from the OS
+//! 4. **Records.** The tool mints the tenant and namespace IDs (unless `--tenant` and `--namespace` name the pair, both
+//!    or neither: S1.23's latched first tenant), the principal and credential IDs and the access key ID from the OS
 //!    random source, then seals the secret under the `s3-credential-seal` key. With `--principal <pr_…>` (bed e2e:
 //!    an nv-stx-agent session's principal, so that session owns the namespace and the bucket) it uses that principal
 //!    ID instead of minting one; everything else is minted as before.
@@ -77,13 +78,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "--trust-domain",
     "--meta-link",
     "--principal",
+    "--tenant",
+    "--namespace",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
 --seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
 --read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>] \
-[--meta-link mtls|loopback-plaintext] [--principal <pr_…>]";
+[--meta-link mtls|loopback-plaintext] [--principal <pr_…>] [--tenant <tn_…> --namespace <ns_…>]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -118,6 +121,10 @@ pub(crate) struct Args {
     /// Bed e2e (S4.2 h): `--principal` seeds this principal ID (an nv-stx-agent session's principal, so the agent's
     /// search runs as the namespace and bucket owner) instead of minting one. Absent: minted, as before.
     pub(crate) principal: Option<PrincipalId>,
+    /// S1.23 (XO, 10 November 2026): `--tenant` and `--namespace`, both or neither. Given, the credential lands in
+    /// that pair (the generic profile's first tenant, as storage latched it and `read-latch` reads it back) instead
+    /// of a freshly minted one; the tool never checks the latch itself (the launcher passes `read-latch`'s pair).
+    pub(crate) scope: Option<NamespaceScope>,
 }
 
 /// Parses the command line (without the program name).
@@ -151,7 +158,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .ok_or_else(|| format!("{f} is required"))
     };
     let path = |f: &str| get(f).map(PathBuf::from);
+    let given = |f: &str| seen.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
+    let scope = match (given("--tenant"), given("--namespace")) {
+        (None, None) => None,
+        (Some(t), Some(n)) => Some(NamespaceScope {
+            tenant: t
+                .parse()
+                .map_err(|_| "--tenant is not a tenant ID".to_string())?,
+            namespace: n
+                .parse()
+                .map_err(|_| "--namespace is not a namespace ID".to_string())?,
+        }),
+        _ => return Err("--tenant and --namespace are given together or not at all".into()),
+    };
     Ok(Args {
+        scope,
         pd: get("--pd")?,
         ca: path("--ca")?,
         cert: path("--cert")?,
@@ -430,9 +451,12 @@ fn seed_and_emit(
     let id = |what: &str| -> Result<[u8; 16], String> {
         mint16(&rng).map_err(|e| format!("{what}: {e}"))
     };
-    let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(id("tenant")?).map_err(|_| "tenant ID")?,
-        namespace: NamespaceId::from_bytes(id("namespace")?).map_err(|_| "namespace ID")?,
+    let scope = match a.scope {
+        Some(s) => s,
+        None => NamespaceScope {
+            tenant: TenantId::from_bytes(id("tenant")?).map_err(|_| "tenant ID")?,
+            namespace: NamespaceId::from_bytes(id("namespace")?).map_err(|_| "namespace ID")?,
+        },
     };
     let principal = match a.principal {
         Some(p) => p,

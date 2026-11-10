@@ -884,6 +884,62 @@ fn deny_a_namespace_holding_only_stripes_0_to_4_is_refused_at_s_16() {
     assert_eq!(store, before);
 }
 
+/// S1.23 (XO, 10 November 2026): `--tenant`/`--namespace` put the credential in the latched first tenant's pair.
+/// DENY: one without the other, or a non-canonical ID, is usage (exit 2) and nothing is written. ALLOW: both given, the
+/// record, the report and the fragment name exactly that pair.
+#[test]
+fn the_named_pair_is_the_credentials_scope_and_half_a_pair_is_usage() {
+    let (pd, _) = pd_stub();
+    let want = test_scope(0x77);
+    let (t, n) = (want.tenant.to_text(), want.namespace.to_text());
+    let i = inputs("pair-deny", "dev-t1", &pd);
+    for (what, extra) in [
+        ("tenant alone", vec![("--tenant", t.as_str())]),
+        ("namespace alone", vec![("--namespace", n.as_str())]),
+        (
+            "tenant not a tn_ ID",
+            vec![("--tenant", n.as_str()), ("--namespace", n.as_str())],
+        ),
+        (
+            "namespace not an ns_ ID",
+            vec![("--tenant", t.as_str()), ("--namespace", "ns_x")],
+        ),
+    ] {
+        let rec = Recording::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = seed::run_with(argv(&i, &extra), &mut out, &mut err, &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "{what}");
+        assert!(rec.0.lock().unwrap().is_empty(), "{what}: written");
+        assert!(!i.emit.exists(), "{what}: a fragment was left");
+    }
+    let i = inputs("pair-allow", "dev-t1", &pd);
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(
+        argv(&i, &[("--tenant", &t), ("--namespace", &n)]),
+        &mut out,
+        &mut err,
+        &rec,
+    );
+    assert_eq!(
+        code,
+        seed::EXIT_WRITTEN,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let written = rec.0.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].scope, want);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+    assert_eq!(
+        (report["tenant"].as_str(), report["namespace"].as_str()),
+        (Some(t.as_str()), Some(n.as_str()))
+    );
+    let frag = std::fs::read_to_string(&i.emit).unwrap();
+    assert!(frag.contains(&t) && frag.contains(&n), "{frag}");
+}
+
 #[test]
 fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     use nv_stx_auth::s3cred::seal::RingSecretOpener;
