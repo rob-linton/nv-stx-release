@@ -5702,8 +5702,8 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
     ("bmc-redfish", &["nv-stx-types"]),
-    // SEAM-26 §3.11 `api.kind` wire value of `ApiKind::BmcRest` (a BMC management API, not an attestation name; XO
-    // ruling (A) on #1570, 10 November 2026)
+    // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
+    // name (XO ruling (A) on #1570, 10 November 2026)
     ("redfish", &["nv-stx-platform"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
