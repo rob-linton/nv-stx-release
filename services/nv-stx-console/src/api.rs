@@ -71,6 +71,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
+pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
@@ -142,6 +143,8 @@ pub(crate) struct Console {
     /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
     change_failed: std::sync::Mutex<audit::RefusalFold>,
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
+    pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -158,6 +161,10 @@ pub(crate) struct Console {
     /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
     /// INV-CON-48; [`crate::release_keys`]).
     release_points: crate::release_keys::ConsolePoints,
+    /// The egress policy and resolver of [`import`]'s dial (WP-D3-29 task 2 slice 2, R6): always nv-stx-net's
+    /// production pair outside tests; no configuration selects another.
+    egress_policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+    resolver: Arc<dyn nv_stx_net::egress::Resolve>,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -233,6 +240,7 @@ impl Console {
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
+            enrollment_polls: crate::metrics::EnrollmentPolls::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -241,9 +249,28 @@ impl Console {
             reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
                 rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
             ),
-            state_dir,
+            // R8: a part file left by an interrupted import is never a staged artifact
+            state_dir: {
+                import::clean_staging(&state_dir);
+                state_dir
+            },
             release_points,
+            // SEAM-12 INV-NET-28: the production policy and resolver, the only pair main can reach
+            egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+            resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
+    }
+
+    /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
+    #[cfg(test)]
+    pub(crate) fn with_egress(
+        mut self,
+        policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+        resolver: Arc<dyn nv_stx_net::egress::Resolve>,
+    ) -> Self {
+        self.egress_policy = policy;
+        self.resolver = resolver;
+        self
     }
 
     /// The wall clock in Unix milliseconds (the console's system clock at start plus its monotonic time since).
@@ -1048,6 +1075,8 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
+        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),

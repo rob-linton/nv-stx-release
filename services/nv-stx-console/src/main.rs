@@ -53,6 +53,7 @@
 mod api;
 mod custody;
 mod log_sink;
+mod metrics;
 mod release_keys;
 mod store;
 

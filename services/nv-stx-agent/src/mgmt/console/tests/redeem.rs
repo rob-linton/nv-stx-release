@@ -39,28 +39,34 @@ pub(super) fn fast_card(d: &Path, last: u8, tag: &str) -> (Card, String, String)
 /// The register's 202 on `c`, and the journal length at the end of the register's own batch.
 ///
 /// The end is counted from the length before the POST, never read after the 202: the 202 is answered once the
-/// register's four-frame batch is durable, but a fast poller can append its own batch (a terminal answer's failure
-/// batch) before a later read of the length, which then counts that batch as the register's (b35 aarch64, case 5).
+/// register's five frames (batch 1, then batch 2 with its `0x0042` record) are durable, but a fast poller can append
+/// its own batch (a terminal answer's failure batch) before a later read of the length, which then counts that batch as
+/// the register's (b35 aarch64, case 5).
 pub(super) fn register_ok(c: &Card, admin: &str, key: &str) -> (serde_json::Value, usize) {
     let before = frames(c).len();
     let (s, _, out) = post(c, admin, key, &c.body());
     assert_eq!(s, 202, "{out}");
     let fl = frames(c);
     assert!(
-        fl.len() >= before + 4,
-        "the register's batch is durable before its 202"
+        fl.len() >= before + 5,
+        "the register's batches are durable before its 202"
     );
     assert_ne!(
         fl[before].1 & FLAG_BATCH_START,
         0,
         "the register's batch starts at {before}"
     );
-    assert_ne!(
-        fl[before + 3].1 & FLAG_BATCH_END,
-        0,
-        "the register's batch is four frames"
+    assert_eq!(
+        (fl[before + 3].0, fl[before + 4].0),
+        (CLAIM_RECORD_TYPE, IDEMPOTENCY_RECORD),
+        "batch 2 is the authorized claim and the 202's idempotency record"
     );
-    (json(&out), before + 4)
+    assert_ne!(
+        fl[before + 4].1 & FLAG_BATCH_END,
+        0,
+        "the register's batches are five frames"
+    );
+    (json(&out), before + 5)
 }
 
 pub(super) fn console_host(c: &Card) -> Arc<ConsoleHost> {
@@ -107,7 +113,7 @@ fn a_checked_200_activates_the_pending_binding_in_one_batch() {
     c.double.queue_redeem(Redeem::Approve(Tweak::Good));
     let before = frames(&c).len();
     let (v, after_202) = register_ok(&c, &admin, KEY);
-    assert_eq!(after_202, before + 4);
+    assert_eq!(after_202, before + 5);
     wait_for("the activation", || {
         last_binding(&c).state == BindingState::Active
     });
@@ -515,9 +521,14 @@ fn a_newer_register_supersedes_the_older_poller() {
     register_ok(&c, &admin, "ik_console_register_newer");
     assert_eq!(console_host(&c).polling(), Some(2));
     let from = c.double.redeems().len();
+    // a bounded wait for the newer poller's first redeem, never a fixed window: on a loaded builder it can come
+    // after 200 ms (aarch64 ci 20261110T075115Z: `r.len() > from` failed in one of the three runs of this test)
+    wait_for("a redeem after the newer register", || {
+        c.double.redeems().len() > from
+    });
+    // then a window for the older poller to show itself, if it still polled: extra time only strengthens this check
     std::thread::sleep(Duration::from_millis(200));
     let r = c.double.redeems();
-    assert!(r.len() > from);
     assert!(
         r[from..].iter().all(|x| x.pop_ok),
         "the older poller still polls: {r:?}"
