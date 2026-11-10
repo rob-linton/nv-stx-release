@@ -1,0 +1,475 @@
+//! S1.23 P6 slice 2, both halves of storage's catalog door: a run-scoped cluster PKI (rcgen: a self-signed P-384 root,
+//! a trust bundle it signs, verified under its pin), catalogs signed with SEAM-13's `sign_catalog`, and a scratch
+//! directory per test for the catalog and floor files. Every DENY departs from the ALLOW by one input, and every DENY
+//! checks that the stand-ins hold nothing and the floor file is unchanged.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair};
+use nv_stx_cp_019_tikv_metadata::catalog::SCHEMA;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns;
+use nv_stx_identity::evidence::IdCode;
+use nv_stx_identity::trust::{
+    BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256, sign_catalog,
+    sign_trust_bundle, verify_trust_bundle,
+};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{
+    ClusterId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
+
+use super::*;
+
+const CLUSTER: [u8; 16] = [0x31; 16];
+
+/// A cluster root and the trust bundle a node verified under its pin.
+struct Cluster {
+    root_der: Vec<u8>,
+    root_key: EcdsaKeyPair,
+    bundle: VerifiedTrustBundle,
+}
+
+impl Cluster {
+    fn sign(&self, generation: u64) -> Vec<u8> {
+        self.sign_doc(generation, &doc())
+    }
+
+    /// `doc` at `generation`, root-signed.
+    fn sign_doc(&self, generation: u64, doc: &serde_json::Value) -> Vec<u8> {
+        sign_catalog(
+            generation,
+            &serde_json::to_vec(doc).unwrap(),
+            &self.root_der,
+            |tbs| {
+                self.root_key
+                    .sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            },
+        )
+        .unwrap()
+    }
+}
+
+fn cert(cn: &str, alg: &'static rcgen::SignatureAlgorithm, ca: bool) -> (Vec<u8>, Vec<u8>) {
+    let key = KeyPair::generate_for(alg).unwrap();
+    let pkcs8 = key.serialize_der();
+    let mut p = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, cn);
+    p.distinguished_name = dn;
+    if ca {
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    }
+    let issuer = CertifiedIssuer::self_signed(p, key).unwrap();
+    (issuer.der().to_vec(), pkcs8)
+}
+
+fn cluster() -> Cluster {
+    let (root_der, root_pkcs8) = cert("root", &rcgen::PKCS_ECDSA_P384_SHA384, true);
+    let (svc_ca, _) = cert("svc", &rcgen::PKCS_ECDSA_P256_SHA256, true);
+    let (member_cert, _) = cert("member", &rcgen::PKCS_ECDSA_P256_SHA256, false);
+    let root_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &root_pkcs8).unwrap();
+    let content = TrustBundleContent {
+        trust_domain: "prod".to_owned(),
+        cluster_id: CLUSTER,
+        generation: 1,
+        issued_at_ms: 1_800_000_000_000,
+        planes: vec![(Plane::Svc, vec![svc_ca])],
+        members: vec![BundleMember {
+            id: [0x4D; 16],
+            node: [0x11; 16],
+            cert: member_cert.clone(),
+            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+        }],
+        feed_signers: vec![cert_spki_sha256(&member_cert).unwrap()],
+        retired: Vec::new(),
+        min_peer_bundle: 1,
+        nvidia_roots: Vec::new(),
+    };
+    let pin = cert_spki_sha256(&root_der).unwrap();
+    let bytes = sign_trust_bundle(&content, &root_der, |tbs| {
+        root_key
+            .sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|s| s.as_ref().to_vec())
+    })
+    .unwrap();
+    let bundle = verify_trust_bundle(&bytes, &pin).unwrap();
+    Cluster {
+        root_der,
+        root_key,
+        bundle,
+    }
+}
+
+fn scope() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    }
+}
+
+/// A complete v1 document of the bundle's trust domain and cluster, with no ring rows.
+fn doc() -> serde_json::Value {
+    let s = scope();
+    serde_json::json!({
+        "schema": SCHEMA,
+        "trust_domain": "prod",
+        "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+        "endpoints": [{
+            "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+            "generation": 7,
+            "tenant": s.tenant.to_text(),
+            "namespace": s.namespace.to_text(),
+        }],
+        "assignments": [{
+            "node": NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+            "tenant": s.tenant.to_text(),
+            "namespace": s.namespace.to_text(),
+        }],
+        "namespaces": [{
+            "tenant": s.tenant.to_text(),
+            "namespace": s.namespace.to_text(),
+            "tenant_mirror": 2,
+            "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
+            "default_bucket_profile": "none",
+            "namespace_authority": {
+                "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                "profile_version": 2,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 3,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": "not-required",
+                "storage_provider_profile_generation": 5,
+            },
+        }],
+    })
+}
+
+/// A fresh scratch directory and the config naming its `catalog.cbor` and `catalog.floor`, minimum `min`.
+fn scratch(tag: &str, min: u64) -> (PathBuf, CatalogConfig) {
+    let dir = std::env::temp_dir().join(format!(
+        "nvstx-storage-catalog-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = CatalogConfig {
+        path: dir.join("catalog.cbor"),
+        min_generation: NonZeroU64::new(min).unwrap(),
+        floor: dir.join("catalog.floor"),
+    };
+    (dir, cfg)
+}
+
+fn floor_file(cfg: &CatalogConfig) -> Option<Vec<u8>> {
+    std::fs::read(&cfg.floor).ok()
+}
+
+/// The stand-ins hold nothing (NoStandIns: the adapter refuses with `MD_VALUE_MALFORMED` before any snapshot).
+fn assert_none(s: &ProductStandIns) {
+    assert!(matches!(s, ProductStandIns::None), "{s:?}");
+    assert!(s.namespace_authority(&scope()).is_none());
+}
+
+fn refusal(cfg: &CatalogConfig, c: &Cluster) -> CatalogRefusal {
+    let e = load(cfg, &c.bundle).unwrap_err();
+    assert_none(&stand_ins(Some(cfg), &c.bundle));
+    e
+}
+
+/// ALLOW: a root-signed catalog at the configured minimum loads, answers `namespace_authority`, and creates the floor
+/// file at its generation (0600); a later, higher generation raises it, and the same generation reloads unchanged.
+#[test]
+fn allow_a_signed_catalog_answers_and_raises_the_floor() {
+    let c = cluster();
+    let (dir, cfg) = scratch("allow", 5);
+    std::fs::write(&cfg.path, c.sign(5)).unwrap();
+    let s = stand_ins(Some(&cfg), &c.bundle);
+    assert!(matches!(s, ProductStandIns::Catalog(_)));
+    assert!(s.namespace_authority(&scope()).is_some());
+    assert_eq!(floor_file(&cfg).as_deref(), Some(&b"5\n"[..]));
+    let mode = std::fs::metadata(&cfg.floor).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // the same generation again (a restart): accepted, floor unchanged
+    assert!(load(&cfg, &c.bundle).is_ok());
+    assert_eq!(floor_file(&cfg).as_deref(), Some(&b"5\n"[..]));
+    // a newer catalog raises the floor
+    std::fs::write(&cfg.path, c.sign(9)).unwrap();
+    assert_eq!(load(&cfg, &c.bundle).unwrap().generation(), Some(9));
+    assert_eq!(floor_file(&cfg).as_deref(), Some(&b"9\n"[..]));
+    assert!(!dir.join(".catalog.floor.tmp").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3b-2 S4, ALLOW: a product exec source over a root-signed catalog serves the catalog's assignment rows and its node's
+/// pool row (`exec::source::ProductSource`), and nothing for a node the catalog does not name (the DENY half with no
+/// catalog is `exec::source::tests`).
+#[cfg(feature = "data-path")]
+#[test]
+fn allow_a_product_exec_source_serves_the_catalogs_rows() {
+    use crate::exec::source::{ExecSource, ProductSource};
+    use nv_stx_types::id::{InstanceId, PoolId};
+    let c = cluster();
+    let node = NodeId::from_bytes([0x4C; 16]).unwrap();
+    let pool = PoolId::from_bytes([0x70; 16]).unwrap();
+    let mut d = doc();
+    d["holders"] = serde_json::json!([{
+        "node": node.to_text(),
+        "instance": InstanceId::from_bytes([0x71; 16]).unwrap().to_text(),
+        "instance_generation": 1,
+    }]);
+    d["pools"] = serde_json::json!([{
+        "node": node.to_text(),
+        "mount": "/srv/nvstx-pool",
+        "pool": pool.to_text(),
+        "fs_uuid": "0f0e0d0c-0b0a-4908-8706-050403020100",
+        "attachment": "dpu-pcie",
+    }]);
+    let (dir, cfg) = scratch("exec-source", 5);
+    std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+    let s = stand_ins(Some(&cfg), &c.bundle);
+    assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+    let src = ProductSource::new(
+        s,
+        std::sync::Arc::new(crate::exec::source::tests::rings_with_active()),
+    );
+    assert_eq!(src.assigned_namespaces(&node), vec![scope()]);
+    assert_eq!(
+        src.pool_row(&node),
+        Some((PathBuf::from("/srv/nvstx-pool"), pool))
+    );
+    assert!(src.stand_ins().namespace_authority(&scope()).is_some());
+    // DENY: a node the catalog names in no row
+    let other = NodeId::from_bytes([0x4D; 16]).unwrap();
+    assert!(src.assigned_namespaces(&other).is_empty());
+    assert!(src.pool_row(&other).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S1.23 P3b-2 S6, DENY: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two
+/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`: a product start keeps no
+/// q90 NodeWindow rows, so the multi-node rule falls back where a bed's window would not): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
+/// an early place; the start is never refused. PRESERVE: the same catalog with one `holders[]` row keeps one-sync, after
+/// reading the versioning of every namespace the catalog lists.
+#[cfg(feature = "data-path")]
+#[test]
+fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
+    use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
+    use nv_stx_types::id::{BucketId, InstanceId};
+    let c = cluster();
+    let holder = |n: u8| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+            "instance": InstanceId::from_bytes([n.wrapping_add(0x20); 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for (tag, holders, two_sync) in [
+        ("1sync-two", vec![holder(0x4C), holder(0x4D)], true),
+        ("1sync-one", vec![holder(0x4C)], false),
+    ] {
+        let mut d = doc();
+        d["holders"] = serde_json::Value::Array(holders);
+        let (dir, cfg) = scratch(tag, 5);
+        std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+        let s = stand_ins(Some(&cfg), &c.bundle);
+        assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+        let reads = std::cell::Cell::new(Vec::new());
+        let f = rt.block_on(catalog_fallback(
+            true,
+            &s,
+            std::time::Duration::from_secs(1),
+            |ns| {
+                let mut r = reads.take();
+                r.push(ns);
+                reads.set(r);
+                async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) }
+            },
+        ));
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
+        if two_sync {
+            let why = f.process.as_deref().expect("two-sync for the process");
+            assert!(why.contains("2 storage nodes"), "{why}");
+            assert!(
+                reads.take().is_empty(),
+                "no versioning read once the process is two-sync"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_none(),
+                "an early place on a multi-holder catalog"
+            );
+        } else {
+            assert_eq!(f.process, None);
+            assert_eq!(
+                reads.take(),
+                vec![scope()],
+                "every namespace the catalog lists is read"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_some(),
+                "a single holder keeps one-sync"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// DENY, no catalog: no `[metadata] catalog` is NoStandIns, and nothing is read or written.
+#[test]
+fn deny_no_catalog_configured_holds_nothing() {
+    let c = cluster();
+    assert_none(&stand_ins(None, &c.bundle));
+}
+
+/// DENY, another root: a catalog signed by another cluster's root is refused under this bundle's pin
+/// (`ID_CERT_CHAIN_INVALID`), and the floor file is not created.
+#[test]
+fn deny_a_catalog_signed_by_another_root() {
+    let c = cluster();
+    let other = cluster();
+    let (dir, cfg) = scratch("other-root", 5);
+    std::fs::write(&cfg.path, other.sign(5)).unwrap();
+    let e = refusal(&cfg, &c);
+    assert!(
+        matches!(
+            e,
+            CatalogRefusal::Catalog(SourceError::Identity(IdCode::CertChainInvalid))
+        ),
+        "{e:?}"
+    );
+    assert_eq!(floor_file(&cfg), None);
+    // PRESERVE pair: the same file verifies under its own root's bundle
+    assert!(load(&cfg, &other.bundle).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DENY, older generation: a catalog below the stored floor is refused (`ID_FLOOR_ROLLBACK`), also after a restart
+/// that configures a lower minimum; and a catalog below the configured minimum with no floor file is refused too.
+#[test]
+fn deny_an_older_generation_than_the_floor() {
+    let c = cluster();
+    let (dir, cfg) = scratch("older", 1);
+    std::fs::write(&cfg.path, c.sign(7)).unwrap();
+    assert!(load(&cfg, &c.bundle).is_ok());
+    assert_eq!(floor_file(&cfg).as_deref(), Some(&b"7\n"[..]));
+    // the rollback: generation 6 under minimum 1 and stored floor 7
+    std::fs::write(&cfg.path, c.sign(6)).unwrap();
+    let e = refusal(&cfg, &c);
+    assert!(
+        matches!(
+            e,
+            CatalogRefusal::Catalog(SourceError::Identity(IdCode::FloorRollback))
+        ),
+        "{e:?}"
+    );
+    assert_eq!(e.rule(), "ID_FLOOR_ROLLBACK");
+    assert_eq!(floor_file(&cfg).as_deref(), Some(&b"7\n"[..]));
+    // no floor file yet: the configured minimum is the floor
+    let (dir2, cfg2) = scratch("older-min", 8);
+    std::fs::write(&cfg2.path, c.sign(7)).unwrap();
+    assert!(matches!(
+        refusal(&cfg2, &c),
+        CatalogRefusal::Catalog(SourceError::Identity(IdCode::FloorRollback))
+    ));
+    assert_eq!(floor_file(&cfg2), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// DENY, missing or malformed catalog: an absent file, bytes that are no signed catalog, and an unsigned JSON
+/// document are each refused, and no floor file is created.
+#[test]
+fn deny_a_missing_or_malformed_catalog() {
+    let c = cluster();
+    let (dir, cfg) = scratch("malformed", 1);
+    assert!(matches!(
+        refusal(&cfg, &c),
+        CatalogRefusal::Catalog(SourceError::File { .. })
+    ));
+    std::fs::write(&cfg.path, b"\xa0garbage").unwrap();
+    assert!(matches!(
+        refusal(&cfg, &c),
+        CatalogRefusal::Catalog(SourceError::Identity(IdCode::CertChainInvalid))
+    ));
+    std::fs::write(&cfg.path, serde_json::to_vec(&doc()).unwrap()).unwrap();
+    assert!(matches!(
+        refusal(&cfg, &c),
+        CatalogRefusal::Catalog(SourceError::Identity(IdCode::CertChainInvalid))
+    ));
+    assert_eq!(floor_file(&cfg), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DENY, a broken floor file: a floor file that is empty, `0`, not canonical decimal, oversized or a symlink refuses an
+/// otherwise valid catalog (never read as "no floor"), and is left as it was.
+#[test]
+fn deny_a_broken_floor_file_never_reads_as_no_floor() {
+    let c = cluster();
+    let (dir, cfg) = scratch("floor", 1);
+    std::fs::write(&cfg.path, c.sign(5)).unwrap();
+    for bad in [
+        &b""[..],
+        b"0\n",
+        b"5",
+        b"05\n",
+        b"+5\n",
+        b"5\n\n",
+        b"abc\n",
+        b"18446744073709551616\n",
+        b"123456789012345678901\n",
+    ] {
+        std::fs::write(&cfg.floor, bad).unwrap();
+        assert!(
+            matches!(refusal(&cfg, &c), CatalogRefusal::Floor(_)),
+            "{bad:?}"
+        );
+        assert_eq!(floor_file(&cfg).as_deref(), Some(bad));
+    }
+    std::fs::remove_file(&cfg.floor).unwrap();
+    let target = dir.join("elsewhere");
+    std::fs::write(&target, b"1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &cfg.floor).unwrap();
+    assert!(matches!(
+        refusal(&cfg, &c),
+        CatalogRefusal::Floor("is a symlink")
+    ));
+    // PRESERVE pair: a canonical floor at or below the catalog's generation loads
+    std::fs::remove_file(&cfg.floor).unwrap();
+    std::fs::write(&cfg.floor, b"5\n").unwrap();
+    assert!(load(&cfg, &c.bundle).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DENY, an undurable floor: when the floor cannot be written (its directory is gone), the catalog is refused.
+#[test]
+fn deny_when_the_floor_cannot_be_made_durable() {
+    let c = cluster();
+    let (dir, mut cfg) = scratch("undurable", 1);
+    std::fs::write(&cfg.path, c.sign(5)).unwrap();
+    cfg.floor = dir.join("missing-dir").join("catalog.floor");
+    assert!(matches!(refusal(&cfg, &c), CatalogRefusal::FloorWrite(_)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

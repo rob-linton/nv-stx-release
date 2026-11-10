@@ -1,0 +1,4 @@
+# nv-stx console package (SEAM-19 §3.9, INV-DEP-01): the console is started only by an operator, so a preset policy
+# or a first-boot `systemctl preset-all` never enables it. Only `disable` lines belong here (`cargo xtask
+# package-console` refuses anything else).
+disable nv-stx-console.service

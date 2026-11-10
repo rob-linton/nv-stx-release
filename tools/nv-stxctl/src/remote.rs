@@ -9,11 +9,19 @@
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
+//! - `system metrics` (S4.22 step 2): the node's system-scope metrics, `GET /v1/system/metrics` (node administrators
+//!   only); the answer is the Prometheus text exposition, not JSON, and a 2xx body goes to stdout byte for byte in
+//!   both output modes, with no newline added;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
+//!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
+//!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
+//!   credentials in an endpoint), so any readable regular file of at most 65536 bytes is sent; the answer prints as
+//!   any JSON body, and a refusal exits by its problem;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
@@ -58,6 +66,12 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
+//! - `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
+//!   S1.7 PR-2): `POST /v1/system/plugin-installations` with the v1 `InstallationCreate` body (desired state
+//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance must be a SEAM-19
+//!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
+//!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
+//!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
 //! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
 //!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
@@ -73,6 +87,7 @@
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
 pub(crate) mod idem;
+mod import_dir;
 pub(crate) mod upload;
 
 pub(crate) mod login;
@@ -81,6 +96,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,6 +116,7 @@ use nv_stx_mgmt_api::discovery::{
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::metrics::METRICS_PATH;
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
@@ -131,6 +148,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     system metrics\n          \
+     system observability validate --file <sinks.json>\n          \
      config show\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
@@ -143,12 +162,16 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      operations list\n          \
      operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
+     plugins import-dir <dir>   (stages a profile bundle: its pinned *.nvx, then the profile; installs nothing)\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
+     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
+     console devices desired-state get <node_id>   (--authority console; stderr names the ETag \"r<revision>\")\n          \
+     console devices desired-state put <node_id> --if-match <rev> --file <json>   (--authority console; the file replaces the whole desired state; a stale revision is 412)\n          \
      console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
      console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
@@ -198,6 +221,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("system metrics", "system.metrics.get"),
+    (
+        "system observability validate",
+        "system.observability.config.validate",
+    ),
     ("config show", "system.config.get"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
@@ -215,11 +243,25 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("plugins upload", "system.plugin_packages.uploads.complete"),
     ("plugins upload", "system.plugin_packages.uploads.get"),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.create",
+    ),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.chunks.update",
+    ),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.complete",
+    ),
+    ("plugins import-dir", "system.plugin_packages.uploads.get"),
     ("plugins uploads show", "system.plugin_packages.uploads.get"),
     (
         "plugins uploads delete",
         "system.plugin_packages.uploads.delete",
     ),
+    ("plugins install", "system.plugin_installations.create"),
     ("console bindings show", "system.console_bindings.get"),
     ("login", "auth.sessions.create"),
     ("logout", "auth.sessions.delete_current"),
@@ -250,10 +292,25 @@ pub(crate) enum Command {
         file: PathBuf,
         resume: Option<String>,
     },
+    /// `plugins import-dir <dir>` (WP-D3-29 task 3, [`import_dir`]): the bundle's pinned artifacts, then its profile,
+    /// each uploaded as `plugins upload` does; nothing installed.
+    ImportDir { dir: PathBuf },
     /// `plugins uploads show <upload_id>`.
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
+    /// PR-2): `POST /v1/system/plugin-installations`.
+    Install {
+        /// The staged artifact, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// A `HOSTABLE_PROVIDERS` entry.
+        instance: String,
+        /// The generation the caller expects current (default 0).
+        expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `capabilities show` (S6-R5): `GET /v1/capabilities`.
@@ -293,6 +350,15 @@ pub(crate) enum Command {
         page_size: Option<String>,
         /// `cursor`, the opaque `next_cursor` of an earlier page.
         cursor: Option<String>,
+    },
+    /// `system metrics` (S4.22 step 2): `GET /v1/system/metrics`. A 2xx body is the text exposition, written to stdout
+    /// exactly as received in table and json mode alike.
+    SystemMetrics,
+    /// `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
+    /// /v1/system/observability/config/validate` of the file's exact bytes.
+    ObservabilityValidate {
+        /// The candidate `nv-stx.telemetry-sinks.v1` document.
+        file: PathBuf,
     },
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
@@ -822,6 +888,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
                 format!("{AUDIT_PATH}?{}", q.join("&"))
             })
         }
+        Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
@@ -836,9 +903,12 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
+        | Command::ImportDir { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
+        | Command::Install { .. }
         | Command::Search(_)
+        | Command::ObservabilityValidate { .. }
         | Command::Login { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
@@ -1025,6 +1095,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
+    let (mut instance, mut expected_generation) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -1074,6 +1146,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--instance" => &mut instance,
+            "--expected-generation" => &mut expected_generation,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1088,17 +1162,27 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             return Err(format!("{a} given twice"));
         }
     }
+    let installing = matches!(words.as_slice(), ["plugins", "install", _]);
+    if !installing && (instance, expected_generation) != (None, None) {
+        return Err(
+            "--instance and --expected-generation belong to `plugins install` only".to_owned(),
+        );
+    }
     let update = (file, if_match, key);
-    let account_verb = matches!(
-        words.as_slice(),
-        ["accounts", "create"] | ["accounts", "disable", _]
-    );
+    // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
+    // account verbs take the key
+    let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    let keyed_verb = installing
+        || matches!(
+            words.as_slice(),
+            ["accounts", "create"] | ["accounts", "disable", _]
+        );
     if !matches!(words.as_slice(), ["trust", "update"])
-        && (file.is_some() || if_match.is_some() || (key.is_some() && !account_verb))
+        && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--file, --if-match and --idempotency-key belong to `trust update` only (--idempotency-key also to \
-             `accounts create` and `accounts disable`)"
+            "--if-match belongs to `trust update` only, --file to `trust update` and `system observability validate`, \
+             and --idempotency-key to `trust update`, `plugins install`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
@@ -1117,6 +1201,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--retry belongs to `trust update` only".to_owned());
     }
     let command = match (words.as_slice(), resume) {
+        // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
+        (["system", "observability", "validate"], None) => {
+            let Some(file) = file else {
+                return Err("system observability validate needs --file <sinks.json>".to_owned());
+            };
+            Command::ObservabilityValidate {
+                file: PathBuf::from(file),
+            }
+        }
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -1206,6 +1299,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
             })
         }
+        (["system", "metrics"], None) => Command::SystemMetrics,
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["accounts", "list"], None) => Command::AccountsList,
@@ -1244,8 +1338,56 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
         },
+        (["plugins", "import-dir", dir], None) => Command::ImportDir {
+            dir: PathBuf::from(dir),
+        },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["plugins", "install", artifact], None) => {
+            let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string();
+            let Some(i) = instance else {
+                return Err("plugins install needs --instance <cp-NNN>".to_owned());
+            };
+            // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
+            let instance = nv_stx_config::helper::HostedInstance::from_str(i)
+                .map_err(|_| format!("--instance {i} is not a hosted provider instance"))?
+                .as_str()
+                .to_owned();
+            // the SEAM-17 owner's ruling of 10 November 2026: absent is 0; a canonical decimal otherwise
+            let expected_generation = match expected_generation {
+                None => 0,
+                Some(g) => g
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| {
+                        g.bytes().all(|b| b.is_ascii_digit()) && (g == "0" || !g.starts_with('0'))
+                    })
+                    .ok_or_else(|| {
+                        format!("--expected-generation {g} is not a decimal generation")
+                    })?,
+            };
+            let key = update
+                .2
+                .map(|k| {
+                    nv_stx_mgmt_api::package::idempotency(k)
+                        .map(str::to_owned)
+                        .map_err(|_| {
+                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                                .to_owned()
+                        })
+                })
+                .transpose()?;
+            Command::Install {
+                artifact,
+                instance,
+                expected_generation,
+                key,
+            }
+        }
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
@@ -1275,10 +1417,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, `accounts list|create|disable`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `system metrics`, \
+                 `system observability validate --file <sinks.json>`, `config show`, `me show`, `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
-                 `plugins upload <file.nvx> [--resume <upload_id>]`, \
-                 `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
+                 `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
+                 `plugins uploads show|delete <upload_id>`, \
+                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -1935,6 +2079,26 @@ pub(crate) fn run_paced(
                 true,
             )
         }
+        // WP-D3-22 task 3: the candidate document's exact bytes; no secret, so no mode check, but the route's bound
+        Command::ObservabilityValidate { file } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            if payload.len() > nv_stx_mgmt_api::observability::MAX_BODY_BYTES {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {} bytes",
+                    file.display(),
+                    nv_stx_mgmt_api::observability::MAX_BODY_BYTES
+                );
+                return EXIT_USAGE;
+            }
+            (client.observability_validate_head(payload.len()), false)
+        }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
             login,
@@ -1972,11 +2136,41 @@ pub(crate) fn run_paced(
         }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
+        // S1.7 PR-2: the v1 InstallationCreate body, under the caller's key or one from the OS CSPRNG
+        Command::Install {
+            artifact,
+            instance,
+            expected_generation,
+            key,
+        } => {
+            payload = match install_body(artifact, instance, *expected_generation) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(install_replay_line(
+                &key,
+                artifact,
+                instance,
+                *expected_generation,
+            ));
+            (client.install_head(&key, payload.len()), true)
+        }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }
         Command::FamilyStatus(f) => {
             return family::run(r, pin, &host, token.as_deref(), f, out, err);
+        }
+        // `--resume` never reaches here (parse refuses it): a rerun resumes through the digest-derived keys
+        Command::ImportDir { dir } => {
+            return import_dir::run(r, pin, &client, dir, out, err);
         }
         c => match get_target(c) {
             Some(target) => (
@@ -2030,6 +2224,11 @@ pub(crate) fn run_paced(
             {
                 let _ = writeln!(err, "next cursor: {c}");
             }
+            // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
+            if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
+                let _ = out.write_all(&body);
+                return 0;
+            }
             match table {
                 Some(t) => {
                     let _ = out.write_all(t.as_bytes());
@@ -2055,6 +2254,34 @@ pub(crate) fn run_paced(
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.
+pub(crate) fn install_body(
+    artifact: &str,
+    instance: &str,
+    expected_generation: u64,
+) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "release": {"artifact_digest": artifact},
+        "target_instance": instance,
+        "expected_generation": expected_generation.to_string(),
+        "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
+    }))
+    .ok()
+}
+
+/// The stderr line a failed `plugins install` ends with: the key and the command that replays it (SEAM-20 §3.26).
+pub(crate) fn install_replay_line(
+    key: &str,
+    artifact: &str,
+    instance: &str,
+    expected_generation: u64,
+) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
+         --expected-generation {expected_generation} --idempotency-key {key})"
+    )
 }
 
 /// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the

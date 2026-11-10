@@ -6,6 +6,8 @@
 ; Golden vectors: crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt, from tools/fixture-ref/auz_host_journal_ref.py.
 ; Codec: nv_stx_mgmt_api::operation (0x0040). Golden vectors: crates/nv-stx-mgmt-api/tests/vectors/
 ; host-journal-mgt-operation-v1.txt, from tools/fixture-ref/mgt_operation_ref.py.
+; Codec: nv_stx_mgmt_api::idempotency (0x0042). Golden vectors: crates/nv-stx-mgmt-api/tests/vectors/
+; host-journal-mgt-idempotency-v1.txt, from tools/fixture-ref/mgt_idempotency_ref.py.
 
 ; record_type 0x0040 OperationRecord, payload_version 1 (SEAM-17 operations, §3.7; S1.6 task 3, ruling S6-R13). One
 ; record per state change of one asynchronous operation. Unknown keys are refused; a new field is payload_version 2.
@@ -35,8 +37,9 @@ operation-record-v1 = {
 ;   previous rev + 1, a change of kind, target, initiated_by, origin, idempotency_key, development_epoch or
 ;   accepted_unix_ms, and any record after a terminal state (corruption, never "latest wins"; ADMIN §1.1 L36).
 
-; Kind table (append-only, never 0): 1 upload_complete
-operation-kind = 1
+; Kind table (append-only, never 0): 1 upload_complete, 2 plugin_installation (S1.7 PR-2: POST
+; /v1/system/plugin-installations, SEAM-17 §3.14.3's 202 operation; code first, the seam row in the PR body)
+operation-kind = 1 / 2
 
 ; State table: 1 queued, 2 running, 3 cancelling, 4 awaiting_reconciliation, 5 succeeded, 6 failed, 7 cancelled.
 ; 5, 6 and 7 are terminal.
@@ -44,6 +47,48 @@ operation-state = 1..7
 
 ; Origin table: 1 http_node, 2 http_cluster, 3 local_socket, 4 console_channel, 5 recovery
 operation-origin = 1..5
+
+; record_type 0x0042 IdempotencyRecord, payload_version 1 (SEAM-17 §3.6 "Storage", node authority; the logical
+; fields are SEAM-20 §3.16 "Record"). Written in the batch of the mutation it answers, and only for a committed
+; outcome: a request refused before or during execution writes none. Unknown keys are refused; a new field is
+; payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.
+idempotency-record-v1 = {
+  1 => tstr .size (16..128),      ; key: the Idempotency-Key, bytes of [A-Za-z0-9._~-] (SEAM-20 §3.16)
+  2 => bstr .size 16,             ; actor: SEAM-02 PrincipalId raw bytes, never all-zero; with key, the record's key
+  3 => tstr .size (1..128),       ; operation: the SEAM-17 operation name (route registry), e.g. system.trust.update
+  4 => bstr .size 32,             ; binding_digest: SEAM-20 §3.16, compared on every replay
+  5 => idempotency-state,         ; state
+  ? 6 => bstr .size 16,           ; operation_id: SEAM-02 OperationId raw bytes, never all-zero
+  7 => 200..299,                  ; http_status: the recorded response's status
+  ? 8 => bstr .size 16,           ; resource_id: the created or changed resource's Id128, never all-zero
+  ? 9 => bstr .size (0..1024),    ; body: the response body, inline (SEAM-20 OD-ERR-06: <= 1 KiB on the node journal)
+  ? 10 => bstr .size 32,          ; body_sha256: SHA-256 of a longer body
+  ? 11 => tstr .size (1..512),    ; link: the resource the longer body is rendered from again
+  ? 12 => tstr .size (1..128),    ; etag: the response's quoted entity tag
+  ? 13 => tstr .size (1..512),    ; location: the response's Location
+  14 => uint,                     ; created_unix_ms: the host wall clock at the commit, Unix milliseconds
+  15 => uint,                     ; expires_unix_ms: created_unix_ms + the retention
+  16 => bool,                     ; time_qualified: the node's time was qualified at created_unix_ms
+  17 => bstr .size 16,            ; audit_ref: the SEAM-18 AuditEventId of the mutation's audit record, never all-zero
+  ? 18 => bstr .size 16,          ; boot_id: /proc/sys/kernel/random/boot_id at the terminal outcome, parsed, never all-zero
+  ? 19 => uint,                   ; boottime_ns: CLOCK_BOOTTIME at the terminal outcome, nanoseconds
+}
+
+; Rules beyond the CDDL:
+; - operation_id (key 6) is present exactly when state is 1 (accepted), and an accepted record's http_status is 202;
+; - exactly one of body (key 9), or body_sha256 (key 10) with link (key 11), is present;
+; - expires_unix_ms - created_unix_ms is 3,600,000..604,800,000 (SEAM-20 OD-ERR-06: 1 h..7 d; default 24 h);
+; - boot_id (key 18) and boottime_ns (key 19) are both present or both absent; a record without them (written while
+;   the boot clock could not be read, or by an earlier build) never expires;
+; - a reader keys records by (actor, key): the latest one counts; it is replayed only while its binding_digest equals
+;   the request's and it has not expired;
+; - expiry runs on the boot clock, never on keys 14-16 (XO ruling, 10 November 2026, under SEAM-20 §3.16), with R the
+;   retention (SEAM-20 OD-ERR-06 default, 24 h): a record of the reader's boot expires once the reader's boottime_ns
+;   minus key 19 is at least R; a record of another boot expires once the reader's boottime_ns is at least R. It never
+;   expires when the reader's boot ID or boot clock cannot be read, or when the journal is not the reader's node's.
+
+; State table (SEAM-20 §3.16): 1 accepted (an asynchronous operation's 202), 2 completed
+idempotency-state = 1 / 2
 
 ; record_type 0x8023 EnrollmentClaim, payload_version 1 (SEAM-17 §3.13.1, 0.15). Unknown keys are refused; a new
 ; field is payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.
@@ -75,3 +120,31 @@ node-activation-claim-v1 = {
 }
 
 claim-state = 1 / 2               ; 1 open, 2 consumed
+
+; record_type 0x8012 RecoveryPolicy, payload_version 1 (SEAM-17 §3.19, SEAM-19 §3.20 0x8012 row: payload MGT/AUZ;
+; WP-D1-18 slice 1a rulings D118a-R1 and nv-stx7's SEAM-14 amendment, 8 November 2026). The node's recovery public
+; keys, written by POST /local/v1/recovery/policy in one batch with its mgt.recovery.policy_set audit record. Codec:
+; nv_stx_mgmt_api::recovery. Golden vectors: crates/nv-stx-mgmt-api/tests/vectors/host-journal-mgt-recovery-policy-v1.txt,
+; from tools/fixture-ref/recovery_policy_ref.py. Map key 3 is reserved (allowed_operations, v2) and refused in v1; any
+; unknown key, at either level, is refused. Rules beyond the CDDL:
+; - keys are sorted bytewise by public_key, with no public_key twice; key_generation is at most policy_generation;
+; - principal_id is a non-zero SEAM-02 PrincipalId (0x000F); the 1a writer omits it;
+; - the fold keeps every frame: generations run 1, 2, 3, ...; a carried key keeps its key_generation and, when it has
+;   one, its principal_id; a new key's key_generation is the record's generation; a principal_id never moves to another
+;   key. Any other history is damaged (the policy route answers 503; INV-DEP-44 keeps the rest of the agent serving).
+; key_id ("sha256:" + hex SHA-256 of public_key) is derived and never stored.
+recovery-policy-v1 = {
+  1 => uint .ge 1,                ; policy_generation
+  2 => [1*8 recovery-key-v1],     ; keys
+  4 => uint,                      ; set_unix_ms: the wall clock at the write, display only (no trusted time)
+}
+
+recovery-key-v1 = {
+  1 => recovery-key-alg,          ; alg
+  2 => bstr .size 32,             ; public_key: the raw Ed25519 public key
+  ? 3 => bstr .size 16,           ; principal_id: SEAM-02 PrincipalId raw bytes, never all-zero
+  4 => uint .ge 1,                ; key_generation: the policy_generation that added the key
+}
+
+; 1 ed25519. 0 is invalid; 2 (ML-DSA-65) is reserved and refused in v1; any other code is refused.
+recovery-key-alg = 1

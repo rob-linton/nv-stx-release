@@ -62,8 +62,12 @@ struct Node {
 
 fn node(holder: u8) -> Node {
     let observed = Arc::new(AtomicUsize::new(0));
-    let feed = CommittedFeed::new(Box::new(Observer(observed.clone())), Arc::default())
-        .with_jobs(Jobs::with_holder([holder; 16], now));
+    let feed = CommittedFeed::new(
+        Box::new(Observer(observed.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(Jobs::with_holder([holder; 16], now));
     Node { feed, observed }
 }
 

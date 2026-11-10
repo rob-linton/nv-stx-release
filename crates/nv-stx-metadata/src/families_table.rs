@@ -63,6 +63,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Namespace, 0x83, "JobQueueIndex", Plain, false, [("state", U8), ("due_ns", U64), ("job_id", Id)]),
     f!(Domain::Namespace, 0x84, "Schedule", Plain, false, [("schedule_id", Id)]),
     f!(Domain::Namespace, 0x85, "BindingState", Plain, false, [("binding_id", Id), ("binding_key", Esc)]),
+    f!(Domain::Namespace, 0x86, "JobIdempotencyIndex", Plain, false, [("idem_key", Digest)]),
     f!(Domain::Namespace, 0x90, "AuditBatch", Plain, false, [("stream_kind", U8), ("partition", U16), ("batch_seq", U64)]),
     f!(Domain::Namespace, 0x91, "AuditStreamHead", Plain, false, [("stream_kind", U8), ("partition", U16)]),
     f!(Domain::Namespace, 0x92, "AuditForwardCursor", Plain, false, [("node_id", Id), ("boot_seq", U32)]),
@@ -140,5 +141,6 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Deployment, 0x08, "SchemaRegistry", Plain, false, [("schema_id", U16), ("version", U16)]),
     f!(Domain::Namespace, 0xE7, "ObjectGroup", ObjectGroup, false, [("bucket_id", Id), ("key", Esc), ("family", U8)]),
     f!(Domain::Namespace, 0x2B, "RecordOwner", Plain, false, [("record_id", Id)]),
-    f!(Domain::Namespace, 0x86, "JobIdempotencyIndex", Plain, false, [("idem_key", Digest)]),
+    f!(Domain::Namespace, 0x1B, "NodeWindow", Plain, false, [("node_id", Id)]),
+    f!(Domain::Administrative, 0x2B, "ClusterBootstrap", Plain, false, []),
 ];

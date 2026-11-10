@@ -26,14 +26,58 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError};
-use nv_stx_kernel::authority::{
-    LiveAuthority, LocalService, OutboxScanGrant, mint_outbox_scan_grant, revalidate_outbox_scan,
-};
+use nv_stx_kernel::authority::{LiveAuthority, LocalService, OutboxScanGrant, OutboxScanPass};
+#[cfg(feature = "bed-config-source")]
+use nv_stx_kernel::authority::{mint_outbox_scan_grant, revalidate_outbox_scan};
 use nv_stx_metadata::authority::{
     GuardedTxn, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, OutboxConsumerKey, TxnOptions,
 };
 use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_types::scope::NamespaceScope;
+
+/// The kernel's grant mint (its feature `outbox-scan-mint`, which storage enables in its `bed-config-source` build only,
+/// SEAM-01 `layers.toml`). The committed feed is data-path since P3b-2 S4; a build without the mint (a product build)
+/// mints no grant, so its feed delivers an idle namespace only after its next commit, as before S6.25 (F).
+#[cfg(feature = "bed-config-source")]
+fn mint(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxScanGrant, nv_stx_types::DomainError> {
+    mint_outbox_scan_grant(live, local, scope, deadline)
+}
+
+/// A build without the kernel's `outbox-scan-mint` mints no grant (refused, concealed).
+#[cfg(not(feature = "bed-config-source"))]
+fn mint(
+    _live: &dyn LiveAuthority,
+    _local: &LocalService,
+    _scope: NamespaceScope,
+    _deadline: Deadline,
+) -> Result<OutboxScanGrant, nv_stx_types::DomainError> {
+    Err(nv_stx_types::DomainError::ScopeMismatch)
+}
+
+/// The kernel's per-page revalidation (`outbox-scan-mint`, as [`mint`]).
+#[cfg(feature = "bed-config-source")]
+fn revalidate<'g>(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    grant: &'g OutboxScanGrant,
+) -> Result<OutboxScanPass<'g>, nv_stx_types::DomainError> {
+    revalidate_outbox_scan(live, local, grant)
+}
+
+/// A build without the kernel's `outbox-scan-mint` never minted a grant, so it passes none (refused, concealed).
+#[cfg(not(feature = "bed-config-source"))]
+fn revalidate<'g>(
+    _live: &dyn LiveAuthority,
+    _local: &LocalService,
+    _grant: &'g OutboxScanGrant,
+) -> Result<OutboxScanPass<'g>, nv_stx_types::DomainError> {
+    Err(nv_stx_types::DomainError::ScopeMismatch)
+}
 
 /// One page's metadata deadline.
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
@@ -92,7 +136,7 @@ pub(crate) async fn mint_grants(
             }
         };
         // SEAM-02 INV-DM-09: S6.25 (F) ruling 2, the kernel mints from the live view only; this names the namespace
-        match mint_outbox_scan_grant(&*live, &local, *scope, deadline) {
+        match mint(&*live, &local, *scope, deadline) {
             Ok(g) => minted.push(Minted::Grant(g)),
             Err(e) => {
                 tracing::warn!(
@@ -131,7 +175,7 @@ pub(crate) fn delivery_scope(
     consumer: &str,
     deadline: Deadline,
 ) -> Result<MetadataScope, NvStxError> {
-    let pass = revalidate_outbox_scan(live, local, grant).map_err(|e| {
+    let pass = revalidate(live, local, grant).map_err(|e| {
         let e = NvStxError::from(e);
         dropped(grant, &e);
         e
@@ -157,7 +201,7 @@ pub(crate) async fn owed_partitions<M: MetadataAuthority>(
     for partition in 0..OUTBOX_PARTITIONS {
         let live = port.live(grant.scope()).await.map_err(ProbeStop::Failed)?;
         // SEAM-14 INV-AUZ-30: S6.25 (F) ruling 2, revalidated before every page; a refusal drops the grant
-        if let Err(e) = revalidate_outbox_scan(&*live, &local, grant) {
+        if let Err(e) = revalidate(&*live, &local, grant) {
             let e = NvStxError::from(e);
             dropped(grant, &e);
             return Err(ProbeStop::Dropped(e));
@@ -190,6 +234,7 @@ pub(crate) async fn owed_partitions<M: MetadataAuthority>(
 }
 
 // the grant against the in-memory metadata double: mint, revalidation, the probe, the per-page delivery scope, and the
-// committed feed delivering an idle namespace under it
+// committed feed delivering an idle namespace under it (the bed's build only: the kernel's mint is its; `tests.rs`
+// gates itself)
 #[cfg(test)]
 mod tests;

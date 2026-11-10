@@ -2,6 +2,8 @@
 //! `ScopeGate` CP-019's does): grants minted by the kernel from a storage live view, the per-page revalidation, the
 //! read-only probe, the per-page `FeedDelivery` scope, and the committed feed delivering an idle namespace under its
 //! grant, each against the scope gate. Test-only, never integration evidence (the real-TiKV half is the bed).
+// the kernel's `outbox-scan-mint` is enabled by the bed's build only (SEAM-01 layers.toml)
+#![cfg(feature = "bed-config-source")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -715,8 +717,12 @@ fn feed(port: Option<Views>) -> (CommittedFeed, Arc<Seen>) {
 /// [`feed`] with `clock` as its clock (Unix ms; S3.4's backoff runs on it).
 fn feed_at(port: Option<Views>, clock: fn() -> u64) -> (CommittedFeed, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
-    let mut f = CommittedFeed::new(Box::new(Port(seen.clone())), Arc::default())
-        .with_jobs(Jobs::with_holder([0xA1; 16], clock));
+    let mut f = CommittedFeed::new(
+        Box::new(Port(seen.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(Jobs::with_holder([0xA1; 16], clock));
     if let Some(p) = port {
         f = f.with_grant_live(Box::new(p));
     }

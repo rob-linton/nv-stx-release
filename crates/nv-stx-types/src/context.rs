@@ -1451,3 +1451,77 @@ impl core::fmt::Debug for OutboxScanPass<'_> {
         f.debug_tuple("OutboxScanPass").field(self.grant).finish()
     }
 }
+
+/// (P9 9b-2) A storage instance's authority for the cluster's first-tenant bootstrap: the system-scope administrative
+/// steps that claim and read the ClusterBootstrap latch (SEAM-03 administrative `0x2B`). It is NOT a
+/// [`RequestContext`] and names no principal: the actor is [`ClusterBootstrapGrant::minted_by`], the storage instance,
+/// acting for the verified statement whose payload digest it carries. The fields are private and the one constructor
+/// takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it only for an admitted storage
+/// instance (`nv_stx_kernel::bootstrap::mint_cluster_bootstrap_grant`, kernel feature `bootstrap-mint`).
+///
+/// Neither `Clone` nor `Copy`, with no serde, DM-CBE or prost form.
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ClusterBootstrapGrant>();
+/// ```
+/// ```compile_fail
+/// use nv_stx_types::context::ClusterBootstrapGrant;
+/// let _ = ClusterBootstrapGrant::default();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ClusterBootstrapGrant>();
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ClusterBootstrapGrant {
+    statement_digest: [u8; 32],
+    commit: crate::id::CommitId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl ClusterBootstrapGrant {
+    /// The kernel's constructor (P9 9b-2); its caller checked that `minted_by` is an admitted storage instance.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        statement_digest: [u8; 32],
+        commit: crate::id::CommitId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            statement_digest,
+            commit,
+            minted_by,
+            deadline,
+        }
+    }
+    /// The verified statement's payload digest (nv-stx-identity `payload_digest`) the steps act for.
+    pub fn statement_digest(&self) -> [u8; 32] {
+        self.statement_digest
+    }
+    /// The CommitId the latch records (the scope's reconcile identity).
+    pub fn commit(&self) -> crate::id::CommitId {
+        self.commit
+    }
+    /// The storage instance that minted it (the actor in logs and audit).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ClusterBootstrapGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClusterBootstrapGrant")
+            .field("minted_by", &self.minted_by)
+            .finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,1 @@
+{"scope":"namespace","outcome":"valid","exports":14,"grants":2,"basis":"S6: a namespace scope configures sinks; S7: 16 sinks is the bound, inclusive; a SIEM may carry logs without audit; two durable R2 audit sinks give two grants"}

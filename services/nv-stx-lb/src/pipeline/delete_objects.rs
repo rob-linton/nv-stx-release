@@ -4,7 +4,9 @@
 //!    validator, so a signed payload hash is checked; then the `Content-MD5` or `x-amz-checksum-*` the request named
 //!    (SEAM-07 §3.14, `400 BadDigest` on a mismatch); then the bounded parse (at most 1,000 keys, `400 MalformedXML`).
 //!    Nothing is decided or deleted for a refused body.
-//! 2. Each key, in document order, exactly as a `DELETE /{bucket}/{key}`: its own decision (`s3:DeleteObject` on the
+//! 2. Each key exactly as a `DELETE /{bucket}/{key}`, the first alone (the bucket gate, item 3), then the rest at most
+//!    [`ENTRY_WINDOW`] at a time, each on the EXEC pool's least-loaded session, results in document order (one at a
+//!    time, a 1,000-key batch took ~30 s on the card: nv-stx2, 10 November 2026). Each: its own decision (`s3:DeleteObject` on the
 //!    object, its policy stripe; SEAM-07 INV-S3-15 "authorization per object"), `from_s3`, then the relay's key DELETE
 //!    (`ResolveRead`, one kind `ObjectDelete` capability for the resolved generation, one unary EXEC `Dispatch`). Each
 //!    entry runs under its own `RequestId` (minted by the lb kernel), since the storage worker deduplicates dispatches
@@ -69,6 +71,69 @@ enum Failed {
     Delete(S3Error),
 }
 
+/// The most DeleteObjects entries in flight at once after the first (the bucket gate's) entry: the lb's EXEC pool size
+/// on the card (32 sessions), so a 1,000-key batch costs about 32 round trips' worth of time, not 1,000.
+pub(super) const ENTRY_WINDOW: usize = 32;
+
+/// The tests' count of DeleteObjects entries in flight (#1855): entered with an entry, left when it ends however.
+#[cfg(test)]
+struct LiveEntry<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl<'a> LiveEntry<'a> {
+    fn enter(probe: &'a super::Probe) -> Self {
+        use std::sync::atomic::Ordering;
+        let now = probe.entries_live.fetch_add(1, Ordering::SeqCst) + 1;
+        probe.entries_peak.fetch_max(now, Ordering::SeqCst);
+        Self(&probe.entries_live)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveEntry<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One boxed unit of [`windowed`] work.
+pub(super) type Unit<'f, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'f>>;
+
+/// Runs `start(0)` .. `start(n - 1)` with at most `window` in flight, starting the next as one finishes; the outputs in
+/// index order (each slot `Some`). Polled on the caller's task: no spawn, so the units may borrow the caller's state.
+pub(super) async fn windowed<'f, T>(
+    n: usize,
+    window: usize,
+    mut start: impl FnMut(usize) -> Unit<'f, T>,
+) -> Vec<Option<T>> {
+    use core::task::Poll;
+    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let mut running: Vec<(usize, Unit<'f, T>)> = Vec::with_capacity(window.min(n));
+    let mut next = 0;
+    loop {
+        while running.len() < window.max(1) && next < n {
+            running.push((next, start(next)));
+            next += 1;
+        }
+        if running.is_empty() {
+            return out;
+        }
+        let (at, r) = core::future::poll_fn(|cx| {
+            for (at, (_, f)) in running.iter_mut().enumerate() {
+                if let Poll::Ready(r) = f.as_mut().poll(cx) {
+                    return Poll::Ready((at, r));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let (i, _) = running.swap_remove(at);
+        if let Some(slot) = out.get_mut(i) {
+            *slot = Some(r);
+        }
+    }
+}
+
 fn internal(what: &str) -> S3Error {
     tracing::error!(what, "a DeleteObjects cannot be formed");
     S3Error::code(err::ERR_INTERNAL)
@@ -99,39 +164,39 @@ impl<C: MonotonicClock> Pipeline<C> {
         let Some(bucket) = b.p.bucket() else {
             return Err((internal("bucket"), Stage::Authz));
         };
-        // D9-4c: one session for the whole request; each entry's capability is minted under its key
-        let picked = self.exec.as_ref().map(super::exec::ExecPool::pick);
-        let exec = picked.as_deref();
-        let mut gated = false;
-        let mut errors: Vec<Option<S3Error>> = Vec::with_capacity(doc.keys.len());
         // SEAM-20 INV-ERR-19: each entry forwards its own budget, never the batch's remainder
         let entry_budget = b
             .header
             .deadline
             .remaining(Instant::now())
             .unwrap_or(Duration::ZERO);
-        for key in &doc.keys {
-            match self
-                .delete_entry(&b, bucket, key, exec, entry_budget, body)
-                .await
-            {
-                Ok(()) => {
-                    gated = true;
-                    errors.push(None);
-                }
-                Err(Failed::Decision(e)) if !gated => return Err((e, Stage::Authz)),
-                Err(Failed::NotReady) if !gated => {
-                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
-                    return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
-                }
-                Err(Failed::NotReady) => errors.push(Some(S3Error::code(dep::DEP_NOT_READY))),
-                Err(Failed::Delete(e)) => {
-                    gated = true;
-                    errors.push(Some(e));
-                }
-                Err(Failed::Decision(e)) => errors.push(Some(e)),
+        let mut errors: Vec<Option<S3Error>> = Vec::with_capacity(doc.keys.len());
+        let Some((first, rest)) = doc.keys.split_first() else {
+            return Err((internal("an empty key list"), Stage::Parse));
+        };
+        // the bucket gate: the first entry alone. Its decision refused (or no EXEC client) answers the whole request;
+        // any other outcome accepted a decision, so every later refusal is that key's own `<Error>` entry
+        match self.entry(&b, bucket, first, entry_budget).await {
+            Ok(()) => errors.push(None),
+            Err(Failed::Decision(e)) => return Err((e, Stage::Authz)),
+            Err(Failed::NotReady) => {
+                // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
             }
+            Err(Failed::Delete(e)) => errors.push(Some(e)),
         }
+        // nv-stx2's card run (10 November 2026): 1,000 entries one after another took ~30 s (each ~32 ms of round
+        // trips); the rest run ENTRY_WINDOW at a time, each on the pool's least-loaded session, answered in document order
+        errors.extend(
+            self.entries(&b, bucket, rest, entry_budget)
+                .await
+                .into_iter()
+                .map(|r| match r {
+                    Ok(()) => None,
+                    Err(Failed::NotReady) => Some(S3Error::code(dep::DEP_NOT_READY)),
+                    Err(Failed::Decision(e) | Failed::Delete(e)) => Some(e),
+                }),
+        );
         let outcomes: Vec<KeyOutcome<'_>> = doc
             .keys
             .iter()
@@ -155,6 +220,39 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
+    /// One entry on the pool's least-loaded session (D9-4c: its capability is minted under its key for that session).
+    /// A key DELETE never reads the body, so the entry gets an empty one of its own.
+    async fn entry(
+        &self,
+        b: &Batch<'_, '_>,
+        bucket: &[u8],
+        key: &[u8],
+        budget: Duration,
+    ) -> Result<(), Failed> {
+        let picked = self.exec.as_ref().map(super::exec::ExecPool::pick);
+        let mut none = tokio::io::join(tokio::io::empty(), tokio::io::sink());
+        self.delete_entry(b, bucket, key, picked.as_deref(), budget, &mut none)
+            .await
+    }
+
+    /// `keys`' entries, at most [`ENTRY_WINDOW`] in flight; the results in `keys`' order.
+    async fn entries(
+        &self,
+        b: &Batch<'_, '_>,
+        bucket: &[u8],
+        keys: &[Vec<u8>],
+        budget: Duration,
+    ) -> Vec<Result<(), Failed>> {
+        windowed(keys.len(), ENTRY_WINDOW, |i| {
+            let key = keys.get(i).map_or(&[][..], Vec::as_slice);
+            Box::pin(self.entry(b, bucket, key, budget))
+        })
+        .await
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(Failed::Delete(internal("an entry's result")))))
+        .collect()
+    }
+
     /// One entry: its decision, its authority, and the relay's key DELETE, under the entry's own `RequestId`.
     async fn delete_entry<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
@@ -165,6 +263,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         budget: Duration,
         body: &mut R,
     ) -> Result<(), Failed> {
+        #[cfg(test)]
+        let _live = LiveEntry::enter(&self.probe);
         // SEAM-02 INV-DM-24: kernel-minted and random; an entropy failure is an error, never a substitute
         let request_id: RequestId =
             nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut Entropy::new())
@@ -180,6 +280,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: S3OperationId::DeleteObject,
             key: Some(key),
+            names_version: false,
             evidence: b.ev,
             grant: b.grant,
             restriction: b.restriction,

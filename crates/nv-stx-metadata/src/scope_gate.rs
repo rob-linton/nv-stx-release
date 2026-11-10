@@ -13,21 +13,28 @@
 //!   compare-and-set `0x72` of the scope's OWN consumer ID only, forward only from the value this transaction read; get
 //!   and put Job `0x82` and JobIdempotencyIndex `0x86`; get, range-read, put and delete JobQueueIndex `0x83` (a job's
 //!   queue row moves with its state); get (read only) BucketRecord `0x03` and ObjectVersion `0x11`, which the event
-//!   delivery reads for the bucket's name and the version's user metadata. Any outbox write or delete (`0x70`,
-//!   `0x71`), any write or delete of `0x03` or `0x11`, and every other family is refused.
+//!   delivery reads for the bucket's name and the version's user metadata; get and range-read (read only)
+//!   PluginBinding `0x80`, the event's bucket's binding head and rows, which decide whether the bucket's bindings
+//!   observe the event (WP-D1-07 task 3 part 2). Any outbox write or delete (`0x70`, `0x71`), any write or delete of
+//!   `0x03`, `0x11` or `0x80`, and every other family is refused.
 //!   PublicationMarker `0x16` is write-only and only as the commit's own standalone marker, in a transaction that also
 //!   wrote an admitted row ([`ScopeGate::marker`]): no typed get, put or delete of `0x16`, no marker-only commit.
 //!
 //! Locking ahead, guards, fenced reads, `resolve` and read snapshots are refused under both purposes: neither feed uses
 //! them, and none names a family the gate could check.
+//!
+//! (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) [`ScopePurpose::ClusterBootstrap`] is restricted the same way: get and put
+//! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
+//! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
+//! scope's CommitId), and the unchecked operations are refused.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
-    Versioned,
+    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
+    FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
+    FAMILY_PLUGIN_BINDING, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
+    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -50,7 +57,7 @@ pub enum FamilyOp {
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery
+        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery | ScopePurpose::ClusterBootstrap
     )
 }
 
@@ -65,6 +72,12 @@ pub fn family_admitted(
     use FamilyOp::{Delete, Get, Put, Scan};
     if !restricts(purpose) {
         return true;
+    }
+    if purpose == ScopePurpose::ClusterBootstrap {
+        // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch only (nv-stx5, Q1)
+        return domain == DomainClass::Administrative
+            && family == FAMILY_CLUSTER_BOOTSTRAP
+            && matches!(op, Get | Put);
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -86,6 +99,10 @@ pub fn family_admitted(
                 | (FAMILY_JOB_QUEUE_INDEX, Get | Scan | Put | Delete)
                 | (FAMILY_JOB_IDEMPOTENCY_INDEX, Get | Put)
                 | (FAMILY_BUCKET_RECORD | FAMILY_OBJECT_VERSION, Get)
+                // SEAM-03 INV-MD-02: WP-D1-07 task 3 part 2 (rulings of 10 November 2026), the event's bucket's
+                // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
+                // under a live context (SEAM-16 INV-EXT-18)
+                | (FAMILY_PLUGIN_BINDING, Get | Scan)
         ),
         _ => true,
     }
@@ -140,6 +157,16 @@ impl ScopeGate {
             (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
                 .as_bytes()
                 .to_vec(),
+            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte
+            (None, None) if scope.purpose() == ScopePurpose::ClusterBootstrap => {
+                let mut k = crate::key::KeyBuf::administrative(
+                    crate::key::AdminScope::System,
+                    FAMILY_CLUSTER_BOOTSTRAP,
+                )?
+                .finish()?;
+                k.pop();
+                k
+            }
             _ => Vec::new(),
         };
         Ok(Self {
@@ -302,7 +329,8 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
         match self.purpose {
-            ScopePurpose::OutboxScan => Err(violation()),
+            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row
+            ScopePurpose::OutboxScan | ScopePurpose::ClusterBootstrap => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

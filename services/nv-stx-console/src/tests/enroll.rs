@@ -73,6 +73,11 @@ impl Card {
         b64(&der, false)
     }
 
+    /// The card's `MK` public key (SubjectPublicKeyInfo DER): the key bytes no record may hold.
+    pub(super) fn spki(&self) -> &[u8] {
+        &self.spki
+    }
+
     pub(super) fn fingerprint(&self) -> String {
         NodeFingerprint::compute(self.node.as_bytes(), &self.spki)
             .unwrap()
@@ -493,9 +498,13 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let (_, body) = ask(post(&approve, Some(&admin), &wrong_fp)).await.unwrap();
         assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
         let mut too_much = approval.clone();
-        too_much["delegated_actions"] = serde_json::json!(["dev", "admin"]);
+        too_much["delegated_actions"] = serde_json::json!(["dev", "transfer"]);
         let (_, body) = ask(post(&approve, Some(&admin), &too_much)).await.unwrap();
         assert_eq!(code(&body), "CON_ACTION_NOT_DELEGATED", "{body}");
+        // DENY: a name that is no §3.5.3 group is refused as the device PATCH refuses it (nv-stx3's ruling "A + P1")
+        too_much["delegated_actions"] = serde_json::json!(["dev", "admin"]);
+        let (st, body) = ask(post(&approve, Some(&admin), &too_much)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
         // ALLOW: the administrator approves
         let (st, body) = ask(post(&approve, Some(&admin), &approval)).await.unwrap();
         assert_eq!(st, 200, "{body}");
@@ -691,6 +700,230 @@ fn a_poll_inside_the_interval_is_slow_down_three_expire_it_and_a_denied_poll_is_
         assert_eq!(q.poll(1).await, denied);
         assert_eq!(q.poll(1).await.1, "CON_REPLAY_REJECTED");
         assert_eq!(q.poll(2).await, denied);
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The sys-scope exposition after one pending and one slow_down poll, spelled out (an oracle independent of
+/// metrics.rs's family; the two metrics tests below assert it exactly).
+const POLLS_PENDING_1_SLOW_DOWN_1: &str = "# HELP nvstx_console_enrollment_polls_total Device-authorization redeem \
+     polls answered pending or slow_down (SEAM-23 §3.4.6)\n\
+     # TYPE nvstx_console_enrollment_polls_total counter\n\
+     nvstx_console_enrollment_polls_total{answer=\"pending\"} 1\n\
+     nvstx_console_enrollment_polls_total{answer=\"slow_down\"} 1\n";
+
+/// `nvstx_console_enrollment_polls_total{answer}` (nv-stx3's ruling K1; SEAM-23 §3.4.6, SEAM-18 §3.11 and CT-TEL-20)
+/// over the real redeem route:
+/// - a pending poll adds exactly 1 to `answer="pending"` and leaves `slow_down` unchanged; a slow-down poll adds
+///   exactly 1 to `answer="slow_down"` and leaves `pending` unchanged;
+/// - an answer that is neither counts nothing: a refused proof, a replayed `poll_seq`, the third slow_down (expired);
+/// - the family renders through `export::prometheus::render` in the system scope, and is refused in a namespace scope.
+#[test]
+fn redeem_polls_count_pending_and_slow_down_and_render_through_prometheus() {
+    use nv_stx_telemetry::export::prometheus::{ExportScope, RenderError, render};
+
+    use crate::metrics::{ENROLLMENT_POLLS, PollAnswer};
+
+    let d = scratch("poll-metrics");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = Card::new();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let state = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let polls = &state.enrollment_polls;
+        let counts = || {
+            (
+                polls.get(PollAnswer::Pending),
+                polls.get(PollAnswer::SlowDown),
+            )
+        };
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let p = Poller::create(&c, addr, &card, &identity).await;
+        let pending = (400, "CON_AUTHORIZATION_PENDING".to_owned());
+        let slow_down = (400, "CON_AUTHORIZATION_SLOW_DOWN".to_owned());
+        let expired = (410, "CON_AUTHORIZATION_EXPIRED".to_owned());
+        // the row's `answer` domain is exactly the two labels the console emits
+        let key = ENROLLMENT_POLLS.label("answer").unwrap();
+        for a in PollAnswer::ALL {
+            assert!(key.admits(a.label()), "{a:?}");
+        }
+        assert!(!key.admits("expired"));
+        assert_eq!(counts(), (0, 0));
+
+        // a pending poll: pending +1, slow_down unchanged
+        assert_eq!(p.poll(1).await, pending);
+        assert_eq!(counts(), (1, 0));
+        // a slow-down poll (inside the interval): slow_down +1, pending unchanged
+        assert_eq!(p.poll(2).await, slow_down);
+        assert_eq!(counts(), (1, 1));
+
+        // the family (metrics.rs, the route's one source) renders through the Prometheus renderer as one line per
+        // answer
+        let text = polls.render_sys().unwrap();
+        assert_eq!(text, POLLS_PENDING_1_SLOW_DOWN_1);
+        // a system-scope row never renders in a namespace's exposition
+        assert_eq!(
+            render(
+                &ExportScope::Namespace("ns_x".to_owned()),
+                &[polls.family()]
+            ),
+            Err(RenderError::ScopeNotExported {
+                metric: "nvstx_console_enrollment_polls_total"
+            })
+        );
+
+        // neither answer counts: a refused proof, a replayed poll_seq
+        assert_eq!(p.forged(3).await, "ID_KEY_POSSESSION_FAILED");
+        assert_eq!(p.poll(2).await.1, "CON_REPLAY_REJECTED");
+        assert_eq!(counts(), (1, 1));
+        // the second slow_down counts; the third expires the authorization and counts nothing
+        assert_eq!(p.poll(3).await, slow_down);
+        assert_eq!(counts(), (1, 2));
+        assert_eq!(p.poll(4).await, expired);
+        assert_eq!(counts(), (1, 2));
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `GET /v1/system/metrics` (nv-stx3's ruling R1 + A1; SEAM-18 §3.11 scope class sys; SEAM-23 §11
+/// `console:administrators.admin`) over the real route and the router's one session and action gate, after one
+/// pending and one slow_down redeem poll:
+/// - DENY: no session is the 401 `AUZ_TOKEN_INVALID` its neighbours give; a session whose role lacks the action
+///   (`console.read-only`, an unknown role code) is 403 `AUZ_DENIED`, and no series is shown;
+/// - ALLOW: `console.admin` gets 200, `text/plain; version=0.0.4` and exactly the two series;
+/// - every metric name in the body is registered in `schemas/telemetry/metrics.v1.toml` (the generated
+///   `metrics::ALL`), exported in the sys scope, with only label keys its row declares.
+#[test]
+fn system_metrics_answers_console_admin_only_with_the_registered_sys_series() {
+    use nv_stx_telemetry::metric::{MetricType, ScopeClass, metrics};
+    use nv_stx_types::id::PrincipalId;
+
+    use super::ask_typed;
+    use crate::store::ConsoleRole;
+
+    const METRICS: &str = "/v1/system/metrics";
+    let d = scratch("system-metrics");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = Card::new();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let token = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let principal = PrincipalId::parse_text(
+            val(&body)["session"]["principal"]["principal_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let p = Poller::create(&c, addr, &card, &identity).await;
+        assert_eq!(p.poll(1).await.1, "CON_AUTHORIZATION_PENDING");
+        assert_eq!(p.poll(2).await.1, "CON_AUTHORIZATION_SLOW_DOWN");
+
+        // DENY: no session
+        let (st, body) = ask(&c, addr, get(METRICS, None)).await.unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (401, "AUZ_TOKEN_INVALID"),
+            "{body}"
+        );
+        assert!(!body.contains("nvstx_"), "{body}");
+        // DENY: a session whose role lacks console:administrators.admin
+        for role in [ConsoleRole::ReadOnly, ConsoleRole::Unknown(9)] {
+            held.store().set_role(principal, role).unwrap();
+            let (st, body) = ask(&c, addr, get(METRICS, Some(&token))).await.unwrap();
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{role:?}: {body}"
+            );
+            assert!(!body.contains("nvstx_"), "{role:?}: {body}");
+        }
+
+        // ALLOW: console.admin
+        held.store()
+            .set_role(principal, ConsoleRole::Admin)
+            .unwrap();
+        let (st, content_type, body) = ask_typed(&c, addr, get(METRICS, Some(&token)))
+            .await
+            .unwrap();
+        assert_eq!(
+            (st, content_type.as_str()),
+            (200, "text/plain; version=0.0.4"),
+            "{body}"
+        );
+        assert_eq!(body, POLLS_PENDING_1_SLOW_DOWN_1);
+
+        // every metric name in the body is a registered one, in the sys scope, with only its row's label keys
+        let row = |name: &str| metrics::ALL.iter().copied().find(|m| m.name == name);
+        let mut samples = 0;
+        for line in body.lines() {
+            let (name, labels) = match line
+                .strip_prefix("# HELP ")
+                .or_else(|| line.strip_prefix("# TYPE "))
+            {
+                Some(rest) => (rest.split(' ').next().unwrap_or_default(), ""),
+                None => {
+                    samples += 1;
+                    let name = line.split(['{', ' ']).next().unwrap_or_default();
+                    let labels = line
+                        .split_once('{')
+                        .and_then(|(_, r)| r.split_once('}'))
+                        .map_or("", |(l, _)| l);
+                    (name, labels)
+                }
+            };
+            // a histogram's series carry the registered name plus `_bucket`, `_sum` or `_count`
+            let desc = row(name)
+                .or_else(|| {
+                    ["_bucket", "_sum", "_count"]
+                        .iter()
+                        .filter_map(|s| name.strip_suffix(s))
+                        .find_map(row)
+                        .filter(|m| m.ty == MetricType::Histogram)
+                })
+                .unwrap_or_else(|| panic!("unregistered metric {name:?}: {line:?}"));
+            assert!(desc.allows(ScopeClass::System), "{line:?}");
+            for pair in labels.split(',').filter(|p| !p.is_empty()) {
+                let (key, _) = pair.split_once('=').unwrap();
+                assert!(
+                    key == "le" || desc.label(key).is_some(),
+                    "undeclared label {key:?}: {line:?}"
+                );
+                assert!(!["tenant", "namespace"].contains(&key), "{line:?}");
+            }
+        }
+        // the body carries the declared series
+        assert_eq!(samples, 2, "{body}");
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
