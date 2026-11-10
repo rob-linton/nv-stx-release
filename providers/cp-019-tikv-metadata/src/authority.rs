@@ -675,12 +675,46 @@ fn answer_locks(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoLockInfo> {
     }
 }
 
+/// The record family byte of an encoded key, or -1 when it does not decode: the only part of a key a log line carries
+/// (SEAM-03 INV-MD-41: never key bytes).
+fn key_family(k: &[u8]) -> i32 {
+    read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family))
+}
+
+/// `(family, primary family, reason)` of the first write conflict in a TiKV answer, else `None`. XO order of 11 Nov
+/// 2026: which family concurrent PUTs collide on (the optimistic card arm's 242 prewrite write conflicts named none).
+fn conflict_families(e: &tikv_client::Error) -> Option<(i32, i32, i32)> {
+    key_errors(e).into_iter().find_map(|k| {
+        k.conflict
+            .as_ref()
+            .map(|c| (key_family(&c.key), key_family(&c.primary), c.reason))
+    })
+}
+
+/// The lock-wait observer CP-019 registers with the TiKV client (vendored patch 0008): one debug line (target
+/// `cp019.lockwait`) per lock a request waited on, with the lock's family and its primary's, the wait from meeting the
+/// locks to the request's retry, and whether they were live (the client backed off) or resolved. Families only.
+fn observe_lock_wait(met: &[tikv_client::nvstx_hooks::LockWaitKey], waited: Duration, live: bool) {
+    let wait_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+    for (k, p) in met {
+        tracing::debug!(
+            target: "cp019.lockwait",
+            family = key_family(k),
+            primary_family = key_family(p),
+            wait_us,
+            live,
+            locks = met.len(),
+            "cp-019: a request waited on a lock"
+        );
+    }
+}
+
 /// The facts of each lock behind an `MD_CONFLICT`, for the crash-replay finding of 8 November 2026 (#1503 c1 kill 2:
 /// "other-key-error"; instrument before a fix). Numbers and record-family bytes only, never key bytes (SEAM-18): the
 /// lock's TSO `lock_version` and its physical part (no wall clock is read here), `lock_ttl`, the lock type and
 /// the family of the locked key and of its primary.
 fn log_lock_facts(e: &tikv_client::Error) {
-    let fam = |k: &[u8]| read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family));
+    let fam = key_family;
     for l in answer_locks(e).into_iter().take(4) {
         tracing::warn!(
             lock.version = l.lock_version,
@@ -723,8 +757,13 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::DuplicateKeyInsertion => {
             // which TiKV answer became MD_CONFLICT (the concurrent-UploadPart conflicts of 7 November 2026 could not be
             // told apart without it); the kind only, never key bytes (they carry object keys, SEAM-18)
+            // the conflicting key's record family (and its primary's), never the key: -1 when the answer names none
+            let (family, primary_family, reason) = conflict_families(e).unwrap_or((-1, -1, -1));
             tracing::warn!(
                 tikv.conflict = conflict_kind(e),
+                conflict.family = family,
+                conflict.primary_family = primary_family,
+                conflict.reason = reason,
                 "cp-019: MD_CONFLICT from a TiKV key error"
             );
             log_lock_facts(e);
@@ -1913,6 +1952,8 @@ fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec
 impl TikvAuthority {
     /// An authority over `client`, built from `client::client_config` (mTLS only, INV-MD-01).
     pub fn new(client: TransactionClient) -> Self {
+        // once per process (the first registration stays): lock waits by record family, at debug (cp019.lockwait)
+        let _ = tikv_client::nvstx_hooks::set_lock_wait_observer(observe_lock_wait);
         Self {
             client,
             one_pc: OnePcGate::default(),
@@ -2503,6 +2544,16 @@ impl TikvTxn<'_> {
             match self.txn.batch_get_for_update(keys.clone()).await {
                 Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                     RETAKEN.note(asked.elapsed());
+                    // the family whose newer write made the lock be taken again (a c32 wait the observer misses)
+                    let (family, primary_family, _) = conflict_families(&e).unwrap_or((-1, -1, -1));
+                    tracing::debug!(
+                        target: "cp019.lockwait",
+                        family,
+                        primary_family,
+                        wait_us = us_since(asked),
+                        retaken = true,
+                        "cp-019: a lock was taken again after a newer write"
+                    );
                     tries += 1;
                 }
                 r => break r,

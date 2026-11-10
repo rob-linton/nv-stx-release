@@ -229,6 +229,51 @@ fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
     assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
 }
 
+/// XO order of 11 Nov 2026: the MD_CONFLICT line names the conflicting key's record family and its primary's (never
+/// the key), through every error shape a conflict arrives in; an answer with no write conflict names none, and a key
+/// that does not decode is -1.
+#[test]
+fn a_write_conflict_names_the_family_of_its_key_and_primary() {
+    use nv_stx_metadata::key::KeyBuf;
+    use tikv_client::Error as E;
+    let key = |family: u8| {
+        let mut k = KeyBuf::namespace(&[0x11; 16], &[0x22; 16], family).unwrap();
+        k.id(&[0x42; 16]).unwrap();
+        k.finish().unwrap()
+    };
+    #[allow(clippy::field_reassign_with_default)]
+    let conflict_on = |k: Vec<u8>, p: Vec<u8>, reason: i32| {
+        let mut e = tikv_client::ProtoKeyError::default();
+        e.conflict = Some(Default::default());
+        let c = e.conflict.as_mut().unwrap();
+        c.key = k;
+        c.primary = p;
+        c.reason = reason;
+        E::KeyError(Box::new(e))
+    };
+    let bare = conflict_on(key(0x03), key(0x05), 0);
+    assert_eq!(conflict_families(&bare), Some((0x03, 0x05, 0)));
+    let wrapped = E::PessimisticLockError {
+        inner: Box::new(conflict_on(key(0x07), key(0x07), REASON_PESSIMISTIC_RETRY)),
+        success_keys: Vec::new(),
+    };
+    assert_eq!(
+        conflict_families(&wrapped),
+        Some((0x07, 0x07, REASON_PESSIMISTIC_RETRY))
+    );
+    let many = E::MultipleKeyErrors(vec![
+        E::KeyError(Box::default()),
+        conflict_on(vec![0xFF], key(0x03), 0),
+    ]);
+    assert_eq!(conflict_families(&many), Some((-1, 0x03, 0)));
+    assert_eq!(conflict_families(&E::KeyError(Box::default())), None);
+    assert_eq!(conflict_families(&E::StringError("x".into())), None);
+    assert_eq!(code(&map_client_error(&bare, None)), md::MD_CONFLICT);
+    // the lock-wait observer is registered by the authority's constructor and takes families only
+    assert_eq!(key_family(&key(0xC2)), 0xC2);
+    observe_lock_wait(&[(key(0x03), key(0x05))], Duration::from_millis(3), true);
+}
+
 /// The answers the old log folded into "other-key-error" are named (the #1503 crash replay's MD_CONFLICT), and the
 /// locks behind one are found for the facts line; every one stays MD_CONFLICT.
 #[test]
