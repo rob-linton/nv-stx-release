@@ -466,7 +466,7 @@ pub struct StateGetValue {
     /// At least 1 when found.
     #[prost(uint64, tag = "2")]
     pub version: u64,
-    /// At most 64 KiB.
+    /// At most 61,440 bytes (60 KiB).
     #[prost(bytes = "vec", tag = "3")]
     pub value: Vec<u8>,
     /// Extensions.
@@ -487,7 +487,7 @@ pub struct StateCasArgs {
     /// The version the key must have (0 never matches).
     #[prost(uint64, tag = "3")]
     pub expected_version: u64,
-    /// At most 64 KiB.
+    /// At most 61,440 bytes (60 KiB).
     #[prost(bytes = "vec", tag = "4")]
     pub value: Vec<u8>,
     /// Extensions.

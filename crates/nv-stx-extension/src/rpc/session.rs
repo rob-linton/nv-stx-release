@@ -838,7 +838,7 @@ fn host_state_get(
     Ok(v.encode_to_vec())
 }
 
-/// Host method 0x0007 `state_compare_exchange`: stores the value (at most 64 KiB) if the key's version is the expected
+/// Host method 0x0007 `state_compare_exchange`: stores the value (at most 61,440 bytes) if the key's version is the expected
 /// one (`has_expected = false`: only if the key is absent). A mismatch is a normal answer (`swapped = false` with the
 /// current version, 0 when absent), and nothing changes. Args over a bound, that do not read or with an unknown critical
 /// extension, a store limit or a version overflow are `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored.
@@ -1076,9 +1076,47 @@ mod state_tests {
         dispatch_host(method, args, &inv(), &mut 0, calls, Some(store))
     }
 
-    /// DENY, the bounds a 64 KiB control frame cannot carry (so no session test can send them): args past
-    /// `STATE_MAX_ARGS` are refused before they are read, and a 64 KiB + 1 value inside args under that bound is refused
-    /// after; nothing is stored. Paired positive: a 64 KiB value with a 256-byte key is stored at version 1.
+    /// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). The cap at its worst case, the longest
+    /// key, a 16-byte invocation ID and the largest version varints, fits one default control frame in both
+    /// directions: the `HOST_CALL` carrying the exchange and the `HOST_RESULT` answering a `state_get` of that value.
+    #[test]
+    fn a_state_call_at_the_value_cap_with_the_longest_key_fits_one_control_frame() {
+        let key = vec![b'k'; state::MAX_STATE_KEY];
+        let call = proto::HostCall {
+            invocation_id: vec![0xFF; 16],
+            method: u32::from(METHOD_STATE_CAS),
+            args: cas(&key, Some(u64::MAX), &vec![0xFF; state::MAX_STATE_VALUE]),
+            extensions: Default::default(),
+        };
+        let answer = proto::HostResult {
+            status: String::new(),
+            value: proto::StateGetValue {
+                found: true,
+                version: u64::MAX,
+                value: vec![0xFF; state::MAX_STATE_VALUE],
+                extensions: Default::default(),
+            }
+            .encode_to_vec(),
+            extensions: Default::default(),
+        };
+        for (what, len) in [
+            ("HOST_CALL", call.encoded_len()),
+            ("HOST_RESULT", answer.encoded_len()),
+        ] {
+            assert!(
+                len <= DEFAULT_MAX_CONTROL_BODY as usize,
+                "{what} at the cap is {len} B, over one control frame"
+            );
+        }
+        assert!(
+            call.args.len() <= STATE_MAX_ARGS,
+            "and it is read, not refused on size"
+        );
+    }
+
+    /// DENY: args past `STATE_MAX_ARGS` are refused before they are read, and a 61,441-byte value (the cap + 1) inside
+    /// args under that bound is refused after; nothing is stored. PRESERVE: a value of exactly the cap, 61,440 bytes,
+    /// with a 256-byte key is stored at version 1.
     #[test]
     fn args_and_values_over_the_bound_are_refused_before_the_store() {
         let s = MemoryStateStore::new();

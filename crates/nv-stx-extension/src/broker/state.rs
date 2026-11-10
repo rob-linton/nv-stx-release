@@ -18,8 +18,9 @@ use nv_stx_extension_api::errors::ExtError;
 
 /// The longest binding key (§3.12.4: key ≤ 256 B).
 pub const MAX_STATE_KEY: usize = 256;
-/// The largest value (§3.12.4: value ≤ 64 KiB).
-pub const MAX_STATE_VALUE: usize = 64 * 1024;
+/// The largest value (§3.12.4: value ≤ 61,440 B = 60 KiB, the SEAM-16 owner's ruling of 10 November 2026): the one
+/// constant [`nv_stx_extension_api::nvwk::STATE_VALUE_MAX`], which the worker runtime's copy is held to.
+pub const MAX_STATE_VALUE: usize = nv_stx_extension_api::nvwk::STATE_VALUE_MAX;
 /// The most state calls (`state_get` and `state_compare_exchange` together) the broker serves per invocation.
 pub const STATE_CALLS_PER_INVOCATION: u32 = 64;
 /// The most keys a [`MemoryStateStore`] holds.
@@ -214,8 +215,8 @@ mod tests {
         assert_eq!(s.get(b"k"), Ok(Some((2, b"b".to_vec()))));
     }
 
-    /// DENY: a 0- or 257-byte key and a 64 KiB + 1 value are refused and store nothing; paired positive: a 256-byte
-    /// key with a 64 KiB value is stored.
+    /// DENY: a 0- or 257-byte key and a 61,441-byte value (the cap + 1) are refused and store nothing; PRESERVE: a
+    /// 256-byte key with a value of exactly the cap, 61,440 bytes, is stored.
     #[test]
     fn keys_and_values_over_their_bounds_are_refused() {
         let s = MemoryStateStore::new();
@@ -263,12 +264,17 @@ mod tests {
             s.compare_exchange(b"k0", Some(1), b"v"),
             Ok(CasOutcome::Swapped(2))
         );
-        // 16 MiB of values: 256 values of 64 KiB fill it exactly; one more byte is refused, a replace that shrinks is not
+        // 16 MiB of values: 273 values at the 60 KiB cap plus one 4 KiB remainder fill it exactly; one more byte is
+        // refused, a replace that shrinks is not
         let b = MemoryStateStore::new();
         let full = vec![0u8; MAX_STATE_VALUE];
         for i in 0..MEMORY_MAX_VALUE_BYTES / MAX_STATE_VALUE {
             let k = format!("v{i}");
             b.compare_exchange(k.as_bytes(), None, &full).unwrap();
+        }
+        let rest = MEMORY_MAX_VALUE_BYTES % MAX_STATE_VALUE;
+        if rest > 0 {
+            b.compare_exchange(b"rest", None, &vec![0; rest]).unwrap();
         }
         assert_eq!(b.entries().value_bytes, MEMORY_MAX_VALUE_BYTES);
         assert_eq!(b.compare_exchange(b"extra", None, b"x"), EXCEEDED);

@@ -41,13 +41,12 @@ macro_rules! host_methods {
             host::state_get(key)
         }
 
-        /// Stores `value` (at most 64 KiB) under `key` if the key's current version is `expected`, where `None` means
+        /// Stores `value` (at most 61,440 bytes, 60 KiB) under `key` if the key's current version is `expected`, where `None` means
         /// "only if the key is absent" (method 0x0007, capability `state.private`), and returns the new version: 1 for
         /// a created key, the old version + 1 otherwise. When the version does not match, nothing is stored and the
         /// error is [`crate::host::STATE_VERSION_MISMATCH`] with [`HostError::current_version`]. The other errors are
-        /// as for `state_get`, plus `EXT_WORKER_RESOURCE_EXCEEDED` for a value over 64 KiB, a call that does not fit
-        /// one control frame (with a 256-byte key, values up to about 64 KiB less 300 bytes fit), or a new key past
-        /// the binding's state limits.
+        /// as for `state_get`, plus `EXT_WORKER_RESOURCE_EXCEEDED` for a value over 61,440 bytes or a new key past the
+        /// binding's state limits. A call at the value cap with a 256-byte key fits one control frame.
         pub fn state_compare_exchange(
             &self,
             key: &BindingKey,

@@ -1925,8 +1925,8 @@ fn status(body: &Option<Vec<u8>>) -> Option<String> {
 
 /// DENY with a scripted (hostile) worker, which the SDK's own checks do not stop: a 257-byte or empty key, a
 /// 257-byte key in an exchange, args with a critical extension and args that do not decode are each
-/// `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored. Paired positive in the same invocation: a 256-byte key with
-/// a 65,000-byte value (the largest that fits one 64 KiB control frame with it is a few hundred bytes more) is stored.
+/// `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored. PRESERVE in the same invocation: a 256-byte key with a value
+/// of exactly the cap, 61,440 bytes (SEAM-16 §3.12.4, the owner's ruling of 10 November 2026), is stored.
 #[test]
 fn wp_d2_02_state_calls_over_a_bound_are_refused_and_store_nothing() {
     const ID: [u8; 4] = [1, 2, 3, 4];
@@ -1964,7 +1964,15 @@ fn wp_d2_02_state_calls_over_a_bound_are_refused_and_store_nothing() {
     let n = calls.len() as u64;
     calls.push((
         2 * (n + 1),
-        host_call(&ID, 0x0007, cas_args(&max_key, None, &vec![7; 65_000])),
+        host_call(
+            &ID,
+            0x0007,
+            cas_args(
+                &max_key,
+                None,
+                &vec![7; nv_stx_extension_api::nvwk::STATE_VALUE_MAX],
+            ),
+        ),
     ));
     let store = MemoryStateStore::new();
     let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
@@ -1984,23 +1992,49 @@ fn wp_d2_02_state_calls_over_a_bound_are_refused_and_store_nothing() {
     assert_eq!(store.len(), 1, "only the call within its bounds stored");
     assert_eq!(
         store.get(&max_key).unwrap().map(|(v, b)| (v, b.len())),
-        Some((1, 65_000))
+        Some((1, nv_stx_extension_api::nvwk::STATE_VALUE_MAX))
     );
 }
 
-/// DENY: a 64 KiB + 1 value cannot travel at all: its HOST_CALL is over the session's 64 KiB `max_control_body`, a
-/// §3.12.2 violation that ends the session (the gate fails closed), and nothing is stored. (The SDK refuses such a call
-/// before sending, `nv-stx-plugin-sdk-rt` host tests; the broker's 64 KiB value bound is unit-tested in `rpc::session`.)
+/// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). DENY over the wire, from a hostile worker the
+/// SDK's own check does not stop: a 61,441-byte value (the cap + 1) with the longest key fits one control frame, so the
+/// broker reads it and refuses it itself, `EXT_WORKER_RESOURCE_EXCEEDED`. The session stays open, and nothing is
+/// stored.
 #[test]
-fn wp_d2_02_a_64_kib_plus_1_value_is_refused_and_stores_nothing() {
+fn wp_d2_02_a_value_one_over_the_cap_is_refused_by_the_broker_and_stores_nothing() {
     const ID: [u8; 4] = [1, 2, 3, 4];
+    let max_key = vec![b'k'; 256];
     let calls: Calls = vec![(
         2,
         host_call(
             &ID,
             0x0007,
-            cas_args(b"counter", None, &vec![7; 64 * 1024 + 1]),
+            cas_args(
+                &max_key,
+                None,
+                &vec![7; nv_stx_extension_api::nvwk::STATE_VALUE_MAX + 1],
+            ),
         ),
+    )];
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert!(!closed, "a refused call keeps the session");
+    assert_eq!(
+        status(&bodies[0]).as_deref(),
+        Some("EXT_WORKER_RESOURCE_EXCEEDED")
+    );
+    assert!(store.is_empty());
+}
+
+/// DENY: a HOST_CALL over the session's 64 KiB `max_control_body` (here a 65,600-byte value) cannot travel at all: it
+/// is a §3.12.2 violation that ends the session (the gate fails closed), and nothing is stored.
+#[test]
+fn wp_d2_02_a_host_call_over_one_control_frame_ends_the_session_and_stores_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls: Calls = vec![(
+        2,
+        host_call(&ID, 0x0007, cas_args(b"counter", None, &vec![7; 65_600])),
     )];
     let store = MemoryStateStore::new();
     let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");

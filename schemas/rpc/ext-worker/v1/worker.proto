@@ -191,10 +191,10 @@ message LogRecord {
 
 // Binding-private state (WP-D2-02 slice 5; SEAM-16 §3.12.4 0x0006/0x0007, capability state.private). The state is the
 // calling worker's binding's (MD family 0x85, key (binding_id, binding_key)); the worker never names a binding. Bounds,
-// checked by the broker on every call: key 1..=256 bytes, value at most 64 KiB, at most 64 state calls per invocation;
-// a call over a bound, or a new key past the binding's store limits, is EXT_WORKER_RESOURCE_EXCEEDED and changes
-// nothing. The whole HOST_CALL must also fit in max_control_body, so with the 64 KiB default the largest value that
-// travels is 64 KiB less the frame's own bytes.
+// checked by the broker on every call: key 1..=256 bytes, value at most 61,440 bytes (60 KiB; the SEAM-16 owner's ruling
+// of 10 November 2026, nv-stx-extension-api nvwk::STATE_VALUE_MAX), at most 64 state calls per invocation; a call over a
+// bound, or a new key past the binding's store limits, is EXT_WORKER_RESOURCE_EXCEEDED and changes nothing. A call at
+// the value cap with the longest key fits one default 64 KiB control frame, in both directions.
 
 // 0x0006 state_get's args.
 message StateGetArgs {
@@ -206,7 +206,7 @@ message StateGetArgs {
 message StateGetValue {
   bool found = 1;     // false: the key is absent, and version and value are empty
   uint64 version = 2; // >= 1 when found
-  bytes value = 3;    // at most 64 KiB
+  bytes value = 3;    // at most 61,440 bytes
   map<string, Extension> extensions = 100;
 }
 
@@ -216,7 +216,7 @@ message StateCasArgs {
   bytes key = 1;              // the binding key, 1..=256 bytes
   bool has_expected = 2;
   uint64 expected_version = 3;
-  bytes value = 4;            // at most 64 KiB
+  bytes value = 4;            // at most 61,440 bytes
   map<string, Extension> extensions = 100;
 }
 

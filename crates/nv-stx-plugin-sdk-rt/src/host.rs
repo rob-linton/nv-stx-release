@@ -33,9 +33,11 @@ pub const METHOD_STATE_GET: u16 = 0x0006;
 pub const METHOD_STATE_CAS: u16 = 0x0007;
 /// The longest binding key (§3.12.4: key ≤ 256 B); a key is at least 1 byte.
 pub const STATE_MAX_KEY: usize = 256;
-/// The largest state value (§3.12.4: value ≤ 64 KiB). The whole `HOST_CALL` must also fit the session's
-/// `max_control_body`, so under the 64 KiB default the largest value that can be sent is a few hundred bytes smaller.
-pub const STATE_MAX_VALUE: usize = 64 * 1024;
+/// The largest state value (§3.12.4: value ≤ 61,440 B = 60 KiB, the SEAM-16 owner's ruling of 10 November 2026). A
+/// call at this bound with the longest key fits one default 64 KiB control frame. A copy of
+/// `nv-stx-extension-api::nvwk::STATE_VALUE_MAX` (this crate takes no first-party edge, L5p), held to it by
+/// `nv-stx-extension`'s `nvwk_version_agrees` test.
+pub const STATE_MAX_VALUE: usize = 61_440;
 /// The most state calls the broker serves per invocation; it refuses the rest.
 pub const STATE_CALLS_PER_INVOCATION: u32 = 64;
 /// The length of an invocation's correlation (a SEAM-20 `ReconcileRef` ID).
@@ -285,7 +287,7 @@ pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {
 /// Host method 0x0007 `state_compare_exchange`: stores `value` under `key` if the key's current version is `expected`
 /// (`None`: only if the key is absent) and returns the new version (1 for a created key). A version mismatch is
 /// [`HostError::VersionMismatch`] with the current version, and nothing was stored. A key outside 1..=256 bytes, a
-/// value over 64 KiB or a call that does not fit the session's `max_control_body` is refused before sending.
+/// value over [`STATE_MAX_VALUE`] (60 KiB) or a call that does not fit the session's `max_control_body` is refused before sending.
 pub fn state_compare_exchange(
     key: &[u8],
     expected: Option<u64>,
@@ -293,7 +295,7 @@ pub fn state_compare_exchange(
 ) -> Result<u64, HostError> {
     state_key(key)?;
     if value.len() > STATE_MAX_VALUE {
-        return Err(HostError::Refused("a state value is at most 64 KiB"));
+        return Err(HostError::Refused("a state value is at most 61,440 bytes"));
     }
     let args = proto::StateCasArgs {
         key: key.to_vec(),
@@ -1012,29 +1014,27 @@ mod tests {
         assert_eq!(of_type(&sent, FrameType::HostCall)[2].1, golden);
     }
 
-    /// A gate that tries the calls over a bound; the last fits the frame and is sent.
+    /// A gate that tries the calls over a bound, then the call at the value cap with the longest key, which is sent.
     fn bounds_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
         let key = vec![b'k'; STATE_MAX_KEY];
         seen(format!("{:?}", state_get(b"")));
         seen(format!("{:?}", state_get(&[b'k'; STATE_MAX_KEY + 1])));
+        // the cap + 1 (61,441 B), even with a 1-byte key: refused, never sent
         seen(format!(
             "{:?}",
             state_compare_exchange(b"k", None, &vec![0; STATE_MAX_VALUE + 1])
         ));
-        // within the value bound, but the HOST_CALL would be over the 64 KiB max_control_body: refused, never sent
+        // exactly the cap (61,440 B) with the longest key and an expected version: fits one control frame
         seen(format!(
             "{:?}",
-            state_compare_exchange(&key, None, &vec![0; 65_300])
-        ));
-        seen(format!(
-            "{:?}",
-            state_compare_exchange(&key, None, &vec![0; 65_000])
+            state_compare_exchange(&key, Some(u64::MAX - 1), &vec![0; STATE_MAX_VALUE])
         ));
         cont()
     }
 
-    /// DENY: a 0- or 257-byte key, a 64 KiB + 1 value and a call over `max_control_body` are refused by the runtime and
-    /// nothing is sent; paired positive: the largest call that fits is sent and answered. Outside a handler the state
+    /// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). DENY: a 0- or 257-byte key and a
+    /// 61,441-byte value are refused by the runtime and nothing is sent. PRESERVE: a 61,440-byte value with a 256-byte
+    /// key is sent in one `HOST_CALL` within the default `max_control_body` and answered. Outside a handler the state
     /// methods are `NoInvocation` (the bound is checked first: a bad key is refused even there).
     #[test]
     fn state_bounds_are_refused_before_sending() {
@@ -1048,12 +1048,11 @@ mod tests {
             ],
         );
         assert_eq!(r, Ok(Exit::PeerClosed));
-        assert_eq!(got.len(), 5);
-        for g in &got[..4] {
+        assert_eq!(got.len(), 4);
+        for g in &got[..3] {
             assert!(g.starts_with("Err(Refused("), "{g}");
         }
-        assert!(got[3].contains("max_control_body"), "{}", got[3]);
-        assert_eq!(got[4], "Ok(1)");
+        assert_eq!(got[3], "Ok(1)");
         let calls = of_type(&sent, FrameType::HostCall);
         assert_eq!(calls.len(), 1, "only the call that fits is sent");
         assert_eq!(calls[0].0.stream_id, 2, "a refused call opens no stream");
