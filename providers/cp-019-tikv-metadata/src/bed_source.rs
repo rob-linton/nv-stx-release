@@ -1508,9 +1508,10 @@ impl BedConfigSource {
         self.catalog.pools()
     }
 
-    /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
-    pub fn pool_node(&self) -> Option<NodeId> {
-        self.catalog.pool_node()
+    /// The nodes the pool rows name, each once, in file order (empty when there are no rows). E4 lifted the bed's
+    /// single-node limit: each storage node opens only its own rows.
+    pub fn pool_nodes(&self) -> Vec<NodeId> {
+        self.catalog.pool_nodes()
     }
 
     /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read
