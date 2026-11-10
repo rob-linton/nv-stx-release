@@ -219,6 +219,10 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_payload = %cfg.storage_payload_socket().display(),
         "configuration valid"
     );
+    // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
+    if let Some(p) = &cfg.placement {
+        nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
+    }
     start_client(&cfg, start)
 }
 
