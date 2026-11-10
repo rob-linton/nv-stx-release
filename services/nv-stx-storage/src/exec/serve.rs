@@ -455,7 +455,7 @@ impl Knobs {
 }
 
 /// The process's exec server, over the bed's source ([`ExecHost::new`]) or a product start's ([`ExecHost::product`],
-/// built by no start until P3b-2 S5).
+/// built beside the product META host by `serve::product_prestart`, P3b-2 S5).
 pub(crate) struct ExecHost<S: ExecSource> {
     reads: ExecReads<SharedAuthority, S::StandIns>,
     /// The one PD client the GET engine reads and the PUT arm publishes through.
@@ -562,15 +562,12 @@ impl ExecHost<SharedBedSource> {
 }
 
 impl ExecHost<ProductSource> {
-    /// P3b-2 S4 (F5): the exec server of a product start (wired by S5), over the product META host's one authority
-    /// `meta` and `source` (the signed catalog and the delivered rings). It reads no environment variable
-    /// ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused retryable), and has
-    /// no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It starts no MVCC lease
-    /// keeper or GC coordinator: the product META host keeps the one lease (S5), and the coordinator is deferred.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "a product start builds it from P3b-2 S5")
-    )]
+    /// P3b-2 S4 (F5): the exec server of a product start (built by `serve::product_prestart`, S5), over the product
+    /// META host's one authority `meta` and `source` (the signed catalog and the delivered rings). It reads no
+    /// environment variable ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused
+    /// retryable), and has no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It
+    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5), and the
+    /// coordinator is deferred (XO residual R-GC: product MVCC history grows without bound until it lands).
     #[allow(clippy::too_many_arguments, reason = "the host's inputs, one each")]
     pub(crate) fn product(
         meta: SharedAuthority,

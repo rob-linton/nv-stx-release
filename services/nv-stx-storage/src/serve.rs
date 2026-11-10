@@ -390,10 +390,11 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
         }
     };
     // D9 E2b: the runtime reserved for the read path (object-io's `GetEngine::start` precondition), built only where a
-    // pool can be opened: a bed-config-source build whose config names `bed_source`
-    #[cfg(feature = "bed-config-source")]
-    let read_rt = match cfg.bed_source {
-        Some(_) => match nv_stx_runtime::service::build_runtime(
+    // GET engine can be hosted: a bed-config-source build whose config names `bed_source`, or (P3b-2 S5) a product
+    // start whose `identity.store` names a meta-plane credential (its exec server's GETs)
+    #[cfg(feature = "data-path")]
+    let read_rt = if read_runtime_wanted(cfg) {
+        match nv_stx_runtime::service::build_runtime(
             &nv_stx_runtime::service::RuntimeSpec::new("storage-read")
                 .with_worker_threads(crate::pools::READ_WORKERS),
         ) {
@@ -402,12 +403,13 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
                 tracing::error!(error = %e, "read runtime");
                 return 70;
             }
-        },
-        None => None,
+        }
+    } else {
+        None
     };
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     let read = read_rt.as_ref().map(|r| r.handle().clone());
-    #[cfg(not(feature = "bed-config-source"))]
+    #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
         match start_and_serve(cfg, read).await {
@@ -422,11 +424,24 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     });
     // outside any async context (a runtime dropped inside one panics); an open pass still blocked in I/O is not waited
     // for past the bound, and the process exit closes what it holds
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     if let Some(r) = read_rt {
         r.shutdown_timeout(Duration::from_secs(1));
     }
     code
+}
+
+/// Whether this start hosts a GET engine, so needs the read runtime: a bed source (bed) or a product META credential
+/// (P3b-2 S5: the product exec server is built only beside the product META host).
+#[cfg(feature = "data-path")]
+fn read_runtime_wanted(cfg: &StorageConfig) -> bool {
+    #[cfg(feature = "bed-config-source")]
+    if cfg.bed_source.is_some() {
+        return true;
+    }
+    cfg.identity_store
+        .as_ref()
+        .is_some_and(|s| s.meta.is_some())
 }
 
 /// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract); with no tracing subscriber installed
@@ -456,6 +471,55 @@ pub(crate) struct ProductReady {
     topology: crate::config::TopologyValues,
     /// The product META host (`None` without a meta-plane credential: META is refused, 8, and bit 15 never offered).
     meta: Option<Arc<dyn crate::acceptor::MetaServe>>,
+    /// P3b-2 S5: the product exec server, built beside the META host only (`None` without one: EXEC is refused, 8).
+    #[cfg(feature = "data-path")]
+    exec: Option<ProductExec>,
+}
+
+/// P3b-2 S5: a product start's exec server and what its acceptor and pool opening take from it.
+#[cfg(feature = "data-path")]
+pub(crate) struct ProductExec {
+    /// The exec server (the acceptor's EXEC arm, and the pool opening's data sink, whose crash replay it runs).
+    host: Arc<crate::exec::serve::ExecHost<crate::exec::source::ProductSource>>,
+    /// The one `TikvAuthority` the META host's adapter and the exec server share, which the GET engine reads.
+    meta: crate::meta_serve::SharedAuthority,
+    /// This storage's instance from the catalog's `holders[]` row for its node (ResolveRead's candidate).
+    instance: nv_stx_types::topology::InstanceRef,
+}
+
+/// The product acceptor's context: storage's product `identity` on `path` with `topology`, the META host `meta`,
+/// admitting only the lb account's uid `lb_uid`, and (P3b-2 S5) the exec server `exec` as the catalog's holder
+/// `instance` (`None`: EXEC is refused, 8).
+///
+/// # Errors
+/// The acceptor's own refusal (instance ID or uid view), 70.
+pub(crate) fn product_process_ctx(
+    identity: crate::acceptor::Identity,
+    path: &Path,
+    topology: crate::config::TopologyValues,
+    meta: Option<Arc<dyn crate::acceptor::MetaServe>>,
+    lb_uid: u32,
+    #[cfg(feature = "data-path")] exec: Option<(
+        Arc<dyn crate::acceptor::ExecServe>,
+        nv_stx_types::topology::InstanceRef,
+    )>,
+) -> Result<crate::acceptor::ProcessCtx, StartError> {
+    let ctx = crate::acceptor::ProcessCtx::new(
+        identity,
+        path,
+        topology,
+        meta,
+        crate::acceptor::PeerRule::Account { lb: lb_uid },
+    )
+    .map_err(|e| internal("nvrpc/1 acceptor", e))?;
+    // SEAM-08 INV-RPC-24: (D9-4) the exec server answers as the instance the catalog's holders[] row names, so a
+    // Dispatch routed to ResolveRead's candidate passes exec check (a)
+    #[cfg(feature = "data-path")]
+    let ctx = match exec {
+        Some((e, instance)) => ctx.with_instance(instance).with_exec(e),
+        None => ctx,
+    };
+    Ok(ctx)
 }
 
 #[cfg_attr(
@@ -471,20 +535,47 @@ impl ProductReady {
         self.meta.is_some()
     }
 
+    /// Whether the acceptor serves EXEC (P3b-2 S5).
+    pub(crate) fn serves_exec(&self) -> bool {
+        #[cfg(feature = "data-path")]
+        return self.exec.is_some();
+        #[cfg(not(feature = "data-path"))]
+        false
+    }
+
+    /// The pool opening's host inputs (P3b-2 S5): the shared authority the GET engine reads and the exec server as its
+    /// data sink; `None` without an exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn data_sink(
+        &self,
+    ) -> Option<(
+        crate::meta_serve::SharedAuthority,
+        Arc<dyn crate::exec::serve::DataSink>,
+    )> {
+        self.exec.as_ref().map(|e| {
+            (
+                e.meta.clone(),
+                Arc::clone(&e.host) as Arc<dyn crate::exec::serve::DataSink>,
+            )
+        })
+    }
+
     /// The nvrpc/1 acceptor on `listener` (bound at `path`) over the product identity, admitting only the lb account.
     fn into_acceptor(
         self,
         path: &Path,
         listener: Arc<SeqpacketListener>,
     ) -> Result<Box<dyn std::any::Any + Send>, StartError> {
-        let ctx = crate::acceptor::ProcessCtx::new(
+        let ctx = product_process_ctx(
             self.start.identity,
             path,
             self.topology,
             self.meta,
-            crate::acceptor::PeerRule::Account { lb: self.lb_uid },
-        )
-        .map_err(|e| internal("nvrpc/1 acceptor", e))?;
+            self.lb_uid,
+            #[cfg(feature = "data-path")]
+            self.exec
+                .map(|e| (e.host as Arc<dyn crate::acceptor::ExecServe>, e.instance)),
+        )?;
         crate::acceptor::Acceptor::spawn(listener, Arc::new(ctx))
             .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
             .map_err(|e| internal("nvrpc/1 acceptor", e))
@@ -508,7 +599,9 @@ fn product_refused(e: String) -> StartError {
 /// 3. the `nvstx-lb` account's uid through `lb_account` (`/etc/passwd`; a missing, malformed or ambiguous account, or
 ///    one whose uid is storage's own, is 78);
 /// 4. with a meta-plane credential, the product META host (`product_meta::build`: an identity refusal is 78, PD
-///    unreachable or of another layout 70), served over the process runtime with its lease keeper.
+///    unreachable or of another layout 70), served over the process runtime with its lease keeper; and (P3b-2 S5, a
+///    `data-path` build) the product exec server over the same authority and rings, as the instance the catalog's
+///    `holders[]` row names for this node (no row is 78, checked before the dial).
 pub(crate) async fn product_prestart(
     cfg: &StorageConfig,
     store: &crate::config::IdentityStore,
@@ -557,36 +650,80 @@ pub(crate) async fn product_prestart(
     }
     #[cfg(feature = "provider-cp-019")]
     let mut start = start;
+    #[cfg(feature = "data-path")]
+    let mut exec = None;
     #[cfg(feature = "provider-cp-019")]
     let meta = match &start.meta {
         None => {
             tracing::warn!(
-                "identity.store names no meta-plane credential: no product META host (C2 META is refused)"
+                "identity.store names no meta-plane credential: no product META host (C2 META is refused) and no exec \
+                 server (EXEC is refused)"
             );
             None
         }
         Some(id) => {
-            // P3b-2 S3: the rings P9 installed move into the META host's ports (held once); a ring the ports refuse
-            // is 78, before the dial
-            let rings = crate::product_rings::ProductRings::from_installed(std::mem::take(
-                &mut start.rings,
-            ))
-            .map_err(|e| product_refused(format!("META host refused: {e}")))?;
-            let adapter = crate::product_meta::build(cfg, id, start.catalog.clone(), rings)
-                .await
-                .map_err(|e| match e {
-                    crate::product_meta::ProductRefused::Config(s) => {
-                        product_refused(format!("META host refused: {s}"))
-                    }
-                    crate::product_meta::ProductRefused::Internal(s) => {
-                        tracing::error!(reason = %s, "product META host: no metadata connection");
-                        StartError::Internal(format!("META host: {s}"))
-                    }
-                })?;
-            Some(
-                crate::product_meta::serve(adapter, tokio::runtime::Handle::current())
-                    as Arc<dyn crate::acceptor::MetaServe>,
+            // P3b-2 S3/S5: the rings P9 installed move into one shared delivery, the META host's ports and the exec
+            // server's source (held once); a ring the ports refuse is 78, before the dial
+            let rings = Arc::new(
+                crate::product_rings::ProductRings::from_installed(std::mem::take(
+                    &mut start.rings,
+                ))
+                .map_err(|e| product_refused(format!("META host refused: {e}")))?,
+            );
+            // P3b-2 S5: the exec server's instance and service, both 78 before the dial
+            #[cfg(feature = "data-path")]
+            let (instance, service, digest) = product_exec_inputs(&start)?;
+            let adapter = crate::product_meta::build(
+                cfg,
+                id,
+                start.catalog.clone(),
+                Arc::clone(&rings),
             )
+            .await
+            .map_err(|e| match e {
+                crate::product_meta::ProductRefused::Config(s) => {
+                    product_refused(format!("META host refused: {s}"))
+                }
+                crate::product_meta::ProductRefused::Internal(s) => {
+                    tracing::error!(reason = %s, "product META host: no metadata connection");
+                    StartError::Internal(format!("META host: {s}"))
+                }
+            })?;
+            // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
+            // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator
+            // (R-GC)
+            #[cfg(feature = "data-path")]
+            let authority = adapter.ports().store.clone();
+            let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
+            #[cfg(feature = "data-path")]
+            {
+                let e = crate::exec::serve::ExecHost::product(
+                    authority.clone(),
+                    crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
+                    service,
+                    // SEAM-13 INV-ID-09: (#1745 M4) the crash replay mints only while storage's own decision verifies
+                    // now, on the synchronised kernel clock, re-verified on every call
+                    Arc::new(start.identity.own_admission()),
+                    digest,
+                    tokio::runtime::Handle::current(),
+                    start.identity.audit_seal_key(),
+                    nv_stx_kernel_clock::read,
+                )
+                .with_cluster(start.identity.cluster());
+                // option (A): the META host's object reads wait for this server's start-time crash replay
+                host.set_replay_gate(e.replay_gate());
+                tracing::info!(
+                    instance = %instance.id,
+                    "storage: product exec server built over the META host's authority and rings (writes held until \
+                     the crash replay ends; no MVCC GC coordinator, R-GC)"
+                );
+                exec = Some(ProductExec {
+                    host: Arc::new(e),
+                    meta: authority,
+                    instance,
+                });
+            }
+            Some(host as Arc<dyn crate::acceptor::MetaServe>)
         }
     };
     #[cfg(not(feature = "provider-cp-019"))]
@@ -596,7 +733,45 @@ pub(crate) async fn product_prestart(
         lb_uid,
         topology,
         meta,
+        #[cfg(feature = "data-path")]
+        exec,
     })
+}
+
+/// P3b-2 S5: what the product exec server needs from the verified start, before the META host is dialled: this
+/// storage's instance from the catalog's `holders[]` row for its own verified node (as the bed's `holders[]` row, D9-4:
+/// a Dispatch routed to ResolveRead's candidate must reach this process), and its exec service and holder digest.
+///
+/// # Errors
+/// 78 when the catalog (or no catalog) names no `holders[]` row for this node, or the decision names an all-zero ID.
+#[cfg(feature = "data-path")]
+fn product_exec_inputs(
+    start: &crate::product_start::ProductStart,
+) -> Result<
+    (
+        nv_stx_types::topology::InstanceRef,
+        nv_stx_kernel::authority::LocalService,
+        [u8; 16],
+    ),
+    StartError,
+> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::HolderDirectory;
+    // SEAM-03 OD-MD-29: the holder map is the signed catalog's (no catalog: no row), never a HELLO field
+    let instance = nv_stx_types::id::NodeId::from_bytes(start.identity.node_id())
+        .ok()
+        .and_then(|n| start.catalog.instance_of(&n))
+        .ok_or_else(|| {
+            product_refused(
+                "metadata.catalog: no holders[] row names this storage node (the exec server's instance)".into(),
+            )
+        })?;
+    let (service, digest) = start.identity.exec_service().ok_or_else(|| {
+        product_refused(
+            "identity.store.admission_result: storage's verified decision names an all-zero ID (no exec server)"
+                .into(),
+        )
+    })?;
+    Ok((instance, service, digest))
 }
 
 async fn start_and_serve(
@@ -807,11 +982,18 @@ async fn start_and_serve(
         });
     #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
     let product_node = product.as_ref().map(|p| p.start.identity.node_id());
+    // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
+    #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
+    let product_sink = product.as_ref().and_then(ProductReady::data_sink);
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(not(feature = "bed-file-identity"))]
     let base = match &product {
+        Some(p) if p.serves_exec() => {
+            "product nvrpc/1 acceptor; C2 META and EXEC served from the signed catalog (writes refused until the \
+             start's crash replay ends, once the pool is open); no MVCC GC coordinator yet (R-GC)"
+        }
         Some(p) if p.serves_meta() => {
-            "product nvrpc/1 acceptor; C2 META served from the signed catalog; no exec server (S1.23 P3b exec pending)"
+            "product nvrpc/1 acceptor; C2 META served from the signed catalog; no exec server in this build"
         }
         Some(_) => {
             "product nvrpc/1 acceptor (no META host: no meta-plane credential); no exec server"
@@ -937,16 +1119,39 @@ async fn start_and_serve(
     // before the host is read
     #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
     let mut open = {
-        drop(read);
         #[cfg(feature = "provider-cp-019")]
         let rows = product_rows;
         #[cfg(not(feature = "provider-cp-019"))]
         let rows = crate::pools::CatalogPoolRows::NONE;
+        // P3b-2 S5: with an exec server, the GET engine on the read runtime over the shared authority, handed to the
+        // exec server (`DataSink::hosted`: its crash replay, then the data path); without one the pools stay unhosted
+        #[cfg(feature = "data-path")]
+        let host: crate::pools::ProductHost = match (product_sink, read) {
+            (Some((meta, sink)), Some(read)) => {
+                Box::new(crate::pools::GetHost::new(meta, read).with_sink(Some(sink)))
+            }
+            (sink, read) => {
+                if sink.is_some() {
+                    tracing::error!(
+                        err.code = "ERR_INTERNAL",
+                        "storage: no read runtime for the product exec server; its pool stays unhosted"
+                    );
+                }
+                drop(read);
+                Box::new(crate::pools::Unhosted)
+            }
+        };
+        #[cfg(not(feature = "data-path"))]
+        let host: crate::pools::ProductHost = {
+            drop(read);
+            Box::new(crate::pools::Unhosted)
+        };
         Some(crate::pools::product_opening(
             &cfg.pools,
             tokio::runtime::Handle::current(),
             rows,
             product_node,
+            host,
         ))
     };
     #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]

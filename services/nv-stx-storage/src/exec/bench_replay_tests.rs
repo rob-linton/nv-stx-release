@@ -776,6 +776,65 @@ fn a_view_without_a_current_admission_publishes_nothing() {
     assert_eq!((n.refused, n.published), (0, 1));
 }
 
+/// S1.23 P3b-2 S5, SEAM-13 INV-ID-09 (#1745 M4) in a product start: the crash replay's views take their admission
+/// from the probe `serve::product_prestart` hands `ExecHost::product` (`Identity::own_admission` of the product
+/// identity, on its synchronised clock, re-verified per view). DENY: with that decision expired (the same identity two
+/// days on), the view has no admission, the kernel mints no recovery context, and the answered PUT is refused, never
+/// published, with no context reaching the store. ALLOW pair: the same meta under the same product identity at the
+/// injected time is published, under the product service's own admission.
+#[test]
+fn product_replay_mints_nothing_while_own_admission_is_expired() {
+    use super::bench_replay::AdmittedNow;
+    let (local, current, expired) =
+        crate::acceptor::product_tests::product_replay_admission("s5-replay");
+    let view = |probe: &dyn AdmittedNow| RecoveryLive {
+        local,
+        admission: probe.admitted_now(),
+        ..live()
+    };
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(101),
+        ))
+    };
+    // DENY
+    let md = Md::default();
+    let unadmitted = view(&expired);
+    assert_eq!(
+        unadmitted.admission, None,
+        "the expired decision answers none"
+    );
+    let n = replay_namespace(
+        &md,
+        &unadmitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 0));
+    assert!(md.published.borrow().is_empty());
+    assert!(md.contexts.borrow().is_empty());
+    // ALLOW: the same meta, the product admission verified now
+    let admitted = view(&current);
+    assert_eq!(admitted.admission, Some(local.admission));
+    let n = replay_namespace(
+        &md,
+        &admitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (0, 1));
+    assert_eq!(md.published.borrow().len(), 1);
+}
+
 /// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
 /// no head.
 fn fast_case() -> (Md, Vec<(ObjectMetaV1, DurabilityReceipt)>) {

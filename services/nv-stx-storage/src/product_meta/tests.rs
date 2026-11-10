@@ -296,10 +296,30 @@ impl World {
 }
 
 /// A v1 catalog of the bundle's domain and cluster: endpoint 0x45 at generation 7 is namespace A, the lb on node 0x4C
-/// is assigned to it, and A's namespace authority names profile 0x60.
+/// is assigned to it, and A's namespace authority names profile 0x60. P3b-2 S5: storage's node holds records as
+/// instance [`HOLDER_INSTANCE`] (its `holders[]` row, the product exec server's instance).
 fn doc() -> Vec<u8> {
+    doc_holding(Some(NODE))
+}
+
+/// The instance the catalog's `holders[]` row names for storage's node.
+const HOLDER_INSTANCE: [u8; 16] = [0x49; 16];
+
+/// [`doc`] whose one `holders[]` row names `holder` (none: no row).
+fn doc_holding(holder: Option<[u8; 16]>) -> Vec<u8> {
     let s = scope();
+    let holders: Vec<serde_json::Value> = holder
+        .iter()
+        .map(|n| {
+            serde_json::json!({
+                "node": NodeId::from_bytes(*n).unwrap().to_text(),
+                "instance": nv_stx_types::id::InstanceId::from_bytes(HOLDER_INSTANCE).unwrap().to_text(),
+                "instance_generation": 3,
+            })
+        })
+        .collect();
     serde_json::to_vec(&serde_json::json!({
+        "holders": holders,
         "schema": SCHEMA,
         "trust_domain": TD,
         "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
@@ -439,7 +459,7 @@ fn read_policy_state(s: ProductSource) -> (Result<Vec<u8>, nv_stx_errors::NvStxE
         s.stand_ins,
         store_of_a(),
         s.cluster,
-        delivered(),
+        std::sync::Arc::new(delivered()),
         SyncedUpper::new(synced),
     );
     let bytes = encode_read_policy_state(&request()).unwrap();
@@ -668,7 +688,7 @@ fn lookup(
         s.stand_ins,
         store_with_credential(),
         s.cluster,
-        delivered(),
+        std::sync::Arc::new(delivered()),
         SyncedUpper::new(read),
     );
     let req = encode_lookup_credential(&LookupCredential {
@@ -958,7 +978,12 @@ mod start_order {
     /// A start configuration of `w` whose runtime directory is its own scratch (it must stay empty), with topology
     /// labels, a signed catalog, and PD on a loopback port where nothing listens.
     fn start_cfg(w: &World, tag: &str) -> StorageConfig {
-        let mut cfg = w.config(tag, Some(w.root.sign_catalog(1, &doc()).unwrap()));
+        start_cfg_of(w, tag, &doc())
+    }
+
+    /// [`start_cfg`] over the catalog document `catalog`.
+    fn start_cfg_of(w: &World, tag: &str, catalog: &[u8]) -> StorageConfig {
+        let mut cfg = w.config(tag, Some(w.root.sign_catalog(1, catalog).unwrap()));
         cfg.runtime_dir = w.dir.join(format!("run-{tag}"));
         fs::create_dir_all(&cfg.runtime_dir).unwrap();
         cfg.topology = Some(crate::config::TopologyValues {
@@ -1056,7 +1081,7 @@ mod start_order {
         pem.push_str(&pki::cert_pem(extra.cert_der()));
         fs::write(&m.ca, pem).unwrap();
         let rings = ProductRings::from_installed(p.rings).unwrap();
-        let r = block(build(&cfg, &id, p.catalog, rings));
+        let r = block(build(&cfg, &id, p.catalog, std::sync::Arc::new(rings)));
         match r {
             Err(ProductRefused::Config(why)) => {
                 assert!(why.starts_with("identity.store.metadata"), "{why}");
@@ -1064,6 +1089,43 @@ mod start_order {
             Err(other) => panic!("not the re-check's refusal: {other}"),
             Ok(_) => panic!("built over a changed CA file"),
         }
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// S1.23 P3b-2 S5, DENY: a product start whose signed catalog has no `holders[]` row for storage's own verified
+    /// node has no instance for its exec server (ResolveRead's candidate could never reach it), so it is refused 78
+    /// before the META host is dialled, and nothing is written. One input each: a catalog with no `holders[]` row, one
+    /// whose row names another node, and no catalog at all. ALLOW pair: the same start whose catalog names this node
+    /// passes the check and reaches the dial (70 on the loopback port where nothing listens), as
+    /// `p3b_an_unreachable_pd_is_70_and_never_ready`.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn product_start_without_a_holders_row_refuses_78() {
+        let w = World::new("s5-holders");
+        let store = with_rings(&w, w.store("h", true, &w.meta_ca), "h");
+        let mut no_catalog = start_cfg(&w, "h-none");
+        no_catalog.catalog = None;
+        for (what, cfg) in [
+            (
+                "no holders row",
+                start_cfg_of(&w, "h-empty", &doc_holding(None)),
+            ),
+            (
+                "another node's row",
+                start_cfg_of(&w, "h-other", &doc_holding(Some([0x3C; 16]))),
+            ),
+            ("no catalog", no_catalog),
+        ] {
+            let e = prestart(&cfg, &store, lb_account).err().expect(what);
+            assert_eq!(e.exit_code(), 78, "{what}: {e}");
+            assert!(e.to_string().contains("holders[]"), "{what}: {e}");
+            assert!(empty(&cfg.runtime_dir), "{what}: something was written");
+        }
+        // ALLOW: this node's row passes the check; the start goes on to the dial
+        let cfg = start_cfg(&w, "h-row");
+        let e = prestart(&cfg, &store, lb_account).err().expect("no PD");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
         let _ = fs::remove_dir_all(&w.dir);
     }
 }

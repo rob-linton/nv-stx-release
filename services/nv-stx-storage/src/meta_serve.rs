@@ -63,7 +63,12 @@ impl SnapshotSource for SharedAuthority {
 }
 
 /// D37 item 2: the snapshot a GET's exec view read at, handed to the GET engine (`GetEngine::get_held`) so that its
-/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two.
+/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two. Only the exec server
+/// (`data-path`) builds one.
+#[cfg_attr(
+    not(feature = "data-path"),
+    allow(dead_code, reason = "only the exec server builds it")
+)]
 #[derive(Debug)]
 pub(crate) struct HeldView(pub(crate) HeldSnapshot);
 
@@ -174,11 +179,8 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         None
     }
 
-    /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start).
-    #[cfg_attr(
-        not(feature = "bed-config-source"),
-        allow(dead_code, reason = "a product start sets it from P3b-2 S5")
-    )]
+    /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start; the bed's
+    /// exec host, or a product start's from P3b-2 S5).
     #[cfg(feature = "data-path")]
     pub(crate) fn set_replay_gate(&self, replayed: Arc<std::sync::atomic::AtomicBool>) {
         let _ = self.replayed.set(replayed);

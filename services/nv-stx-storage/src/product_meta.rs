@@ -44,8 +44,8 @@ use nv_stx_types::ServiceRole;
 use nv_stx_types::id::ClusterId;
 
 use crate::config::{MetaStore, StorageConfig};
-use crate::meta_serve::MetaHost;
-use crate::product_rings::{CredentialSealRing, ProductRings, TokenRoot};
+use crate::meta_serve::{MetaHost, SharedAuthority};
+use crate::product_rings::{ProductRings, SharedRings};
 use crate::stamp::ReadKernelClock;
 
 /// The longest the build waits for CP-019's PD connection (the bed host's bound).
@@ -100,35 +100,38 @@ impl Clock for SyncedUpper {
     }
 }
 
-/// The product adapter over store `P`: the catalog fills the endpoint, assignment, guard and holder ports.
+/// The product adapter over store `P`: the catalog fills the endpoint, assignment, guard and holder ports; the one
+/// shared ring delivery ([`SharedRings`], P3b-2 S5) the opener and token-root ports.
 pub(crate) type ProductAdapter<P> = LbAdapter<
     ProductStandIns,
     ProductStandIns,
     P,
     ProductStandIns,
-    CredentialSealRing,
+    SharedRings,
     SyncedUpper,
-    TokenRoot,
+    SharedRings,
     ProductStandIns,
 >;
 
 /// The product adapter of `stand_ins` over `store`, sealing for `cluster` with `rings`, on `clock` (R-A: the adapter's
-/// clock reads only credential validity and token expiry).
+/// clock reads only credential validity and token expiry). P3b-2 S5: `rings` is the start's one delivery, which the
+/// product exec server shares (never a second copy of the key bytes).
 pub(crate) fn adapter<P>(
     stand_ins: ProductStandIns,
     store: P,
     cluster: ClusterId,
-    rings: ProductRings,
+    rings: Arc<ProductRings>,
     clock: SyncedUpper,
 ) -> ProductAdapter<P> {
+    let rings = SharedRings(rings);
     LbAdapter::new(AdapterPorts {
         endpoints: stand_ins.clone(),
         assignments: stand_ins.clone(),
         store,
         guards: stand_ins.clone(),
-        opener: rings.seal,
+        opener: rings.clone(),
         clock,
-        ring: rings.token_root,
+        ring: rings,
         holders: stand_ins,
         cluster,
     })
@@ -195,7 +198,9 @@ fn load_meta(
 
 /// The product META host of `cfg` (module docs) for identity `id` over `stand_ins` (step 3, loaded once by the
 /// caller) with the start's delivered `rings`: CP-019's PD connection on the meta plane, then the adapter on the
-/// kernel clock's upper bound ([`SyncedUpper::PRODUCT`], R-A).
+/// kernel clock's upper bound ([`SyncedUpper::PRODUCT`], R-A). P3b-2 S5: the adapter's store is the one
+/// [`SharedAuthority`] (one `TikvAuthority`, one PD client, one MVCC broker lease) the product exec server also
+/// reads and publishes through (`adapter.ports().store`).
 ///
 /// # Errors
 /// [`ProductRefused::Internal`] when PD cannot be reached in time or its metadata layout is not the one served.
@@ -203,8 +208,8 @@ pub(crate) async fn build(
     cfg: &StorageConfig,
     id: &ProductIdentity,
     stand_ins: ProductStandIns,
-    rings: ProductRings,
-) -> Result<ProductAdapter<TikvAuthority>, ProductRefused> {
+    rings: Arc<ProductRings>,
+) -> Result<ProductAdapter<SharedAuthority>, ProductRefused> {
     // #1845 review MED-3 (option: re-run the check): CP-019 reads the CA, chain and key by path when it dials, so the
     // meta-plane credential is checked again immediately before, at the start's time; a CA file that gained a CA (or
     // any other change step 2 would refuse) since the check refuses the start (78), never a dial
@@ -278,10 +283,11 @@ pub(crate) async fn build(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
         "product C2 META host built over the signed metadata catalog"
     );
-    // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only
+    // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
+    // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
     Ok(adapter(
         stand_ins,
-        authority,
+        SharedAuthority(Arc::new(authority)),
         id.cluster,
         rings,
         SyncedUpper::PRODUCT,
@@ -292,19 +298,20 @@ pub(crate) async fn build(
 pub(crate) type ProductMetaHost = MetaHost<
     ProductStandIns,
     ProductStandIns,
-    TikvAuthority,
+    SharedAuthority,
     ProductStandIns,
-    CredentialSealRing,
+    SharedRings,
     SyncedUpper,
-    TokenRoot,
+    SharedRings,
     ProductStandIns,
 >;
 
 /// The acceptor's META host over `adapter` on `rt` (the process runtime), with the MVCC broker lease keeper started
 /// beside it: one renewal every `GcConfig::broker_renew_every` for the life of the process. A renewal that fails leaves
 /// the lease to lapse at its own bound, after which the authority refuses new snapshots (fail closed, SEAM-03 INV-MD-21).
+/// P3b-2 S5: the process's only MVCC lease keeper; the product exec server shares the authority and starts none.
 pub(crate) fn serve(
-    adapter: ProductAdapter<TikvAuthority>,
+    adapter: ProductAdapter<SharedAuthority>,
     rt: tokio::runtime::Handle,
 ) -> Arc<ProductMetaHost> {
     let host = Arc::new(MetaHost::from_adapter(adapter, rt));
@@ -313,12 +320,22 @@ pub(crate) fn serve(
 }
 
 /// SEAM-03 §3.14: the broker lease keeper of the product host (the bed's is `exec::serve`'s `spawn_gc` keeper; the GC
-/// coordinator, which advances the safe point, does not run in a product build yet).
+/// coordinator, which advances the safe point, does not run in a product build yet: XO residual R-GC, so product MVCC
+/// history grows without bound until it lands).
 fn spawn_lease_keeper(host: Arc<ProductMetaHost>) {
     let every = GcConfig::default().broker_renew_every;
-    if host.adapter.ports().store.gc_lease().is_none() {
+    if host.adapter.ports().store.authority().gc_lease().is_none() {
         return;
     }
+    // SEAM-03 INV-MD-24: (§3.14; nv-stx6's condition (b) on P3b-2 S5) a keeper that dies never holds the safe point
+    // back for long. It renews every 5 s (`broker_renew_every`) a lease whose TTL is `GcConfig::default().broker_ttl` =
+    // 30 s (providers/cp-019-tikv-metadata/src/gc_safepoint.rs:114); each renewal writes `expires_at = renewal TSO +
+    // TTL` (gc_safepoint.rs:498). With no renewal, this holder stops starting transactions TTL - 10 s after its last
+    // one (`holder_stop`, gc_safepoint.rs:158), and any GC coordinator fences the lease once its TSO is past
+    // `expires_at + grace` (grace 10 s, gc_safepoint.rs:120; `fence`, gc_safepoint.rs:1010, its test at :1033) and
+    // leaves it out of every later advancement (only Active and Expired rows count, gc_safepoint.rs:938). So a dead
+    // keeper pins the safe point for at most TTL + grace + one coordinator cycle (60 s), never indefinitely; a fenced
+    // lease is re-registered at a fresh id by the next renewal of a live keeper (`TikvAuthority::renew_gc_lease`)
     let spawned = std::thread::Builder::new()
         .name("nvstx-mvcc-lease".into())
         .spawn(move || {
@@ -326,7 +343,7 @@ fn spawn_lease_keeper(host: Arc<ProductMetaHost>) {
                 std::thread::sleep(every);
                 let renewed = host
                     .rt
-                    .block_on(host.adapter.ports().store.renew_gc_lease());
+                    .block_on(host.adapter.ports().store.authority().renew_gc_lease());
                 if let Some(Err(e)) = renewed {
                     tracing::warn!(code = %e.code(), "storage: MVCC broker lease renewal failed");
                 }

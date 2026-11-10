@@ -3302,9 +3302,10 @@ fn serve(
     }
 }
 
-// P3a: the product identity and the lb checks on it, at an injected clock
+// P3a: the product identity and the lb checks on it, at an injected clock (P3b-2 S5: the crash replay's tests borrow
+// its product admission)
 #[cfg(test)]
-mod product_tests;
+pub(crate) mod product_tests;
 
 #[cfg(test)]
 mod tests {

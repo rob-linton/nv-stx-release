@@ -846,8 +846,8 @@ fn product_ctx(w: &World, path: &std::path::Path, rule: PeerRule) -> ProcessCtx 
 /// What the lb saw of the handshake.
 #[derive(Debug, PartialEq, Eq)]
 enum Saw {
-    /// Ready: a PING was answered and an EXEC REQUEST answered with this status.
-    Ready { request_status: u32 },
+    /// Ready: a PING was answered and each REQUEST answered, in order, with these statuses.
+    Ready { statuses: Vec<u32> },
     /// One SESSION_ERROR with this SEAM-20 code, then the close.
     Refused(u32),
 }
@@ -855,8 +855,15 @@ enum Saw {
 /// The lb's half of one product handshake on `sock` (dialled at `path`): HELLO with `lb`'s chain and decision; the
 /// HELLO_ACK checked as the lb checks it (storage's chain to the svc CA, serverAuth; its production decision under the
 /// bundle's member bound to that leaf with role Storage; its proof with the acceptor's side over storage's
-/// `SO_PEERCRED`); HELLO_FINISH with the lb's proof; then a PING and one EXEC REQUEST.
-fn lb_handshake(w: &World, lb: &ProductLb, sock: &SeqpacketSocket, path: &std::path::Path) -> Saw {
+/// `SO_PEERCRED`); HELLO_FINISH with the lb's proof; then a PING and each of `requests` on its own stream, one at a
+/// time, each answer awaited (P3b-2 S5: each within 5 s, a prompt answer, never a hang).
+fn lb_handshake(
+    w: &World,
+    lb: &ProductLb,
+    sock: &SeqpacketSocket,
+    path: &std::path::Path,
+    requests: &[proto::Envelope],
+) -> Saw {
     use std::os::unix::ffi::OsStrExt;
     let share = CapKeyShare::generate().unwrap();
     let share_pub = share.public_share();
@@ -1034,35 +1041,64 @@ fn lb_handshake(w: &World, lb: &ProductLb, sock: &SeqpacketSocket, path: &std::p
             t => panic!("expected PONG, got {t:?}"),
         }
     }
-    // one EXEC REQUEST: a product storage has no exec server yet (S1.23 P3b exec pending)
-    send(
-        sock,
-        FrameType::Request,
-        END_STREAM,
-        1,
-        &proto::Envelope::default().encode_to_vec(),
-    );
-    let (h, body) = recv(sock).expect("an answer to the REQUEST");
-    assert_eq!(h.frame_type(), FrameType::Response);
-    Saw::Ready {
-        request_status: proto::ResponseEnvelope::decode(body.as_slice())
-            .unwrap()
-            .status,
+    let mut statuses = Vec::new();
+    for (stream, env) in (1u64..).step_by(2).zip(requests) {
+        send(
+            sock,
+            FrameType::Request,
+            END_STREAM,
+            stream,
+            &env.encode_to_vec(),
+        );
+        let asked = std::time::Instant::now();
+        let (h, body) = loop {
+            let (h, body) = recv(sock).expect("an answer to the REQUEST");
+            if h.frame_type() == FrameType::Ping {
+                send(sock, FrameType::Pong, 0, 0, &body);
+                continue;
+            }
+            break (h, body);
+        };
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "stream {stream}: no prompt answer"
+        );
+        assert_eq!(h.frame_type(), FrameType::Response);
+        assert_eq!(h.stream_id(), stream);
+        statuses.push(
+            proto::ResponseEnvelope::decode(body.as_slice())
+                .unwrap()
+                .status,
+        );
     }
+    Saw::Ready { statuses }
 }
 
 /// Runs one connection: storage's acceptor half on a thread through [`super::serve_admitted`] (the connection after
 /// [`admit_peer`], whose rule `the_product_peer_rule_admits_the_lb_account_only` proves: in-process both ends share one
 /// uid, which the product rule refuses by design), the lb's half here.
 fn one_session(tag: &str, foreign_ca: bool, lb_role: u16) -> Saw {
+    one_session_with(
+        tag,
+        foreign_ca,
+        lb_role,
+        |w, path| product_ctx(w, path, PeerRule::Account { lb: u32::MAX - 1 }),
+        &[proto::Envelope::default()],
+    )
+}
+
+/// [`one_session`] over the acceptor context `ctx` builds, sending `requests` once Ready.
+fn one_session_with(
+    tag: &str,
+    foreign_ca: bool,
+    lb_role: u16,
+    ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
+    requests: &[proto::Envelope],
+) -> Saw {
     let w = World::new(tag);
     let path = w.dir.join("rpc.sock");
     let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
-    let ctx = Arc::new(product_ctx(
-        &w,
-        &path,
-        PeerRule::Account { lb: u32::MAX - 1 },
-    ));
+    let ctx = Arc::new(ctx(&w, &path));
     let stop = Arc::new(AtomicBool::new(false));
     let lb_sock = connect(&path).unwrap();
     let server = listener.accept().unwrap();
@@ -1078,7 +1114,7 @@ fn one_session(tag: &str, foreign_ca: bool, lb_role: u16) -> Saw {
         .unwrap();
     let ca = if foreign_ca { &foreign } else { &w.svc_ca };
     let lb = w.product_lb(tag, ca, lb_role);
-    let saw = lb_handshake(&w, &lb, &lb_sock, &path);
+    let saw = lb_handshake(&w, &lb, &lb_sock, &path, requests);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(lb_sock);
     t.join().unwrap();
@@ -1089,7 +1125,8 @@ fn one_session(tag: &str, foreign_ca: bool, lb_role: u16) -> Saw {
 /// S1.23 P3b, storage's counterpart of the lb's product ALLOW start test: a product-identity lb completes HELLO,
 /// HELLO_ACK and HELLO_FINISH against the product acceptor (its identity from `identity.store`, its topology from the
 /// product `[topology]`), each side verifying the other on the signed bundle; the session is Ready (a PING is answered)
-/// and, with no exec server in a product build yet, an EXEC REQUEST is answered `METHOD_UNSUPPORTED` (8), never OK.
+/// and, with no exec server in this context, a REQUEST of no served service is answered `METHOD_UNSUPPORTED` (8), never
+/// OK.
 /// DENY, one input each: an lb leaf from a CA outside the bundle, and an lb presenting a Storage decision: one
 /// SESSION_ERROR, never Ready.
 #[test]
@@ -1097,7 +1134,7 @@ fn a_product_lb_completes_hello_against_the_product_acceptor() {
     assert_eq!(
         one_session("hello-ok", false, super::LB_ROLE),
         Saw::Ready {
-            request_status: nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()
+            statuses: vec![nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()]
         }
     );
     assert!(matches!(
@@ -1138,4 +1175,199 @@ fn the_product_acceptor_closes_a_peer_of_storages_own_uid() {
         drop(acceptor);
         let _ = fs::remove_dir_all(&w.dir);
     }
+}
+
+// ---- S1.23 P3b-2 S5: the product acceptor's EXEC and META arms as `serve::product_process_ctx` wires them -----------
+
+/// One C2 META REQUEST (`LookupCredential`, method 4, with a body the adapter would decode).
+fn meta_request() -> proto::Envelope {
+    proto::Envelope {
+        service: nv_stx_rpc::exec::service::META,
+        method: 4,
+        budget_ms: 2_000,
+        ..proto::Envelope::default()
+    }
+}
+
+/// The product acceptor context `serve::product_process_ctx` builds for a product start with no META credential: no
+/// META host and (P3b-2 S5) no exec server, admitting the lb account only.
+fn product_ctx_without_meta(w: &World, path: &std::path::Path) -> ProcessCtx {
+    let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+    crate::serve::product_process_ctx(
+        ident,
+        path,
+        topology(),
+        None,
+        u32::MAX - 1,
+        #[cfg(feature = "data-path")]
+        None,
+    )
+    .unwrap()
+}
+
+/// S1.23 P3b-2 S5, DENY (nv-stx6's LOW-b on S5): a product start without a META credential builds no META host and no
+/// exec server, and its acceptor still answers every request promptly with `METHOD_UNSUPPORTED` (8): an EXEC Dispatch,
+/// a C2 META `LookupCredential` (never a hang or a silent close: each within 5 s, the session still Ready for the next
+/// request), and a request of no service. ALLOW pair: the same product lb's HELLO completes and the session is Ready
+/// (`a_product_lb_completes_hello_against_the_product_acceptor`); with an exec server the Dispatch is served
+/// (`product_acceptor_routes_exec_to_its_exec_host`).
+#[test]
+fn product_acceptor_without_meta_credential_still_answers_exec_8() {
+    let exec = crate::exec::tests::get(0x02, "token-get-a", 7);
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s5-no-meta",
+            false,
+            super::LB_ROLE,
+            product_ctx_without_meta,
+            &[
+                exec.clone(),
+                meta_request(),
+                proto::Envelope::default(),
+                exec
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![unsupported; 4]
+        }
+    );
+}
+
+/// What the fake exec server saw: the instance each session opened as, and the Dispatches it answered.
+#[cfg(feature = "data-path")]
+#[derive(Default)]
+struct ExecSeen {
+    opened: std::sync::Mutex<Vec<([u8; 16], u64)>>,
+    dispatched: std::sync::atomic::AtomicUsize,
+}
+
+/// A fake exec server: every session opens; every Dispatch is answered OK (no body), counted; ReserveCredits is never
+/// expected.
+#[cfg(feature = "data-path")]
+struct FakeExec(Arc<ExecSeen>);
+
+#[cfg(feature = "data-path")]
+struct FakeConn(Arc<ExecSeen>);
+
+#[cfg(feature = "data-path")]
+impl super::ExecServe for FakeExec {
+    fn open(
+        self: Arc<Self>,
+        _lb: super::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        instance: ([u8; 16], u64),
+    ) -> Option<Box<dyn super::ExecConn>> {
+        self.0.opened.lock().unwrap().push(instance);
+        Some(Box::new(FakeConn(Arc::clone(&self.0))))
+    }
+}
+
+#[cfg(feature = "data-path")]
+impl super::ExecConn for FakeConn {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        panic!("no ReserveCredits is sent");
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        _io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        self.0
+            .dispatched
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        proto::ResponseEnvelope {
+            status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// S1.23 P3b-2 S5, ALLOW: the product acceptor context a start with an exec server builds
+/// (`serve::product_process_ctx`, as `ProductReady::into_acceptor` calls it) routes an EXEC Dispatch to that exec
+/// server, which answers it (OK), and its session opens as the instance the catalog's `holders[]` row names for this
+/// node (`with_instance`: ResolveRead's candidate). DENY pair, one input each on the same session: a C2 META request
+/// with no META host, and a request of no service, are still `METHOD_UNSUPPORTED` (8) and never reach the exec server.
+#[cfg(feature = "data-path")]
+#[test]
+fn product_acceptor_routes_exec_to_its_exec_host() {
+    let seen = Arc::new(ExecSeen::default());
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let fake = Arc::new(FakeExec(Arc::clone(&seen)));
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((fake as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    let ok = nv_stx_rpc::status::RpcStatus::Ok.to_wire();
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s5-exec",
+            false,
+            super::LB_ROLE,
+            ctx,
+            &[
+                crate::exec::tests::get(0x02, "token-get-a", 7),
+                meta_request(),
+                proto::Envelope::default(),
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![ok, unsupported, unsupported]
+        }
+    );
+    assert_eq!(
+        seen.dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the Dispatch reached the exec server"
+    );
+    assert_eq!(
+        *seen.opened.lock().unwrap(),
+        vec![([0x49; 16], 3)],
+        "the session opened as the holders[] row's instance"
+    );
+}
+
+/// P3b-2 S5: for the crash replay's product test (`exec::bench_replay_tests`): storage's product exec service (its
+/// `LocalService`, from the product identity's verified decision) and its own admission probe (`OwnAdmission`, what
+/// `serve::product_prestart` hands `ExecHost::product`), once at the injected time and once two days on (the decision
+/// expired).
+#[cfg(feature = "data-path")]
+pub(crate) fn product_replay_admission(
+    tag: &str,
+) -> (
+    nv_stx_kernel::authority::LocalService,
+    super::OwnAdmission,
+    super::OwnAdmission,
+) {
+    let w = World::new(tag);
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let (local, _) = ident.exec_service().unwrap();
+    let current = ident.own_admission();
+    ident.clock = two_days_on;
+    let expired = ident.own_admission();
+    let _ = fs::remove_dir_all(&w.dir);
+    (local, current, expired)
 }

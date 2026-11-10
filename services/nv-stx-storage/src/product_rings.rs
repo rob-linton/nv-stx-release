@@ -147,6 +147,36 @@ impl SecretSealer for CredentialSealRing {
     }
 }
 
+/// P3b-2 S5: the one delivery shared by the product META host's adapter (its opener and token-root ports) and the
+/// product exec server (`exec::source::ProductSource`): one `Arc`, so the key bytes are held once in the process.
+#[derive(Clone)]
+pub(crate) struct SharedRings(pub(crate) std::sync::Arc<ProductRings>);
+
+impl SecretOpener for SharedRings {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        self.0.seal.holds_ring(scope)
+    }
+
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.0.seal.open(scope, credential_id, sealed)
+    }
+}
+
+impl TokenRootRing for SharedRings {
+    fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+        self.0.token_root.key(key_id)
+    }
+
+    fn active(&self) -> Option<u32> {
+        self.0.token_root.active()
+    }
+}
+
 // SEAM-03 OD-MD-18: the product's `cp019-token-root`, delivered by SEAM-13 §3.19 (P9) instead of the bed's key files
 impl TokenRootRing for TokenRoot {
     fn key(&self, key_id: u32) -> Option<RingKey<'_>> {

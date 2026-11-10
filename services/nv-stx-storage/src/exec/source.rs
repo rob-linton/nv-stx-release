@@ -88,11 +88,7 @@ pub(crate) struct ProductSource {
 }
 
 impl ProductSource {
-    /// The source over the start's catalog `stand_ins` and its delivered `rings`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "a product start builds it from P3b-2 S5")
-    )]
+    /// The source over the start's catalog `stand_ins` and its delivered `rings` (the META host's same `Arc`).
     pub(crate) fn new(stand_ins: ProductStandIns, rings: Arc<ProductRings>) -> Self {
         Self { stand_ins, rings }
     }
