@@ -6,9 +6,10 @@
 
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_config::installation_record::{
-    DesiredState, InstallationRecord, InstallationState, PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED,
-    PAYLOAD_VERSION_REMOVED, RECORD_TYPE, RELEASE_KEPT, REMOVABLE_PRIOR, RecordError, Removal,
-    Teardown, decode, decode_up_to, encode,
+    DesiredState, InstallationRecord, InstallationState, MAX_REASON_BYTES, PAYLOAD_VERSION,
+    PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REVOKED, RECORD_TYPE,
+    RELEASE_KEPT, REMOVABLE_PRIOR, RecordError, Removal, Teardown, decode, decode_up_to, encode,
+    reason_ok,
 };
 use nv_stx_types::id::{InstallationId, PrincipalId};
 
@@ -331,6 +332,7 @@ fn active() -> InstallationRecord {
         floor: None,
         desired: DesiredState::Enabled,
         removal: None,
+        reason: None,
     }
 }
 
@@ -910,9 +912,280 @@ fn ct_dep_76_installation_record_deny_encode_refuses_a_bad_removal() {
     }
     assert_eq!(Teardown::from_code(0), None);
     assert_eq!(Teardown::from_code(3), None);
+    // the revoke's version 4: a removal never carries a reason (key 25); its version 3 keeps key 7 only
+    assert!(
+        matches!(
+            encode(&InstallationRecord {
+                reason: Some("leaked".into()),
+                ..removed_with("ik_install_remove_01")
+            }),
+            Err(RecordError::Rule(_))
+        ),
+        "encode accepted a reason on a removal"
+    );
     assert_eq!(
         (Teardown::Drain.code(), Teardown::Cancel.code()),
         (1, 2),
         "key 23's codes"
     );
+}
+
+/// The revoke writer's version 4 (SEAM-19 owner's ruling), PRESERVE: payload version 4 is the revoked record with its
+/// floor (key 7) and reason (key 25), no key 8 and none of keys 20..24; it round-trips byte for byte, names version 4,
+/// and keeps the reason exactly as stored (the 256-byte and multi-byte UTF-8 bounds included). DENY: key 25 is never a
+/// version-1, -2 or -3 key.
+#[test]
+fn ct_dep_76_installation_record_preserve_v4_revoked_round_trips() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "accept-v4") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_REVOKED)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(rec.state, InstallationState::Revoked, "{}", v.label);
+        assert_eq!(v.arg, "5", "{}", v.label);
+        assert!(rec.floor.is_some_and(|f| f >= 1), "{}: key 7", v.label);
+        let reason = rec
+            .reason
+            .as_deref()
+            .expect("a version-4 record carries its reason");
+        assert!(reason_ok(reason), "{}", v.label);
+        assert_eq!(
+            (rec.desired, rec.removal.as_ref(), rec.dep_code.as_ref()),
+            (DesiredState::Enabled, None, None),
+            "{}",
+            v.label
+        );
+        let keys = top_level_keys(&v.bytes);
+        assert!(keys.contains(&7) && keys.contains(&25), "{}", v.label);
+        assert!(
+            !keys.iter().any(|k| *k == 8 || (20..=24).contains(k)),
+            "{}",
+            v.label
+        );
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_REVOKED);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        for older in [
+            PAYLOAD_VERSION,
+            PAYLOAD_VERSION_DESIRED,
+            PAYLOAD_VERSION_REMOVED,
+        ] {
+            assert_eq!(
+                decode(&v.bytes, older),
+                Err(RecordError::UnknownKey),
+                "{} as version {older}",
+                v.label
+            );
+        }
+        n += 1;
+    }
+    assert_eq!(n, 5, "accept-v4 vectors read");
+    let max = decode(
+        &vector("revoked-reason-256-bytes").bytes,
+        PAYLOAD_VERSION_REVOKED,
+    )
+    .unwrap();
+    assert_eq!(
+        max.reason.as_deref(),
+        Some("r".repeat(MAX_REASON_BYTES).as_str())
+    );
+    let utf8 = decode(
+        &vector("revoked-reason-utf8").bytes,
+        PAYLOAD_VERSION_REVOKED,
+    )
+    .unwrap();
+    assert_eq!(utf8.reason.as_deref(), Some("révoqué : clé divulguée"));
+    // PRESERVE (robustness only; no writer emits it): a version-1 revoked record, without a reason, still decodes
+    let legacy = decode(&vector("revoked-floor").bytes, PAYLOAD_VERSION).unwrap();
+    assert_eq!(
+        (legacy.state, legacy.reason.as_deref(), legacy.payload_version()),
+        (InstallationState::Revoked, None, PAYLOAD_VERSION)
+    );
+}
+
+/// The SEAM-19 owner's ruling, DENY: version 4 holds only a revoked record with its floor and reason. Another state,
+/// no key 7, no key 25, key 8 (any value) or any of keys 20..24 is `RevokedShape` before any field rule (the order pins
+/// also break a field rule); value rules of keys 7 and 25 are `Rule` (the reason: empty, 257 bytes, not a tstr, a Cc
+/// character, a Cf character such as U+202E RIGHT-TO-LEFT OVERRIDE, U+200B or U+FEFF); keys outside the table are
+/// `UnknownKey`.
+#[test]
+fn ct_dep_76_installation_record_deny_v4_refuse_vectors_by_class() {
+    assert_eq!(RecordError::RevokedShape.class(), "RevokedShape");
+    assert_eq!(
+        RecordError::RevokedShape.to_string(),
+        "0x8032 payload: payload_version 4 holds only a revoked record with its reason (key 5 = 5, keys 7 and 25, no key 8, no keys 20 to 24)"
+    );
+    let mut n = 0;
+    let mut shapes = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v4") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_REVOKED);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        shapes += usize::from(v.arg == "RevokedShape");
+        n += 1;
+    }
+    assert_eq!((n, shapes), (45, 21), "refuse-v4 vectors read");
+    // the version-1 revoked body, as version 4, is the shape refusal (no reason), and as version 1 a revoked record
+    assert_eq!(
+        vector("v1-revoked-body-in-v4").bytes,
+        vector("revoked-floor").bytes
+    );
+    for (label, rule) in [
+        (
+            "reason-rlo-u202e",
+            "reason is not 1..256 bytes of UTF-8 without a Cc or Cf character",
+        ),
+        (
+            "reason-empty",
+            "reason is not 1..256 bytes of UTF-8 without a Cc or Cf character",
+        ),
+        (
+            "reason-257-bytes",
+            "reason is not 1..256 bytes of UTF-8 without a Cc or Cf character",
+        ),
+        ("reason-as-bstr", "reason is not a tstr"),
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_REVOKED),
+            Err(RecordError::Rule(rule)),
+            "{label}"
+        );
+    }
+    // the rule itself: Cc and Cf refused, bounds in bytes
+    for bad in [
+        "",
+        "a\u{202E}b",
+        "a\u{200B}",
+        "\u{FEFF}x",
+        "a\nb",
+        "a\u{0085}",
+        "a\u{E0041}",
+    ] {
+        assert!(!reason_ok(bad), "{bad:?}");
+    }
+    assert!(!reason_ok(&"r".repeat(MAX_REASON_BYTES + 1)));
+    assert!(reason_ok(&"r".repeat(MAX_REASON_BYTES)));
+    assert!(reason_ok("révoqué"));
+}
+
+/// The SEAM-19 owner's ruling, DENY: key 25 in a version-1, -2 or -3 frame (with a valid version-4 value) is
+/// `UnknownKey`, as on an older reader. PRESERVE: the version-3 removal of a revoked installation keeps key 7 and no
+/// key 25 (`removed-prior-revoked-floor`).
+#[test]
+fn ct_dep_76_installation_record_deny_key_25_before_v4_is_unknown() {
+    let mut n = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-key-25") {
+        let version = v.arg.parse::<u16>().unwrap();
+        assert!(top_level_keys(&v.bytes).contains(&25), "{}", v.label);
+        assert_eq!(
+            decode(&v.bytes, version),
+            Err(RecordError::UnknownKey),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 3);
+    let kept = vector("removed-prior-revoked-floor");
+    assert!(!top_level_keys(&kept.bytes).contains(&25));
+    let rec = decode(&kept.bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+    assert_eq!((rec.floor, rec.reason), (Some(0x0102_0304), None));
+}
+
+/// The SEAM-19 owner's ruling (downgrade), DENY: a reader of versions 1..3, 1..2 or 1 only refuses every version-4
+/// record as `UnknownPayloadVersion(4)` before reading a byte, so an older core's journal store opens `ReadOnly`; the
+/// same bytes decode under this build's gate.
+#[test]
+fn ct_dep_76_installation_record_deny_an_older_reader_refuses_v4() {
+    let mut lines = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-reader-v4") {
+        let max = v.arg.parse::<u16>().unwrap();
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_REVOKED, max),
+            Err(RecordError::UnknownPayloadVersion(4)),
+            "{}",
+            v.label
+        );
+        assert!(decode_up_to(&v.bytes, PAYLOAD_VERSION_REVOKED, PAYLOAD_VERSION_REVOKED).is_ok());
+        lines += 1;
+    }
+    assert_eq!(lines, 3);
+    for max in [
+        PAYLOAD_VERSION,
+        PAYLOAD_VERSION_DESIRED,
+        PAYLOAD_VERSION_REMOVED,
+    ] {
+        for v in vectors().iter().filter(|v| v.kind == "accept-v4") {
+            assert_eq!(
+                decode_up_to(&v.bytes, PAYLOAD_VERSION_REVOKED, max),
+                Err(RecordError::UnknownPayloadVersion(4)),
+                "{} (reader of 1..{max})",
+                v.label
+            );
+        }
+    }
+}
+
+/// The SEAM-19 owner's ruling: encode refuses what decode refuses for version 4, so no writer emits a reason outside
+/// a revoked record. DENY: a reason on an active, failed or removed record, beside a removal, with desired disabled
+/// (version 4 has no key 8), empty, 257 bytes, with U+202E, U+200B or a control character; a revoked record with a
+/// reason and no floor. PRESERVE: the revoked record with a reason is version 4 and decodes back to itself.
+#[test]
+fn ct_dep_76_installation_record_deny_encode_refuses_a_bad_reason() {
+    let revoked = InstallationRecord {
+        state: InstallationState::Revoked,
+        floor: Some(6),
+        reason: Some("credential leak".into()),
+        ..active()
+    };
+    assert_eq!(revoked.payload_version(), PAYLOAD_VERSION_REVOKED);
+    let bytes = encode(&revoked).unwrap();
+    assert_eq!(top_level_keys(&bytes), [1, 2, 3, 4, 5, 7, 25]);
+    assert_eq!(decode(&bytes, PAYLOAD_VERSION_REVOKED).unwrap(), revoked);
+    let with = |r: &str| InstallationRecord {
+        reason: Some(r.to_owned()),
+        ..revoked.clone()
+    };
+    for (what, r) in [
+        (
+            "reason on active",
+            InstallationRecord {
+                state: InstallationState::Active,
+                floor: None,
+                ..revoked.clone()
+            },
+        ),
+        (
+            "reason on failed",
+            InstallationRecord {
+                state: InstallationState::Failed,
+                floor: None,
+                dep_code: Some("DEP_HELPER_REFUSED".into()),
+                ..revoked.clone()
+            },
+        ),
+        (
+            "reason with desired disabled",
+            InstallationRecord {
+                desired: DesiredState::Disabled,
+                ..revoked.clone()
+            },
+        ),
+        (
+            "reason without a floor",
+            InstallationRecord {
+                floor: None,
+                ..revoked.clone()
+            },
+        ),
+        ("empty reason", with("")),
+        ("257-byte reason", with(&"r".repeat(MAX_REASON_BYTES + 1))),
+        ("U+202E", with("leak\u{202E}kael")),
+        ("U+200B", with("le\u{200B}ak")),
+        ("a control character", with("leak\r\n")),
+    ] {
+        assert!(
+            matches!(encode(&r), Err(RecordError::Rule(_))),
+            "encode accepted: {what}"
+        );
+    }
+    assert!(encode(&with(&"r".repeat(MAX_REASON_BYTES))).is_ok());
 }
