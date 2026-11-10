@@ -1461,7 +1461,7 @@ fn refuses_stop(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
 }
 
 /// DENY (fail closed): a preempted drain whose Stop the helper refuses refuses the re-install `409`
-/// `EXT_INSTALLATION_ACTIVE`, and nothing is journalled.
+/// `EXT_REVOKE_STOP_PENDING` (retry `backoff`), and nothing is journalled.
 #[test]
 fn a_preempt_whose_stop_fails_refuses_the_install_and_writes_nothing() {
     let (d, a, next, h, p, set, log, provider) =
@@ -1477,7 +1477,7 @@ fn a_preempt_whose_stop_fails_refuses_the_install_and_writes_nothing() {
     );
     assert_eq!(
         (s, detail(&r)),
-        (409, "EXT_INSTALLATION_ACTIVE".to_owned()),
+        (409, "EXT_REVOKE_STOP_PENDING".to_owned()),
         "{r}"
     );
     assert_eq!(journal_frames(&h).len(), before, "nothing journalled");

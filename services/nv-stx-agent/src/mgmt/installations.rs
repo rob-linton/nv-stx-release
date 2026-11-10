@@ -366,7 +366,7 @@ pub(crate) async fn create(
         .unwrap_or(false);
     if !preempted {
         // SEAM-16 INV-EXT-13: the revoked provider is fenced before anything else takes the instance
-        return refuse(Refusal::problem(ext::EXT_INSTALLATION_ACTIVE));
+        return refuse(Refusal::problem(ext::EXT_REVOKE_STOP_PENDING));
     }
     let ask = Ask {
         owner,
