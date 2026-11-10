@@ -27,8 +27,8 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxClassPage, OutboxEventKey, outbox_class_page,
+    GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, OutboxClassPage,
+    OutboxEventKey, TxnOptions, outbox_class_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
@@ -166,6 +166,28 @@ impl Inner {
     }
 }
 
+/// q87 MP2c: the low-water mark of one pass, for CP-017's upload gate (object-io `reclaim_upload`): a TSO taken
+/// before the pass consumes anything. Until MP2b no one-sync Complete exists (Complete and Abort are two-sync, each
+/// published before its answer), so every write ordered before it is published; and every stamp the gate writes during
+/// the pass is later, so an upload is reclaimed on a later pass, never in the pass that stamps it. MP2b replaces this
+/// with its local window's floor. A store error is 0 (nothing due this pass; the cursor holds and the next pass retries).
+async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
+    match md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await
+    {
+        Ok(txn) => {
+            let ts = txn.start_ts();
+            let _ = txn.rollback().await;
+            ts
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "exec: no TSO for the reclaim pass's low-water mark; nothing is due");
+            0
+        }
+    }
+}
+
 /// What one [`Reclaimer::run_once`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReclaimRun {
@@ -291,10 +313,12 @@ impl Reclaimer {
             let Some(bucket) = space.ctx.bucket().map(|b| b.bucket) else {
                 continue;
             };
+            let lwm = pass_lwm(md, &MetadataScope::for_maintenance(&space.ctx, deadline())).await;
             for p in 0..OUTBOX_PARTITIONS {
                 for _ in 0..PAGES_PER_PASS {
                     let scope = MetadataScope::for_maintenance(&space.ctx, deadline());
-                    match consume_handoffs(md, &scope, p, bucket, &self.live, now, mint).await {
+                    match consume_handoffs(md, &scope, p, bucket, &self.live, lwm, now, mint).await
+                    {
                         Ok(c) => {
                             run.retired_rows += c.retired_rows;
                             if c.stopped || c.events < MAX_OUTBOX_READ as usize {
