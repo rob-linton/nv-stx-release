@@ -6108,6 +6108,71 @@ mod bed_rerun {
                 }
             }
 
+            /// D36 (q66) with option (A) 1-sync on (the default of every bed-config-source build, q76): an armed
+            /// eligible PUT answered early counts its permit re-run as one awaited metadata reply, as the normal path
+            /// does, and its background publication (on its own unarmed thread) counts nothing.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_the_early_ack_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                drop(armed);
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let at_answer = w.begun();
+                assert!(at_answer >= 1, "the early-ack permit wait was not counted");
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    w.begun(),
+                    at_answer,
+                    "the background publication counted a wait"
+                );
+            }
+
+            /// The same count on the normal path (no early place: `bench` absent), so both PUT paths keep the worker
+            /// awake through their permit wait.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn the_normal_path_permit_wait_counts_for_the_warm_worker() {
+                let rt = runtime();
+                let w = crate::exec::warm::WarmWorker::start(
+                    rt.handle(),
+                    Duration::from_secs(3600),
+                    Duration::ZERO,
+                );
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let armed = w.arm();
+                serve_bench(&mut s, &sync, None, &rt, RECORD_PATH).unwrap();
+                drop(armed);
+                assert_eq!(sync.count(), 1, "published on the normal path");
+                assert!(
+                    w.begun() >= 1,
+                    "the normal path's permit wait was not counted"
+                );
+            }
+
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
             /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
             /// answered), and the normal port publishes it with that record before the answer.

@@ -90,6 +90,23 @@ pub(crate) fn install<K: LineSink>(sink: K) {
     let _ = tracing::subscriber::set_global_default(subscriber(sink, env_filter()));
 }
 
+/// Test harness (R-FLAKE-1): keeps one process-wide no-op dispatcher registered beside a test's scoped subscriber, so
+/// tracing-core never takes its "just one dispatcher" shortcut while a capture runs. With exactly one dispatcher
+/// registered, tracing-core 0.1.36 computes a callsite's first interest from the *registering thread's* default only
+/// (`Rebuilder::JustOne` → `dispatcher::get_default`): a neighbour test thread, with no subscriber, that hits a
+/// callsite first while a capture's dispatcher is the only one registered caches "never" for it, without asking that
+/// dispatcher, after the capture's `rebuild_interest_cache` has run, and the capture's own event is then skipped
+/// (instrumented: 3 misses in 14 runs, each with the scoped dispatcher current and the level at `info` but never
+/// asked about the door's callsite). With two dispatchers registered, every first registration asks each live one.
+/// Call it before building the scoped subscriber.
+#[cfg(test)]
+pub(crate) fn hold_a_second_dispatcher() {
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
+}
+
 /// The in-process half of the S1.23 oracle: a refusal path run under the subscriber `main` installs ([`subscriber`],
 /// [`DEFAULT_FILTER`]) into a buffer, and the same path with no subscriber. tests/bed_log.rs is the binary half: it
 /// proves `main` installs this subscriber. Product builds: the refusals it captures are a product start's.
@@ -124,6 +141,7 @@ pub(crate) mod capture {
     /// `f` run on this thread under the lb's subscriber writing into a buffer, at the default filter: its result and
     /// the `nvstx.log.v1` lines it wrote.
     pub(crate) fn logged<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        super::hold_a_second_dispatcher();
         let buf = Buffer::default();
         let sub = subscriber(
             buf.clone(),

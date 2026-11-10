@@ -74,6 +74,10 @@ pub(crate) trait Journal: Send {
     fn node_id(&self) -> Option<[u8; 16]> {
         None
     }
+    /// The SEAM-18 §3.9 tier of the audit share (`GET /v1/recovery`); `None` when the journal cannot say (a double).
+    fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
+        None
+    }
     /// Appends one SEAM-18 audit event not tied to a state mutation as its own batch: the agent's [`Store`] admits it
     /// up to `mutation-floor` ([`Store::append_audit_event`]), where an ordinary batch is already refused. A test
     /// double without tiers appends it as an ordinary one-record batch.
@@ -122,6 +126,9 @@ impl Journal for Store {
     }
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(Store::node_id(self))
+    }
+    fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
+        Some(Store::audit_tier(self))
     }
     fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
         Store::append_audit_event(self, ev)
