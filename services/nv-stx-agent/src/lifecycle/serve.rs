@@ -574,11 +574,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
-    let ([cp023_status, cp020_status], mut provider_supervisors) =
+    // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
+    let ([cp023_status, cp020_status, cp006_status], mut provider_supervisors) =
         mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
     let claim_host = claim_host
         .with_provider(cp023_status)
-        .with_cp020_provider(cp020_status);
+        .with_cp020_provider(cp020_status)
+        .with_cp006_provider(cp006_status);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {

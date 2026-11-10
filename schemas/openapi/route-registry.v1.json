@@ -482,7 +482,7 @@
       "audit_code": null,
       "response_schema": "ObservabilityConfigView",
       "openapi": {
-        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
+        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. provider is the export provider process, instance cp-006, in the state its /services entry nv-stx-provider@cp-006 reports (not_installed, unavailable or running; S4.22 S2a). With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
         "success": {
           "status": 200,
           "description": "The stored configuration, or generation \"0\" with no sinks",

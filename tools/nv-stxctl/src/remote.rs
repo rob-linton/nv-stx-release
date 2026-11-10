@@ -27,7 +27,7 @@
 //!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
 //!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
-//!   (never an endpoint);
+//!   (never an endpoint), and (S4.22 S2a) `provider`, the CP-006 process's instance and state as `/services` reports it;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value

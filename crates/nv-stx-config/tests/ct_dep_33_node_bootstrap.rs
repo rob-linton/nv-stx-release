@@ -185,6 +185,12 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
         "hosted = [\"CP-020\"]",
         "hosted = [\"cp-20\"]",
         "hosted = [\"cp-020 \"]",
+        // S4.22 S2a: cp-006 likewise, only under its exact name, once
+        "hosted = [\"cp-006\", \"cp-006\"]",
+        "hosted = [\"cp-006\", \"cp-023\", \"cp-006\"]",
+        "hosted = [\"CP-006\"]",
+        "hosted = [\"cp-6\"]",
+        "hosted = [\"cp-006 \"]",
     ] {
         assert_eq!(
             invalid(&with("providers", bad)),
@@ -230,6 +236,30 @@ fn ct_dep_33_providers_hosted_accepts_cp020_in_file_order() {
     }
 }
 
+/// S4.22 S2a: `cp-006` joins the closed list (hosted by the agent on its own `nvpv.sock`, SEAM-18 ruling Q11). ALLOW:
+/// alone, and with the other two in file order. The DENY halves for cp-006 are in
+/// `ct_dep_33_providers_hosted_is_a_closed_strict_list`.
+#[test]
+fn ct_dep_33_providers_hosted_accepts_cp006_in_file_order() {
+    for (text, want) in [
+        ("hosted = [\"cp-006\"]", &["cp-006"][..]),
+        (
+            "hosted = [\"cp-006\", \"cp-023\", \"cp-020\"]",
+            &["cp-006", "cp-023", "cp-020"],
+        ),
+        ("hosted = [\"cp-023\", \"cp-006\"]", &["cp-023", "cp-006"]),
+    ] {
+        let b = NodeBootstrap::parse(&with("providers", text)).unwrap();
+        assert_eq!(b.providers.hosted, want, "{text}");
+        assert!(b.providers.hosts("cp-006"), "{text}");
+        assert_eq!(
+            b.providers.hosts("cp-020"),
+            want.contains(&"cp-020"),
+            "{text}"
+        );
+    }
+}
+
 /// The closed list has two sources that must agree: the parser's `HOSTABLE_PROVIDERS` and the JSON schema's
 /// `providers.hosted` item enum, read from the file (same members, same order, no repeat).
 #[test]
@@ -250,7 +280,7 @@ fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
         .map(|x| x.as_str().unwrap())
         .collect();
     assert_eq!(schema, HOSTABLE_PROVIDERS);
-    assert_eq!(schema, ["cp-023", "cp-020"]);
+    assert_eq!(schema, ["cp-023", "cp-020", "cp-006"]);
     // every schema member parses, alone
     for name in schema {
         let b =

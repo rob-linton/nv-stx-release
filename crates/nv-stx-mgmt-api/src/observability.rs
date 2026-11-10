@@ -15,6 +15,10 @@
 //! exists). `GET /v1/system/observability/config` (`system.observability.config.get`) answers
 //! [`ObservabilityConfigView`]; with no configuration yet it is generation `"0"` and no sinks, never a 404. Sinks are
 //! keyed by name: no `ExportSinkId` exists before S2b.
+//!
+//! S4.22 S2a adds the additive member `provider` ([`ProviderView`]): the export provider process this node hosts,
+//! instance [`PROVIDER_INSTANCE`], in the state its services-list entry `nv-stx-provider@cp-006` reports
+//! (`crate::node::CP006_PROVIDER_SERVICE`): `not_installed`, `unavailable` or `running`.
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +90,18 @@ pub struct SinkConfigView {
     pub audit_copy: Option<AuditCopy>,
 }
 
+/// The export provider process's instance name (S4.22 S2a; SEAM-19 `nv-stx-provider@<instance>`).
+pub const PROVIDER_INSTANCE: &str = "cp-006";
+
+/// The export provider process, as the services list reports it (S4.22 S2a).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderView {
+    /// Always [`PROVIDER_INSTANCE`].
+    pub instance: String,
+    /// The state of its `nv-stx-provider@cp-006` services-list entry: `not_installed`, `unavailable` or `running`.
+    pub state: String,
+}
+
 /// `GET` and `PUT /v1/system/observability/config`'s answer: the node's stored export-sink configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservabilityConfigView {
@@ -94,6 +110,8 @@ pub struct ObservabilityConfigView {
     pub generation: String,
     /// The sinks, in document order; empty while none is stored.
     pub sinks: Vec<SinkConfigView>,
+    /// The export provider process and its state (S4.22 S2a), whether or not a configuration is stored.
+    pub provider: ProviderView,
 }
 
 #[cfg(test)]
@@ -182,13 +200,19 @@ mod tests {
         assert_eq!(UPDATE_OPERATION, "system.observability.config.update");
         assert_eq!(MAX_CONFIG_BYTES, 61_440);
         assert_eq!(CREDENTIAL_REF, "credential_ref");
+        assert_eq!(PROVIDER_INSTANCE, "cp-006");
+        let provider = |state: &str| ProviderView {
+            instance: PROVIDER_INSTANCE.to_owned(),
+            state: state.to_owned(),
+        };
         let none = ObservabilityConfigView {
             generation: "0".to_owned(),
             sinks: Vec::new(),
+            provider: provider("not_installed"),
         };
         assert_eq!(
             serde_json::to_string(&none).unwrap(),
-            r#"{"generation":"0","sinks":[]}"#
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
         );
         let v = ObservabilityConfigView {
             generation: "2".to_owned(),
@@ -208,11 +232,17 @@ mod tests {
                     audit_copy: None,
                 },
             ],
+            provider: provider("running"),
         };
         let text = serde_json::to_string(&v).unwrap();
         assert_eq!(
             text,
-            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}]}"#
+            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"running"}}"#
+        );
+        // the instance is the services list's: `nv-stx-provider@<instance>`
+        assert_eq!(
+            format!("nv-stx-provider@{PROVIDER_INSTANCE}"),
+            crate::node::CP006_PROVIDER_SERVICE
         );
         assert!(!text.contains("endpoint"));
         assert_eq!(

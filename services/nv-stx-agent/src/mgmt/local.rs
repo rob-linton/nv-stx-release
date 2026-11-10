@@ -141,6 +141,10 @@ pub(crate) struct ClaimHost {
     /// and health component only (WP-D3-21 slice 3): `not_installed` until a supervisor is attached. It feeds no
     /// discovery fact.
     pub(crate) cp020: super::providers::ProviderStatus,
+    /// The CP-006 provider process's `nvpv/1` session state (S4.22 S2a), behind its services-list entry, its health
+    /// component and the observability view's `provider` member: `not_installed` until a supervisor is attached. It
+    /// feeds no discovery fact.
+    pub(crate) cp006: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -267,6 +271,7 @@ impl ClaimHost {
                 resource_policy: None,
                 provider: super::providers::ProviderStatus::not_installed(),
                 cp020: super::providers::ProviderStatus::not_installed(),
+                cp006: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 broker: None,
@@ -379,6 +384,12 @@ impl ClaimHost {
     /// The host reporting the CP-020 management-session supervisor's state (WP-D3-21 slice 3).
     pub(crate) fn with_cp020_provider(mut self, cp020: super::providers::ProviderStatus) -> Self {
         self.cp020 = cp020;
+        self
+    }
+
+    /// The host reporting the CP-006 provider supervisor's state (S4.22 S2a).
+    pub(crate) fn with_cp006_provider(mut self, cp006: super::providers::ProviderStatus) -> Self {
+        self.cp006 = cp006;
         self
     }
 
