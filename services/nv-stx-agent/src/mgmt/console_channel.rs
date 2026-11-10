@@ -717,7 +717,7 @@ pub(crate) async fn run(
     let mut renewal = Renewal::new(renew, timing);
     let mut failures: u32 = 0;
     loop {
-        // SEAM-23 §3.7.3: a released binding is never dialled again
+        // a released binding is never dialled again (SEAM-23 §3.7.3)
         if state.released().is_some() {
             state.set(false);
             state.closed(Close::Released);
@@ -1182,7 +1182,7 @@ impl Session {
         let mut wake = renewal.wake(&tt, failed_here);
         loop {
             tokio::select! {
-                // SEAM-23 §3.7.3, §3.13: the binding left `active` durably; the notice goes before the close, and no
+                // the binding left `active` durably (SEAM-23 §3.7.3, §3.13): the notice goes before the close, and no
                 // answer is awaited (the binding is no longer the card's to act under)
                 () = state.release_wake.notified() => {
                     let Some(reason) = state.released() else {

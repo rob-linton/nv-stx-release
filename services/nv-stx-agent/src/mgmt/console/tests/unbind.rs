@@ -136,7 +136,7 @@ fn a_local_unregister_removes_the_active_binding_and_a_new_register_is_accepted(
     else {
         panic!("the con.binding.removed details");
     };
-    // SEAM-23 §3.25 / SEAM-13's unregister form: the local initiator, the state it left, the credential generation,
+    // the unregister form (SEAM-23 §3.25, SEAM-13): the local initiator, the state it left, the credential generation,
     // and no claim (the unregister cancels none)
     assert_eq!(det.binding_generation, 1);
     assert_eq!(
@@ -160,7 +160,7 @@ fn a_local_unregister_removes_the_active_binding_and_a_new_register_is_accepted(
     assert_eq!(json(&view)["state"], "removed");
     assert_eq!(json(&view)["channel"], "disabled");
 
-    // SEAM-13's no-op: a second unregister answers 204, writes no state batch and one J1 audit-only
+    // the no-op (SEAM-13 §3.3 item 8): a second unregister answers 204, writes no state batch and one J1 audit-only
     // con.binding.removed with unchanged = true at the current state and generations
     let n = frames(&c).len();
     let (s, body) = unregister(&c, 0, &id);

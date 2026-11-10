@@ -1543,7 +1543,7 @@ impl ConsoleHost {
                 .map_or(0, |e| e.credential_generation),
         };
         if b.state == BindingState::Removed {
-            // SEAM-13 §3.3 item 8: the no-op writes no state batch, only one J1 audit-only `con.binding.removed` with
+            // the no-op (SEAM-13 §3.3 item 8) writes no state batch, only one J1 audit-only `con.binding.removed` with
             // `unchanged` (refused at the recovery floor, like every audit-only event); a failed audit write never
             // changes the answer
             let written =

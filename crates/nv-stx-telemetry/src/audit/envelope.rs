@@ -873,7 +873,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ConBindingRemoved(c) => {
             ensure(id16(&c.binding_id), "details.binding_id")?;
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
-            // SEAM-23 §3.7.3: a local unregister names no claim; a claim failure names its claim and cause. The two
+            // (SEAM-23 §3.7.3) a local unregister names no claim; a claim failure names its claim and cause. The two
             // forms never mix, so a failed claim cannot pass for an unregister or the reverse
             if c.initiator == 0 {
                 ensure(id16(&c.claim_id), "details.claim_id")?;
