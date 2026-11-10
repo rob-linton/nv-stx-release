@@ -10,7 +10,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use serde::Deserialize;
 
@@ -59,6 +58,10 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    identity: Option<Identity>,
     /// D9-1b: the SEAM-19 bootstrap `[topology]` keys (SEAM-11 meaning), carried into the effective config as nv-stx8
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
@@ -278,7 +281,7 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -343,19 +346,91 @@ struct Metadata {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes";
 
-#[cfg(feature = "bed-file-identity")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[cfg(feature = "bed-file-identity")]
     files: IdentityFiles,
+    /// P3a of the product data path: `[identity.store]`, the product identity source ([`IdentityStore`]), in every
+    /// build. With `identity.files` it refuses (78).
+    #[serde(default)]
+    store: Option<StoreValues>,
     /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
     /// consults no feed (as before).
+    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     feed: Option<FeedValues>,
     /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
     /// (§3.16 rule 3). Read only with `[identity.feed]`.
+    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     max_clock_skew_s: Option<u64>,
+}
+
+/// `[identity.store]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreValues {
+    root_spki_sha256: String,
+    trust_bundle: String,
+    service_cert_chain: String,
+    key_store: String,
+    admission_result: String,
+}
+
+/// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
+/// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
+/// The bundle's held generation is not persisted yet (floor 0, a named residual). A start with it refuses (78,
+/// OD-LK-25) until SEAM-06 trusted time exists (P8).
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityStore {
+    /// `identity.store.root_spki_sha256` (64 hex digits): SHA-256 of the cluster identity root's DER SPKI.
+    pub(crate) root_spki_sha256: [u8; 32],
+    /// `identity.store.trust_bundle`: the signed §3.4 bundle.
+    pub(crate) trust_bundle: PathBuf,
+    /// `identity.store.service_cert_chain`: PEM, leaf first.
+    pub(crate) service_cert_chain: PathBuf,
+    /// `identity.store.key_store`: the role's `FileKeyStore` directory.
+    pub(crate) key_store: PathBuf,
+    /// `identity.store.admission_result`: storage's signed admission decision.
+    pub(crate) admission_result: PathBuf,
+}
+
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> {
+    const PIN: &str = "identity.store.root_spki_sha256";
+    let hex = v.root_spki_sha256.as_bytes();
+    if hex.len() != 64 {
+        return Err(field(PIN, "must be 64 hex digits"));
+    }
+    let mut root_spki_sha256 = [0u8; 32];
+    for (i, b) in root_spki_sha256.iter_mut().enumerate() {
+        *b = hex
+            .get(2 * i..2 * i + 2)
+            .and_then(|d| core::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 16).ok())
+            .ok_or_else(|| field(PIN, "must be 64 hex digits"))?;
+    }
+    Ok(IdentityStore {
+        root_spki_sha256,
+        trust_bundle: normalized_absolute(&v.trust_bundle, "identity.store.trust_bundle")?,
+        service_cert_chain: normalized_absolute(
+            &v.service_cert_chain,
+            "identity.store.service_cert_chain",
+        )?,
+        key_store: normalized_absolute(&v.key_store, "identity.store.key_store")?,
+        admission_result: normalized_absolute(
+            &v.admission_result,
+            "identity.store.admission_result",
+        )?,
+    })
 }
 
 /// `[identity.feed]` as written.
@@ -502,6 +577,8 @@ pub(crate) struct StorageConfig {
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// P3a: the product identity source (`[identity.store]`); `None` when absent.
+    pub(crate) identity_store: Option<IdentityStore>,
     /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity_feed: Option<FeedConfig>,
@@ -697,7 +774,7 @@ pub(crate) fn process_uids(key: &'static str) -> Result<ProcessIds, StorageConfi
 }
 
 /// What [`check_key_facts`] judges about a private file, read without following a symlink.
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyFileFacts {
     /// A regular file (a symlink is not).
@@ -713,7 +790,7 @@ pub(crate) struct KeyFileFacts {
 /// kernel overflow uid, this process runs in a user namespace that does not map it, where every owner the kernel
 /// reports (root's and this process's own included) reads as that same uid, so ownership cannot be established and the
 /// file is refused (fail closed).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 pub(crate) fn check_key_facts(
     f: KeyFileFacts,
     ids: ProcessIds,
@@ -817,6 +894,24 @@ fn parse_inner(
     }
     #[cfg(feature = "bed-file-identity")]
     let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
+    // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
+    #[cfg(feature = "bed-file-identity")]
+    let identity_store = match &v.identity.store {
+        Some(_) => {
+            return Err(field(
+                "identity.store",
+                "identity.store and identity.files together: name one identity source",
+            ));
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_store = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.store.as_ref())
+        .map(identity_store)
+        .transpose()?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -923,6 +1018,7 @@ fn parse_inner(
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        identity_store,
         #[cfg(feature = "bed-file-identity")]
         identity_feed,
         #[cfg(feature = "bed-file-identity")]

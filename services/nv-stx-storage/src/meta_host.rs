@@ -49,7 +49,7 @@ use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
 use crate::acceptor::{
-    BedIdentity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
+    Identity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
 };
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 
@@ -467,7 +467,7 @@ fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
 /// The META host of this configuration (see the module note): `None` when `[metadata] bed_source` is absent.
 pub(crate) async fn build(
     cfg: &StorageConfig,
-    ident: &BedIdentity,
+    ident: &Identity,
 ) -> Result<Option<BedMeta>, HostRefused> {
     let Some(path) = cfg.bed_source.as_deref() else {
         return Ok(None);
