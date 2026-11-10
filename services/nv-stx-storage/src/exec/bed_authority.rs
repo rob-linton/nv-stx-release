@@ -17,7 +17,8 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, ObjectPrime, exec_facts_of, read_exec_facts, read_exec_facts_held,
+    ExecFacts, GetHints, HeadOrder, ObjectPrime, exec_facts_of, read_exec_facts,
+    read_exec_facts_at, read_exec_facts_held, read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -72,20 +73,122 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         scope: NamespaceScope,
         bucket: Option<BucketId>,
     ) -> Result<ExecView, ReadFailed> {
+        Ok(self.view_at(peer, peer_admission, scope, bucket).await?.0)
+    }
+
+    /// [`Self::view`], also returning the fresh TSO its snapshot read at (S6.22 slice A: a one-sync PUT's order stamp;
+    /// `None` when nothing was read, a namespace the peer is not authorized for, or a store that takes no TSO).
+    ///
+    /// # Errors
+    /// As [`Self::view`].
+    pub(crate) async fn view_at(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+    ) -> Result<(ExecView, Option<u64>), ReadFailed> {
         // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
         if !peer.authorizes(&scope.namespace) {
-            return Ok(ExecView::empty(scope, peer, peer_admission));
+            return Ok((ExecView::empty(scope, peer, peer_admission), None));
         }
-        let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, bucket)
+        let (facts, ts) = read_exec_facts_at(&self.store, &self.stand_ins, &scope, bucket)
             .await
             .map_err(|e| read_failed(&e, &scope))?;
-        Ok(ExecView::from_facts(
-            scope,
-            bucket,
-            peer,
-            peer_admission,
-            facts,
+        Ok((
+            ExecView::from_facts(scope, bucket, peer, peer_admission, facts),
+            ts,
         ))
+    }
+
+    /// [`Self::view_at`] for a one-sync PUT of `key` (S6.23 A2): also the key's head stamp source, read in the same
+    /// snapshot at the PUT's `T` (`HeadOrder::PreTso` when nothing was read: fail-closed).
+    ///
+    /// # Errors
+    /// As [`Self::view`].
+    pub(crate) async fn view_for_put(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        key: &nv_stx_types::name::ObjectKey,
+    ) -> Result<(ExecView, Option<u64>, HeadOrder), ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        if !peer.authorizes(&scope.namespace) {
+            return Ok((
+                ExecView::empty(scope, peer, peer_admission),
+                None,
+                HeadOrder::PreTso,
+            ));
+        }
+        let (facts, ts, order) =
+            read_put_facts_at(&self.store, &self.stand_ins, &scope, bucket, key)
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+        Ok((
+            ExecView::from_facts(scope, Some(bucket), peer, peer_admission, facts),
+            ts,
+            order,
+        ))
+    }
+
+    /// S6.22 slice A: one fresh TSO from this store (a snapshot that reads nothing), for a write whose order stamp
+    /// has no view of its own to take it from (a two-sync PUT's publication folds its view into the transaction).
+    /// `None` when the store takes no TSO.
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot fails (no TSO: the write is refused, retryable; never the wall clock).
+    pub(crate) async fn fresh_ts(&self, scope: &NamespaceScope) -> Result<Option<u64>, ReadFailed> {
+        use nv_stx_cp_019_tikv_metadata::lb_adapter::PolicySnapshot as _;
+        let snap = self
+            .store
+            .snapshot()
+            .await
+            .map_err(|e| read_failed(&e, scope))?;
+        Ok(snap.read_ts())
+    }
+
+    /// BENCH ARM (A) crash replay ONLY: the live view one namespace's replay mints under (`super::bench_replay`): the
+    /// namespace's current values and the context of each of `buckets` it owns (absent when not this namespace's or
+    /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's admission as `admitted`
+    /// verifies it now (`None` refuses every mint).
+    ///
+    /// # Errors
+    /// `ReadFailed` when a read fails (the replay fails closed).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) async fn recovery_live(
+        &self,
+        local: nv_stx_kernel::authority::LocalService,
+        admitted: &dyn super::bench_replay::AdmittedNow,
+        scope: NamespaceScope,
+        buckets: &[BucketId],
+    ) -> Result<super::bench_replay::RecoveryLive, ReadFailed> {
+        let mut live = super::bench_replay::RecoveryLive {
+            local,
+            // SEAM-13 INV-ID-09: re-verified for every view built, never cached
+            admission: admitted.admitted_now(),
+            scope,
+            namespace: None,
+            buckets: std::collections::HashMap::new(),
+        };
+        // a namespace with no bucket named still needs its values (none are asked then)
+        for b in buckets
+            .iter()
+            .map(Some)
+            .chain(buckets.is_empty().then_some(None))
+        {
+            let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, b.copied())
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+            live.namespace = live
+                .namespace
+                .or_else(|| facts.namespace.as_ref().map(live_namespace));
+            if let (Some(id), Some(ctx)) = (b, facts.bucket) {
+                live.buckets.insert(*id, ctx);
+            }
+        }
+        Ok(live)
     }
 }
 
@@ -207,16 +310,7 @@ impl ExecView {
         facts: ExecFacts,
     ) -> Self {
         let read_audit = facts.namespace.as_ref().map(|v| v.read_audit);
-        let namespace = facts.namespace.map(|v| LiveNamespace {
-            profile: NamespaceProfileRef {
-                profile_id: v.profile_id,
-                profile_version: v.profile_version,
-                trust_class: v.trust_class,
-            },
-            policy_generation: v.policy_generation,
-            storage_format: StorageFormatVersion(v.storage_format_version.get()),
-            namespace_epoch: v.namespace_epoch,
-        });
+        let namespace = facts.namespace.as_ref().map(live_namespace);
         Self {
             scope,
             peer: peer.instance(),
@@ -226,6 +320,20 @@ impl ExecView {
             bucket: bucket.zip(facts.bucket),
             endpoints: facts.endpoints,
         }
+    }
+}
+
+/// The kernel's live values of a namespace, from its SEAM-03 authority view.
+fn live_namespace(v: &nv_stx_metadata::lb_adapter::NamespaceAuthorityView) -> LiveNamespace {
+    LiveNamespace {
+        profile: NamespaceProfileRef {
+            profile_id: v.profile_id,
+            profile_version: v.profile_version,
+            trust_class: v.trust_class,
+        },
+        policy_generation: v.policy_generation,
+        storage_format: StorageFormatVersion(v.storage_format_version.get()),
+        namespace_epoch: v.namespace_epoch,
     }
 }
 

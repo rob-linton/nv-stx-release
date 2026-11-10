@@ -19,7 +19,8 @@ pub const MAX_ARTIFACT_BYTES: u64 = 2_147_483_648;
 pub const MAX_FILES: usize = 4096;
 
 /// `artifact_kind` (OD-DEP-09, closed in draft): declared in `nv-stx-types` (SEAM-02 §3.7c, 0.15) so L1 crates can
-/// carry it, with the same ten kebab-case values; re-exported here so every `manifest::ArtifactKind` path is unchanged.
+/// carry it, with the same nine kebab-case values (`debug-tool` retired by operator ruling q78); re-exported here so
+/// every `manifest::ArtifactKind` path is unchanged.
 pub use nv_stx_types::ArtifactKind;
 
 /// `execution_class` (privilege class of the same native target).
@@ -36,9 +37,13 @@ pub enum ExecutionClass {
     AuthProvider,
     IntegrationAdapter,
     ThirdPartyRuntime,
-    DebugTool,
+    // `debug-tool`: retired by operator ruling q78; never reuse
     Profile,
 }
+
+/// `execution_class` text forms that were once valid and are retired (operator ruling q78; never reused). A manifest
+/// naming one is refused; a trust policy naming one skips it ([`crate::trust::TrustPolicy::from_json`]).
+pub const RETIRED_EXECUTION_CLASSES: [&str; 1] = ["debug-tool"];
 
 /// File mode, taken only from the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

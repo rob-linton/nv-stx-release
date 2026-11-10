@@ -41,8 +41,8 @@ use super::{
     LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects, ListObjectsAnswer,
     ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, ListedBucket, LookupCredential,
     MembershipFact, NamespaceAuthorityView, PageSummary, PartEntry, PolicyStateAnswer, ReadAudit,
-    ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey, USER_METADATA_MAX,
-    UploadEntry, UserMetadataEntry, release_state_code, release_state_from_code,
+    ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey, TagEntry,
+    USER_METADATA_MAX, UploadEntry, UserMetadataEntry, release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -553,6 +553,26 @@ pub mod pb {
         }
     }
 
+    /// `Tag` (S4.6, `LbReadPlan` field 16). Customer data: `Debug` shows only the lengths.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct Tag {
+        #[prost(bytes = "vec", tag = "1")]
+        pub key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub value: Vec<u8>,
+    }
+
+    impl core::fmt::Debug for Tag {
+        // SEAM-03 INV-MD-34: a tag is never rendered; only its lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Tag")
+                .field("key_len", &self.key.len())
+                .field("value_len", &self.value.len())
+                .finish()
+        }
+    }
+
     /// `LbReadPlan`. The content type and user metadata are customer data: `Debug` shows only their lengths.
     #[derive(Clone, PartialEq, ::prost::Message)]
     #[prost(skip_debug)]
@@ -587,6 +607,8 @@ pub mod pb {
         pub content_type: Vec<u8>,
         #[prost(message, repeated, tag = "15")]
         pub user_metadata: Vec<UserMetadataEntry>,
+        #[prost(message, repeated, tag = "16")]
+        pub tags: Vec<Tag>,
     }
 
     impl core::fmt::Debug for LbReadPlan {
@@ -600,6 +622,7 @@ pub mod pb {
                 .field("last_modified_ms", &self.last_modified_ms)
                 .field("content_type_len", &self.content_type.len())
                 .field("user_metadata", &self.user_metadata)
+                .field("tags", &self.tags)
                 .finish_non_exhaustive()
         }
     }
@@ -1687,6 +1710,14 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
                 value: e.value.clone(),
             })
             .collect(),
+        tags: p
+            .tags
+            .iter()
+            .map(|t| pb::Tag {
+                key: t.key.clone(),
+                value: t.value.clone(),
+            })
+            .collect(),
     }))
 }
 
@@ -1707,6 +1738,10 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
     // before any entry is converted
     if w.user_metadata.len() > USER_METADATA_MAX {
         return Err(reject(OP_RESOLVE, "more than 2,048 user-metadata entries"));
+    }
+    // SEAM-07 INV-S3-11: at most 10 tags before any is converted
+    if w.tags.len() > crate::records::object_tags::MAX_TAGS {
+        return Err(reject(OP_RESOLVE, "more than 10 tags"));
     }
     let p = LbReadPlan {
         plan: ReadPlanToken(w.plan),
@@ -1745,6 +1780,14 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
             .map(|e| UserMetadataEntry {
                 name: e.name,
                 value: e.value,
+            })
+            .collect(),
+        tags: w
+            .tags
+            .into_iter()
+            .map(|t| TagEntry {
+                key: t.key,
+                value: t.value,
             })
             .collect(),
     };

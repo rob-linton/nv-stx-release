@@ -133,4 +133,26 @@ impl<T: IdentityTypes<NodeId = [u8; 16]>> AdmissionSigner<T> {
         })
         .map_err(SignRefusal::Decision)
     }
+
+    /// Sign a revocation-feed message (SEAM-13 §3.16; WP-D3-17 task 2) with this member's key. The feed is no decision,
+    /// so no self-approval rule applies; its content type keeps it from ever verifying as one (§3.4 key 8).
+    ///
+    /// # Errors
+    /// `revocation::FeedError` for a message out of its shape or bounds, or a key that failed to sign.
+    pub fn sign_feed(
+        &self,
+        feed: &crate::revocation::RevocationFeed,
+    ) -> Result<Vec<u8>, crate::revocation::FeedError> {
+        crate::revocation::sign_feed(feed, |tbs| {
+            self.key
+                .sign(&self.rng, tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+    }
+
+    /// This member's ID.
+    pub fn member_id(&self) -> [u8; 16] {
+        self.member_id
+    }
 }

@@ -2,10 +2,25 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-06-locking-fencing.md`.
 //! Bodies arrive with the work packages that own this crate; so far [`time`], the trusted-time value types of
-//! §3.15.4 (SEAM-06 0.2), and its reporting-mode [`time::Evaluator`] (§3.15.1-§3.15.3, §3.15.6).
+//! §3.15.4 (SEAM-06 0.2), and its reporting-mode [`time::Evaluator`] (§3.15.1-§3.15.3, §3.15.6); the lock identity
+//! digest ([`identity`], §3.5); the lock token ([`token`], §3.8); and the writer-lock record with its acquire,
+//! heartbeat and release transitions ([`writer`], §3.6-§3.7, §3.11-§3.12).
 #![forbid(unsafe_code)]
 
+pub mod identity;
 pub mod time;
+pub mod token;
+pub mod writer;
+
+pub use identity::LockIdentity;
+pub use token::{
+    CheckedLockToken, LockToken, LockTokenHeader, LockTokenInvalid, LockTokenPayload, applies_to,
+    check_plaintext, decode_text, lock_token_fp, open, seal,
+};
+pub use writer::{
+    AcquireRequest, ClientSessionLabel, IdempotencyEntry, LkRefusal, LockAction, LockKind,
+    Transition, WriterLockRecord, WriterLockState, acquire, heartbeat, release,
+};
 
 pub use time::{
     BlockReason, Evaluator, InvertedInterval, MonotonicClock, QualifiedNow, SourceKind,

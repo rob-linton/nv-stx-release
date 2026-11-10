@@ -10,7 +10,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use serde::Deserialize;
 
@@ -59,6 +58,10 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    identity: Option<Identity>,
     /// D9-1b: the SEAM-19 bootstrap `[topology]` keys (SEAM-11 meaning), carried into the effective config as nv-stx8
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
@@ -72,7 +75,36 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
+    /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
+    /// (`exec::bench_ack::gate`).
+    #[cfg(feature = "bench-ack-before-publish")]
+    #[serde(default)]
+    bench_ack_before_publish: bool,
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
+    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
+    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
+    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default = "object_meta_one_sync_default")]
+    object_meta_one_sync: bool,
 }
+
+/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+#[cfg(feature = "bed-config-source")]
+fn object_meta_one_sync_default() -> bool {
+    true
+}
+
+/// The key of the bench ceiling switch (XO GO 8 November 2026).
+#[cfg(feature = "bench-ack-before-publish")]
+pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
+
+/// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
+/// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
+/// the unpublished ones before serving.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -87,6 +119,10 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D1-07 task 3, interim: the buckets bound to the gate (S3 bucket names). Absent: every bucket. Listed: only
+    /// these run `put.admit` and get `object.committed`; every other bucket takes the empty plan (INV-EXT-38).
+    #[serde(default)]
+    buckets: Option<Vec<String>>,
 }
 
 /// The key path of the development gate's table.
@@ -134,6 +170,19 @@ fn dev_gate(
     }))
 }
 
+/// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
+#[cfg(feature = "dev-gate")]
+fn dev_gate_buckets(
+    v: Option<&DevGateValues>,
+) -> Result<Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>, StorageConfigError> {
+    let Some(names) = v.and_then(|v| v.buckets.as_deref()) else {
+        return Ok(None);
+    };
+    crate::exec::gate_buckets::GateBuckets::parse(names)
+        .map(|g| Some(std::sync::Arc::new(g)))
+        .map_err(|rule| field(DEV_GATE_KEY, rule))
+}
+
 /// The key path of the per-namespace whole-object GET digest switch.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_digest_on";
@@ -159,14 +208,29 @@ struct NamespaceProfiles {
     /// default (`EngineLimits::DEFAULT.inline_max`).
     #[serde(default)]
     inline_max_bytes: Option<u64>,
+    /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
+    /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
+    /// changes.
+    #[serde(default)]
+    content_type_index: bool,
+    /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
+    /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
+    /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
+    /// always be released.
+    #[serde(default)]
+    writer_lock_acquire: bool,
 }
+
+/// The key path of the S4.6 writer-lock acquire switch.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -231,11 +295,171 @@ struct Metadata {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes";
 
-#[cfg(feature = "bed-file-identity")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[cfg(feature = "bed-file-identity")]
     files: IdentityFiles,
+    /// P3a of the product data path: `[identity.store]`, the product identity source ([`IdentityStore`]), in every
+    /// build. With `identity.files` it refuses (78).
+    #[serde(default)]
+    store: Option<StoreValues>,
+    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
+    /// consults no feed (as before).
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    feed: Option<FeedValues>,
+    /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
+    /// (§3.16 rule 3). Read only with `[identity.feed]`.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    max_clock_skew_s: Option<u64>,
+}
+
+/// `[identity.store]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreValues {
+    root_spki_sha256: String,
+    trust_bundle: String,
+    service_cert_chain: String,
+    key_store: String,
+    admission_result: String,
+}
+
+/// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
+/// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
+/// The bundle's held generation is not persisted yet (floor 0, a named residual). A start with it refuses (78,
+/// OD-LK-25) until SEAM-06 trusted time exists (P8).
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityStore {
+    /// `identity.store.root_spki_sha256` (64 hex digits): SHA-256 of the cluster identity root's DER SPKI.
+    pub(crate) root_spki_sha256: [u8; 32],
+    /// `identity.store.trust_bundle`: the signed §3.4 bundle.
+    pub(crate) trust_bundle: PathBuf,
+    /// `identity.store.service_cert_chain`: PEM, leaf first.
+    pub(crate) service_cert_chain: PathBuf,
+    /// `identity.store.key_store`: the role's `FileKeyStore` directory.
+    pub(crate) key_store: PathBuf,
+    /// `identity.store.admission_result`: storage's signed admission decision.
+    pub(crate) admission_result: PathBuf,
+}
+
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> {
+    const PIN: &str = "identity.store.root_spki_sha256";
+    let hex = v.root_spki_sha256.as_bytes();
+    if hex.len() != 64 {
+        return Err(field(PIN, "must be 64 hex digits"));
+    }
+    let mut root_spki_sha256 = [0u8; 32];
+    for (i, b) in root_spki_sha256.iter_mut().enumerate() {
+        *b = hex
+            .get(2 * i..2 * i + 2)
+            .and_then(|d| core::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 16).ok())
+            .ok_or_else(|| field(PIN, "must be 64 hex digits"))?;
+    }
+    Ok(IdentityStore {
+        root_spki_sha256,
+        trust_bundle: normalized_absolute(&v.trust_bundle, "identity.store.trust_bundle")?,
+        service_cert_chain: normalized_absolute(
+            &v.service_cert_chain,
+            "identity.store.service_cert_chain",
+        )?,
+        key_store: normalized_absolute(&v.key_store, "identity.store.key_store")?,
+        admission_result: normalized_absolute(
+            &v.admission_result,
+            "identity.store.admission_result",
+        )?,
+    })
+}
+
+/// `[identity.feed]` as written.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedValues {
+    verifier: String,
+    cluster_id: String,
+    #[serde(default)]
+    max_staleness_s: Option<u64>,
+}
+
+/// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
+/// and refuses, at its HELLO gate, an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) and any new session while
+/// the feed is stale (`ID_REVOCATION_FEED_STALE`, SEAM-13 §3.16 rule 3). Keys `identity.feed.*` and
+/// `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FeedConfig {
+    /// `identity.feed.verifier`: the verifier's `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
+    pub(crate) verifier: SocketAddr,
+    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
+    pub(crate) cluster_id: [u8; 16],
+    /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
+    pub(crate) max_staleness_ms: u64,
+    /// `identity.max_clock_skew_s` (default 300, 0-3600), in milliseconds.
+    pub(crate) max_skew_ms: u64,
+}
+
+/// SEAM-13 §3.25 defaults.
+#[cfg(feature = "bed-file-identity")]
+const FEED_MAX_STALENESS_S: u64 = 120;
+#[cfg(feature = "bed-file-identity")]
+const MAX_CLOCK_SKEW_S: u64 = 300;
+
+#[cfg(feature = "bed-file-identity")]
+fn feed_config(
+    f: Option<&FeedValues>,
+    skew: Option<u64>,
+) -> Result<Option<FeedConfig>, StorageConfigError> {
+    let Some(f) = f else {
+        return Ok(None);
+    };
+    let verifier: SocketAddr = f
+        .verifier
+        .parse()
+        .map_err(|_| field("identity.feed.verifier", "must be an IP:port literal"))?;
+    // SEAM-12 INV-NET-01: a named destination only
+    if verifier.ip().is_unspecified() || verifier.ip().is_multicast() || verifier.port() == 0 {
+        return Err(field(
+            "identity.feed.verifier",
+            "must name a unicast address and a port 1-65535",
+        ));
+    }
+    let hex = f.cluster_id.as_bytes();
+    let mut cluster_id = [0u8; 16];
+    if hex.len() != 32 {
+        return Err(field("identity.feed.cluster_id", "must be 32 hex digits"));
+    }
+    for (i, b) in cluster_id.iter_mut().enumerate() {
+        *b = core::str::from_utf8(&hex[2 * i..2 * i + 2])
+            .ok()
+            .and_then(|d| u8::from_str_radix(d, 16).ok())
+            .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
+    }
+    let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
+    if !(1..=3600).contains(&staleness) {
+        return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
+    }
+    let skew = skew.unwrap_or(MAX_CLOCK_SKEW_S);
+    if skew > 3600 {
+        return Err(field("identity.max_clock_skew_s", "0 to 3600"));
+    }
+    Ok(Some(FeedConfig {
+        verifier,
+        cluster_id,
+        max_staleness_ms: staleness * 1000,
+        max_skew_ms: skew * 1000,
+    }))
 }
 
 /// The bed's file-backed identity inputs (the lb's precedent: a file-backed SEAM-13 `CertResolver` for the bed and dev
@@ -302,6 +526,11 @@ pub(crate) struct StorageConfig {
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// P3a: the product identity source (`[identity.store]`); `None` when absent.
+    pub(crate) identity_store: Option<IdentityStore>,
+    /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) identity_feed: Option<FeedConfig>,
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
@@ -321,9 +550,25 @@ pub(crate) struct StorageConfig {
     /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
     #[cfg(feature = "bed-config-source")]
     pub(crate) inline_max: Option<u64>,
+    /// S4.2 slice (d): the content_type index consumer runs (`namespace_profiles.content_type_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) content_type_index: bool,
+    /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) writer_lock_acquire: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
+    /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) bench_ack_before_publish: bool,
+    /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) object_meta_one_sync: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -470,7 +715,7 @@ pub(crate) fn process_uids(key: &'static str) -> Result<ProcessIds, StorageConfi
 }
 
 /// What [`check_key_facts`] judges about a private file, read without following a symlink.
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyFileFacts {
     /// A regular file (a symlink is not).
@@ -486,7 +731,7 @@ pub(crate) struct KeyFileFacts {
 /// kernel overflow uid, this process runs in a user namespace that does not map it, where every owner the kernel
 /// reports (root's and this process's own included) reads as that same uid, so ownership cannot be established and the
 /// file is refused (fail closed).
-#[cfg(feature = "bed-file-identity")]
+#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 pub(crate) fn check_key_facts(
     f: KeyFileFacts,
     ids: ProcessIds,
@@ -589,6 +834,26 @@ fn parse_inner(
         }
     }
     #[cfg(feature = "bed-file-identity")]
+    let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
+    // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
+    #[cfg(feature = "bed-file-identity")]
+    let identity_store = match &v.identity.store {
+        Some(_) => {
+            return Err(field(
+                "identity.store",
+                "identity.store and identity.files together: name one identity source",
+            ));
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_store = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.store.as_ref())
+        .map(identity_store)
+        .transpose()?;
+    #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
         for (p, key) in [
@@ -685,6 +950,9 @@ fn parse_inner(
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        identity_store,
+        #[cfg(feature = "bed-file-identity")]
+        identity_feed,
         #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-config-source")]
@@ -697,8 +965,18 @@ fn parse_inner(
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
         inline_max,
+        #[cfg(feature = "bed-config-source")]
+        content_type_index: v.namespace_profiles.content_type_index,
+        #[cfg(feature = "bed-config-source")]
+        writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
+        #[cfg(feature = "bench-ack-before-publish")]
+        bench_ack_before_publish: v.bench_ack_before_publish,
+        #[cfg(feature = "bed-config-source")]
+        object_meta_one_sync: v.object_meta_one_sync,
         generation: eff.generation,
     })
 }

@@ -1105,6 +1105,8 @@ pub(crate) mod kms_audit {
                     node_id: node.to_vec(),
                     service: SERVICE.into(),
                     boot_epoch: 0,
+                    // a node-stream event: the producer is the node, never a console (per SEAM-18 §3.5)
+                    console_id: Vec::new(),
                 })),
             }),
             actor: Some(proto::Actor {

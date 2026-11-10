@@ -38,6 +38,35 @@ pub fn apply_instance_store_models(p: &mut RunPlan, models: Vec<String>) {
 /// Card clock offset bound after the lab clock step (LAB-RUNBOOK §5: "re-measure (≤ 2 s)").
 pub const CLOCK_BOUND_S: f64 = 2.0;
 
+/// The clock-offset verdict for a card reading `card_s` taken between the driver readings `t0` and `t1`. The card
+/// read happened somewhere inside `[t0, t1]`, so the midpoint alone can hide an offset as large as the round trip:
+/// it is Healthy only when both `|card - t0|` and `|card - t1|` are within `bound_s`, and Unhealthy otherwise. A
+/// round trip longer than the bound (or a driver clock that ran backwards) cannot show the offset is within it, so
+/// that is Unreachable (NoData), never Healthy.
+pub fn clock_verdict(card_s: f64, t0: f64, t1: f64, bound_s: f64) -> ProbeResult {
+    let rtt = t1 - t0;
+    if !card_s.is_finite() {
+        return ProbeResult::Unhealthy {
+            reason: "the card date is unreadable".into(),
+        };
+    }
+    if !(rtt.is_finite() && rtt >= 0.0 && rtt <= bound_s) {
+        return ProbeResult::Unreachable {
+            transport: format!("clock: the {rtt:.3} s round trip exceeds the {bound_s} s bound"),
+        };
+    }
+    let (a, b) = (card_s - t0, card_s - t1);
+    if a.abs() <= bound_s && b.abs() <= bound_s {
+        ProbeResult::Healthy {}
+    } else {
+        ProbeResult::Unhealthy {
+            reason: format!(
+                "card offset {a:.3} s from t0 and {b:.3} s from t1; the bound is {bound_s} s"
+            ),
+        }
+    }
+}
+
 fn default_heartbeat() -> f64 {
     5.0
 }
@@ -1485,7 +1514,7 @@ pub fn execute(
     let t0 = clock.epoch_s();
     let card = t.run_script("date +%s.%N\n");
     let t1 = clock.epoch_s();
-    let offset = card
+    let card_s = card
         .ok()
         .and_then(|o| {
             String::from_utf8_lossy(&o.stdout)
@@ -1493,14 +1522,13 @@ pub fn execute(
                 .parse::<f64>()
                 .ok()
         })
-        .map(|c| c - (t0 + t1) / 2.0);
-    x.card_offset_s = offset;
-    x.pre.push(match offset {
-        Some(o) => probe(
-            "clock-offset",
-            o.abs() <= CLOCK_BOUND_S,
-            format!("card offset {o:.3} s"),
-        ),
+        .filter(|c| c.is_finite());
+    x.card_offset_s = card_s.map(|c| c - (t0 + t1) / 2.0);
+    x.pre.push(match card_s {
+        Some(c) => ProbeRecord {
+            name: "clock-offset".into(),
+            result: clock_verdict(c, t0, t1, CLOCK_BOUND_S),
+        },
         None => probe("clock-offset", false, "card date unreadable".into()),
     });
     // WP-D0-03 tasks 1 and 2: the target must be the pinned one, and its own health probes must pass, before anything
@@ -2275,6 +2303,31 @@ mod tests {
     use crate::evidence::validate;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    // XO-raised HIGH on #1567: the runner's clock-offset probe judged only the midpoint, so a 4 s round trip with the
+    // card 3.5 s off t0 read Healthy. Both ends must be within the bound; a round trip over it is NoData.
+    #[test]
+    fn the_clock_verdict_checks_both_ends_and_refuses_a_long_round_trip() {
+        let b = CLOCK_BOUND_S;
+        let unreachable = |r: &ProbeResult| matches!(r, ProbeResult::Unreachable { .. });
+        let unhealthy = |r: &ProbeResult| matches!(r, ProbeResult::Unhealthy { .. });
+        assert!(unreachable(&clock_verdict(1003.5, 1000.0, 1004.0, b)));
+        assert!(unreachable(&clock_verdict(1001.0, 1001.0, 1000.0, b)));
+        assert!(!matches!(
+            clock_verdict(1005.5, 1000.0, 1004.0, b),
+            ProbeResult::Healthy {}
+        ));
+        assert!(unhealthy(&clock_verdict(1002.4, 1000.0, 1001.5, b)));
+        assert!(unhealthy(&clock_verdict(f64::NAN, 1000.0, 1000.1, b)));
+        assert!(matches!(
+            clock_verdict(1001.0, 1000.0, 1001.5, b),
+            ProbeResult::Healthy {}
+        ));
+        assert!(matches!(
+            clock_verdict(1000.0, 1000.0, 1000.0, b),
+            ProbeResult::Healthy {}
+        ));
+    }
 
     pub(crate) fn plan() -> RunPlan {
         serde_json::from_value(serde_json::json!({

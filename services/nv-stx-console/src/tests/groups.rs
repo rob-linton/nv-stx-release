@@ -10,11 +10,13 @@
 //! - DELETE: refused while a device names the group (`CON_TARGET_INELIGIBLE`, 409, nothing written); allowed once the
 //!   device's PATCH removes it.
 //! - DURABILITY: a reopened store has the same groups, and a deleted one stays gone.
-//! - AUDIT: one `con.device_group.changed` (action 29) per accepted write, none for a refusal.
+//! - AUDIT: one C1 `con.device_group.changed` (action 29) per accepted write, none for a refusal: the administrator
+//!   (in its session) as the actor, the group as the target and the change in `ConDeviceGroupChanged`.
 
 use std::net::SocketAddr;
 
 use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_types::id::{DeviceGroupId, NodeId, PrincipalId};
 
 use super::dev::device;
@@ -22,7 +24,7 @@ use super::enroll::{get, post, val};
 use super::{PASSWORD, ask, client, code, login};
 use crate::api::groups::{AUDIT_DEVICE_GROUP_CHANGED, DEVICE_GROUPS_PATH, MAX_DEVICE_GROUPS};
 use crate::store::groups::DeviceGroup;
-use crate::store::tests::scratch;
+use crate::store::tests::{c1_view, scratch};
 use crate::store::{ConsoleStore, JOURNAL_FILE, Rec, TxnError};
 use crate::{TLS_CERT_FILE, init, prepare};
 
@@ -91,19 +93,38 @@ fn device_groups_are_admin_written_read_only_read_and_never_deleted_under_a_devi
         );
         let ask = |r: String| ask(&c, addr, r);
         let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        // each C1 record of a group write: (kind, change code, group, action, actor, actor's session present)
         let audits = || {
-            held.store()
-                .read(|e| {
-                    e.audit
-                        .iter()
-                        .filter(|r| r.kind == AUDIT_DEVICE_GROUP_CHANGED)
-                        .map(|r| (r.outcome.clone(), r.action))
-                        .collect::<Vec<_>>()
-                })
+            let kind = nv_stx_telemetry::audit::kinds::lookup(AUDIT_DEVICE_GROUP_CHANGED)
                 .unwrap()
+                .name;
+            assert_eq!(kind, "con.device_group.changed");
+            held.store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.kind == kind)
+                .map(|a| {
+                    // the group is the target, in the system scope, never a node's
+                    assert_eq!((a.resource_kind.as_str(), a.node.as_deref()), ("console_device_group", None), "{a:?}");
+                    let change = match a.event.details.as_ref().and_then(|d| d.details.as_ref()) {
+                        Some(Details::ConDeviceGroupChanged(x)) => x.change,
+                        other => panic!("details {other:?}"),
+                    };
+                    let group = DeviceGroupId::from_bytes(<[u8; 16]>::try_from(&a.resource_id[..]).unwrap())
+                        .unwrap()
+                        .to_text();
+                    (a.kind, change, group, a.action, a.principal, a.session.is_some())
+                })
+                .collect::<Vec<_>>()
         };
         let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
         let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let admin_id = val(&body)["session"]["principal"]["principal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(PrincipalId::parse_text(&admin_id).is_ok(), "{body}");
         let item = |gp: &str| format!("{DEVICE_GROUPS_PATH}/{gp}");
 
         // a read-only administrator who can act (its must_change cleared, so only its role refuses it)
@@ -287,13 +308,16 @@ fn device_groups_are_admin_written_read_only_read_and_never_deleted_under_a_devi
         assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
 
         // AUDIT: create lab, create prod, rename, delete; none for the refusals
+        // (change codes: 1 created, 2 renamed, 3 deleted; every one by root-admin in its session)
+        let by = || Some(admin_id.clone());
+        let kind = "con.device_group.changed";
         assert_eq!(
             audits(),
             vec![
-                (format!("created:{gp}"), Some(29)),
-                (format!("created:{prod}"), Some(29)),
-                (format!("renamed:{gp}"), Some(29)),
-                (format!("deleted:{gp}"), Some(29)),
+                (kind, 1, gp.clone(), 29, by(), true),
+                (kind, 1, prod.clone(), 29, by(), true),
+                (kind, 2, gp.clone(), 29, by(), true),
+                (kind, 3, gp.clone(), 29, by(), true),
             ]
         );
         server.abort();

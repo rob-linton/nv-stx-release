@@ -17,6 +17,18 @@
 //! agent's identity is made by `DevRoot::issue_agent_identity`, the function the agent's `DevMode` calls at mode entry.
 //! The own-node refusal on the service path is the signer's (no device decision for the verifier's own node can
 //! exist): `crates/nv-stx-identity/tests/ct_id_06_41_signer.rs`, `ct_id_06_41_signer_refuses_a_service_decision_...`.
+//!
+//! Slice (a) (the revocation feed, SEAM-13 §3.16, WP-D3-17 task 2). ALLOW: the agent session's snapshot verifies under
+//! the published member key and installs in a `RevocationView`; `WatchRevocations` sends a heartbeat, then the delta of
+//! the next admission. DENY: after a second `kms` admission of the same node, `RevocationView::verify_decision` refuses
+//! the first decision with `ID_ADMISSION_REVOKED` (PRESERVE: the second verifies); a feed no current member key signed;
+//! a delta whose base is not the held generation; the feed on the `MK` session. An unknown or reserved subject code is
+//! the identity unit test `an_unknown_or_unsupported_subject_is_refused_never_skipped` (this server never emits one).
+//!
+//! `serve` exists only with the feature `dev-host-verifier` (operator ruling q74 (c)), so this file is compiled only
+//! there: `cargo test -p nv-stx-verifier --features dev-host-verifier`, or ci's `--all-features` feature-package step.
+//! The default build's refusal is `tests/serve_refused_without_dev_host_verifier.rs`.
+#![cfg(feature = "dev-host-verifier")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -37,7 +49,7 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair
 use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message, svc_pop_message};
 use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain};
 use nv_stx_identity::decision::{
-    DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
+    DecisionError, DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
 };
 use nv_stx_identity::evidence::EvidenceFormat;
 use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
@@ -45,11 +57,12 @@ use nv_stx_identity::evidence::wire::decode_challenge;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
+use nv_stx_identity::revocation::{FeedError, RevocationView, Subject, verify_feed};
 use nv_stx_identity::tls::mgmt::{KeyStoreTlsKey, MgmtPin};
 use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
 use nv_stx_identity::verifier_rpc::{
-    FrameHeader, HEADER_LEN, Message, OpenChallengeRequest, ServiceAdmissionRequest, decode_body,
-    encode_frame,
+    FrameHeader, GetRevocationSnapshotRequest, HEADER_LEN, Message, OpenChallengeRequest,
+    ServiceAdmissionRequest, WatchRevocationsRequest, decode_body, encode_frame,
 };
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
@@ -148,6 +161,7 @@ struct Run {
     member_id: [u8; 16],
     member_public: Vec<u8>,
     trust_domain: String,
+    feed_cluster: [u8; 16],
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -172,6 +186,7 @@ fn read_run_file(path: &Path, server: &mut Server) -> Run {
                 member_id: unhex(&get("member_id")).try_into().unwrap(),
                 member_public: unhex(&get("member_public_key")),
                 trust_domain: get("trust_domain"),
+                feed_cluster: unhex(&get("feed_cluster_id")).try_into().unwrap(),
             };
         }
         if let Some(status) = server.0.try_wait().unwrap() {
@@ -197,6 +212,11 @@ async fn connect(run: &Run, root: &DevRoot, card: &Card) -> std::io::Result<TlsS
 async fn call(s: &mut TlsStream<TcpStream>, id: u64, msg: &Message) -> std::io::Result<Message> {
     s.write_all(&encode_frame(id, msg).unwrap()).await?;
     s.flush().await?;
+    recv(s, id).await
+}
+
+/// The next frame on `s`, which must answer request `id`.
+async fn recv(s: &mut TlsStream<TcpStream>, id: u64) -> std::io::Result<Message> {
     let mut head = [0u8; HEADER_LEN];
     s.read_exact(&mut head).await?;
     let h = FrameHeader::decode(&head).unwrap();
@@ -294,6 +314,8 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             .arg(&assoc)
             .arg("--run-file")
             .arg(&run_file)
+            .arg("--heartbeat-ms")
+            .arg("200")
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -496,6 +518,218 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             }
         };
         assert!(refused, "a kms leaf must not act as the card's agent");
+
+        // ---- Slice (a): the revocation feed (SEAM-13 §3.16, WP-D3-17 task 2), read through the consumer product path
+        // (`verify_feed`, `RevocationView::apply`, `RevocationView::verify_decision`).
+        let feed_of = |m: Message| match m {
+            Message::RevocationFeed(f) => f.feed,
+            other => panic!("expected a feed message, got {other:?}"),
+        };
+        let snapshot = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        // ALLOW: the agent session's snapshot verifies under the published member key and installs in a view.
+        let first = feed_of(call(&mut a, 20, &snapshot).await.unwrap());
+        let (f1, by) = verify_feed(&first, &members).unwrap();
+        assert_eq!((f1.base_generation, by), (0, run.member_id));
+        let mut view = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        let g1 = view
+            .apply(&first, &members)
+            .expect("a consumer installs the member-signed snapshot");
+        // PRESERVE: the kms decision is not revoked by its own admission's entry.
+        view.verify_decision(&sd.decision, &sctx)
+            .expect("the current kms decision verifies through the view");
+
+        // Watch from what the view holds: a heartbeat first (nothing new), then the next admission's delta.
+        let mut w = connect_as(&run, &root, Arc::clone(&agent)).await.unwrap();
+        let watch = Message::WatchRevocations(WatchRevocationsRequest {
+            from_generation: g1,
+        });
+        w.write_all(&encode_frame(30, &watch).unwrap())
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let hb = next_feed(&mut w, 30).await;
+        let (hf, _) = verify_feed(&hb, &members).unwrap();
+        assert!(
+            hf.heartbeat && hf.entries.is_empty() && hf.base_generation == g1,
+            "{hf:?}"
+        );
+        assert_eq!(view.apply(&hb, &members).unwrap(), g1);
+
+        // A second admission for the same (node, kms).
+        let reply = call(&mut a, 21, &ask(&ServiceKey::new(), kms, kms, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(sd2) = reply else {
+            panic!("expected a service decision, got {reply:?}");
+        };
+        let leaf2 = CertificateDer::from(sd2.chain[0].clone());
+        let sctx2 = VerifyContext {
+            presented_spki_sha256: Some(leaf_spki_sha256(leaf2.as_ref()).unwrap()),
+            ..sctx
+        };
+        // The watch delivers the delta (any heartbeat before it applies as well).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (delta, df) = loop {
+            assert!(Instant::now() < deadline, "no delta within 5 s");
+            let m = next_feed(&mut w, 30).await;
+            let (f, _) = verify_feed(&m, &members).unwrap();
+            view.apply(&m, &members)
+                .expect("each watched message extends the view");
+            if !f.heartbeat {
+                break (m, f);
+            }
+        };
+        assert_eq!(df.base_generation, g1);
+        let g2 = view.generation().unwrap();
+        assert!(g2 > g1 && df.generation == g2);
+
+        // PRESERVE: the second decision verifies through the view, and its generation is the entry's bound.
+        let sv2 = view
+            .verify_decision(&sd2.decision, &sctx2)
+            .expect("the re-admitted decision verifies");
+        assert!(df.entries.iter().any(|e| matches!(
+            e.subject,
+            Subject::Service { node_id, role, below_generation, .. }
+                if node_id == card.node_bytes()
+                    && role == u64::from(kms.code())
+                    && below_generation == sv2.decision.common.generation
+        )));
+        // DENY: the first decision is refused on the product path; without the view it still verifies, so the
+        // refusal is the feed's.
+        let e = view.verify_decision(&sd.decision, &sctx).unwrap_err();
+        assert_eq!(
+            (e, e.code().as_str()),
+            (DecisionError::Revoked, "ID_ADMISSION_REVOKED")
+        );
+        assert!(verify_decision(&sd.decision, &sctx).is_ok());
+
+        // A consumer that starts from the new snapshot reaches the same verdicts.
+        let mut fresh = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        let latest = feed_of(call(&mut a, 22, &snapshot).await.unwrap());
+        assert_eq!(fresh.apply(&latest, &members).unwrap(), g2);
+        assert_eq!(
+            fresh.verify_decision(&sd.decision, &sctx).unwrap_err(),
+            DecisionError::Revoked
+        );
+        fresh.verify_decision(&sd2.decision, &sctx2).unwrap();
+        // DENY: the delta again, to a view already at its generation (its base_generation is not the held one).
+        let e = fresh.apply(&delta, &members).unwrap_err();
+        assert_eq!(
+            (e.clone(), e.code().as_str()),
+            (FeedError::NotNext, "ID_REVOCATION_FEED_STALE")
+        );
+        assert_eq!(fresh.generation(), Some(g2));
+        // DENY: a feed no current member key signed (the consumer's member set holds another key for this member).
+        let impostor = ServiceKey::new().point();
+        let others = [MemberKey {
+            member_id: run.member_id,
+            public_key: &impostor,
+        }];
+        let mut v3 = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        assert_eq!(
+            v3.apply(&latest, &others).unwrap_err(),
+            FeedError::UnknownSigner
+        );
+        assert_eq!(v3.generation(), None, "a refused feed installs nothing");
+        // DENY: the MK session may not read the feed (INV-ID-44: it may only open challenges and submit evidence).
+        let r = call(&mut s, 9, &snapshot).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        let r = call(&mut s, 10, &watch).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+
+        // ---- S4.17 (a1), XO ruling (2): the lb's and storage's `svc` leaves read the feed, and only the feed.
+        for role in [ServiceRole::Lb, ServiceRole::Storage] {
+            let mut r = connect_as(&run, &root, role_leaf(&root, &card.node, role))
+                .await
+                .unwrap();
+            // ALLOW: the snapshot, verified as any consumer does.
+            let snap = feed_of(call(&mut r, 1, &snapshot).await.unwrap());
+            let mut rv = RevocationView::new(&run.trust_domain, run.feed_cluster);
+            assert_eq!(rv.apply(&snap, &members).unwrap(), g2, "{role:?}");
+            // DENY: a feed reader is not the agent: no service admission, no challenge.
+            let m = call(&mut r, 2, &ask(&ServiceKey::new(), kms, kms, &d.decision))
+                .await
+                .unwrap();
+            assert_eq!(refusal_code(&m), "ID_ROLE_MISMATCH", "{role:?}");
+            let m = call(&mut r, 3, &open(card.node_bytes())).await.unwrap();
+            assert_eq!(refusal_code(&m), "ID_ROLE_MISMATCH", "{role:?}");
+        }
+        // DENY: any other `svc` role of the associated card (here `kms`) is no feed reader: the handshake admits no
+        // such caller, so no feed message reaches it.
+        let refused =
+            match connect_as(&run, &root, role_leaf(&root, &card.node, ServiceRole::Kms)).await {
+                Err(_) => true,
+                Ok(mut x) => !matches!(
+                    call(&mut x, 1, &snapshot).await,
+                    Ok(Message::RevocationFeed(_))
+                ),
+            };
+        assert!(refused, "a kms leaf must not read the feed");
+
+        // ---- Review MED-4: a retry of RequestServiceAdmission (same node, role and service key) returns the stored
+        // decision and appends no entry; a new key is a new admission.
+        let k = ServiceKey::new();
+        let st = ServiceRole::Storage;
+        let first = call(&mut a, 40, &ask(&k, st, st, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(first) = first else {
+            panic!("expected a service decision, got {first:?}");
+        };
+        let at = |m: Message| verify_feed(&feed_of(m), &members).unwrap().0.generation;
+        let g_first = at(call(&mut a, 41, &snapshot).await.unwrap());
+        let retry = call(&mut a, 42, &ask(&k, st, st, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(retry) = retry else {
+            panic!("expected the stored decision, got {retry:?}");
+        };
+        assert_eq!(
+            (&retry.decision, &retry.chain),
+            (&first.decision, &first.chain),
+            "the retry returns the same decision and leaf"
+        );
+        assert_eq!(
+            at(call(&mut a, 43, &snapshot).await.unwrap()),
+            g_first,
+            "no new entry"
+        );
+        // PRESERVE: another key for the same (node, role) is a re-admission with its own entry.
+        let other = call(&mut a, 44, &ask(&ServiceKey::new(), st, st, &d.decision))
+            .await
+            .unwrap();
+        assert!(matches!(other, Message::ServiceDecision(ref o) if o.decision != first.decision));
+        assert!(at(call(&mut a, 45, &snapshot).await.unwrap()) > g_first);
+
+        // ---- Review MED-1: watches hold their own slots. More watches than the 32 request slots stay open, and a
+        // new request session is still served beside them.
+        let mut watches = Vec::new();
+        for i in 0..33u64 {
+            let mut x = connect_as(&run, &root, role_leaf(&root, &card.node, ServiceRole::Lb))
+                .await
+                .unwrap();
+            let wm = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
+            x.write_all(&encode_frame(100 + i, &wm).unwrap())
+                .await
+                .unwrap();
+            x.flush().await.unwrap();
+            // its first message (the snapshot it needs) shows it became a watch
+            next_feed(&mut x, 100 + i).await;
+            watches.push(x);
+        }
+        let mut late = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_as(&run, &root, Arc::clone(&agent)),
+        )
+        .await
+        .expect("a request session is accepted beside 33 watches")
+        .unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(5), call(&mut late, 1, &snapshot))
+            .await
+            .expect("and served")
+            .unwrap();
+        assert!(matches!(m, Message::RevocationFeed(_)), "{m:?}");
+        drop(watches);
     });
 }
 
@@ -597,6 +831,18 @@ fn verifier_serve_without_admitted_time_refuses_and_is_not_ready() {
         let reply = call(&mut h, 2, &bundle(&card, &challenge)).await.unwrap();
         assert!(matches!(reply, Message::Decision(_)), "{reply:?}");
     });
+}
+
+/// The next feed message on a watched session, within 5 s.
+async fn next_feed(w: &mut TlsStream<TcpStream>, id: u64) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(5), recv(w, id))
+        .await
+        .expect("a watched session sends within 5 s")
+        .unwrap()
+    {
+        Message::RevocationFeed(f) => f.feed,
+        other => panic!("expected a feed message, got {other:?}"),
+    }
 }
 
 /// A service's key: an aws-lc-rs P-256 key, as a role's key store holds it.
