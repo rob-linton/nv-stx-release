@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_fallback, versioned_buckets,
+    single_node_fallback, versioned_buckets, writer_lock_multi_node_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -45,6 +45,20 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(true, Some(MARKER)).unwrap().is_some());
     assert!(gate(false, None).unwrap().is_none());
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
+}
+
+/// S6.25 slice 1 is single-node: a lock fences only its own node's answered PUTs. DENY: writer-lock acquire on, with
+/// one-sync on and more than one storage node, sends the whole process to two-sync, on its own (it holds when q90
+/// removes the single-node rule). PRESERVE: one storage node keeps one-sync (slice 1's per-key read and fence), and so
+/// does acquire off or one-sync off.
+#[test]
+fn s625_writer_lock_acquire_on_more_than_one_node_falls_back_to_two_sync() {
+    for holders in [2, 3, 64] {
+        assert!(writer_lock_multi_node_fallback(true, true, holders));
+    }
+    assert!(!writer_lock_multi_node_fallback(true, true, 1));
+    assert!(!writer_lock_multi_node_fallback(true, false, 2));
+    assert!(!writer_lock_multi_node_fallback(false, true, 2));
 }
 
 /// Option (A)'s single-node rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: the switch on with more
