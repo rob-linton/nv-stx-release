@@ -6,6 +6,8 @@
 //! D36 WP-D0-14 S2-min-a adds `authority`: `TikvAuthority`, the SEAM-03 0.11 §3.7a `MetadataAuthority`/`GuardedTxn`
 //! subset over that client.
 //! D36 D12 part 2a adds `lb_adapter`: the nv-stx-lb metadata adapter server (SEAM-03 §3.16), `LookupCredential` first.
+//! S1.23 P3b-2: storage's exec reads (`lb_adapter::exec_reads`) and its crash-replay reads (`TikvAuthority`'s
+//! `head_generations`, `bucket_versioning`, `current_ts` and `sweep_locks`) are in every build, no longer bed only.
 //! Bucket ops PR2b adds `bucket_admin`: CreateBucket and DeleteBucket metadata (SEAM-03 0.32 §3.6.1).
 //! The XO's Q1 (b) ruling (SEAM-03 0.21, OD-MD-29) adds `bed_source`, the bed-only metadata source, behind the
 //! `bed-config-source` feature. C1's in-language proof: in a build without the feature the module does not exist, so

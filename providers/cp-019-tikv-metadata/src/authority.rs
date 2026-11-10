@@ -1102,8 +1102,7 @@ pub struct TikvPolicySnapshot {
 
 enum SnapSrc {
     Tikv(Box<tikv_client::Snapshot>),
-    // built only by the bed's held GET (exec_reads)
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    // built only by storage's held GET (exec_reads)
     Leased {
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
         leases: std::sync::Arc<crate::read_lease::ReadLeases>,
@@ -1113,7 +1112,6 @@ enum SnapSrc {
 
 impl TikvPolicySnapshot {
     /// S6 B1: the snapshot of a live leased entry (storage's held GET only).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn leased(
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
         leases: std::sync::Arc<crate::read_lease::ReadLeases>,
@@ -1355,9 +1353,8 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
-/// BED ONLY: one lock of a lock census ([`TikvAuthority::bed_sweep_locks`]): key classes and numbers, never key bytes
-/// (SEAM-18, INV-MD-41).
-#[cfg(feature = "bed-config-source")]
+/// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
+/// INV-MD-41).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CensusLock {
     /// TiKV `Op` (0 Put, 1 Del, 2 Lock, 3 Rollback, 4 Insert, 5 PessimisticLock, 6 CheckNotExists).
@@ -1378,8 +1375,7 @@ pub struct CensusLock {
     pub secondaries: usize,
 }
 
-/// BED ONLY: what one lock sweep ([`TikvAuthority::bed_sweep_locks`]) saw and left.
-#[cfg(feature = "bed-config-source")]
+/// What one lock sweep ([`TikvAuthority::sweep_locks`]) saw and left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockSweep {
     /// The timestamp the sweep scanned up to: only locks of transactions started at or before it are seen.
@@ -1392,11 +1388,9 @@ pub struct LockSweep {
 
 /// The largest stored ObjectHead `0x10` value a batch read is sized for (a head carries IDs, a summary and a root
 /// reference; a larger answer would only make the batch read fail, never pass).
-#[cfg(feature = "bed-config-source")]
 const HEAD_VALUE_MAX: usize = 4 * 1024;
 
 /// The most locks one sweep scan lists.
-#[cfg(feature = "bed-config-source")]
 const SWEEP_SCAN_LIMIT: u32 = 4096;
 
 /// CP-019's `MetadataAuthority` (§3.7a) over one TiKV/PD deployment.
@@ -1450,16 +1444,16 @@ fn one_pc_allowed(declined_ms: u64, now_ms: u64) -> bool {
     declined_ms == 0 || now_ms.saturating_sub(declined_ms) >= ONE_PC_HOLD_MS
 }
 
-#[cfg(feature = "bed-config-source")]
 impl TikvAuthority {
-    /// BED ONLY (the bench (A) crash replay's fast classification, XO 9 November 2026): the current generation of each
+    /// Storage's crash replay's fast classification (the bench (A) crash replay, XO 9 November 2026; every build since
+    /// S1.23 P3b-2): the current generation of each
     /// `(bucket, key)` head of `scope`, all read at ONE snapshot timestamp; `None` for an absent head, one a lock holds
     /// at that timestamp (never read, never waited for), or one whose current is not a generation. Every value passes the §3.5 owner check (`decode_record`).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` or the key codec's for a bad key; the metadata store's for a failed read; the value codec's
     /// for a head that does not decode. One error answers the whole call (the caller then takes the slow path).
-    pub async fn bed_head_generations(
+    pub async fn head_generations(
         &self,
         scope: &NamespaceScope,
         keys: &[(BucketId, nv_stx_types::name::ObjectKey)],
@@ -1563,13 +1557,13 @@ impl TikvAuthority {
             .collect()
     }
 
-    /// BED ONLY (option (A)'s versioning rule, XO 9 November 2026): the `versioning` state of every bucket of `scope`,
+    /// Option (A)'s versioning rule (XO 9 November 2026; every build since S1.23 P3b-2): the `versioning` state of every bucket of `scope`,
     /// read at one snapshot over the namespace's BucketRecord `0x03` rows, each through [`decode_record`] (the §3.5
     /// owner check). More than 4,096 buckets is `MD_BOUND_EXCEEDED`, never a short answer.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
-    pub async fn bed_bucket_versioning(
+    pub async fn bucket_versioning(
         &self,
         scope: &NamespaceScope,
     ) -> Result<Vec<(Vec<u8>, i32)>, MdError> {
@@ -1597,11 +1591,11 @@ impl TikvAuthority {
             .collect()
     }
 
-    /// BED ONLY: one fresh TSO (the bound a later [`TikvAuthority::bed_sweep_locks`] scans up to).
+    /// One fresh TSO (the bound a later [`TikvAuthority::sweep_locks`] scans up to).
     ///
     /// # Errors
     /// The metadata store's.
-    pub async fn bed_timestamp(&self) -> Result<u64, MdError> {
+    pub async fn current_ts(&self) -> Result<u64, MdError> {
         Ok(self
             .client
             .current_timestamp()
@@ -1610,7 +1604,8 @@ impl TikvAuthority {
             .version())
     }
 
-    /// BED ONLY (the bench (A) crash replay's lock sweep, XO 9 November 2026): every lock of `scope`'s key range of a
+    /// Storage's crash replay's lock sweep (the bench (A) crash replay, XO 9 November 2026; every build since S1.23
+    /// P3b-2): every lock of `scope`'s key range of a
     /// transaction started at or before `upto` (a fresh TSO when `None`) is handed to the client's reader resolution
     /// (`TransactionClient::resolve_locks`, one pass, no wait), then the range is scanned again. The reader path never
     /// rolls back an unexpired lock: a live transaction's lock is left and listed in `left`; only a lock whose
@@ -1619,7 +1614,7 @@ impl TikvAuthority {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; the metadata store's for a failed scan or resolution.
-    pub async fn bed_sweep_locks(
+    pub async fn sweep_locks(
         &self,
         scope: &NamespaceScope,
         upto: Option<u64>,
@@ -1646,6 +1641,10 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let before = census(&found, &start, &end);
+        // SEAM-03 §3.14 (S1.23 P3b-2, now in every build): reader resolution only, the client's
+        // `transaction::resolve_locks`, the very function every snapshot read runs when it meets a lock
+        // (`request::plan` ResolveLock); never the forced GC `cleanup_locks`, which `cleanup_locks_guard` keeps out of
+        // every function that is not the GC's or bed-only
         if !found.is_empty() {
             let now = self
                 .client
@@ -1671,7 +1670,6 @@ impl TikvAuthority {
 }
 
 /// The census of `locks` scanned over `[start, end)`: key classes and numbers, never key bytes.
-#[cfg(feature = "bed-config-source")]
 fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec<CensusLock> {
     let inside = |k: &[u8]| k >= start && k < end;
     let class = |k: &[u8]| {

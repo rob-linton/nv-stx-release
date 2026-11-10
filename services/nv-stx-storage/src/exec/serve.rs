@@ -877,7 +877,7 @@ impl DataSink for ExecHost {
                             // before any write is served (`replay_write_gate`); S6.22 slice A retired the skew guard, so
                             // a start with no TSO is a failed attempt, retried: never served unseeded (slice A review MED-1)
                             let upto = Some(super::bench_ack::seed_commit_clock(
-                                self.rt.block_on(self.meta.authority().bed_timestamp()),
+                                self.rt.block_on(self.meta.authority().current_ts()),
                             )?);
                             let scopes =
                                 self.bench_replay(pool.store(), &allocations, upto, quarantine)?;

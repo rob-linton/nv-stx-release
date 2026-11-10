@@ -382,7 +382,7 @@ pub(crate) async fn build(
         // gate with no bucket read
         let namespaces = source.namespaces();
         for ns in &namespaces {
-            match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bed_bucket_versioning(ns)).await {
+            match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bucket_versioning(ns)).await {
                 Ok(Ok(v)) => states.extend(v),
                 Ok(Err(e)) => {
                     one_sync_fallback.process = Some(format!(

@@ -702,7 +702,7 @@ impl ReplayPort for MdReplay {
         settle_until_clear(
             &mut || {
                 self.rt
-                    .block_on(self.meta.authority().bed_sweep_locks(scope, Some(upto)))
+                    .block_on(self.meta.authority().sweep_locks(scope, Some(upto)))
                     .map(|s| (s.before.len(), s.left.len()))
             },
             &mut std::thread::sleep,
@@ -753,7 +753,7 @@ impl ReplayPort for MdReplay {
         keys: &[(BucketId, ObjectKey)],
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
         self.rt
-            .block_on(self.meta.authority().bed_head_generations(scope, keys))
+            .block_on(self.meta.authority().head_generations(scope, keys))
     }
 }
 
@@ -762,7 +762,7 @@ impl ReplayPort for MdReplay {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const SWEEP_SETTLE: std::time::Duration = std::time::Duration::from_secs(21);
 
-/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `bed_sweep_locks`, the reader
+/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `sweep_locks`, the reader
 /// resolution: never a rollback of an unexpired lock), logged as a summary and, for the locks it left, per-lock lines
 /// (at most 32), never key bytes. A failed sweep is logged; it never stops the data path (a reader resolves what it
 /// meets itself).
@@ -775,7 +775,7 @@ pub(crate) fn lock_sweep(
     phase: &'static str,
 ) {
     let started = std::time::Instant::now();
-    match rt.block_on(meta.authority().bed_sweep_locks(scope, Some(upto))) {
+    match rt.block_on(meta.authority().sweep_locks(scope, Some(upto))) {
         Ok(s) => {
             for l in s.left.iter().take(32) {
                 tracing::warn!(
