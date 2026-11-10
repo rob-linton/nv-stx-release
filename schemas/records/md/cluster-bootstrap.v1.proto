@@ -1,0 +1,23 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (P9 9b-1): the administrative ClusterBootstrap `0x2B` latch (`schema_id` 0x0324, a pilot
+// allocation in MD's 0x03xx range; `schema_version` 1), system scope, tuple none: key `01 20 00 2B`. The cluster's one
+// first-tenant bootstrap: written once, insert-if-absent, by storage's T1 after the signed statement verified, and
+// never mutated or deleted. A second statement whose payload digest differs is refused (MD_CONFLICT) and writes
+// nothing; the same digest resumes with the latched IDs. The latch is T1's own reconcile marker: `commit_id` is the
+// CommitId of the transaction that wrote it (nv-stx5's SEAM-03 ruling, Q2). Decode rules R1, R2 and R4 (§3.6.11);
+// every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero (system scope, INV-MD-05). Field numbers
+// are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0324, administrative family 0x2B.
+message ClusterBootstrap {
+  bytes statement_digest = 1;  // SHA-256 of the signed bootstrap statement's payload (nv-stx-identity
+                               // `VerifiedBootstrap::payload_digest`), 32 B, never all-zero
+  bytes tenant_id = 2;         // the first TenantId (SEAM-02 0x0001), 16 B, never all-zero
+  bytes namespace_id = 3;      // its first NamespaceId (SEAM-02 0x0002), 16 B, never all-zero
+  bytes commit_id = 4;         // the CommitId of the writing transaction, 16 B, never all-zero
+}

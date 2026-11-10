@@ -526,8 +526,9 @@ pub(crate) fn read_inherited_fd_into(
     //     becomes one, so nothing here or elsewhere closes `fd`.
     //   bounds: `fd >= 3` (not -1 and not stdio) and open in this process's descriptor table, checked just above.
     //   aliasing: `CLAIMED_FDS` admits each number once per process, so no second borrow of `fd` is made through this
-    //     module; the only caller is the single-threaded `backup` CLI, before it holds any descriptor of its own or
-    //     starts a thread, so no descriptor of its own can have been given this number.
+    //     module; the only callers are the single-threaded `backup` CLI and `serve` start (before its runtime), each
+    //     before it holds any descriptor of its own or starts a thread, so no descriptor of its own can have been
+    //     given this number.
     //   lifetime: the borrow is used only by the `F_GETFD` check and the read loop below and does not leave this
     //     function; `fd` stays open meanwhile because nothing in the process owns or closes it.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
