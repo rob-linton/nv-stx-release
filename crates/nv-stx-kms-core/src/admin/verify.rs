@@ -10,16 +10,17 @@
 //!
 //! Order (the first refusal wins, and nothing is returned for any refusal):
 //! 1. strict decode of the request (`nv_stx_kms_proto::admin::decode_request`): size cap, canonical protobuf, every
-//!    field rule, the op carried (0x0225 only), a missing assertion refused here; op 0x0225 must be namespace-scoped
-//!    (§3.19 op table) ([`AdminRefusal::Request`]);
+//!    field rule, the op carried (0x0225 or 0x0222), a missing assertion refused here; both ops must be
+//!    namespace-scoped (§3.19 op table) ([`AdminRefusal::Request`]);
 //! 2. the SEAM-13 §3.19.1 signer check for the authority the op needs (0x0225: cluster, so only a `storage` leaf;
 //!    `nv_stx_identity::signing`) ([`AdminRefusal::Signer`]);
 //! 3. the payload decode (`nv_stx_auth::assertion`), then INV-ID-49's lifetime rule (the assertion never outlives its
 //!    leaf) ([`AdminRefusal::Assertion`], [`AdminRefusal::Signer`]);
 //! 4. the SEAM-14 §3.20.1 payload checks against this request's op, `op_body`, authority, scope and approval, on
 //!    trusted time, with the caller's replay cache ([`AdminRefusal::Assertion`]);
-//! 5. the op body (`KeyDestructionBody`), decoded only after the assertion that binds its bytes verified
-//!    ([`AdminRefusal::Request`]).
+//! 5. the op body (`KeyDestructionBody` for 0x0225, `RevokeKeyBody` for 0x0222), decoded only after the assertion
+//!    that binds its bytes verified ([`AdminRefusal::Request`]). Both ops are cluster ops reached through CP-023's
+//!    `N/keys` routes, so steps 2 and 4 are the same for each: a `storage` leaf, `namespace.key-admin`.
 //!
 //! The context's principal, roles and namespace come from the verified assertion (its scope equals the request's,
 //! step 4); the relay's `principal` field is never read for authorization. The destruction facts the store cannot yet
@@ -34,7 +35,9 @@ use nv_stx_identity::cert::CertificateDer;
 use nv_stx_identity::signing::{
     LeafRevocation, SignerAuthority, SignerEnv, SignerRefusal, verify_authz_assertion,
 };
-use nv_stx_kms_proto::admin::{AdminScope, Body, DestroySubOp, KeyDestructionBody, decode_request};
+use nv_stx_kms_proto::admin::{
+    AdminScope, Body, DestroySubOp, KeyDestructionBody, RevokeKeyBody, decode_request,
+};
 use nv_stx_kms_proto::admin::{REASON_BILLING, REASON_LICENSING};
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_locks::{QualifiedNow, UnixMillis};
@@ -42,8 +45,8 @@ use nv_stx_types::id::{ClusterId, KeyAuthorityId, KmsMemberId, NodeId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
-    AdminContext, AdminRefusal, AdminRole, DestroyOp, KeyVersionTarget, OP_KEY_DESTRUCTION,
-    VerifiedAdminRequest,
+    AdminAction, AdminContext, AdminRefusal, AdminRole, DestroyOp, KeyVersionTarget,
+    OP_KEY_DESTRUCTION, OP_REVOKE_KEY, RevokeOp, VerifiedAdminRequest,
 };
 use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
 use crate::state::EntryContext;
@@ -211,26 +214,23 @@ pub fn verify_admin_request(
         expires_ms: expires,
         high_water_ms: replay.high_water_ms(),
     };
-    // Step 5: the body the assertion bound (the decoder carries op 0x0225 only)
-    if req.op_code() != OP_KEY_DESTRUCTION {
-        return Err(request(FrameError::Method(req.op)));
-    }
-    let body = KeyDestructionBody::decode_body(&req.op_body).map_err(request)?;
-    let (key_id, version) = body.key().map_err(request)?;
-    let key = KeyVersionTarget { key_id, version };
-    let op = match body.sub_op_typed().map_err(request)? {
-        DestroySubOp::Request => DestroyOp::Request {
-            key,
-            reason: reason(body.reason).ok_or(request(FrameError::Field("reason")))?,
-            cooling_days: body.cooling_days,
-        },
-        DestroySubOp::Approve => DestroyOp::Approve {
-            key,
-            reason: reason(body.reason).ok_or(request(FrameError::Field("reason")))?,
-            cooling_days: body.cooling_days,
-        },
-        DestroySubOp::Cancel => DestroyOp::Cancel { key },
-        DestroySubOp::Complete => DestroyOp::Complete { key },
+    // Step 5: the body the assertion bound (the decoder carries ops 0x0225 and 0x0222 only)
+    let op: AdminAction = match req.op_code() {
+        OP_KEY_DESTRUCTION => destroy_op(&req.op_body)?.into(),
+        OP_REVOKE_KEY => {
+            let body = RevokeKeyBody::decode_body(&req.op_body).map_err(request)?;
+            let (key_id, version) = body.key().map_err(request)?;
+            RevokeOp {
+                key: KeyVersionTarget { key_id, version },
+                // SEAM-22 INV-KMS-21: the codec carries §3.11 reasons 1..7 only, never billing or licensing
+                reason: u16::try_from(body.reason)
+                    .ok()
+                    .and_then(RevocationReason::from_code)
+                    .ok_or(request(FrameError::Field("reason")))?,
+            }
+            .into()
+        }
+        _ => return Err(request(FrameError::Method(req.op))),
     };
     let roles: BTreeSet<AdminRole> = a.roles.iter().filter_map(|r| role(r)).collect();
     let f = env.facts;
@@ -249,4 +249,25 @@ pub fn verify_admin_request(
     // (check_lifetime above already refused an expiry past them; the minimum keeps the bound explicit)
     let expires_ms = expires.min(verified.not_after_ms());
     Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms, nonce))
+}
+
+/// Op 0x0225's body, decoded after its bytes were bound (step 5).
+fn destroy_op(op_body: &[u8]) -> Result<DestroyOp, AdminRefusal> {
+    let body = KeyDestructionBody::decode_body(op_body).map_err(request)?;
+    let (key_id, version) = body.key().map_err(request)?;
+    let key = KeyVersionTarget { key_id, version };
+    Ok(match body.sub_op_typed().map_err(request)? {
+        DestroySubOp::Request => DestroyOp::Request {
+            key,
+            reason: reason(body.reason).ok_or(request(FrameError::Field("reason")))?,
+            cooling_days: body.cooling_days,
+        },
+        DestroySubOp::Approve => DestroyOp::Approve {
+            key,
+            reason: reason(body.reason).ok_or(request(FrameError::Field("reason")))?,
+            cooling_days: body.cooling_days,
+        },
+        DestroySubOp::Cancel => DestroyOp::Cancel { key },
+        DestroySubOp::Complete => DestroyOp::Complete { key },
+    })
 }

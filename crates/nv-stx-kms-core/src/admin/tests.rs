@@ -45,7 +45,8 @@ use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
 use crate::state::records::{
     AuthorityRecord, DestroyStage, KeyClass, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
     MAX_SEAL_NONCES, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
-    RevocationClass, RevocationReason, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
+    RevocationClass, RevocationReason, RevocationRecord, TrustDomain, VersionSealLog,
+    WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     AdmittedNonce, EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store,
@@ -1499,6 +1500,119 @@ fn inproc_a_nonce_that_cannot_be_written_refuses_dependency_unavailable_and_appl
         crate::admin::open_admin_replay(bed.store()).unwrap_err(),
         AdminRefusal::NonceUnavailable
     );
+}
+
+// ---- op 0x0222 RevokeKey -------------------------------------------------------------------------------------
+
+impl Bed {
+    /// Handles a `RevokeKey` of v`n` of `kid` for `ctx`, sealed as `verify_admin_request` would seal it.
+    fn revoke(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RevokeOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            reason: RevocationReason::KeyCompromised,
+        };
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified)
+    }
+
+    fn revocation(&self, seq: u64) -> Option<RevocationRecord> {
+        self.store()
+            .view(ViewContext {
+                entry: self.entry(T0),
+                audit_tier: AuditReserveTier::Normal,
+            })
+            .unwrap()
+            .revocation(seq)
+            .unwrap()
+    }
+}
+
+/// ALLOW (SEAM-22 §3.7 "Revoke", INV-KMS-06): a key admin of namespace A revokes its active v3. The version is
+/// `Revoked`, its state generation moved, and the `RevocationRecord` at `RevocationSeq + 1` (the bed's revocation of v2
+/// is seq 1) names exactly that version, its namespace and the reason; no approval was asked for.
+#[test]
+fn inproc_revoke_a_key_admin_revokes_the_active_version_with_its_revocation_record() {
+    let mut bed = Bed::new("revoke-allow");
+    let before = bed.rec(3);
+    assert_eq!(before.state, KeyVersionState::Active);
+    assert_eq!(bed.revocation(2), None);
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.revoke(&ctx, kid_a(), 3).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    let after = bed.rec(3);
+    assert_eq!(after.state, KeyVersionState::Revoked);
+    assert_eq!(after.state_generation, before.state_generation + 1);
+    let rev = bed.revocation(2).unwrap();
+    assert_eq!(rev.key, Some(kref(scope_a(), kid_a(), 3)));
+    assert_eq!(rev.scope, Some(scope_a()));
+    assert_eq!(rev.reason, RevocationReason::KeyCompromised);
+    // namespace B's active version is untouched
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+}
+
+/// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE revoke that follows on the same bed:
+/// - a caller without `namespace.key-admin` is `AUZ_DENIED`;
+/// - namespace B's active version, named from namespace A, is `AUZ_NOT_FOUND`, the same refusal as an unknown key;
+/// - a `Retired` and an already `Revoked` version are `KMS_STATE_CONFLICT` (no second `RevocationSeq`).
+///
+/// No refusal changes a version or commits a revocation record.
+#[test]
+fn inproc_revoke_deny_role_foreign_unknown_and_wrong_state_then_preserve() {
+    let mut bed = Bed::new("revoke-deny");
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.revoke(&read_only, kid_a(), 3),
+        Err(AdminRefusal::Denied)
+    );
+
+    let ctx = bed.ctx(requester(), 2, T0);
+    let foreign = bed.revoke(&ctx, kid_b(), 2).unwrap_err();
+    let ctx = bed.ctx(requester(), 2, T0);
+    let unknown = bed
+        .revoke(&ctx, KeyId::from_bytes(id16(0x5e)).unwrap(), 2)
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+
+    for n in [1, 2] {
+        let ctx = bed.ctx(requester(), n, T0);
+        let err = bed.revoke(&ctx, kid_a(), n).unwrap_err();
+        assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
+    }
+    assert_eq!(bed.rec(1).state, KeyVersionState::Retired);
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+    assert_eq!(bed.revocation(2), None, "no refusal committed a revocation");
+
+    // PRESERVE: the legitimate revoke on the same bed
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.revoke(&ctx, kid_a(), 3).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
 }
 
 /// `verify_admin_request` (slice 3a), on this module's store fixtures.

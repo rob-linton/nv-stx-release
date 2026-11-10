@@ -50,8 +50,11 @@ pub const ADMIN_SEAM_VERSION: &str = "1.0";
 
 /// `KmsAdminRequest.admin_version` (§3.19: 1).
 pub const ADMIN_VERSION: u32 = 1;
-/// The op code of `RequestKeyDestruction` / `CancelKeyDestruction` (§3.19 op table), the only op this version carries.
+/// The op code of `RequestKeyDestruction` / `CancelKeyDestruction` (§3.19 op table).
 pub const OP_KEY_DESTRUCTION: u32 = 0x0225;
+/// The op code of `RevokeKey` (§3.19 op table; §3.7 "Revoke"). With [`OP_KEY_DESTRUCTION`], the ops this version
+/// carries.
+pub const OP_REVOKE_KEY: u32 = 0x0222;
 /// The largest request, refused before decoding ([PROPOSED]: the 8 KiB assertion cap, a 4 KiB body and the rest).
 pub const MAX_REQUEST: usize = 16_384;
 /// The largest `authorization_assertion` (SEAM-14 CDDL, [PROPOSED]).
@@ -293,7 +296,7 @@ impl Body for KmsAdminRequest {
             "authorization_assertion",
         )?;
         self.scope_typed()?;
-        if self.op != OP_KEY_DESTRUCTION {
+        if !matches!(self.op, OP_KEY_DESTRUCTION | OP_REVOKE_KEY) {
             return Err(FrameError::Method(self.op));
         }
         ensure((1..=MAX_OP_BODY).contains(&self.op_body.len()), "op_body")?;
@@ -494,6 +497,42 @@ impl Body for KeyDestructionBody {
                 ensure(self.cooling_days == 0, "cooling_days")
             }
         }
+    }
+}
+
+/// `RevokeKeyBody`: op `0x0222`'s `op_body` (SEAM-22 §3.7 "Revoke": `Active`/`DecryptOnly` → `Revoked`, no approval,
+/// `RevocationSeq + 1`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RevokeKeyBody {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The version, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// A §3.11 revocation reason code (1..7). Billing and licensing are no reason to revoke (SEAM-22 INV-KMS-21).
+    #[prost(uint32, tag = "3")]
+    pub reason: u32,
+}
+
+impl RevokeKeyBody {
+    /// The typed key.
+    ///
+    /// # Errors
+    /// `Field("key_id")` or `Field("version")`.
+    pub fn key(&self) -> Result<(KeyId, KeyVersion), FrameError> {
+        Ok((
+            id16(&self.key_id, KeyId::from_bytes, "key_id")?,
+            KeyVersion::new(self.version).map_err(|_| field("version"))?,
+        ))
+    }
+}
+
+impl Body for RevokeKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key()?;
+        // SEAM-22 INV-KMS-21: billing or licence never revokes; only a §3.11 reason (1..7) is carried
+        ensure((1..=7).contains(&self.reason), "reason")
     }
 }
 

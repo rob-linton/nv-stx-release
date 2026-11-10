@@ -1636,8 +1636,61 @@ impl Store {
         to: KeyVersionState,
         reason: Option<RevocationReason>,
     ) -> Result<Option<RevocationSeq>, StoreError> {
-        use KeyVersionState::{Active, DecryptOnly, DestroyPending, Destroyed, Retired, Revoked};
         self.write(e, |txn| {
+            self.transition_in(txn, e, scope, key_id, version, to, reason)
+        })
+    }
+
+    /// `RevokeKey` through `KmsAdmin` (SEAM-22 §3.7 "Revoke", op 0x0222): [`Store::transition_version`] to `Revoked`
+    /// with `reason`, and the admitted assertion's `nonce`, in one write transaction. The version is read only under
+    /// `scope` (another namespace's version is `NotFound("version")`, like an unknown one).
+    ///
+    /// # Errors
+    /// [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot be written, and then nothing of
+    /// the revocation commits (SEAM-14 OD-AUZ-27). On any `Err` nothing is written: the caller writes the nonce in a
+    /// transaction of its own ([`Store::record_admin_nonce`]).
+    pub(crate) fn revoke_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        reason: RevocationReason,
+        nonce: &AdmittedNonce,
+    ) -> Result<RevocationSeq, E> {
+        self.write_or(e, |txn| {
+            let seq = self
+                .transition_in(
+                    txn,
+                    e,
+                    scope,
+                    key_id,
+                    version,
+                    KeyVersionState::Revoked,
+                    Some(reason),
+                )?
+                .ok_or(StoreError::Invalid("revoke"))?;
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(seq)
+        })
+    }
+
+    /// The body of [`Store::transition_version`] inside `txn`.
+    #[allow(clippy::too_many_arguments)]
+    fn transition_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        to: KeyVersionState,
+        reason: Option<RevocationReason>,
+    ) -> Result<Option<RevocationSeq>, StoreError> {
+        use KeyVersionState::{Active, DecryptOnly, DestroyPending, Destroyed, Retired, Revoked};
+        {
             let mut vt = Self::open_table(txn, Family::Version)?;
             let vkey = version_key(scope, key_id, version.get());
             let mut rec: KeyVersionRecord = self
@@ -1702,7 +1755,7 @@ impl Store {
             // The version change and its RevocationSeq + 1 commit in one transaction (SEAM-22 §3.7, §3.11).
             self.put_in(&mut rt, &revocation_key(seq), &rev)?;
             Ok(Some(RevocationSeq(seq)))
-        })
+        }
     }
 
     /// Records a granted (or renewed) lease, keyed by `(scope, lease_id)`. First removes up to

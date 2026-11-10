@@ -39,8 +39,8 @@ use crate::destroy::{
     DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
     evaluate_except_approvals,
 };
-use crate::policy::KeyVersionState;
-use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef};
+use crate::policy::{KeyVersionState, RevocationSeq};
+use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef, RevocationReason};
 use crate::state::store::{AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed};
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
@@ -170,7 +170,7 @@ impl AdminContext {
 #[derive(Debug)]
 pub struct VerifiedAdminRequest {
     ctx: AdminContext,
-    op: DestroyOp,
+    op: AdminAction,
     expires_ms: u64,
     nonce: AdmittedNonce,
 }
@@ -179,13 +179,13 @@ impl VerifiedAdminRequest {
     /// Seals a context to its op, expiry and admitted nonce (crate-private: `verify_admin_request` and tests only).
     pub(crate) fn seal(
         ctx: AdminContext,
-        op: DestroyOp,
+        op: impl Into<AdminAction>,
         expires_ms: u64,
         nonce: AdmittedNonce,
     ) -> Self {
         Self {
             ctx,
-            op,
+            op: op.into(),
             expires_ms,
             nonce,
         }
@@ -197,7 +197,7 @@ impl VerifiedAdminRequest {
     }
 
     /// The op its assertion bound.
-    pub fn op(&self) -> &DestroyOp {
+    pub fn op(&self) -> &AdminAction {
         &self.op
     }
 
@@ -259,6 +259,61 @@ impl DestroyOp {
             | DestroyOp::Complete { key } => key,
         }
     }
+}
+
+/// The §3.19 op code of `RevokeKey`.
+pub const OP_REVOKE_KEY: u16 = 0x0222;
+
+/// One op `0x0222` request (SEAM-22 §3.7 "Revoke": `Active`/`DecryptOnly` → `Revoked`, no approval, never delayed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeOp {
+    /// The version to revoke, resolved only under the caller's namespace.
+    pub key: KeyVersionTarget,
+    /// The §3.11 reason recorded in the `RevocationRecord`.
+    pub reason: RevocationReason,
+}
+
+/// The op a verified request's assertion bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAction {
+    /// Op `0x0225`.
+    Destroy(DestroyOp),
+    /// Op `0x0222`.
+    Revoke(RevokeOp),
+}
+
+impl From<DestroyOp> for AdminAction {
+    fn from(op: DestroyOp) -> Self {
+        AdminAction::Destroy(op)
+    }
+}
+
+impl From<RevokeOp> for AdminAction {
+    fn from(op: RevokeOp) -> Self {
+        AdminAction::Revoke(op)
+    }
+}
+
+impl AdminAction {
+    /// The §3.19 op code.
+    pub const fn code(&self) -> u16 {
+        match self {
+            AdminAction::Destroy(_) => OP_KEY_DESTRUCTION,
+            AdminAction::Revoke(_) => OP_REVOKE_KEY,
+        }
+    }
+}
+
+/// What one handled `KmsAdmin` request did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminOutcome {
+    /// Op `0x0225`'s step.
+    Destroy(DestroyOutcome),
+    /// Op `0x0222`: the version is `Revoked` and the `RevocationRecord` committed at this sequence.
+    Revoked {
+        /// The authority's `RevocationSeq` after this revocation.
+        revocation_seq: RevocationSeq,
+    },
 }
 
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
@@ -421,6 +476,92 @@ impl AdminRefusal {
     }
 }
 
+/// Handles one verified request by the op its assertion bound: op `0x0225` by [`handle_destroy`], op `0x0222` by
+/// [`handle_revoke`].
+///
+/// # Errors
+/// The handler's [`AdminRefusal`].
+pub fn handle_admin(
+    store: &mut Store,
+    verified: VerifiedAdminRequest,
+) -> Result<AdminOutcome, AdminRefusal> {
+    match verified.op {
+        AdminAction::Destroy(_) => handle_destroy(store, verified).map(AdminOutcome::Destroy),
+        AdminAction::Revoke(_) => handle_revoke(store, verified)
+            .map(|revocation_seq| AdminOutcome::Revoked { revocation_seq }),
+    }
+}
+
+/// Handles one verified op `0x0222` (`RevokeKey`, SEAM-22 §3.7 "Revoke") in one store transaction, consuming it: the
+/// version goes `Active`/`DecryptOnly` → `Revoked` and its `RevocationRecord` commits at `RevocationSeq + 1` with the
+/// admitted nonce, so every lease decided after this entry is refused (SEAM-22 INV-KMS-06). No approval: revocation
+/// is never delayed (§3.7 transition table).
+///
+/// Order: expiry on trusted time (as [`handle_destroy`]), the role, then the version, read only under the caller's
+/// namespace.
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::NotFound`] for an
+/// unknown version and another namespace's or tenant's alike; [`AdminRefusal::StateConflict`] for a version that is not
+/// `Active` or `DecryptOnly`, or awaits destruction approvals. For each refusal the version records are unchanged and
+/// only the admitted nonce is written (module docs), or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_revoke(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+) -> Result<RevocationSeq, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::Revoke(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: key administration needs `namespace.key-admin`. §3.7 "Revoke" also names `system.kms-admin`;
+    // this slice carries the key-admin route only (the assertion binds one required role), and the kms-admin path is
+    // owed. Checked before any read, so it tells nothing about the key.
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // SEAM-14 INV-AUZ-15: the version resolves only under the caller's namespace (the store reads only `ctx.scope`'s
+    // keys), so another namespace's or tenant's version is the same `AUZ_NOT_FOUND` as an unknown one.
+    // SEAM-22 INV-KMS-06: the revocation and its RevocationSeq + 1 commit in this entry; every later grant sees them.
+    match store.revoke_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key.key_id,
+        op.key.version,
+        op.reason,
+        &nonce,
+    ) {
+        Ok(seq) => Ok(seq),
+        // the op's own transaction failed on its nonce: nothing committed, and nothing more is written
+        Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(
+            StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
+        )) => Err(refuse(AdminRefusal::StateConflict(
+            "the version is not Active or DecryptOnly, or awaits destruction",
+        ))),
+        Err(r) => Err(refuse(r)),
+    }
+}
+
 /// Handles one verified op `0x0225` request in one store transaction (see the module documentation for the flow),
 /// consuming it. The store is taken `&mut` because a completion then compacts it, which needs no transaction open.
 ///
@@ -458,6 +599,13 @@ pub fn handle_destroy(
             AdminRefusal::Assertion(AssertionRefusal::Expired),
         ));
     }
+    // the assertion bound another op: this handler applies none of it ([`handle_admin`] routes by op)
+    let AdminAction::Destroy(op) = op else {
+        return Err(refuse(
+            store,
+            AdminRefusal::Request(FrameError::Method(u32::from(op.code()))),
+        ));
+    };
     let key = op.key();
     let authority = store.authority();
     let stepped = store.destroy_step(
