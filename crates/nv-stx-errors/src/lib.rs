@@ -18,6 +18,7 @@ mod deadline;
 mod effect;
 mod error;
 mod generated;
+/// The §3.16 binding tuple `binding_digest` hashes (the input encoding; the caller hashes).
 pub mod idempotency;
 pub mod map;
 mod reconcile;

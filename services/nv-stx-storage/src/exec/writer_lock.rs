@@ -472,7 +472,12 @@ fn drain_and_change<Md: MetadataAuthority>(
                     return Err(e);
                 }
                 // a fresh barrier round after one row period (the other node's next rewrite), never a tight loop
-                std::thread::sleep(super::node_window::ROW_PERIOD.min(left));
+                #[cfg(feature = "bed-config-source")]
+                let period = super::node_window::ROW_PERIOD;
+                // no window outside a bed (a product source names no other holder, so no drain reaches here): the bound
+                #[cfg(not(feature = "bed-config-source"))]
+                let period = left;
+                std::thread::sleep(period.min(left));
             }
             done => return done,
         }
