@@ -74,6 +74,65 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// S2.7 (bed only, `dev-worker` builds): the plugin worker the lb's supervisor runs PutObject's `put.admit` on.
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
+/// worker supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the
+/// release digest its bytes must have. Absent: the zero-plugin gate. Present: every PutObject runs `put.admit` on that
+/// worker before its Dispatch and its first body byte; a worker that cannot run refuses the PUT (INV-EXT-18). The
+/// shape of nv-stx-storage's table without its slot (the lb worker slot route is a later slice).
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+}
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+}
+
+/// The validated `[dev_worker]` table: absolute paths and a 64-digit lower-case hex digest.
+#[cfg(feature = "dev-worker")]
+fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (exe, scratch) = (PathBuf::from(v.exe), PathBuf::from(v.scratch));
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            "dev_worker",
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let lower = v
+        .release_digest
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let release_digest = hex32(&v.release_digest).filter(|_| lower).ok_or(field(
+        "dev_worker",
+        "release_digest must be 64 lower-case hex digits",
+    ))?;
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest,
+    }))
 }
 
 /// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
@@ -267,6 +326,9 @@ pub(crate) struct LbConfig {
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// S2.7: the supervised `put.admit` worker (`dev_worker`), if any.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -588,6 +650,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    #[cfg(feature = "dev-worker")]
+    let dev_worker = dev_worker(v.dev_worker)?;
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -617,6 +681,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "dev-worker")]
+        dev_worker,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,

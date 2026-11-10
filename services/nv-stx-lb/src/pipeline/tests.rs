@@ -269,6 +269,7 @@ fn pipeline_clocked(
         exec: None,
         direct: None,
         direct_read: None,
+        gate: None,
         stage: super::stage::LbStage::default(),
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
@@ -5253,6 +5254,18 @@ fn put_through_storage(
     lbs: usize,
     reqs: Vec<(usize, Vec<u8>)>,
 ) -> (Vec<Answer>, Vec<PutSeen>, Vec<u8>, Arc<Double>) {
+    put_through_gated_storage(tag, d, refusals, lbs, None, reqs)
+}
+
+/// [`put_through_storage`] with every pipeline's `put.admit` gate set to `gate` (S2.7).
+fn put_through_gated_storage(
+    tag: &str,
+    d: Double,
+    refusals: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    lbs: usize,
+    gate: Option<Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    reqs: Vec<(usize, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<PutSeen>, Vec<u8>, Arc<Double>) {
     let d = Arc::new(d);
     let seen: Arc<std::sync::Mutex<Vec<PutSeen>>> = Arc::default();
     let (c, storage) = case(tag);
@@ -5268,6 +5281,7 @@ fn put_through_storage(
                 .map(|_| {
                     let mut p = pipeline(directory(NAME), true, client.clone());
                     p.exec = pool.clone();
+                    p.gate = gate.clone();
                     p
                 })
                 .collect();
@@ -5483,6 +5497,140 @@ fn a_put_carries_its_content_type_and_user_metadata_and_over_bound_metadata_is_n
     );
     assert!(seen[1].content_type.is_empty() && seen[1].user_metadata.is_empty());
     assert_refused(&a[2], 400, "MetadataTooLarge", "DENY: over 2,048 bytes");
+}
+
+/// S2.7: a `put.admit` gate answering from a script, one answer per call, recording what it was shown.
+type GateSeen = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+struct ScriptedGate {
+    answers: std::sync::Mutex<
+        std::collections::VecDeque<
+            Result<
+                nv_stx_extension_api::hooks::GateOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            >,
+        >,
+    >,
+    seen: std::sync::Mutex<Vec<GateSeen>>,
+}
+
+impl nv_stx_extension_api::dispatch::HookDispatcher for ScriptedGate {
+    fn plan(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: nv_stx_extension_api::plan::PlanOperation,
+    ) -> Result<nv_stx_extension_api::plan::PlanRef, nv_stx_extension_api::errors::ExtError> {
+        Ok(nv_stx_extension_api::plan::PlanRef::Empty)
+    }
+
+    fn metadata_gate(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        hook: nv_stx_extension_api::hooks::HookId,
+        input: nv_stx_extension_api::dispatch::MetadataView<'_>,
+        _: Duration,
+    ) -> Result<nv_stx_extension_api::hooks::GateOutcome, nv_stx_extension_api::errors::ExtError>
+    {
+        assert_eq!(
+            Some(hook),
+            nv_stx_extension_api::hooks::HookId::from_name("put.admit")
+        );
+        self.seen.lock().unwrap().push((
+            input.content_type.to_vec(),
+            input
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                .collect(),
+        ));
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("harness: one scripted answer per put.admit")
+    }
+}
+
+/// S2.7 (SEAM-16 INV-EXT-18, INV-EXT-39, OD-EXT-04 (a)): the lb's `put.admit` gate runs on a PutObject's metadata
+/// before its Dispatch, its `100 Continue` and its body.
+/// - ALLOW: `Continue` dispatches the PUT, and the gate saw its `Content-Type` and `x-amz-meta-*` (sorted).
+/// - DENY: a veto is 403 AccessDenied (`EXT_HOOK_DENIED`), a crashed worker its own `EXT_WORKER_CRASHED` and an
+///   outcome the lb cannot apply (`Restrict`) a veto; none reaches storage or sends `100 Continue`.
+/// - PRESERVE: with no gate (the zero-plugin host) every other PUT test here dispatches unchanged.
+#[test]
+fn the_put_admit_gate_runs_before_the_dispatch_and_a_veto_or_failure_never_reaches_storage() {
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome};
+    let gate = Arc::new(ScriptedGate {
+        answers: std::sync::Mutex::new(
+            [
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset ds-1 is closed"),
+                }),
+                Err(ExtError::WorkerCrashed),
+                Ok(GateOutcome::Restrict {
+                    restriction: BoundedReason::new("narrowed"),
+                }),
+                Ok(GateOutcome::Continue),
+            ]
+            .into(),
+        ),
+        seen: std::sync::Mutex::default(),
+    });
+    let meta = |key: &str| {
+        signed(
+            "PUT",
+            &format!("/own/{key}"),
+            &[
+                ("content-length", "5"),
+                ("expect", "100-continue"),
+                ("content-type", "text/csv"),
+                ("x-amz-meta-zeta", "last"),
+                ("x-amz-meta-Dataset-Id", "ds-1"),
+            ],
+        )
+    };
+    let (a, seen, written, _) = put_through_gated_storage(
+        "p-put-admit",
+        world(),
+        vec![ENDED],
+        1,
+        Some(Arc::clone(&gate) as Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>),
+        vec![
+            (0, meta("veto")),
+            (0, meta("crash")),
+            (0, meta("restrict")),
+            (0, meta("pass")),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a put.admit veto");
+    assert_eq!(a[0].code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+    assert_eq!(
+        a[1].code,
+        nv_stx_errors::ext::EXT_WORKER_CRASHED,
+        "DENY: a crashed worker keeps its cause and is never a pass"
+    );
+    assert_eq!(
+        a[2].code,
+        nv_stx_errors::ext::EXT_HOOK_DENIED,
+        "DENY: a restriction the lb cannot apply"
+    );
+    assert_eq!(a[3].code, err::ERR_UNSUPPORTED, "ALLOW: dispatched");
+    assert_eq!(seen.len(), 1, "only the Continue PUT reached storage");
+    assert!(
+        !String::from_utf8_lossy(&written).contains("100 Continue"),
+        "no refused PUT sent 100 Continue"
+    );
+    let shown = gate.seen.lock().unwrap().clone();
+    assert_eq!(shown.len(), 4, "every PUT ran put.admit once");
+    assert_eq!(shown[3].0, b"text/csv");
+    assert_eq!(
+        shown[3].1,
+        vec![
+            (b"dataset-id".to_vec(), b"ds-1".to_vec()),
+            (b"zeta".to_vec(), b"last".to_vec()),
+        ]
+    );
 }
 
 /// D37 item C (b) step 2, bounded and fail-closed re-decision:

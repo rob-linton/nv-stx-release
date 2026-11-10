@@ -1036,6 +1036,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             _ => PutMetadata::default(),
         };
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
+        // byte; a refusal is the final answer and storage sees nothing of the PUT
+        if normalized.op == S3OperationId::PutObject {
+            super::put_admit::admit(self.gate.as_ref(), &ctx, &metadata)
+                .await
+                .map_err(code)?;
+        }
         let begun = exec
             .begin_put(
                 &eh,

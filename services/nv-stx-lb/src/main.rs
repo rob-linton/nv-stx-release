@@ -678,6 +678,8 @@ struct FrontInputs {
     direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
     /// RDMA R3: the same provider, for a cuObject PutObject's RDMA_READ (dev-only); `None` keeps the 501.
     direct_read: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
+    /// S2.7: PutObject's put.admit gate; `None` is the zero-plugin host.
+    gate: Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
 }
 
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
@@ -732,6 +734,7 @@ impl FrontInputs {
             exec: Some(exec),
             direct: self.direct,
             direct_read: self.direct_read,
+            gate: self.gate,
             stage: pipeline::stage::LbStage {
                 meters,
                 _spool: spool,
@@ -809,7 +812,40 @@ fn front_end_inputs(
         cluster,
         direct,
         direct_read,
+        gate: put_admit_gate(cfg)?,
     })
+}
+
+/// S2.7: PutObject's put.admit gate. A `dev-worker` build with a `[dev_worker]` table: the worker supervisor's gate over
+/// that executable (local-development launch, never isolation evidence), whose launcher thread must start before
+/// anything is served (exit 78 otherwise). Every other build or config: `None`, the zero-plugin host.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "a build without dev-worker never refuses here"
+)]
+fn put_admit_gate(
+    cfg: &config::LbConfig,
+) -> Result<
+    Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    config::LbConfigError,
+> {
+    #[cfg(feature = "dev-worker")]
+    if let Some(w) = &cfg.dev_worker {
+        let g = pipeline::put_admit::supervised_gate(w).map_err(|e| {
+            tracing::error!(error = %e, exe = ?w.exe, "dev_worker: the worker supervisor did not start");
+            config::field("dev_worker", "the worker supervisor did not start")
+        })?;
+        tracing::warn!(
+            exe = ?w.exe,
+            "dev_worker: PutObject runs put.admit on a supervised worker (local-development launch, never isolation \
+             evidence)"
+        );
+        return Ok(Some(g));
+    }
+    #[cfg(not(feature = "dev-worker"))]
+    let _ = cfg;
+    Ok(None)
 }
 
 /// The adapter (with its cuObject flags) and the provider's writer and reader halves (RDMA R2, R3).

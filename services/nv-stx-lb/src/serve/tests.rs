@@ -1565,6 +1565,8 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
         cp018_provider: None,
         #[cfg(feature = "provider-cuobject-rdma")]
         cuobject: None,
+        #[cfg(feature = "dev-worker")]
+        dev_worker: None,
         generation: 3,
         release: [0xAB; 32],
     }
