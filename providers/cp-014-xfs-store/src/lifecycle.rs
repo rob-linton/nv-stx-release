@@ -278,7 +278,9 @@ impl XfsLifecycle {
             Arc::clone(&self.cfg.ids),
             Arc::clone(&self.cfg.repr),
         )
-        .with_small_record_lanes(self.small_record_lanes);
+        .with_small_record_lanes(self.small_record_lanes)
+        // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
+        .with_segment_recycling(true);
         Ok(OpenPool { store, _lock: lock })
     }
 }

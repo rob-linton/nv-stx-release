@@ -687,10 +687,13 @@ pub(crate) fn hello(t: &ChannelTarget) -> Hello {
         journal_high_seq: t.journal_high_seq,
         capabilities_digest: [0; 32],
         inventory_revision: 0,
+        // the owner ruling RE-1 on SEAM-23 (10 November 2026): no role runs under the agent and the card has no
+        // role-assignment source, so key 20.4 is false (left off the wire) and key 20.3 lists no role
         readiness: Readiness {
             management_ready: true,
             data_ready: false,
             roles: Vec::new(),
+            role_assignment: false,
         },
         pending_operations: Vec::new(),
         resume: None,
@@ -1717,6 +1720,18 @@ mod tests {
             (t.g, t.credential_generation)
         );
         assert_eq!(Hello::decode(&h.encode().unwrap()).unwrap(), h);
+    }
+
+    /// RE-1: the card has no role-assignment source, so its HELLO says so (key 20.4 false) and lists no role; the
+    /// console decodes the same.
+    #[test]
+    fn hello_reports_no_role_assignment_source_and_no_roles() {
+        let h = hello(&target());
+        assert!(!h.readiness.role_assignment);
+        assert!(h.readiness.roles.is_empty());
+        let back = Hello::decode(&h.encode().unwrap()).unwrap();
+        assert!(!back.readiness.role_assignment);
+        assert!(back.readiness.roles.is_empty());
     }
 
     /// T6a: before every attempt the HELLO's mode and epoch are read from the node's development-mode state, so an
