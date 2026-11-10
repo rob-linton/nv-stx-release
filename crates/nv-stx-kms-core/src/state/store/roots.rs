@@ -100,6 +100,15 @@ impl NamespaceRoots {
         self.nrks.is_empty()
     }
 
+    /// `scope`'s NRK version and its locked slot, for a custody call that reads it in place
+    /// (`ProviderOperation::GenerateKekUnderRoot`); `None` when the namespace has no roots here.
+    pub fn nrk_slot(&self, scope: &NamespaceScope) -> Option<(&KeyRef, &SecretSlot)> {
+        self.nrks
+            .iter()
+            .find(|(k, _)| k.domain().scope() == scope)
+            .map(|(k, s)| (k, s))
+    }
+
     /// Lends `scope`'s NRK version and its key to `f`; `None` when the namespace has no roots here.
     pub fn with_nrk<R>(
         &self,
