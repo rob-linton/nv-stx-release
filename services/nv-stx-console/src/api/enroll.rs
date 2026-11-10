@@ -603,7 +603,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         redeemed_unix_ms: None,
     };
     let c = Arc::clone(console);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             // §3.4.2: the console never picks a generation; its own record at or above g is a conflict
             if e.device(&rec.node_id)
@@ -855,13 +855,20 @@ pub(crate) async fn approve(
     if req.reason.len() > 256 || !req.delegated_actions.iter().all(|a| valid_action(a)) {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
+    // D329a-R4: a production console's ceiling excludes dev; refused before anything is read or written
+    if let Err(code) = super::role::refuse_dev_on_production(
+        console,
+        req.delegated_actions.iter().map(String::as_str),
+    ) {
+        return Answer::Problem(code, None);
+    }
     let (c, dz, by, now) = (
         Arc::clone(console),
         dz.to_owned(),
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -951,7 +958,7 @@ pub(crate) async fn deny(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
     let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1016,7 +1023,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
         return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
     };
     let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1145,6 +1152,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         // ... and its desired state at its revision (§3.15.2; #1287 review M1): a revision that
                         // restarted at 0 would let an If-Match taken before the re-registration match again
                         desired: previous.and_then(|p| p.desired.clone()),
+                        // a new binding has accepted no receipt: the revision's receipt is due again (§3.15.3)
+                        desired_receipt: None,
+                        desired_state_revision_seen: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1329,6 +1339,13 @@ pub(crate) async fn patch_device(
             None => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
         },
     };
+    // D329a-R4: a production console's ceiling excludes dev; nothing is written
+    if let Err(code) = super::role::refuse_dev_on_production(
+        console,
+        delegated.iter().flatten().map(String::as_str),
+    ) {
+        return Answer::Problem(code, None);
+    }
     if req.labels.as_ref().is_some_and(|l| {
         l.len() > MAX_SELECTORS || !l.iter().all(|(k, v)| label_key_ok(k) && label_value_ok(v))
     }) {
@@ -1348,7 +1365,7 @@ pub(crate) async fn patch_device(
     };
     let sent = delegated.is_some();
     let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1491,7 +1508,7 @@ pub(crate) async fn end_management(
         principal: *session.principal_id.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);

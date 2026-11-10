@@ -14,9 +14,12 @@ pub mod trace;
 pub use trace::{TraceContext, TraceFlags, TraceScope, W3cTraceparent};
 
 pub mod audit;
+/// Export sink configuration (SEAM-18 §3.29, §3.32): the configuration-time audit-sink gate.
+pub mod export;
 mod generated;
 pub mod live;
 pub mod log;
+pub mod metric;
 pub mod sampling;
 pub mod scope;
 pub mod stage;

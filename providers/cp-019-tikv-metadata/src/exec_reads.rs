@@ -32,12 +32,13 @@ use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
-    StripeScope,
+    StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
-use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
+use nv_stx_metadata::records::writer_lock::WriterLock;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
@@ -69,7 +70,23 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
+    Ok(read_exec_facts_at(store, stand_ins, scope, bucket).await?.0)
+}
+
+/// [`read_exec_facts`], also returning the fresh TSO the snapshot read at ([`PolicySnapshot::read_ts`]; `None` for a
+/// store that takes none). S6.22 slice A: a one-sync PUT's order stamp, taken after the PUT registered its pending
+/// place, so every guard of the PUT is decided at that same timestamp.
+///
+/// # Errors
+/// As [`read_exec_facts`].
+pub async fn read_exec_facts_at<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+) -> Result<(ExecFacts, Option<u64>), MdError> {
     let mut snap = store.snapshot().await?;
+    let ts = snap.read_ts();
     let mut snap = Prefetch::new(&mut snap);
     let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
     prime_view(
@@ -80,7 +97,92 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
         &[],
     )
     .await?;
-    facts_in(&mut snap, stand_ins, scope, bucket).await
+    Ok((facts_in(&mut snap, stand_ins, scope, bucket).await?, ts))
+}
+
+/// S6.23 A2 (S6.22 v5 §4): the stamp source of a key's head, read at a one-sync PUT's `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadOrder {
+    /// No head row at all: nothing is ordered before the PUT.
+    Absent,
+    /// The head's `HeadSummary.tso_ordered`: its stamp is a raw PD TSO, below any later TSO.
+    Tso,
+    /// Anything else (a head with no summary, `tso_ordered` false, or a row that fails decode or the §3.5 owner check):
+    /// its stamp may be ahead of PD, so the PUT takes two-sync (fail-closed, never `Tso`).
+    PreTso,
+}
+
+/// S6.25 slice 1 (SEAM-06 §3.9 rows 9-13): what the key's WriterLock `0x12` record says about a mutation, read in a
+/// one-sync PUT's permit view at its `T`, so a PUT the publication's `Guard::NoWriterLock` would refuse is never
+/// answered before its publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLock {
+    /// No lock record, or a `released` one ([`WriterLock::publish_refusal`] is `None`): the key admits a mutation.
+    Free,
+    /// A record the publication guard refuses, with its code (`LK_LOCK_HELD`, `LK_LOCK_ORPHANED`,
+    /// `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`), or a row that fails its read, decode or the §3.5 owner
+    /// check, with that failure's code: fail-closed, never `Free`.
+    Refuses(nv_stx_errors::ErrorCode),
+}
+
+/// [`read_exec_facts_at`] for a PUT of `key` in `bucket`: the same facts and TSO, plus the key's [`HeadOrder`] and its
+/// [`KeyLock`] from the same snapshot, its ObjectHead and WriterLock rows primed in the facts' first batch round (two
+/// more keys, no extra round trip).
+///
+/// # Errors
+/// As [`read_exec_facts`]; the head row's own failures are answered [`HeadOrder::PreTso`] and the lock row's
+/// [`KeyLock::Refuses`], never an error.
+pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+) -> Result<(ExecFacts, Option<u64>, HeadOrder, KeyLock), MdError> {
+    let mut snap = store.snapshot().await?;
+    let ts = snap.read_ts();
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    let head_key = ObjectHeadKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
+    let lock_key = WriterLockKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
+    prime_view(
+        &mut snap,
+        scope,
+        vec![bucket_key, head_key.clone(), lock_key.clone()],
+        stand_ins.namespace_authority(scope).is_some(),
+        &[],
+    )
+    .await?;
+    let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
+    // SEAM-03 INV-MD-05: the head passes the §3.5 owner check like every answered row; any failure is PreTso
+    let order = match read_record::<ObjectHead, _>(&mut snap, head_key).await {
+        Ok(None) => HeadOrder::Absent,
+        Ok(Some(h)) if h.summary.as_ref().is_some_and(|s| s.tso_ordered) => HeadOrder::Tso,
+        Ok(Some(_)) => HeadOrder::PreTso,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a PUT's head does not read; it is ordered as pre-TSO");
+            HeadOrder::PreTso
+        }
+    };
+    // SEAM-06 INV-LK-47: the lock row is read at the PUT's T like the head (the §3.5 owner check included); any failure,
+    // and any record the publication guard refuses, is Refuses: the PUT is never answered before its publication
+    let lock = match read_record::<WriterLock, _>(&mut snap, lock_key).await {
+        Ok(None) => KeyLock::Free,
+        Ok(Some(l)) => l.publish_refusal().map_or(KeyLock::Free, KeyLock::Refuses),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a PUT's writer-lock row does not read; the key is treated as locked");
+            KeyLock::Refuses(e.code())
+        }
+    };
+    Ok((facts, ts, order, lock))
 }
 
 /// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET

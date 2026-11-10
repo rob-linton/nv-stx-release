@@ -73,6 +73,13 @@ fn me(authorization: Option<&str>) -> String {
     format!("GET /v1/me HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
 }
 
+fn logout(bearer: &str) -> String {
+    format!(
+        "DELETE /v1/auth/sessions/current HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {bearer}\r\n\
+         content-length: 0\r\n\r\n"
+    )
+}
+
 fn code(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body).unwrap()["detail_code"]
         .as_str()
@@ -152,6 +159,23 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
         assert_eq!(m["login"], "root-admin");
         assert_eq!(m["audience"], audience.as_str());
         assert_eq!(m["roles"], serde_json::json!(["console.admin"]));
+
+        // ALLOW then DENY (WP-D1-14 task 2): logout revokes only the presented session, which is refused from then on,
+        // and a second session of the same administrator stays live
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let other = v["access_token"].as_str().unwrap().to_owned();
+        let (st, body) = ask(&c, addr, logout(&other)).await.unwrap();
+        assert_eq!((st, body.as_str()), (204, ""));
+        for req in [me(Some(&format!("Bearer {other}"))), logout(&other)] {
+            let (st, body) = ask(&c, addr, req).await.unwrap();
+            assert_eq!(st, 401, "{body}");
+            assert_eq!(code(&body), "AUZ_SESSION_REVOKED");
+        }
+        let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {access}"))))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
 
         // DENY: a node's NodeMgmt token is no console credential (SEAM-14 INV-AUZ-49)
         let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {}", node_token()))))
@@ -252,8 +276,73 @@ fn argv_is_exactly_one_of_the_three_forms() {
             state_dir: "/s".into(),
             listen: "127.0.0.1:1".parse().unwrap(),
             name: Some("c.lab".into()),
+            reconnect_timeout_s: 600,
         })
     );
+}
+
+/// SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (WP-D1-02 task 6). DENY: below 60, above 3 600, a non-canonical
+/// or non-numeric value, and a repeated flag are refused (usage), never clamped. ALLOW: 60, 3 600 and a value between
+/// are taken as given; no flag is the 600 s default.
+#[test]
+fn serve_takes_a_reconnect_timeout_in_range_and_refuses_one_outside() {
+    let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let serve = |t: &str| {
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--core-upgrade-reconnect-timeout-s",
+            t,
+        ]))
+    };
+    for bad in [
+        "0",
+        "59",
+        "3601",
+        "060",
+        "+90",
+        "ten",
+        "",
+        "18446744073709551616",
+    ] {
+        assert_eq!(serve(bad), None, "{bad:?}");
+    }
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--core-upgrade-reconnect-timeout-s",
+            "90",
+            "--core-upgrade-reconnect-timeout-s",
+            "90",
+        ])),
+        None
+    );
+    for (good, want) in [("60", 60), ("3600", 3600), ("900", 900)] {
+        assert!(
+            matches!(serve(good), Some(Command::Serve { reconnect_timeout_s, .. }) if reconnect_timeout_s == want),
+            "{good}"
+        );
+    }
+    assert!(matches!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1"
+        ])),
+        Some(Command::Serve {
+            reconnect_timeout_s: 600,
+            ..
+        })
+    ));
 }
 
 /// SEAM-23 §3.1: `--name` is the console's identity (the cards' `console_url` host) and the origin of its
@@ -286,17 +375,24 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 }
 
 mod admins;
+mod cache_evict;
 mod channel;
 mod desired;
 mod dev;
+mod dev_openapi;
 mod enroll;
 mod grants;
 mod groups;
 mod keys;
 mod local;
+mod outcome;
 mod password;
 mod registry;
+mod release_keys;
 mod restart;
+mod role;
 mod roles;
 mod signin;
 mod signout;
+mod sources;
+mod trust;

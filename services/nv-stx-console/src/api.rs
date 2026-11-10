@@ -6,6 +6,8 @@
 //!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - `DELETE /v1/auth/sessions/current` (SEAM-17 §3.10.1; WP-D1-14 task 2, `nv-stxctl logout --authority console`):
+//!   revokes the presented session and answers 204; the token is refused from then on.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
 //! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
@@ -21,7 +23,8 @@
 //!   batch before the 201; a refused sign-in is `mgt.session.login_failed` or `_login_throttled`, folded per source and
 //!   written off the answer path, the same record for an unknown name and a wrong password.
 //!
-//! Residuals of slice 1 (PR body): logout, refresh and session listing; `must_change` is not enforced; the throttle's source key is the interim peer-address
+//! Residuals of slice 1 (PR body): refresh and session listing; `must_change` is not enforced; the throttle's source
+//! key is the interim peer-address
 //! encoding the agent uses; the sessions are in memory, so a console restart ends them.
 
 use std::net::{IpAddr, SocketAddr};
@@ -39,7 +42,9 @@ use nv_stx_auth::session::{
     Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
     VerifiedSession,
 };
-use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+use nv_stx_errors::map::problem::{
+    CONCEALED_CODES, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry, http_status_for,
+};
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
     CURRENT_SESSION_PATH, LOGIN_CREDENTIALS_PATH, LoginCredentialChange, LoginRequest,
@@ -58,6 +63,7 @@ use crate::store::{Accounts, ConsoleStore};
 pub(crate) mod actions;
 pub(crate) mod admins;
 pub(crate) mod audit;
+pub(crate) mod cache_evict;
 pub(crate) mod channel;
 pub(crate) mod desired;
 pub(crate) mod dev;
@@ -65,7 +71,13 @@ pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
 pub(crate) mod issuer;
+pub(crate) mod jobs;
 pub(crate) mod local;
+pub(crate) mod packages;
+pub(crate) mod role;
+pub(crate) mod rollout;
+pub(crate) mod sources;
+pub(crate) mod trust;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -78,7 +90,7 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 /// How often lapsed console sessions are expired and recorded.
 pub(crate) const EXPIRY_SWEEP: Duration = Duration::from_secs(60);
 
-/// Aborts its task when dropped (the server's own tasks end with it).
+/// Aborts its task when dropped (the server's own tasks, the expiry sweep and the deployment executor, end with it).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -121,6 +133,8 @@ pub(crate) struct Console {
     /// The password policy new passwords are hashed under: new administrators' (WP-D1-01 T3; [`admins`]) and a
     /// changed one's (C1c).
     policy: PasswordPolicy,
+    /// The package uploads and cache (WP-D1-14 slice 7; [`packages`]).
+    packages: packages::Packages,
     /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
     login_failed: std::sync::Mutex<audit::RefusalFold>,
     login_throttled: std::sync::Mutex<audit::RefusalFold>,
@@ -135,6 +149,14 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// `core_upgrade.reconnect_timeout_s` (SEAM-23 §3.26; WP-D1-02 task 6): 600 s unless `serve` was given another
+    /// value in 60-3 600 ([`rollout::upgrade`]).
+    reconnect_timeout_s: std::sync::atomic::AtomicU64,
+    /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
+    state_dir: std::path::PathBuf,
+    /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
+    /// INV-CON-48; [`crate::release_keys`]).
+    release_points: crate::release_keys::ConsolePoints,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -165,14 +187,24 @@ impl Console {
         &self.store
     }
 
-    /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
-    /// throttle key cannot be made.
+    /// The cached bytes' path of `artifact`, for tests that seed the package cache beside the running API.
+    #[cfg(test)]
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<std::path::PathBuf> {
+        self.packages.cache_file(artifact)
+    }
+
+    /// The console over `store`, verifying passwords under `policy`, refusing trust policies that list one of
+    /// `release_points`; `None` if the CSPRNG, the dummy verifier or the throttle key cannot be made.
+    #[allow(clippy::too_many_arguments, reason = "the console's parts, one each")]
     pub(crate) fn new(
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
         wall_origin_ms: u64,
         name: PublicName,
         issuer: issuer::Issuer,
+        packages: packages::Packages,
+        state_dir: std::path::PathBuf,
+        release_points: crate::release_keys::ConsolePoints,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -195,6 +227,7 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            packages,
             login_failed: std::sync::Mutex::default(),
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
@@ -204,6 +237,11 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
+                rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+            ),
+            state_dir,
+            release_points,
         })
     }
 
@@ -486,11 +524,15 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 /// What a request is answered with.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// JSON with an `ETag` (the quoted entity tag), the `S/trust` revision ([`trust`]).
+    Tagged(u16, String, Vec<u8>),
+    /// A problem document already rendered (one with `field_errors`, [`trust`]).
+    ProblemBody(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
-    /// 204, no body.
+    /// `204 No Content`: no body and no `content-type` or `content-length`.
     NoContent,
     /// Closed, nothing rendered.
     Close,
@@ -518,6 +560,9 @@ impl Head {
 /// Serves `listener` until the task is dropped.
 pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // WP-D1-02: the deployment executor runs beside the listener and ends with it
+    let executor = tokio::spawn(rollout::run(Arc::clone(&console)));
+    let _stop = AbortOnDrop(executor);
     // the expiry sweep (SEAM-18 mgt.session.expired): a lapsed session is recorded within a minute even if never used
     let sweeper = Arc::clone(&console);
     let sweep = tokio::spawn(async move {
@@ -573,11 +618,17 @@ pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     console: &Arc<Console>,
 ) {
+    // one RequestId per request: every problem document's `request_id` and every C1 record its handler builds
+    let Ok(rq) = RequestId::generate(&mut entropy()) else {
+        let _ = s.shutdown().await;
+        return;
+    };
+    let scope = audit::RequestScope::new(rq);
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source, console).await,
+        Ok(head) => audit::scoped(Arc::clone(&scope), route(s, head, source, console)).await,
         Err(a) => a,
     };
-    if let Some(bytes) = render(answer) {
+    if let Some(bytes) = render(answer, &scope) {
         let _ = s.write_all(&bytes).await;
     }
     let _ = s.shutdown().await;
@@ -645,7 +696,9 @@ async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Answer> {
 }
 
 async fn read_body<S: AsyncRead + Unpin>(s: &mut S, head: &Head) -> Result<Vec<u8>, Answer> {
-    if head.declared > MAX_BODY_BYTES {
+    // a package chunk has its own bound (packages::MAX_CHUNK_BYTES); every other body the router's
+    let cap = packages::body_cap(&head.method, &head.target).unwrap_or(MAX_BODY_BYTES);
+    if head.declared > cap {
         return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)));
     }
     let mut body = head.prefix.clone();
@@ -729,13 +782,18 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
     // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
-    let need = actions::required(&head.method, &head.target);
+    let need = role::required(console, &head.method, &head.target);
     if need != actions::Required::OwnAccount {
         match console.store.admin_role(session.principal_id) {
             Ok(Some(role)) if actions::holds(role, need) => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // D329a-R3: a production console serves no /dev/v1 route; each answers the unknown path's concealed 404
+    // SEAM-23 INV-CON-30 OD-CON-25: production consoles never serve /dev/v1, its only unsigned-artifact ingress
+    if role::conceals_dev(console, &head.target) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
     // concealed 404 before any handler runs (nothing read, nothing written)
@@ -745,6 +803,37 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
+    if let Some(rest) = head
+        .target
+        .strip_prefix(packages::PACKAGE_CACHE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        return cache_evict::route(&head, rest, &session, console).await;
+    }
+    // WP-D1-14 slice 7: the package uploads and cache
+    if head
+        .target
+        .starts_with(nv_stx_mgmt_api::package::UPLOADS_PATH)
+        || head.target == packages::PACKAGE_CACHE_PATH
+    {
+        return packages::route(&head, body, session.principal_id.to_text(), console)
+            .await
+            .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    // WP-D1-02 slice 1: the deployment jobs (SEAM-23 §3.18, §3.22)
+    if let Some(p) = jobs::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
+                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", jobs::JobPath::Collection) => jobs::list(console),
+            ("GET", jobs::JobPath::Item(dj)) => jobs::get(console, dj),
+            ("GET", jobs::JobPath::Devices(dj)) => jobs::devices(console, dj),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
     }
     let device = head
         .target
@@ -937,6 +1026,32 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
+        ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
+        ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
+        ("GET", t) if sources::item(t).is_some() => {
+            sources::get(sources::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if sources::item(t).is_some() => {
+            sources::update(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if sources::item(t).is_some() => {
+            sources::delete(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // the §3.4.5 unattended enrollment grants (console:devices.approve)
         ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
         ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
@@ -948,6 +1063,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        // WP-D3-29 task 4: S/trust (console:trust.admin)
+        ("GET", trust::TRUST_PATH) => trust::get(console),
+        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1114,17 +1232,20 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     }
 }
 
-/// `DELETE /v1/auth/sessions/current`: ends the presented console session. The C1 `mgt.session.revoked` record is
-/// written before the 204; when it is not, the session stays ended and the answer is 503 (as the agent's logout).
+/// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
+/// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
+/// not, the session stays ended and the answer is 503 (as the agent's logout); when the record's batch may be durable,
+/// `ERR_OUTCOME_UNKNOWN` (SEAM-20 INV-ERR-13), never a 503 that says it was not written.
 async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let (principal, sid) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    let done = audit::blocking(move || {
         match c.sessions.revoke(sid, RevokeReason::Logout) {
             Ok(Some(_)) => {}
             // revoked or expired by another request since this one was verified: nothing to record
             Ok(None) => return Ok(()),
-            Err(_) => return Err(()),
+            Err(_) => return Err(unavailable()),
         }
         let console_id = c.store.console_id_bytes();
         let wall = c.wall_ms();
@@ -1132,7 +1253,13 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
         c.store
             .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
             .map_err(|e| {
-                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written or its outcome is unknown");
+                match e {
+                    crate::store::TxnError::Store(
+                        nv_stx_auth::local::StoreError::OutcomeUnknown,
+                    ) => Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None),
+                    _ => unavailable(),
+                }
             })
     })
     .await;
@@ -1141,7 +1268,8 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
             tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
             Answer::NoContent
         }
-        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Ok(Err(a)) => a,
+        Err(_) => unavailable(),
     }
 }
 
@@ -1175,7 +1303,7 @@ async fn change_password(
     };
     let c = Arc::clone(console);
     let (principal, session) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = audit::blocking(move || {
         let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
         let change = audit::Verifying::CredentialChange {
             principal: *principal.as_bytes(),
@@ -1227,6 +1355,11 @@ async fn change_password(
             }
             Err(crate::store::TxnError::Refused(code)) if code == auz::AUZ_STALE_GENERATION => {
                 Answer::Problem(auz::AUZ_DENIED, None)
+            }
+            // the batch may be durable: never a 503 that says nothing happened (SEAM-20 INV-ERR-13)
+            Err(crate::store::TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+                tracing::warn!(f.principal_id = %principal.to_text(), "console password change: the batch's outcome is unknown");
+                Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, f.principal_id = %principal.to_text(), "console password change not written");
@@ -1302,8 +1435,21 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 /// The SEAM-20 §3.21 problem document of `code`, or `None` (nothing rendered) for an unregistered code or a failed
 /// request-ID mint.
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
+    let request_id = RequestId::generate(&mut entropy()).ok()?;
+    problem_of(code, status, &request_id, None)
+}
+
+/// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or
+/// `None` when the code is unregistered or the document fails its check (an unknown effect without `reconcile`
+/// included, SEAM-20 INV-ERR-13).
+fn problem_of(
+    code: ErrorCode,
+    status: Option<u16>,
+    request_id: &RequestId,
+    reconcile: Option<ProblemReconcile>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
-    let request_id = RequestId::generate(&mut entropy()).ok()?.to_text();
+    let request_id = request_id.to_text();
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
     let p = Problem {
@@ -1320,7 +1466,7 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
             after_ms: None,
         },
         effect: entry.effect(),
-        reconcile: None,
+        reconcile,
         operation_id: None,
         field_errors: Vec::new(),
         params: None,
@@ -1331,13 +1477,43 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     Some((status, serde_json::to_vec(&p).ok()?))
 }
 
-fn render(a: Answer) -> Option<Vec<u8>> {
+/// The `reconcile` of an `ERR_OUTCOME_UNKNOWN` answer to the request of `scope`: `{kind: request, id: <its
+/// request_id>}`, only when the failed batch carried a C1 record holding that ID (SEAM-20 owner ruling, 8 November
+/// 2026); otherwise none, and the answer is not rendered (logged).
+fn reconcile_of(code: ErrorCode, scope: &audit::RequestScope) -> Option<ProblemReconcile> {
+    if code != err::ERR_OUTCOME_UNKNOWN {
+        return None;
+    }
+    if scope.audited_unknown() {
+        return Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: scope.request_id().to_text(),
+        });
+    }
+    tracing::error!(
+        f.request_id = %scope.request_id().to_text(),
+        "console: a store batch's outcome is unknown and it carried no C1 record of this request; no reconcile \
+         identity exists, so the connection closes without an answer"
+    );
+    None
+}
+
+fn render(a: Answer, scope: &audit::RequestScope) -> Option<Vec<u8>> {
+    let rq = scope.request_id();
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
-        Answer::Problem(code, status) => {
-            problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
+        Answer::Tagged(status, tag, body) => Some(response(
+            status,
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ProblemBody(status, body) => {
+            Some(response(status, "application/problem+json", "", &body))
         }
-        Answer::Unauthenticated(code) => problem(code, Some(401)).map(|(st, b)| {
+        Answer::Problem(code, status) => problem_of(code, status, rq, reconcile_of(code, scope))
+            .map(|(st, b)| response(st, "application/problem+json", "", &b)),
+        Answer::Unauthenticated(code) => problem_of(code, Some(401), rq, None).map(|(st, b)| {
             response(
                 st,
                 "application/problem+json",

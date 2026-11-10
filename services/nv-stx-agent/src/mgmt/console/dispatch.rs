@@ -4,8 +4,9 @@
 //! of `node.admin`). The route applies its own checks (its body bounds, `Idempotency-Key`, chunk digests, package
 //! verification); its answer goes back as the RESPONSE.
 //!
-//! - **Routes.** Only the package upload routes are delegable today (SEAM-17 registry); a row the registry marks
-//!   delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
+//! - **Routes.** The package upload routes, the core-upgrade plan, start and view (`crate::mgmt::upgrades`, group
+//!   `core_upgrade`) and `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) are delegable (SEAM-17 registry); a
+//!   row the registry marks delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
 //! - **Group by kind** (SEAM-17 §3.14 `ByArtifactKind`; nv-stx3's ruling of 8 November 2026): an upload's channel group
 //!   is `core_upgrade` for a `core` artifact and `packages` for every other kind. The reserve takes it from the body's
 //!   `artifact_kind`, the other four routes from the session's stored kind; a request whose group is not that one is
@@ -26,6 +27,7 @@ use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelResponse, MAX_INLINE_BODY, ResponseHeader,
 };
 use nv_stx_errors::{ErrorCode, auz, con, err};
+use nv_stx_mgmt_api::config::CONFIG_PATH;
 use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{ConsoleBindingId, OperationId, PrincipalId, RequestId};
@@ -57,16 +59,39 @@ pub(crate) async fn http(
     packages: Option<&Arc<PackageHost>>,
 ) -> ChannelResponse {
     let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
-    if !uploads {
+    let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
+    let config = call.method == "GET" && call.path == CONFIG_PATH;
+    if !uploads && !upgrades && !config {
         return refusal(request_id, err::ERR_UNSUPPORTED);
     }
     // SEAM-17 INV-MGT-34: no packages store on this card is an error, never a silent success
     let Some(p) = packages else {
         return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
     };
+    // WP-D1-03 T6a: the configuration view (group observe), the agent.mgmt route's own builder
+    if config {
+        let Some(c) = p.channel_config() else {
+            return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let answer =
+            crate::mgmt::session::config_view(c.node, c.footprint.as_ref(), p.devmode(), Some(p))
+                .await;
+        return response(request_id, answer);
+    }
     let Some(owner) = delegate_principal(binding) else {
         return refusal(request_id, err::ERR_INTERNAL);
     };
+    // WP-D1-03 T6a: the core-upgrade plan, start and view (group core_upgrade only: check 6 put the request's group
+    // on the registry row's; checked again here, fail closed)
+    if upgrades {
+        if call.group != ActionGroup::CoreUpgrade {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        let answer = crate::mgmt::upgrades::serve(&mut reader, head, owner, p, &request_id).await;
+        return response(request_id, answer);
+    }
     // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,
     // whose answer is the concealed 404)
     let kind = if call.path == UPLOADS_PATH {
@@ -92,6 +117,15 @@ pub(crate) async fn http(
             return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
         }
     }
+    let (head, body) = channel_head(call);
+    let mut reader: &[u8] = &body;
+    let answer = package::serve(&mut reader, head, owner, p).await;
+    response(request_id, answer)
+}
+
+/// The route's head for `call` (its body follows from the returned bytes): the request's headers, its length and its
+/// `operation_key` as the `Idempotency-Key`.
+fn channel_head(call: HttpCall) -> (Head, Vec<u8>) {
     let mut headers = call.headers;
     headers.push(("content-length".to_owned(), call.body.len().to_string()));
     if let Some(k) = &call.operation_key {
@@ -103,9 +137,7 @@ pub(crate) async fn http(
         Headers::from_pairs(headers),
         call.body.len(),
     );
-    let mut body: &[u8] = &call.body;
-    let answer = package::serve(&mut body, head, owner, p).await;
-    response(request_id, answer)
+    (head, call.body)
 }
 
 /// The RESPONSE of a route's answer.
@@ -137,6 +169,9 @@ fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
     let code = |c: ErrorCode| refusal(request_id, c);
     match a {
         Answer::Json(s, b) => ok(s, b, Vec::new()),
+        // S4.22 step 2: a non-JSON body keeps its media type (the metrics route is not channel-delegable, so this is
+        // reached only if a row is later delegated)
+        Answer::Text(s, ct, b) => ok(s, b, vec![(ResponseHeader::ContentType, ct.to_owned())]),
         Answer::Replayed(s, b) => ok(
             s,
             b,

@@ -632,6 +632,12 @@ mod reprovision;
 /// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
 mod channel;
 
+/// WP-D1-03 T6a: the core-upgrade plan, start and view, on agent.mgmt and over the console channel.
+mod upgrades;
+
+/// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
+mod installs;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
@@ -4285,4 +4291,215 @@ fn an_upload_verifies_under_the_builtin_anchors() {
     );
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(v["verification"]["signature_status"], "verified");
+}
+
+/// WP-D1-03 (#1466 review M1; XO ruling (a), 8 November 2026): `start_core_update` gates on the staged record's
+/// eligibility and kind, journals the plan's `0x8041` record, and queues the updater's request only for an all-pass
+/// plan, naming that record's seq. DENY: an unserved digest, a non-core artifact, a development-verified core outside
+/// its epoch and the product's sourceless plan each queue nothing (the plan's refusal is journalled); a second start
+/// while one is in flight is refused. ALLOW: an eligible core with every check passing (a test double) is queued.
+#[test]
+fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
+    use crate::upgrade::start::tests::AllPass;
+    use crate::upgrade::start::{BOOTSTRAP_FROM_DIGEST, NoSources};
+    use nv_stx_config::core_update::CoreUpdateRequest;
+    use nv_stx_config::upgrade_record as urec;
+    const CORE_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p"}"#;
+    const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core-dev"}"#;
+    let core = ArtifactDigest(sha256(CORE_MANIFEST));
+    let plugin = ArtifactDigest(sha256(PLUGIN_MANIFEST));
+    let dev_core = ArtifactDigest(sha256(DEV_MANIFEST));
+    let d = tmp("core-update");
+    {
+        let h = host(&d.0, card_facts());
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        for (digest, kind, mode, epoch) in [
+            (core, ArtifactKind::Core, Mode::Production, None),
+            (plugin, ArtifactKind::Plugin, Mode::Production, None),
+            (dev_core, ArtifactKind::Core, Mode::Development, Some(1)),
+        ] {
+            let rec = StagedArtifactRecord {
+                artifact: digest.0,
+                kind,
+                name: "nv-stx-fixture".to_owned(),
+                version: "0.3.0".to_owned(),
+                mode,
+                development_epoch: epoch,
+                signature_status: SignatureCode::Verified,
+                provenance_status: ProvenanceCode::Verified,
+                signers: Vec::new(),
+                builder: None,
+                trust_generation: 1,
+                trust_timestamp_sequence: None,
+                platform_match: vec![PlatformFact::Triple],
+                verified_at_journal_seq: 1,
+                verifier_version: VERIFIER_VERSION.to_owned(),
+                staged_state: StagedState::Staged,
+                upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+                owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+                release_id: "fixture-0.3.0".to_owned(),
+            };
+            journal
+                .append_batch(&[(
+                    staged_rec::RECORD_TYPE,
+                    staged_rec::PAYLOAD_VERSION,
+                    staged_rec::encode(&rec).unwrap(),
+                )])
+                .unwrap();
+        }
+        drop(journal);
+        for (digest, m) in [
+            (core, CORE_MANIFEST),
+            (plugin, PLUGIN_MANIFEST),
+            (dev_core, DEV_MANIFEST),
+        ] {
+            let staged_dir = d.0.join("packages/staged");
+            fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
+            staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
+        }
+    }
+    let h = host(&d.0, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let queued = || fs::read_dir(&queue).unwrap().count();
+    let upgrades = |p: &PackageHost| -> Vec<urec::CoreUpgradeRecord> {
+        p.journal
+            .lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == urec::RECORD_TYPE)
+            .map(|f| urec::decode(&f.payload, f.payload_version).unwrap())
+            .collect()
+    };
+    // DENY: nothing journalled or queued before a plan exists
+    let unknown = ArtifactDigest([0xdd; 32]);
+    assert_eq!(
+        p.start_core_update(&unknown, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        p.start_core_update(&plugin, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(
+        p.start_core_update(&dev_core, &queue, &AllPass)
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert!(upgrades(p).is_empty());
+    assert_eq!(queued(), 0);
+    // DENY: the product's sources fail the plan closed; the refusal is journalled, nothing is queued
+    let Err(CoreUpdateRefusal::Plan { code, upgrade_id }) =
+        p.start_core_update(&core, &queue, &NoSources)
+    else {
+        panic!("a sourceless plan must be refused");
+    };
+    assert_eq!(code, dep::DEP_NOT_READY);
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].upgrade_id, upgrade_id);
+    assert_eq!(recs[0].state, urec::StateCode::FailedBeforeBoundary);
+    assert_eq!(recs[0].from_digest, BOOTSTRAP_FROM_DIGEST);
+    assert_eq!(queued(), 0);
+    // ALLOW: an eligible core with an all-pass plan is queued, naming its started record's seq and manifest
+    let s = p.start_core_update(&core, &queue, &AllPass).unwrap();
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].state, urec::StateCode::Started);
+    assert_eq!(recs[1].upgrade_id, s.upgrade_id);
+    assert_eq!(queued(), 1);
+    let req = CoreUpdateRequest::parse(&fs::read(s.request.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(req.journal_seq, s.journal_seq);
+    assert_eq!(req.upgrade_id, s.upgrade_id);
+    assert_eq!(req.artifact, core);
+    assert_eq!(req.manifest, CORE_MANIFEST);
+    let started_seq = p
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rfind(|f| f.record_type == urec::RECORD_TYPE)
+        .unwrap()
+        .seq;
+    assert_eq!(started_seq, s.journal_seq);
+    // DENY: one upgrade at a time
+    assert_eq!(
+        p.start_core_update(&core, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(queued(), 1);
+}
+
+/// #1473 review M1 (XO: HIGH, fail closed): a development core is planned, journalled and queued with the mode's read
+/// lock held, so no disable can land between its eligibility check and its queued request. ALLOW: in Development at
+/// its epoch the core is queued, and while the plan runs a transition would have to wait. DENY: once disabled, a
+/// development core queues nothing (a disable racing the start lands before the re-check or after the queue write,
+/// never between them).
+#[test]
+fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
+    use crate::upgrade::start::{Check, PlanInputs, PlanSources};
+    use nv_stx_config::upgrade_record::Drain;
+    use std::cell::Cell;
+    struct Probe<'a> {
+        dev: &'a crate::devmode::DevMode,
+        blocked: Cell<bool>,
+    }
+    impl PlanSources for Probe<'_> {
+        fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn generations(&self, _: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
+            Ok((0, 1))
+        }
+        fn resources(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
+            self.blocked.set(self.dev.transition_blocked());
+            Ok(Drain::NotRequired)
+        }
+    }
+    let d = tmp("core-update-race");
+    let digest = ArtifactDigest::from_str(GENERIC_DIGEST).unwrap();
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    dev_enable(&c);
+    let v = upload(&h, &admin, "ik_corerace_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let probe = Probe {
+        dev: &c.dev,
+        blocked: Cell::new(false),
+    };
+    // ALLOW: queued at epoch 2, and a transition was held off while the plan ran
+    let s = p.start_core_update(&digest, &queue, &probe).unwrap();
+    assert!(
+        probe.blocked.get(),
+        "the plan ran without the mode's read lock"
+    );
+    assert!(
+        !c.dev.transition_blocked(),
+        "the lock is released after the queue write"
+    );
+    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(
+        &fs::read(s.request.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(req.expected_development_epoch.get(), 2);
+    // DENY: after the disable the development core is refused before any plan, and nothing more is queued
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    assert_eq!(
+        p.start_core_update(&digest, &queue, &probe).unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
 }

@@ -24,6 +24,11 @@
 //! the first decision with `ID_ADMISSION_REVOKED` (PRESERVE: the second verifies); a feed no current member key signed;
 //! a delta whose base is not the held generation; the feed on the `MK` session. An unknown or reserved subject code is
 //! the identity unit test `an_unknown_or_unsupported_subject_is_refused_never_skipped` (this server never emits one).
+//!
+//! `serve` exists only with the feature `dev-host-verifier` (operator ruling q74 (c)), so this file is compiled only
+//! there: `cargo test -p nv-stx-verifier --features dev-host-verifier`, or ci's `--all-features` feature-package step.
+//! The default build's refusal is `tests/serve_refused_without_dev_host_verifier.rs`.
+#![cfg(feature = "dev-host-verifier")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
