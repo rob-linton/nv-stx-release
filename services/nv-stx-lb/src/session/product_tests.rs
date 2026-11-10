@@ -132,7 +132,7 @@ fn storage_checks_on_the_product_identity() {
     let w = World::new("session");
     let mut content = w.content();
     let s = w.lb_store(&content, ServiceRole::Lb);
-    let (me, anchors) = load_product(&s, at_now, "test").unwrap();
+    let (me, anchors, _) = load_product(&s, at_now, "test").unwrap();
     let now = at_now().unwrap();
     let prod = DecisionMode::Production;
     let check = |me, anchors: &[_], (chain, d): &(Vec<Vec<u8>>, Vec<u8>)| {
@@ -146,7 +146,7 @@ fn storage_checks_on_the_product_identity() {
     // DENY: the bundle retires next_ca; the lb reloads, and the same storage is refused
     content.retired = vec![cert_spki_sha256(w.next_ca.cert_der()).unwrap()];
     w.write_bundle(&s, &content);
-    let (retired, retired_anchors) = load_product(&s, at_now, "test").unwrap();
+    let (retired, retired_anchors, _) = load_product(&s, at_now, "test").unwrap();
     let got = check(&retired, &retired_anchors, &next);
     assert!(
         got.starts_with(&format!("{:?}", registered(IdCode::CertChainInvalid))),

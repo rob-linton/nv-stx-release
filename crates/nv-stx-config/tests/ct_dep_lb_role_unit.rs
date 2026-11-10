@@ -188,6 +188,24 @@ fn ct_dep_lb_role_unit_is_the_sketch_and_carries_no_budget() {
         start_limits,
         [("StartLimitIntervalSec", "300"), ("StartLimitBurst", "10")]
     );
+    assert_eq!(
+        service_value(&unit, "RestartSec"),
+        "30",
+        "[Service] RestartSec"
+    );
+    // the burst of exit-75 starts (an unsynchronised clock) spans the whole interval, so NTP has that long to
+    // synchronise before the start limit stops the unit
+    let secs = |v: &str| -> u64 {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{v} is not a plain number of seconds"))
+    };
+    let restart = secs(service_value(&unit, "RestartSec"));
+    let burst = secs(start_limits[1].1);
+    let interval = secs(start_limits[0].1);
+    assert!(
+        restart.checked_mul(burst).is_some_and(|t| t >= interval),
+        "RestartSec x StartLimitBurst ({restart} x {burst}) is shorter than StartLimitIntervalSec ({interval})"
+    );
 }
 
 /// Every write path of the unit is created by the release's tmpfiles fragment with the §3.9 owner and mode, and the

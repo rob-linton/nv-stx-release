@@ -55,6 +55,8 @@ use crate::signing::LbSigningKeyProvider;
 
 pub(crate) mod authn;
 pub(crate) mod authz;
+/// S1.23 P11: the product endpoint directory from the signed metadata catalog (the lb's one catalog door).
+pub(crate) mod catalog_door;
 pub(crate) mod clock;
 pub(crate) mod connection;
 mod copy;

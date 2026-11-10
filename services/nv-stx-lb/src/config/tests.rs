@@ -1017,7 +1017,9 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
             lines
                 .iter()
                 .filter(|l| l.starts_with("WARN ")
-                    && l.contains("no product endpoint source exists yet (S1.23 P11)"))
+                    && l.contains(
+                        "no product endpoint source is configured ([metadata] catalog, S1.23 P11)"
+                    ))
                 .count(),
             1,
             "S1.23 P11: one WARN, never a 78; {lines:#?}"
@@ -1138,5 +1140,244 @@ fn s1_23_an_unsynchronised_clock_at_start_exits_75_before_any_bind() {
             !lines.iter().any(|l| l.contains("READY=1")),
             "DENY {what}: never READY; {lines:#?}"
         );
+    }
+}
+
+// ---- S1.23 P11: `[metadata] catalog`, the product endpoint directory's source ---------------------------------
+
+/// S1.23 P11, storage's three catalog keys in a product build. ALLOW: all three parse, normalized; none is no
+/// catalog; an empty `[metadata]` table too. DENY, each storage's refusal: two of the three, a relative path, a `.` or
+/// `..` segment, a minimum of 0, a floor that is the catalog file (also after normalization), an unknown key.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_p11_the_catalog_keys_are_all_three_or_none() {
+    let with = |tag: &str, m: Value| {
+        let mut v = values(tag);
+        v["metadata"] = m;
+        v
+    };
+    let c = parse_mapped(&file(
+        with(
+            "cat-ok",
+            json!({
+                "catalog": "/var/lib/nv-stx/lb//catalog.cbor",
+                "catalog_min_generation": 3,
+                "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor/"
+            }),
+        ),
+        ROLE,
+    ))
+    .expect("ALLOW: the three keys");
+    assert_eq!(
+        c.catalog,
+        Some(CatalogConfig {
+            path: PathBuf::from("/var/lib/nv-stx/lb/catalog.cbor"),
+            min_generation: core::num::NonZeroU64::new(3).expect("3"),
+            floor: PathBuf::from("/var/lib/nv-stx/lb/catalog.floor"),
+        })
+    );
+    let none = parse_mapped(&file(values("cat-none"), ROLE)).expect("ALLOW: no [metadata]");
+    assert_eq!(none.catalog, None);
+    let empty =
+        parse_mapped(&file(with("cat-empty", json!({})), ROLE)).expect("ALLOW: an empty table");
+    assert_eq!(empty.catalog, None);
+    let good = || {
+        json!({
+            "catalog": "/var/lib/nv-stx/lb/catalog.cbor",
+            "catalog_min_generation": 1,
+            "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor"
+        })
+    };
+    let mut cases: Vec<(&str, Value, &str, &str)> = Vec::new();
+    for k in ["catalog", "catalog_min_generation", "catalog_floor"] {
+        let mut m = good();
+        m.as_object_mut().expect("table").remove(k);
+        cases.push((
+            "two of three",
+            m,
+            "metadata.catalog",
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        ));
+    }
+    for (key, bad, rule) in [
+        (
+            "catalog",
+            "var/lib/catalog.cbor",
+            "must be an absolute path",
+        ),
+        ("catalog_floor", "catalog.floor", "must be an absolute path"),
+        (
+            "catalog",
+            "/var/lib/../catalog.cbor",
+            "must not contain `.` or `..`",
+        ),
+        (
+            "catalog_floor",
+            "/var/./lib/catalog.floor",
+            "must not contain `.` or `..`",
+        ),
+    ] {
+        let mut m = good();
+        m[key] = json!(bad);
+        let k = if key == "catalog" {
+            "metadata.catalog"
+        } else {
+            "metadata.catalog_floor"
+        };
+        cases.push(("a path rule", m, k, rule));
+    }
+    let mut m = good();
+    m["catalog_min_generation"] = json!(0);
+    cases.push((
+        "a minimum of 0",
+        m,
+        "metadata.catalog_min_generation",
+        "must be at least 1",
+    ));
+    let mut m = good();
+    m["catalog_floor"] = json!("/var/lib/nv-stx/lb//catalog.cbor");
+    cases.push((
+        "the floor is the catalog",
+        m,
+        "metadata.catalog_floor",
+        "must not be the catalog file",
+    ));
+    for (i, (what, m, key, rule)) in cases.into_iter().enumerate() {
+        let e = refused(with(&format!("cat-deny-{i}"), m));
+        assert_eq!(e, LbConfigError::Field { key, rule }, "DENY {what}");
+    }
+    let mut m = good();
+    m["catalog_source"] = json!("/x");
+    assert_eq!(
+        refused(with("cat-unknown", m)).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY"
+    );
+}
+
+/// S1.23 P11: a bed build keeps its `identity.files.endpoints` directory and refuses `[metadata]` as an unknown key, as
+/// before (its endpoint source is the bed file only).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn s1_23_p11_a_bed_build_refuses_the_metadata_table() {
+    let mut v = values("bed-metadata");
+    v["metadata"] = json!({
+        "catalog": "/var/lib/nv-stx/lb/catalog.cbor",
+        "catalog_min_generation": 1,
+        "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor"
+    });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S1.23 P11 through the real product start (`start_client`), the door between the `[identity.store]` load and the
+/// `lb.s3` bind. ALLOW: a root-signed catalog with the certificate's row and another lb's row: one INFO with the counts
+/// (one bound, one not, never an alias), the floor file becomes the generation, no refusal, and the start reaches its
+/// `lb.s3` bind. DENY (F4, OD-MD-36 C1): the same catalog under another root: exactly one ERROR with the rule and the
+/// key and no alias, no floor file, never a 78 of its own: the start still reaches the `lb.s3` bind.
+#[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
+#[test]
+fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
+    use crate::admission::product_tests::{ALIAS, NOW_S, at_now, pki};
+    use crate::pipeline::catalog_door::tests::{Row, bundle, document, signed};
+    use crate::session::product_tests::{acceptor, product_storage};
+    let rows = [
+        Row {
+            alias: ALIAS,
+            endpoint: [0x45; 16],
+            namespace: [0x22; 16],
+            state: "active",
+        },
+        Row {
+            alias: "ns-b.s3.example.test",
+            endpoint: [0x46; 16],
+            namespace: [0x23; 16],
+            state: "active",
+        },
+    ];
+    for accepted in [true, false] {
+        let tag = if accepted { "cat-allow" } else { "cat-deny" };
+        let (mut cfg, _held, w) = product_config(tag);
+        let b = bundle(&w);
+        let doc = document(b.trust_domain(), b.cluster_id(), &rows);
+        let signer = if accepted {
+            None
+        } else {
+            Some(pki::new_root(NOW_S - 3600, NOW_S + 86_400).expect("another root"))
+        };
+        let d = scratch(&format!("{tag}-catalog"));
+        let path = d.join("catalog.cbor");
+        let floor = d.join("catalog.floor");
+        let _ = std::fs::remove_file(&floor);
+        std::fs::write(&path, signed(signer.as_ref().unwrap_or(&w.root), 4, &doc)).expect("write");
+        cfg.catalog = Some(CatalogConfig {
+            path,
+            min_generation: core::num::NonZeroU64::MIN,
+            floor: floor.clone(),
+        });
+        let storage = product_storage(&w);
+        let mut script = acceptor::Script::conformant(&storage);
+        script.trust_bundle_generation = 3;
+        let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
+        let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+        let _ = h.join().expect("harness: the acceptor thread");
+        let has = |what: &str| lines.iter().any(|l| l.contains(what));
+        assert!(
+            has("product identity"),
+            "harness: NO DATA, the capture missed the start; {lines:#?}"
+        );
+        // both: the start goes on to its lb.s3 bind (the held port refuses it: 78 there, never at the door)
+        assert_eq!(code, 78, "{tag}; {lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("ERROR ")
+                && l.contains("lb.s3 cannot be bound")
+                && l.contains("NET_BIND_PORT_IN_USE")),
+            "{tag}: the start reached its lb.s3 bind; {lines:#?}"
+        );
+        assert!(
+            !has("configuration refused"),
+            "{tag}: the door never refuses the start; {lines:#?}"
+        );
+        assert!(
+            !has("no product endpoint source"),
+            "{tag}: a catalog is configured; {lines:#?}"
+        );
+        let loaded: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("endpoint directory loaded from the signed metadata catalog"))
+            .collect();
+        let refusals: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("ERROR ") && l.contains("metadata catalog is refused"))
+            .collect();
+        // SEAM-07 INV-S3-39: no alias in any line
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains(ALIAS) || l.contains("ns-b.s3")),
+            "{tag}: no alias; {lines:#?}"
+        );
+        if accepted {
+            assert_eq!(loaded.len(), 1, "ALLOW: one INFO; {lines:#?}");
+            assert!(
+                loaded[0].starts_with("INFO ")
+                    && loaded[0].contains("generation=4")
+                    && loaded[0].contains("bound=1")
+                    && loaded[0].contains("not_bound=1"),
+                "ALLOW: the counts; {lines:#?}"
+            );
+            assert!(refusals.is_empty(), "ALLOW: no refusal; {lines:#?}");
+            assert_eq!(
+                std::fs::read(&floor).expect("ALLOW: the floor file"),
+                b"4\n"
+            );
+        } else {
+            assert!(loaded.is_empty(), "DENY: nothing loaded; {lines:#?}");
+            assert_eq!(refusals.len(), 1, "DENY: exactly one ERROR; {lines:#?}");
+            assert!(
+                refusals[0].contains("rule=\"ID_CERT_CHAIN_INVALID\"")
+                    && refusals[0].contains("key=\"metadata.catalog\""),
+                "DENY: the rule and the key; {lines:#?}"
+            );
+            assert!(!floor.exists(), "DENY: no floor file");
+        }
     }
 }

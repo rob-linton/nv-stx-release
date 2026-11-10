@@ -33,7 +33,7 @@ const STORAGE_NODE: [u8; 16] = [0x3A; 16];
 const MEMBER_ID: [u8; 16] = [0x4D; 16];
 const TD: &str = "prod";
 /// P4b: the namespace endpoint alias `lb.s3` serves.
-const ALIAS: &str = "ns-a.s3.example.test";
+pub(crate) const ALIAS: &str = "ns-a.s3.example.test";
 
 pub(crate) fn at_now() -> Option<(u64, UnixTime)> {
     Some((
@@ -321,7 +321,7 @@ impl World {
 fn product_identity_loads_at_the_injected_time_only() {
     let w = World::new("load");
     let s = w.lb_store(&w.content(), ServiceRole::Lb);
-    let (id, anchors) = load_product(&s, at_now, "test").unwrap();
+    let (id, anchors, _) = load_product(&s, at_now, "test").unwrap();
     assert_eq!(id.bundle_generation, 3);
     assert!(id.peers.require_production);
     assert_eq!(id.admission_ref.service.role, ServiceRole::Lb);

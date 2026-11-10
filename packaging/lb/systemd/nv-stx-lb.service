@@ -11,7 +11,8 @@ Description=nv-stx S3 ingress role (nv-stx-lb)
 # time daemon where one is configured; a clock still unsynchronised at start is exit 75, restarted below
 After=nv-stx-agent.service nv-stx-storage.service time-sync.target
 # a start that never reaches READY (no storage session, no synchronised clock) stops after 10 starts in 300 s, never
-# an endless 5 s loop
+# an endless loop; with RestartSec=30 below, those 10 exit-75 starts span about 300 s (10 x 30 s), long enough for NTP
+# to synchronise the clock before the limit is reached
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -24,7 +25,7 @@ Group=nvstx-lb
 Slice=nvstx-data.slice
 ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx/services/lb/current.json
 Restart=on-failure
-RestartSec=5s
+RestartSec=30
 # usage, platform unsupported, config invalid: an explicit failure, never a restart loop. 75 (no storage session, or
 # the kernel clock not yet synchronised at start) and 70 are restarted
 RestartPreventExitStatus=64 69 78

@@ -41,6 +41,12 @@ pub(crate) struct Values {
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
+    /// S1.23 P11 (product builds): `[metadata]`, the signed metadata catalog the endpoint directory comes from
+    /// ([`CatalogConfig`]). A bed build keeps its `identity.files.endpoints` file and refuses the table as an unknown
+    /// key (78), as before.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    metadata: Option<Metadata>,
     /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
     /// is defined here. Required in every build (S1.23: a product start dials storage too, and its HELLO needs them).
@@ -160,6 +166,104 @@ struct StoreValues {
     endpoint_key_name: Option<String>,
     #[serde(default)]
     endpoint_alias: Option<String>,
+}
+
+/// `[metadata]` as written (product builds): storage's three catalog keys (nv-stx-storage `config.rs`, S1.23 P6).
+#[cfg(not(feature = "bed-file-identity"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    #[serde(default)]
+    catalog: Option<String>,
+    #[serde(default)]
+    catalog_min_generation: Option<u64>,
+    #[serde(default)]
+    catalog_floor: Option<String>,
+}
+
+/// S1.23 P11: the key path of the signed metadata catalog ([`CatalogConfig`]), storage's own name.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_KEY: &str = "metadata.catalog";
+/// S1.23 P11: the key path of the catalog's configured minimum generation.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_generation";
+/// S1.23 P11: the key path of the catalog floor file.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
+
+/// S1.23 P11 (product builds): `[metadata] catalog`, `catalog_min_generation` and `catalog_floor`, all three or none,
+/// with storage's rules and refusals (nv-stx-storage `config::CatalogConfig`, S1.23 P6). The floor in force is
+/// max(`min_generation`, the floor file); the file holds the highest generation this lb has accepted, so a restart
+/// never lowers it (SEAM-13 INV-ID-12). The lb's catalog door (`pipeline::catalog_door`) reads it.
+#[cfg(not(feature = "bed-file-identity"))]
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the endpoint directory exists only with the S3 front end (CP-021)"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogConfig {
+    /// The signed catalog file (`provision-identity sign-catalog`), absolute and normalized.
+    pub(crate) path: PathBuf,
+    /// The configured minimum generation, at least 1: never defaulted.
+    pub(crate) min_generation: core::num::NonZeroU64,
+    /// The floor file the lb writes, absolute and normalized, never the catalog's own path.
+    pub(crate) floor: PathBuf,
+}
+
+/// `[metadata]`'s three keys as one [`CatalogConfig`] or none (storage's `catalog_config`, the same rules and
+/// refusals).
+#[cfg(not(feature = "bed-file-identity"))]
+fn catalog_config(m: Option<&Metadata>) -> Result<Option<CatalogConfig>, LbConfigError> {
+    let Some(m) = m else {
+        return Ok(None);
+    };
+    match (
+        m.catalog.as_deref(),
+        m.catalog_min_generation,
+        m.catalog_floor.as_deref(),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(min), Some(f)) => {
+            let path = normalized_absolute(p, CATALOG_KEY)?;
+            let floor = normalized_absolute(f, CATALOG_FLOOR_KEY)?;
+            let min_generation = core::num::NonZeroU64::new(min)
+                .ok_or_else(|| field(CATALOG_MIN_GENERATION_KEY, "must be at least 1"))?;
+            if floor == path {
+                return Err(field(CATALOG_FLOOR_KEY, "must not be the catalog file"));
+            }
+            Ok(Some(CatalogConfig {
+                path,
+                min_generation,
+                floor,
+            }))
+        }
+        _ => Err(field(
+            CATALOG_KEY,
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        )),
+    }
+}
+
+/// An absolute path with no `.` or `..` segment, normalized (storage's `normalized_absolute`).
+#[cfg(not(feature = "bed-file-identity"))]
+fn normalized_absolute(p: &str, key: &'static str) -> Result<PathBuf, LbConfigError> {
+    use std::path::Component;
+    let path = PathBuf::from(p);
+    if !path.is_absolute() {
+        return Err(field(key, "must be an absolute path"));
+    }
+    // the raw segments too: `Path::components` drops an interior `.` silently
+    if p.split('/').any(|s| s == "." || s == "..")
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(field(key, "must not contain `.` or `..`"));
+    }
+    Ok(path.components().collect())
 }
 
 /// P4b of the product data path (SEAM-13 §3.18; `nv_stx_identity::endpoint`, the interim `EndpointIdentity`): the one
@@ -292,6 +396,16 @@ pub(crate) struct LbConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
+    /// S1.23 P11: the signed metadata catalog of the endpoint directory (`[metadata]`); `None`: an empty directory.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "the endpoint directory exists only with the S3 front end (CP-021)"
+        )
+    )]
+    pub(crate) catalog: Option<CatalogConfig>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     pub(crate) topology: Topology,
     /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
@@ -539,6 +653,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         .and_then(|i| i.store.as_ref())
         .map(identity_store)
         .transpose()?;
+    #[cfg(not(feature = "bed-file-identity"))]
+    let catalog = catalog_config(v.metadata.as_ref())?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -635,6 +751,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
+        #[cfg(not(feature = "bed-file-identity"))]
+        catalog,
         topology,
         exec_sessions,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]

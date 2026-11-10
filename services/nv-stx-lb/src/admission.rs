@@ -37,7 +37,7 @@ use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
-use nv_stx_identity::trust::{Capability, Plane};
+use nv_stx_identity::trust::{Capability, Plane, VerifiedTrustBundle};
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::AdmissionGeneration;
 use nv_stx_types::id::AdmissionId;
@@ -503,8 +503,9 @@ pub(crate) fn load_endpoint(
 /// P3a of the product data path: loads and checks the lb's own product identity from `[identity.store]` at `clock`'s
 /// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root, the
 /// lb's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's admission-sign
-/// members for role `Lb`. Gives the identity and the svc-plane anchors (minus retired CAs) storage's chain is verified
-/// to. Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is the
+/// members for role `Lb`. Gives the identity, the svc-plane anchors (minus retired CAs) storage's chain is verified
+/// to, and the verified bundle (S1.23 P11: the lb's catalog door verifies the metadata catalog under its root pin and
+/// checks its trust domain and cluster). Storage is then checked against the bundle's admission-sign members, production outside `dev-*`. `clock` is the
 /// product start's synchronised kernel clock (S1.23, P8), which the identity keeps for storage's HELLO_ACK.
 ///
 /// # Errors
@@ -517,7 +518,7 @@ pub(crate) fn load_product(
     store: &IdentityStore,
     clock: Clock,
     clock_label: &'static str,
-) -> Result<(Identity, Vec<TrustAnchor<'static>>), LbConfigError> {
+) -> Result<(Identity, Vec<TrustAnchor<'static>>, VerifiedTrustBundle), LbConfigError> {
     let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
     let src = ServiceIdentitySource {
         root_spki_sha256: store.root_spki_sha256,
@@ -627,6 +628,7 @@ pub(crate) fn load_product(
             service_cert_chain: chain,
         },
         anchors,
+        bundle.clone(),
     ))
 }
 

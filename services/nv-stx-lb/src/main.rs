@@ -291,8 +291,9 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
 ///    READY;
 /// 4. the lb's identity (`admission::load_product`) and its endpoint certificate (`admission::load_endpoint`) on the
 ///    kernel clock: a refusal is 78;
-/// 5. the S3 front end on that clock (`SyncedClock`), with an empty endpoint directory (S1.23 P11), and the `lb.s3`
-///    inputs from the endpoint certificate under the `Production` profile.
+/// 5. the S3 front end on that clock (`SyncedClock`), with the endpoint directory of the signed metadata catalog
+///    (`[metadata] catalog`, `pipeline::catalog_door`, S1.23 P11; empty without one or when it is refused, never a
+///    78), and the `lb.s3` inputs from the endpoint certificate under the `Production` profile.
 #[cfg(not(feature = "bed-file-identity"))]
 fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let p = start.product;
@@ -323,7 +324,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         );
         return Err(session::EXIT_TEMPFAIL);
     }
-    let (id, anchors) =
+    let (id, anchors, bundle) =
         admission::load_product(store, p.identity_clock, kernel_time::SYNC_CLOCK_SOURCE)
             .map_err(|e| config_refused(&e))?;
     let resolver = match admission::load_endpoint(store, p.identity_clock) {
@@ -346,8 +347,13 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         storage_uid,
         "product identity and lb.s3 endpoint certificate verified at load (refusal-only prechecks)"
     );
+    // S1.23 P11: the endpoint directory from the signed catalog, under the bundle just verified, for the one alias the
+    // endpoint certificate serves; before the session and the lb.s3 bind, and never a refusal of the start
     #[cfg(feature = "provider-cp-021")]
-    let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
+    let front = front_end_inputs(cfg, &id, start, (&bundle, resolver.alias()))
+        .map_err(|e| config_refused(&e))?;
+    #[cfg(not(feature = "provider-cp-021"))]
+    let _ = bundle;
     let inputs = session::Inputs::product(cfg, anchors, storage_uid);
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
@@ -950,26 +956,30 @@ fn bed_front(
 }
 
 /// A product build's head-time inputs (S1.23): the synchronised kernel clock (`SyncedClock`, SEAM-06 OD-LK-25
-/// widened, q89 A) and an empty endpoint directory: no product endpoint source exists yet (S1.23 P11, SEAM-03
-/// OD-MD-29's subscription), so every `lb.s3` request answers 421, logged once here; never a 78.
+/// widened, q89 A) and the endpoint directory of `cfg`'s signed metadata catalog (S1.23 P11, `pipeline::catalog_door`)
+/// under `bundle`, for the alias `covered` the endpoint certificate serves. No catalog, or a refused one, is an empty
+/// directory (every `lb.s3` request answers 421), logged once by the door; never a 78.
 #[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
 fn product_front(
+    cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
+    (bundle, covered): ProductDoor<'_>,
 ) -> (pipeline::HeadClock, pipeline::EndpointDirectory) {
-    tracing::warn!(
-        od = "OD-MD-29",
-        "S3 front end: no product endpoint source exists yet (S1.23 P11); the endpoint directory is empty and every \
-         lb.s3 request answers 421"
-    );
+    let endpoints = pipeline::catalog_door::directory(cfg.catalog.as_ref(), bundle, covered);
     (
         pipeline::HeadClock::Synced(pipeline::SyncedClock::with_source(
             id.admission_ref.service.node,
             start.product.read,
         )),
-        pipeline::EndpointDirectory::empty(),
+        endpoints,
     )
 }
+
+/// The catalog door's inputs at a product start: the trust bundle `load_product` verified and the endpoint
+/// certificate's alias.
+#[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
+type ProductDoor<'a> = (&'a nv_stx_identity::trust::VerifiedTrustBundle, &'a str);
 
 /// The head-time inputs (the bed's, or a product build's) and CP-021's adapter, for the lb admitted as `id`.
 #[cfg(feature = "provider-cp-021")]
@@ -977,11 +987,12 @@ fn front_end_inputs(
     cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
+    #[cfg(not(feature = "bed-file-identity"))] door: ProductDoor<'_>,
 ) -> Result<FrontInputs, config::LbConfigError> {
     #[cfg(feature = "bed-file-identity")]
     let (clock, endpoints, stage_spool) = bed_front(cfg, id, start)?;
     #[cfg(not(feature = "bed-file-identity"))]
-    let (clock, endpoints) = product_front(id, start);
+    let (clock, endpoints) = product_front(cfg, id, start, door);
     let config_generation =
         core::num::NonZeroU64::new(cfg.generation).ok_or(config::field("generation", "is 0"))?;
     // WP-D0-17 task 1: the linked CP-018 decides only for namespaces that select this exact release; a product build
