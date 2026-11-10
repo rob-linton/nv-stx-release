@@ -11,8 +11,8 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use nv_stx_dcbor::DValue;
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
 use nv_stx_identity::bootstrap::{
-    BootstrapError, CONTENT_TYPE, MAX_LIFETIME_MS, TenantBootstrap, sign_bootstrap,
-    verify_bootstrap, verify_bootstrap_digest,
+    BootstrapError, CONTENT_TYPE, CONTENT_TYPE_V2, MAX_LIFETIME_MS, TenantBootstrap,
+    sign_bootstrap, verify_bootstrap, verify_bootstrap_digest,
 };
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::trust::{
@@ -127,6 +127,7 @@ fn statement() -> TenantBootstrap {
         nonce: [0x9E; 16],
         issued_at_ms: NOW_MS - 60_000,
         not_after_ms: NOW_MS + 600_000,
+        owner_recipient: None,
     }
 }
 
@@ -400,5 +401,184 @@ fn deny_a_decision_content_type_an_unknown_key_or_a_changed_byte() {
     assert!(verify_bootstrap(&flipped, &b, NOW_MS).is_err());
 
     let ok = raw(&statement(), &[], CONTENT_TYPE, &w.boot);
+    verify_bootstrap(&ok, &b, NOW_MS).unwrap();
+}
+
+// ---- R-CRED: statement v2, key 11 `owner_recipient` (nv-stx7's SEAM-13 ruling of 10 November 2026, A1 and A4) ----
+
+/// The DER prefix of a P-256 SubjectPublicKeyInfo (id-ecPublicKey, prime256v1, a 66-byte BIT STRING).
+const SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+fn spki_of(point: &[u8]) -> Vec<u8> {
+    let mut v = SPKI_PREFIX.to_vec();
+    v.extend_from_slice(point);
+    v
+}
+
+fn v2(owner: &EcdsaKeyPair) -> TenantBootstrap {
+    TenantBootstrap {
+        owner_recipient: Some(spki_of(owner.public_key().as_ref())),
+        ..statement()
+    }
+}
+
+/// The payload of a v2 statement built by hand: `version` at key 1, `recipient` (when given) at key 11, plus `extra`.
+fn raw_v(
+    s: &TenantBootstrap,
+    version: u64,
+    recipient: Option<&[u8]>,
+    extra: &[(u64, DValue)],
+    content_type: &str,
+    k: &EcdsaKeyPair,
+) -> Vec<u8> {
+    let DValue::Map(mut m) = payload(s, extra) else {
+        unreachable!()
+    };
+    m[0].1 = DValue::Uint(version);
+    if let Some(r) = recipient {
+        m.push((DValue::Uint(11), DValue::Bytes(r.to_vec())));
+    }
+    m.sort_by_key(|(k, _)| match k {
+        DValue::Uint(n) => *n,
+        _ => u64::MAX,
+    });
+    let mut h = Sign1Header::new(CoseAlg::Es256);
+    h.content_type = Some(content_type.to_owned());
+    sign1(&h, &DValue::Map(m), b"", signer(k)).unwrap()
+}
+
+/// ALLOW: a v2 statement signs and verifies with its recipient and the v2 content type; key 11 is in the payload
+/// digest (another recipient, another digest); a v1 statement still verifies, with no recipient.
+#[test]
+fn allow_a_v2_statement_with_an_owner_recipient() {
+    let w = World::new();
+    let b = w.bundle();
+    let owner = key();
+    let s = v2(&owner);
+    assert_eq!(s.version(), 2);
+    let bytes = sign_bootstrap(&s, signer(&w.boot)).unwrap();
+    let v = verify_bootstrap(&bytes, &b, NOW_MS).unwrap();
+    assert_eq!(v.statement(), &s);
+    assert_eq!(
+        v.statement().owner_recipient.as_deref(),
+        Some(spki_of(owner.public_key().as_ref()).as_slice())
+    );
+    let by_hand = raw_v(
+        &statement(),
+        2,
+        s.owner_recipient.as_deref(),
+        &[],
+        CONTENT_TYPE_V2,
+        &w.boot,
+    );
+    assert_eq!(
+        verify_bootstrap(&by_hand, &b, NOW_MS)
+            .unwrap()
+            .payload_digest(),
+        v.payload_digest()
+    );
+    let other = v2(&key());
+    let o = verify_bootstrap(
+        &sign_bootstrap(&other, signer(&w.boot)).unwrap(),
+        &b,
+        NOW_MS,
+    )
+    .unwrap();
+    assert_ne!(o.payload_digest(), v.payload_digest());
+
+    let v1 = verify_bootstrap(
+        &sign_bootstrap(&statement(), signer(&w.boot)).unwrap(),
+        &b,
+        NOW_MS,
+    )
+    .unwrap();
+    assert_eq!(v1.statement().owner_recipient, None);
+    assert_eq!(v1.statement().version(), 1);
+}
+
+/// DENY: v1 and v2 never cross: a v2 payload under `;v=1` (key 11 unknown there), a v1 payload under `;v=2`, a v2
+/// payload with no key 11, and an extra key 12 in v2. The legitimate v2 statement still verifies.
+#[test]
+fn deny_v1_v2_crossings_a_missing_key_11_and_key_12() {
+    let w = World::new();
+    let b = w.bundle();
+    let owner = key();
+    let r = spki_of(owner.public_key().as_ref());
+    let v2_under_v1 = raw_v(&statement(), 2, Some(&r), &[], CONTENT_TYPE, &w.boot);
+    assert_eq!(
+        verify_bootstrap(&v2_under_v1, &b, NOW_MS).unwrap_err(),
+        BootstrapError::UnknownKey
+    );
+    let v1_under_v2 = raw(&statement(), &[], CONTENT_TYPE_V2, &w.boot);
+    assert_eq!(
+        verify_bootstrap(&v1_under_v2, &b, NOW_MS).unwrap_err(),
+        BootstrapError::UnsupportedVersion
+    );
+    let no_key_11 = raw_v(&statement(), 2, None, &[], CONTENT_TYPE_V2, &w.boot);
+    assert!(matches!(
+        verify_bootstrap(&no_key_11, &b, NOW_MS).unwrap_err(),
+        BootstrapError::Malformed(_)
+    ));
+    let key_12 = raw_v(
+        &statement(),
+        2,
+        Some(&r),
+        &[(12, DValue::Uint(1))],
+        CONTENT_TYPE_V2,
+        &w.boot,
+    );
+    assert_eq!(
+        verify_bootstrap(&key_12, &b, NOW_MS).unwrap_err(),
+        BootstrapError::UnknownKey
+    );
+    let ok = raw_v(&statement(), 2, Some(&r), &[], CONTENT_TYPE_V2, &w.boot);
+    verify_bootstrap(&ok, &b, NOW_MS).unwrap();
+}
+
+/// DENY: a recipient that is not the 91-byte P-256 form, an off-curve point, a non-uncompressed point, and the
+/// tenant-bootstrap member's own key are refused, at `sign_bootstrap` and (built by hand) at verify.
+#[test]
+fn deny_a_bad_or_self_owner_recipient() {
+    let w = World::new();
+    let b = w.bundle();
+    let good = spki_of(key().public_key().as_ref());
+    let mut short = good.clone();
+    short.pop();
+    let mut off_curve = SPKI_PREFIX.to_vec();
+    off_curve.push(0x04);
+    off_curve.extend_from_slice(&[0x01; 64]);
+    let mut compressed_tag = good.clone();
+    compressed_tag[SPKI_PREFIX.len()] = 0x02;
+    let own = spki_of(w.boot.public_key().as_ref());
+    for bad in [&short, &off_curve, &compressed_tag] {
+        let s = TenantBootstrap {
+            owner_recipient: Some(bad.clone()),
+            ..statement()
+        };
+        assert_eq!(
+            sign_bootstrap(&s, signer(&w.boot)).unwrap_err(),
+            BootstrapError::BadOwnerRecipient
+        );
+        let by_hand = raw_v(&statement(), 2, Some(bad), &[], CONTENT_TYPE_V2, &w.boot);
+        let e = verify_bootstrap(&by_hand, &b, NOW_MS).unwrap_err();
+        assert_eq!(e, BootstrapError::BadOwnerRecipient);
+        assert_eq!(e.code(), IdCode::CertChainInvalid);
+    }
+    let selfish = sign_bootstrap(
+        &TenantBootstrap {
+            owner_recipient: Some(own),
+            ..statement()
+        },
+        signer(&w.boot),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_bootstrap(&selfish, &b, NOW_MS).unwrap_err(),
+        BootstrapError::BadOwnerRecipient
+    );
+    let ok = raw_v(&statement(), 2, Some(&good), &[], CONTENT_TYPE_V2, &w.boot);
     verify_bootstrap(&ok, &b, NOW_MS).unwrap();
 }

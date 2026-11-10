@@ -415,6 +415,7 @@ fn statement() -> TenantBootstrap {
         nonce: [0x5A; 16],
         issued_at_ms: NOW_MS - 1000,
         not_after_ms: NOW_MS + 600_000,
+        owner_recipient: None,
     }
 }
 

@@ -20,6 +20,8 @@ pub mod decision;
 #[cfg(feature = "endpoint")]
 pub mod endpoint;
 pub mod evidence;
+// R-CRED (XO GO (ii), 10 November 2026): the first owner's S3 secret, sealed to the statement's v2 key 11
+pub mod first_owner;
 pub mod floors;
 pub mod keystore;
 // P5 of the product data path (XO, 10 November 2026): storage's CP-019 meta-plane credential, checked against P2's bundle

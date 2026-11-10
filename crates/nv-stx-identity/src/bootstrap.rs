@@ -1,5 +1,6 @@
 //! The first-tenant bootstrap statement (P9 9a; SEAM-13 §3.4 trust bundle, SEAM-14 bootstrap). Schema:
-//! `schemas/records/id/tenant-bootstrap.v1.cddl`.
+//! `schemas/records/id/tenant-bootstrap.v1.cddl`; v2 adds key 11 (R-CRED, nv-stx7's SEAM-13 ruling of 10 November
+//! 2026, A1).
 //!
 //! The statement asks storage to write a cluster's one first tenant: its namespace, root principal and first bucket.
 //! It is an untagged COSE_Sign1 (`nvstx-dcbor-v1`, SEAM-02 §3.16b), ES256, at most [`BOOTSTRAP_CAP`] bytes, with no
@@ -11,7 +12,10 @@
 //!   [`VerifiedTrustBundle::member_keys`]); exactly one must verify (OD-ID-30 (a), as decisions). No match and an
 //!   ambiguous match both refuse.
 //! - **The payload is strict.** Keys 1-10 are all required; any other key, a wrong type, an empty or over-long name
-//!   refuses the whole statement. It carries names only: storage mints the tenant, namespace and principal IDs and
+//!   refuses the whole statement. **v2** (version 2, content type [`CONTENT_TYPE_V2`]) also requires key 11,
+//!   `owner_recipient`: the P-256 SubjectPublicKeyInfo (91 bytes, a valid uncompressed point, never a tenant-bootstrap
+//!   member's own key) to which storage HPKE-seals the first owner's S3 secret ([`crate::first_owner`]). A v1 statement
+//!   still verifies and mints no owner credential; a v1 content type never carries a v2 payload, nor the reverse. It carries names only: storage mints the tenant, namespace and principal IDs and
 //!   checks the names against the SEAM-02 rules before writing anything.
 //! - **Bound to the cluster and to a short window.** `trust_domain` and `cluster_id` must equal the bundle's, and the
 //!   statement holds only while `issued_at_ms <= now_ms < not_after_ms`, with `not_after_ms - issued_at_ms` at most
@@ -26,17 +30,21 @@
 //! Only [`verify_bootstrap`] builds a [`VerifiedBootstrap`]. Refusals map to existing §6.1 codes
 //! ([`BootstrapError::code`]); there is no new error family.
 
+use aws_lc_rs::agreement::{ECDH_P256, ParsedPublicKey, UnparsedPublicKey as AgreementKey};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use nv_stx_dcbor::DValue;
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, Sign1Header, sign1, verify1};
 
+use crate::cert::{P256_SPKI_LEN, P256_SPKI_PREFIX};
 use crate::decision::codec::MAX_MEMBER_KEYS;
 use crate::evidence::IdCode;
 use crate::trust::{Capability, VerifiedTrustBundle};
 
 /// The protected-header content type of a v1 bootstrap statement.
 pub const CONTENT_TYPE: &str = "application/nvstx-tenant-bootstrap+cbor;v=1";
+/// The protected-header content type of a v2 bootstrap statement (key 11 `owner_recipient`).
+pub const CONTENT_TYPE_V2: &str = "application/nvstx-tenant-bootstrap+cbor;v=2";
 /// The COSE `external_aad`: empty; the content type separates statements from decisions, bundles and feeds.
 pub const EXTERNAL_AAD: &[u8] = b"";
 /// The largest encoded statement.
@@ -56,7 +64,8 @@ const K_BUCKET_NAME: u64 = 7;
 const K_NONCE: u64 = 8;
 const K_ISSUED_AT_MS: u64 = 9;
 const K_NOT_AFTER_MS: u64 = 10;
-const KEYS: [u64; 10] = [
+const K_OWNER_RECIPIENT: u64 = 11;
+const KEYS: [u64; 11] = [
     K_VERSION,
     K_TRUST_DOMAIN,
     K_CLUSTER_ID,
@@ -67,9 +76,10 @@ const KEYS: [u64; 10] = [
     K_NONCE,
     K_ISSUED_AT_MS,
     K_NOT_AFTER_MS,
+    K_OWNER_RECIPIENT,
 ];
 
-/// The statement's fields (payload keys 2-10; key 1 is the version, always 1).
+/// The statement's fields (payload keys 2-11; key 1 is the version: 2 with `owner_recipient`, 1 without).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TenantBootstrap {
     /// The bundle's trust domain (`prod` or `dev-<id>`).
@@ -90,6 +100,24 @@ pub struct TenantBootstrap {
     pub issued_at_ms: u64,
     /// It is refused at or after this time, Unix ms.
     pub not_after_ms: u64,
+    /// (v2, key 11) The first owner's delivery key: a P-256 SubjectPublicKeyInfo DER ([`P256_SPKI_LEN`] bytes). `None`
+    /// is a v1 statement, which mints no owner credential.
+    pub owner_recipient: Option<Vec<u8>>,
+}
+
+impl TenantBootstrap {
+    /// The payload version: 2 with an `owner_recipient`, 1 without.
+    pub fn version(&self) -> u64 {
+        if self.owner_recipient.is_some() { 2 } else { 1 }
+    }
+
+    fn content_type(&self) -> &'static str {
+        if self.owner_recipient.is_some() {
+            CONTENT_TYPE_V2
+        } else {
+            CONTENT_TYPE
+        }
+    }
 }
 
 /// A statement that verified under a trust bundle at the caller's time. Only [`verify_bootstrap`] builds one.
@@ -135,10 +163,13 @@ pub enum BootstrapError {
     UnknownSigner,
     /// Two or more usable member keys verify it.
     AmbiguousSigner,
-    /// `version` is not 1.
+    /// `version` is not 1 or 2, or differs from the content type's.
     UnsupportedVersion,
-    /// A payload key v1 does not define.
+    /// A payload key the version does not define (key 11 in a v1 payload).
     UnknownKey,
+    /// (v2) `owner_recipient` is not a P-256 SubjectPublicKeyInfo with a valid point, or is a tenant-bootstrap
+    /// member's own key.
+    BadOwnerRecipient,
     /// `trust_domain` or `cluster_id` differs from the bundle's.
     TrustDomainMismatch,
     /// `now_ms < issued_at_ms`.
@@ -171,6 +202,7 @@ impl BootstrapError {
             | BootstrapError::AmbiguousSigner
             | BootstrapError::UnsupportedVersion
             | BootstrapError::UnknownKey
+            | BootstrapError::BadOwnerRecipient
             | BootstrapError::SignerFailed => IdCode::CertChainInvalid,
         }
     }
@@ -204,13 +236,32 @@ fn check_rules(s: &TenantBootstrap) -> Result<(), BootstrapError> {
     if s.not_after_ms <= s.issued_at_ms || s.not_after_ms - s.issued_at_ms > MAX_LIFETIME_MS {
         return Err(BootstrapError::LifetimeTooLong);
     }
+    if let Some(spki) = &s.owner_recipient {
+        recipient_point(spki)?;
+    }
     Ok(())
+}
+
+/// (v2) The uncompressed point of an `owner_recipient`: exactly the [`P256_SPKI_PREFIX`] form, and a point aws-lc
+/// accepts as a P-256 public key (on the curve; the identity has no uncompressed encoding) (nv-stx7, A1).
+pub(crate) fn recipient_point(spki: &[u8]) -> Result<&[u8], BootstrapError> {
+    // SEAM-13 INV-ID-14: the delivery key is checked before anything is sealed to it
+    if spki.len() != P256_SPKI_LEN || !spki.starts_with(&P256_SPKI_PREFIX) {
+        return Err(BootstrapError::BadOwnerRecipient);
+    }
+    let point = &spki[P256_SPKI_PREFIX.len()..];
+    if point.first() != Some(&0x04)
+        || ParsedPublicKey::try_from(&AgreementKey::new(&ECDH_P256, point)).is_err()
+    {
+        return Err(BootstrapError::BadOwnerRecipient);
+    }
+    Ok(point)
 }
 
 fn encode_payload(s: &TenantBootstrap) -> DValue {
     let text = |t: &str| DValue::Text(t.to_owned());
-    DValue::Map(vec![
-        (DValue::Uint(K_VERSION), DValue::Uint(1)),
+    let mut entries = vec![
+        (DValue::Uint(K_VERSION), DValue::Uint(s.version())),
         (DValue::Uint(K_TRUST_DOMAIN), text(&s.trust_domain)),
         (
             DValue::Uint(K_CLUSTER_ID),
@@ -223,10 +274,14 @@ fn encode_payload(s: &TenantBootstrap) -> DValue {
         (DValue::Uint(K_NONCE), DValue::Bytes(s.nonce.to_vec())),
         (DValue::Uint(K_ISSUED_AT_MS), DValue::Uint(s.issued_at_ms)),
         (DValue::Uint(K_NOT_AFTER_MS), DValue::Uint(s.not_after_ms)),
-    ])
+    ];
+    if let Some(r) = &s.owner_recipient {
+        entries.push((DValue::Uint(K_OWNER_RECIPIENT), DValue::Bytes(r.clone())));
+    }
+    DValue::Map(entries)
 }
 
-/// Signs `s` as a v1 statement; `sign` is the tenant-bootstrap member's key over the Sig_structure (ECDSA P-256
+/// Signs `s` as a v1 statement, or a v2 one when it carries an `owner_recipient`; `sign` is the tenant-bootstrap member's key over the Sig_structure (ECDSA P-256
 /// SHA-256, fixed `r || s`). For the offline key holder and its tooling.
 ///
 /// # Errors
@@ -237,7 +292,7 @@ pub fn sign_bootstrap(
 ) -> Result<Vec<u8>, BootstrapError> {
     check_rules(s)?;
     let mut header = Sign1Header::new(CoseAlg::Es256);
-    header.content_type = Some(CONTENT_TYPE.to_owned());
+    header.content_type = Some(s.content_type().to_owned());
     let out = sign1(&header, &encode_payload(s), EXTERNAL_AAD, sign).map_err(|e| match e {
         Sign1Error::SignerFailed | Sign1Error::SignatureLength => BootstrapError::SignerFailed,
         _ => BootstrapError::Malformed("payload not encodable"),
@@ -282,20 +337,29 @@ fn b16(entries: &[(DValue, DValue)], key: u64) -> Result<[u8; 16], BootstrapErro
     }
 }
 
-fn decode_payload(payload: &DValue) -> Result<TenantBootstrap, BootstrapError> {
+/// Decodes the payload of a statement whose protected content type says `version`.
+fn decode_payload(payload: &DValue, version: u64) -> Result<TenantBootstrap, BootstrapError> {
     let DValue::Map(entries) = payload else {
         return Err(BootstrapError::Malformed("payload not a map"));
     };
-    // Strict: every key is one v1 defines; nothing unknown is skipped.
+    // Strict: every key is one the version defines; nothing unknown is skipped.
     for (k, _) in entries {
         match k {
-            DValue::Uint(k) if KEYS.contains(k) => {}
+            DValue::Uint(k) if KEYS.contains(k) && (version == 2 || *k != K_OWNER_RECIPIENT) => {}
             _ => return Err(BootstrapError::UnknownKey),
         }
     }
-    if uint(entries, K_VERSION)? != 1 {
+    // SEAM-13 INV-ID-14: the payload's version is the content type's, never a v2 payload under ;v=1 or the reverse
+    if uint(entries, K_VERSION)? != version {
         return Err(BootstrapError::UnsupportedVersion);
     }
+    let owner_recipient = match version {
+        2 => match get(entries, K_OWNER_RECIPIENT)? {
+            DValue::Bytes(b) => Some(b.clone()),
+            _ => return Err(BootstrapError::BadOwnerRecipient),
+        },
+        _ => None,
+    };
     let s = TenantBootstrap {
         trust_domain: text(entries, K_TRUST_DOMAIN)?,
         cluster_id: b16(entries, K_CLUSTER_ID)?,
@@ -306,6 +370,7 @@ fn decode_payload(payload: &DValue) -> Result<TenantBootstrap, BootstrapError> {
         nonce: b16(entries, K_NONCE)?,
         issued_at_ms: uint(entries, K_ISSUED_AT_MS)?,
         not_after_ms: uint(entries, K_NOT_AFTER_MS)?,
+        owner_recipient,
     };
     check_rules(&s)?;
     Ok(s)
@@ -313,13 +378,15 @@ fn decode_payload(payload: &DValue) -> Result<TenantBootstrap, BootstrapError> {
 
 #[derive(Default)]
 struct Trial {
+    /// The payload version the content type names (1 or 2); 0 for any other content type.
+    version: u64,
     content_type_ok: bool,
     alg_ok: bool,
     header_ok: bool,
     matched: Vec<usize>,
 }
 
-/// Verifies `bytes` as a v1 statement under `bundle` at the caller's trusted time `now_ms`. In order, first failure
+/// Verifies `bytes` as a v1 or v2 statement under `bundle` at the caller's trusted time `now_ms`. In order, first failure
 /// wins: size; the COSE object, content type and algorithm; the signature with exactly one usable
 /// [`Capability::TenantBootstrap`] member key; the payload schema; trust domain and cluster; the validity window.
 ///
@@ -372,7 +439,12 @@ fn verify_signed(
         BOOTSTRAP_CAP,
         EXTERNAL_AAD,
         |header, tbs, signature| {
-            trial.content_type_ok = header.content_type.as_deref() == Some(CONTENT_TYPE);
+            trial.version = match header.content_type.as_deref() {
+                Some(CONTENT_TYPE) => 1,
+                Some(CONTENT_TYPE_V2) => 2,
+                _ => 0,
+            };
+            trial.content_type_ok = trial.version != 0;
             trial.alg_ok = header.alg == CoseAlg::Es256;
             // Only alg and content type: nv-stx-dcbor admits x5chain as well, the statement never carries one.
             trial.header_ok = header.x5chain.is_empty();
@@ -416,7 +488,14 @@ fn verify_signed(
         .get(*signer_index)
         .ok_or(BootstrapError::UnknownSigner)?
         .member_id;
-    let statement = decode_payload(&verified.payload)?;
+    let statement = decode_payload(&verified.payload, trial.version)?;
+    if let Some(spki) = &statement.owner_recipient {
+        let point = recipient_point(spki)?;
+        // SEAM-13 INV-ID-14: the delivery key is never a tenant-bootstrap member's own signing key (nv-stx7, A1)
+        if keys.iter().any(|k| k.public_key == point) {
+            return Err(BootstrapError::BadOwnerRecipient);
+        }
+    }
     if statement.trust_domain != bundle.trust_domain()
         || statement.cluster_id != bundle.cluster_id()
     {

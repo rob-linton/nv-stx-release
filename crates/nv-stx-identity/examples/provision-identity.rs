@@ -55,7 +55,14 @@
 //!   whose only capability is `tenant-bootstrap`. `bootstrap` signs the first-tenant statement (tenant, namespace,
 //!   root principal and bucket names; the bundle's trust domain and cluster; a fresh nonce; `--ttl-s`, at most one
 //!   hour) with it, checks it with `verify_bootstrap` under the bundle, and writes it to `--out-file`: storage's
-//!   `identity.store.bootstrap_statement`.
+//!   `identity.store.bootstrap_statement`. With `--owner-key-store <dir> --owner-key <name>` (R-CRED) it makes a v2
+//!   statement: the key `<name>` in that key store (generated when absent) is key 11 `owner_recipient`, to which
+//!   storage seals the first owner's S3 secret.
+//! - `bootstrap-open` (R-CRED, nv-stx7's SEAM-13 ruling A3) opens what `nv-stx-storage first-owner` wrote (`--in`) with
+//!   the owner key, which never leaves its key store. It checks `--statement` under the bundle of `--pki` (window
+//!   aside) and rebuilds the HPKE binding from that statement's digest and the record's IDs, never from arguments. The
+//!   secret's 40-character text form goes only to the new 0600 file `--out`; stdout names the access key ID and the
+//!   path.
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -100,6 +107,7 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use nv_stx_identity::decision::codec::{NamespaceScope, Separation, ServiceScope, ServiceTerms};
 use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode, sign_decision};
 use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
+use nv_stx_identity::first_owner::{OWNER_SECRET_LEN, OwnerDelivery, open_owner_secret};
 use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::meta_identity::{self, META_QUALIFIER, MetaIdentitySource};
 use nv_stx_identity::names::{self, LeafUsage, VerifiedLeaf};
@@ -133,7 +141,9 @@ fn usage(msg: &str) -> ExitCode {
          --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>] \
          [--key-file <0600 file of 64 hex>]\n       \
          provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
-         --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
+         --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>] [--owner-key-store <dir> --owner-key <name>]\n       \
+         provision-identity bootstrap-open --pki <dir> --statement <file> --in <file> --owner-key-store <dir> \
+         --owner-key <name> --out <new file>\n       \
          provision-identity endpoint-ca --ca <dir> --now-ms <ms>\n       \
          provision-identity endpoint --ca <dir> --alias <dns> --key-store <dir> --out <dir> --now-ms <ms> \
          [--key-name <name>] [--ttl-s <n>]\n       \
@@ -889,6 +899,11 @@ fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
     let p8 = zeroize::Zeroizing::new(read(&pki.join("bootstrap.p8"))?);
     let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &p8)
         .map_err(|_| "bootstrap.p8: not a P-256 key".to_owned())?;
+    let owner_recipient = match (get(f, "--owner-key-store"), get(f, "--owner-key")) {
+        (Ok(dir), Ok(name)) => Some(owner_key(Path::new(dir), name)?),
+        (Err(_), Err(_)) => None,
+        _ => return Err("--owner-key-store and --owner-key go together".to_owned()),
+    };
     let mut nonce = [0u8; 16];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -903,6 +918,7 @@ fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
         nonce,
         issued_at_ms: now_ms,
         not_after_ms: now_ms.saturating_add(ttl_ms),
+        owner_recipient,
     };
     let bytes = nv_stx_identity::bootstrap::sign_bootstrap(&s, |tbs| {
         key.sign(&SystemRandom::new(), tbs)
@@ -914,7 +930,74 @@ fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
     nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, now_ms)
         .map_err(|e| format!("statement does not verify under trust-bundle.cbor: {e}"))?;
     write_new(&out_file, &bytes)?;
-    println!("bootstrap statement {} bytes", bytes.len());
+    println!("bootstrap statement v{} {} bytes", s.version(), bytes.len());
+    Ok(())
+}
+
+/// R-CRED: the owner's delivery key `name` in the key store `dir` (created 0700 when absent), generated when absent;
+/// its SubjectPublicKeyInfo.
+fn owner_key(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let store = if dir.exists() {
+        FileKeyStore::open(dir)
+    } else {
+        FileKeyStore::create(dir)
+    }
+    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    match store.generate(name) {
+        Ok(spki) => Ok(spki),
+        Err(KeyStoreError::Exists) => store
+            .public_key_spki(name)
+            .map_err(|e| format!("key {name}: {e}")),
+        Err(e) => Err(format!("key {name}: {e}")),
+    }
+}
+
+/// RFC 4648 base64 (standard alphabet) of the 30-byte secret: SEAM-14's 40-character secret text, no padding needed.
+fn secret_text(secret: &[u8; OWNER_SECRET_LEN]) -> zeroize::Zeroizing<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(OWNER_SECRET_LEN / 3 * 4 + 1));
+    for c in secret.chunks(3) {
+        let n = c.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - c.len()));
+        for i in 0..4 {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+/// R-CRED (nv-stx7, A3): opens a first-owner delivery record with the owner key (module docs).
+fn bootstrap_open(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let statement = read(Path::new(get(f, "--statement")?))?;
+    let record = read(Path::new(get(f, "--in")?))?;
+    let store_dir = PathBuf::from(get(f, "--owner-key-store")?);
+    let key_name = get(f, "--owner-key")?;
+    let out = PathBuf::from(get(f, "--out")?);
+    let bundle_bytes = read(&pki.join("trust-bundle.cbor"))?;
+    let root_der = read(&pki.join("root.der"))?;
+    let pin = cert_spki_sha256(&root_der).ok_or("root.der")?;
+    let bundle =
+        verify_trust_bundle(&bundle_bytes, &pin).map_err(|e| format!("trust-bundle.cbor: {e}"))?;
+    // the window is not checked: the owner opens the delivery after the statement's hour has passed
+    let digest = nv_stx_identity::bootstrap::verify_bootstrap_digest(&statement, &bundle)
+        .map_err(|e| format!("statement does not verify under trust-bundle.cbor: {e}"))?;
+    let delivery = OwnerDelivery::decode(&record).map_err(|e| format!("--in: {e}"))?;
+    // SEAM-13 INV-ID-14: the binding comes from the verified statement and the record, never from arguments
+    if delivery.statement_digest != digest {
+        return Err("--in was not minted for this statement".to_owned());
+    }
+    let store =
+        FileKeyStore::open(&store_dir).map_err(|e| format!("{}: {e}", store_dir.display()))?;
+    let secret = open_owner_secret(&store, key_name, &delivery.binding(), &delivery.sealed)
+        .map_err(|e| format!("open: {e}"))?;
+    let mut text = secret_text(&secret);
+    text.push('\n');
+    write_new(&out, text.as_bytes())?;
+    println!(
+        "access key {}: secret written to {}",
+        delivery.access_key_id,
+        out.display()
+    );
     Ok(())
 }
 
@@ -1003,6 +1086,7 @@ fn main() -> ExitCode {
         "sign-catalog" => sign_catalog(&f),
         "ring" => ring(&f),
         "bootstrap" => bootstrap(&f),
+        "bootstrap-open" => bootstrap_open(&f),
         "endpoint-ca" => endpoint_ca(&f),
         "endpoint" => endpoint(&f),
         c => return usage(&format!("unknown command {c}")),
