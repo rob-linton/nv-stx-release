@@ -706,11 +706,7 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
             0
         )
     );
-    assert_eq!(
-        *mem.rows.lock().unwrap(),
-        rows,
-        "read-latch writes nothing"
-    );
+    assert_eq!(*mem.rows.lock().unwrap(), rows, "read-latch writes nothing");
 }
 
 /// R-CRED ALLOW: `first-owner` reads the latched owner's delivery; its encoding round-trips, and the owner key opens
