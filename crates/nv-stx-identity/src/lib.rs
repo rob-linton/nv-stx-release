@@ -12,12 +12,18 @@ pub const SEAM_VERSION: &str = "1.0";
 // `attest::FormatProvider`.
 #[cfg(feature = "verifier")]
 pub mod attest;
+pub mod bootstrap;
 pub mod cert;
 pub mod claims;
 pub mod decision;
+/// P4 of the product data path: the interim `EndpointIdentity`, one namespace endpoint's certificate for `lb.s3`.
+#[cfg(feature = "endpoint")]
+pub mod endpoint;
 pub mod evidence;
 pub mod floors;
 pub mod keystore;
+// P5 of the product data path (XO, 10 November 2026): storage's CP-019 meta-plane credential, checked against P2's bundle
+pub mod meta_identity;
 pub mod names;
 pub mod node;
 pub mod peer_binding;
@@ -25,6 +31,7 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod revocation;
+pub mod secrets;
 // P2 of the product data path (XO GO, 10 November 2026): a service's identity from the signed §3.4 trust bundle, with no
 // `bed-files` code
 pub mod service_identity;

@@ -69,32 +69,13 @@ fn listens_on(pid: u32, port: u16) -> bool {
     })
 }
 
-/// A port for `serve --listen`: below the kernel's ephemeral range (`ip_local_port_range`), so no `:0` bind or
-/// outgoing connection of a concurrent test (in this binary, another one or another lane on the builder) is ever
-/// handed it by the kernel, random within `[10000, low)`, and free when probed. It is not a reservation: the
-/// console takes neither a listening socket nor `:0`, so [`RealConsole::start`] moves to another port when `serve`
-/// still finds this one taken. With no room below the range, the kernel's choice.
+/// A port for `serve --listen`, claimed and held until this test binary exits (`nv_stx_testkit::ports`): outside the
+/// kernel's ephemeral range, so no `:0` bind or connect is handed it, and flocked, so no cooperating test picks it.
+/// [`RealConsole::start`] still moves to another port when something that does not claim has taken this one.
 fn pick_port() -> u16 {
-    use std::hash::{BuildHasher, Hasher};
-    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
-        .unwrap_or(32768);
-    let span = low.saturating_sub(10_000);
-    for _ in 0..100 {
-        let port = if span < 1_000 {
-            0
-        } else {
-            // a fresh RandomState per call: a new random key, so each call (and each process) draws its own port
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u32(std::process::id());
-            10_000 + u16::try_from(h.finish() % u64::from(span)).unwrap()
-        };
-        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            return l.local_addr().unwrap().port();
-        }
-    }
-    panic!("no free port below {low} in 100 draws");
+    nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for serve --listen (NO DATA): {e}"))
+        .keep()
 }
 
 /// The `nv-stx-console` executable, built once per test binary.

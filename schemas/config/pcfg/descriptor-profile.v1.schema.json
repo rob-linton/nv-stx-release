@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/pcfg/descriptor-profile.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx PCFG release descriptor and its JSON Schema keyword profile (SEAM-17 §3.16.2, §3.16.3, §3.16.8)",
+  "description": "A ReleaseDescriptor in its packed form (inside an artifact: no release_id or artifact_digest; package_id optional) or its registered form (package_id, release_id and artifact_digest filled from the verified release), SEAM-17 §3.16.2. Every scope schema is a profile node: only the §3.16.3 keywords, so any other keyword fails admission (MGT_DESCRIPTOR_PROFILE_UNSUPPORTED). Rules a schema cannot express are the broker's: one entry per scope in scopes, schema_digest = SHA-256 over the JCS (RFC 8785) bytes of the scope schemas, field pointers resolving into their scope's schema, $ref resolution only within the pinned bundle, linear-time patterns of at most 256 bytes, admitted formats validated, contradictory numeric controls refused, and the x-nv-stx-limits below. nv-stx-mgmt-api::pcfg is the SEAM-16 V9 admission lint, a fail-closed subset of this profile.",
+  "x-nv-stx-limits": {
+    "descriptor_bytes": 262144,
+    "fields_per_descriptor": 512,
+    "schema_depth": 16,
+    "ref_resolutions_per_validation": 1024,
+    "string_max_length_ceiling": 65536,
+    "array_max_items_ceiling": 4096,
+    "compiled_schema_cache_bytes": 33554432
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/packed_descriptor" },
+    { "$ref": "#/$defs/registered_descriptor" }
+  ],
+  "$defs": {
+    "packed_descriptor": {
+      "description": "Packed form (§3.16.2, 0.7): release_id and artifact_digest absent; package_id, when present, equals the artifact manifest's (checked by the verifier).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["descriptor_version", "schema_version", "schema_digest", "required_features", "scopes", "fields", "callbacks", "configless"],
+      "properties": {
+        "descriptor_version": { "$ref": "#/$defs/descriptor_version" },
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "schema_digest": { "$ref": "#/$defs/sha256_digest" },
+        "package_id": { "$ref": "#/$defs/package_id" },
+        "required_features": { "$ref": "#/$defs/required_features" },
+        "scopes": { "$ref": "#/$defs/scopes" },
+        "fields": { "$ref": "#/$defs/fields" },
+        "callbacks": { "$ref": "#/$defs/callbacks" },
+        "configless": { "type": "boolean" }
+      },
+      "allOf": [{ "$ref": "#/$defs/configless_rule" }]
+    },
+    "registered_descriptor": {
+      "description": "Registered form (§3.16.2, 0.7): package_id, release_id and artifact_digest come from the verified release, never from the author.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["descriptor_version", "schema_version", "schema_digest", "package_id", "release_id", "artifact_digest", "required_features", "scopes", "fields", "callbacks", "configless"],
+      "properties": {
+        "descriptor_version": { "$ref": "#/$defs/descriptor_version" },
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "schema_digest": { "$ref": "#/$defs/sha256_digest" },
+        "package_id": { "$ref": "#/$defs/package_id" },
+        "release_id": { "type": "string", "minLength": 1 },
+        "artifact_digest": { "$ref": "#/$defs/sha256_digest" },
+        "required_features": { "$ref": "#/$defs/required_features" },
+        "scopes": { "$ref": "#/$defs/scopes" },
+        "fields": { "$ref": "#/$defs/fields" },
+        "callbacks": { "$ref": "#/$defs/callbacks" },
+        "configless": { "type": "boolean" }
+      },
+      "allOf": [{ "$ref": "#/$defs/configless_rule" }]
+    },
+    "descriptor_version": { "const": "1" },
+    "schema_version": { "description": "Author-controlled.", "type": "string", "minLength": 1 },
+    "sha256_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "package_id": { "type": "string", "minLength": 1 },
+    "required_features": {
+      "description": "Descriptor features the broker must support, e.g. x-nv-stx-step; registration rejects an unknown one.",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "config_scope": { "enum": ["system", "tenant_installation", "namespace_provider", "bucket_binding"] },
+    "scopes": {
+      "description": "One ScopeSchema per supported scope (§3.16.2).",
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "schema"],
+        "properties": {
+          "scope": { "$ref": "#/$defs/config_scope" },
+          "schema": { "$ref": "#/$defs/node" }
+        }
+      }
+    },
+    "configless_rule": {
+      "description": "configless: true => every scope schema is {\"type\":\"object\",\"additionalProperties\":false} (§3.16.2).",
+      "if": { "properties": { "configless": { "const": true } }, "required": ["configless"] },
+      "then": {
+        "properties": {
+          "scopes": { "items": { "properties": { "schema": { "const": { "type": "object", "additionalProperties": false } } } } }
+        }
+      }
+    },
+    "fields": {
+      "type": "array",
+      "maxItems": 512,
+      "items": { "$ref": "#/$defs/field_descriptor" }
+    },
+    "field_descriptor": {
+      "description": "FieldDescriptor (§3.16.2). The JSON shapes of requested_actions, unit and presentation are not fixed by the seam text beyond the members it names; Option members may be absent or null.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field_id", "scope", "pointer", "requested_actions", "sensitivity", "application", "drain_required", "presentation", "removable_override"],
+      "properties": {
+        "field_id": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
+        "scope": { "$ref": "#/$defs/config_scope" },
+        "pointer": { "description": "RFC 6901 JSON Pointer into the scope's schema instance.", "type": "string", "pattern": "^(/([^~/]|~[01])*)*$" },
+        "requested_actions": { "description": "view / edit / reset requested by the author; the broker intersects (PCFG §2 L36).", "type": "object" },
+        "sensitivity": { "enum": ["plain", "secret_reference"] },
+        "application": { "enum": ["hot_reload", "worker_restart", "service_restart", "creation_only"] },
+        "drain_required": { "type": "boolean" },
+        "impact": { "type": ["string", "null"] },
+        "unit": { "description": "UnitDecl: wire unit, display unit, exact conversion factor (decimal string).", "type": ["object", "null"] },
+        "presentation": { "description": "Plain-text title, description, examples, group, order, advanced flag, widget hint.", "type": "object" },
+        "options_resolver": { "description": "Name of a declared options callback.", "type": ["string", "null"] },
+        "removable_override": { "type": "boolean" }
+      }
+    },
+    "callbacks": {
+      "description": "CallbackDecl: validate | options, with input/output schema digests (§3.16.2, §3.16.7); member names are not fixed by the seam text.",
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "type_name": { "enum": ["string", "integer", "number", "boolean", "object", "array"] },
+    "node": {
+      "description": "A profile node: a JSON Schema 2020-12 object using only the §3.16.3 keywords (Core, Structure, Choices, Conditions, Strings, Numbers, Annotations).",
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "$schema", "$id", "$ref", "$defs", "$comment",
+          "type", "properties", "required", "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties",
+          "enum", "const", "oneOf", "anyOf",
+          "allOf", "if", "then", "else", "dependentRequired",
+          "minLength", "maxLength", "pattern", "format",
+          "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "x-nv-stx-step", "x-nv-stx-exact-number",
+          "title", "description", "examples", "default", "readOnly", "writeOnly", "deprecated"
+        ]
+      },
+      "properties": {
+        "$schema": { "const": "https://json-schema.org/draft/2020-12/schema" },
+        "$id": { "description": "Bundle-relative: no URI scheme.", "type": "string", "not": { "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:" } },
+        "$ref": { "type": "string", "pattern": "^(#|urn:nv-stx:pcfg:)" },
+        "$defs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/node" } },
+        "$comment": { "type": "string" },
+        "type": {
+          "description": "One type, or an explicit nullable union of one type and null.",
+          "anyOf": [
+            { "$ref": "#/$defs/type_name" },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": { "anyOf": [{ "$ref": "#/$defs/type_name" }, { "const": "null" }] },
+              "contains": { "const": "null" }
+            }
+          ]
+        },
+        "properties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/node" } },
+        "required": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+        "additionalProperties": { "anyOf": [{ "const": false }, { "$ref": "#/$defs/node" }] },
+        "items": { "$ref": "#/$defs/node" },
+        "prefixItems": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
+        "minItems": { "type": "integer", "minimum": 0 },
+        "maxItems": { "type": "integer", "minimum": 0, "maximum": 4096 },
+        "uniqueItems": { "type": "boolean" },
+        "minProperties": { "type": "integer", "minimum": 0 },
+        "maxProperties": { "type": "integer", "minimum": 0 },
+        "enum": { "type": "array", "minItems": 1 },
+        "oneOf": {
+          "description": "Each branch a const with a title.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "allOf": [{ "$ref": "#/$defs/node" }, { "required": ["const", "title"] }] }
+        },
+        "anyOf": { "description": "Structure only.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
+        "allOf": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
+        "if": { "$ref": "#/$defs/node" },
+        "then": { "$ref": "#/$defs/node" },
+        "else": { "$ref": "#/$defs/node" },
+        "dependentRequired": { "type": "object", "additionalProperties": { "type": "array", "uniqueItems": true, "items": { "type": "string" } } },
+        "minLength": { "type": "integer", "minimum": 0 },
+        "maxLength": { "type": "integer", "minimum": 0, "maximum": 65536 },
+        "pattern": { "description": "At most 256 bytes, compiled with a linear-time engine.", "type": "string", "maxLength": 256 },
+        "format": { "enum": ["date-time", "duration", "uuid", "ipv4", "ipv6", "hostname", "nv-stx-id", "nv-stx-secret-ref"] },
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" },
+        "exclusiveMinimum": { "type": "number" },
+        "exclusiveMaximum": { "type": "number" },
+        "multipleOf": { "type": "number", "exclusiveMinimum": 0 },
+        "x-nv-stx-step": {
+          "description": "(value - base) / size is an integer; size > 0; integral size and base for integer fields (§3.16.4).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["size", "base"],
+          "properties": {
+            "size": { "$ref": "exact-number.v1.schema.json#/$defs/positive" },
+            "base": { "$ref": "exact-number.v1.schema.json" }
+          }
+        },
+        "x-nv-stx-exact-number": { "$ref": "exact-number.v1.schema.json#/$defs/keyword" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "examples": { "type": "array" },
+        "readOnly": { "type": "boolean" },
+        "writeOnly": { "type": "boolean" },
+        "deprecated": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "description": "additionalProperties must be present on every object (§3.16.3 Structure).",
+          "if": { "properties": { "type": { "anyOf": [{ "const": "object" }, { "type": "array", "contains": { "const": "object" } }] } }, "required": ["type"] },
+          "then": { "required": ["additionalProperties"] }
+        },
+        {
+          "description": "maxLength is required on every string (§3.16.3 Strings).",
+          "if": { "properties": { "type": { "anyOf": [{ "const": "string" }, { "type": "array", "contains": { "const": "string" } }] } }, "required": ["type"] },
+          "then": { "required": ["maxLength"] }
+        },
+        {
+          "description": "An exact number travels as a string wire value (§3.16.4).",
+          "if": { "required": ["x-nv-stx-exact-number"] },
+          "then": { "required": ["type"], "properties": { "type": { "const": "string" } } }
+        }
+      ]
+    }
+  }
+}
