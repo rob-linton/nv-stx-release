@@ -600,6 +600,11 @@ impl Double {
         self.redeem.lock().unwrap().issue_at = s;
     }
 
+    /// How many queued answers no redeem has taken yet.
+    pub(crate) fn queued(&self) -> usize {
+        self.redeem.lock().unwrap().queue.len()
+    }
+
     /// The redeems received so far.
     pub(crate) fn redeems(&self) -> Vec<RedeemSeen> {
         self.redeem.lock().unwrap().seen.clone()
