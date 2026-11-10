@@ -1212,10 +1212,17 @@ impl ExecClient {
         mut render: Option<&mut HeadRender<'_>>,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
+        let probe = crate::wake_probe::on();
+        if probe {
+            crate::wake_probe::stamp("lb.get", format_args!(""));
+        }
         let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let until = until(h.deadline);
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
+        if probe {
+            crate::wake_probe::stamp("lb.rsv", format_args!(""));
+        }
         // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
@@ -1256,8 +1263,14 @@ impl ExecClient {
         let mut closing: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
+        if probe {
+            crate::wake_probe::stamp("lb.disp", format_args!("relay={relay}"));
+        }
         loop {
             let frame = recv_until(&mut stream, if body { idle() } else { until }).await?;
+            if probe {
+                crate::wake_probe::stamp("lb.frm", format_args!(""));
+            }
             held.slot.step();
             match frame {
                 Inbound::Event { body: mut b, .. } => {
@@ -1419,6 +1432,12 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::StreamEnd(e) => {
+                            if probe {
+                                crate::wake_probe::stamp(
+                                    "lb.end",
+                                    format_args!("bytes={}", e.total_len),
+                                );
+                            }
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;

@@ -1353,7 +1353,13 @@ impl Conn {
                 self.sock.recv(&mut self.buf)
             };
             let n = match got {
-                Ok(n) => n,
+                Ok(n) => {
+                    // nv6 wake probe (scratch): the session thread took lb's packet
+                    if crate::wake_probe::on() {
+                        crate::wake_probe::stamp("st.rx", format_args!("len={n}"));
+                    }
+                    n
+                }
                 Err(SeqpacketError::Truncated { .. }) => {
                     // a frame over the agreed bound (SEAM-08 INV-RPC-28)
                     self.send_session_error(

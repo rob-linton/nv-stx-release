@@ -246,7 +246,12 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
             // SEAM-07 INV-S3-07: §3.3 "Idle keep-alive between requests" bounds the wait for the next first byte, then
             // closes with nothing rendered
             match tokio::time::timeout(limits.idle, first_byte(&mut tls)).await {
-                Ok(Ok(true)) => {}
+                Ok(Ok(true)) => {
+                    // nv6 wake probe (scratch): the task saw the next request's first byte
+                    if crate::wake_probe::on() {
+                        crate::wake_probe::stamp("lb.fb", format_args!("n={answered}"));
+                    }
+                }
                 Ok(Ok(false)) => {
                     close(tls, limits).await;
                     return ConnOutcome::Closed {
@@ -273,7 +278,12 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
             s.get_mut().0.head_done();
         }
         let len = match head {
-            Ok(Ok((Head::Complete | Head::Capped, n))) => n,
+            Ok(Ok((Head::Complete | Head::Capped, n))) => {
+                if crate::wake_probe::on() {
+                    crate::wake_probe::stamp("lb.head", format_args!("n={answered}"));
+                }
+                n
+            }
             Ok(Ok((Head::Eof, _))) => {
                 buf.zeroize();
                 close(tls, limits).await;
@@ -329,6 +339,12 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
             .await
         })
         .await;
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp(
+                "lb.done",
+                format_args!("n={answered} status={}", answer.response.status),
+            );
+        }
         // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): wiped after its last use. The
         // slice, never the Vec: `Vec::zeroize` also clears it to length 0, and the next head would read into nothing
         buf.as_mut_slice().zeroize();

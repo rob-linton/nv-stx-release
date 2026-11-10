@@ -26,6 +26,8 @@ mod bed_log;
 // WP-D0-11 PR-4b: one span per answered S3 request to the same spool
 #[cfg(feature = "bed-file-identity")]
 mod bed_spans;
+// nv6 wake probe (scratch, never shipped)
+mod wake_probe;
 
 // WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3)
 #[cfg(feature = "bed-file-identity")]

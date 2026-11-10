@@ -1112,6 +1112,9 @@ impl SessionExec {
     ) {
         let peer = &self.session.peer;
         let t = super::spans::Timer::start();
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp("st.view0", format_args!(""));
+        }
         let v = self.host.rt.block_on(self.host.reads.view_held(
             peer,
             self.lb_admission,
@@ -1120,6 +1123,9 @@ impl SessionExec {
             object,
             guards,
         ));
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp("st.view1", format_args!(""));
+        }
         t.end("cp019.view", v.is_ok());
         match v {
             Ok((view, held)) => (Some(view), held),
@@ -1148,6 +1154,9 @@ impl SessionExec {
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let GetEgress { window, relay } = egress;
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp("st.get", format_args!(""));
+        }
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
         };
@@ -1300,6 +1309,9 @@ impl SessionExec {
         let (relay, declined) = ledger_egress(relay, io.relay_slots().is_some(), slot_mode);
         accepted.served_inline |= declined;
         let window = if relay { window } else { inline_window };
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp("st.acc", format_args!(""));
+        }
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
@@ -1467,6 +1479,9 @@ impl SessionExec {
                 }
                 lease.release();
             }
+        }
+        if crate::wake_probe::on() {
+            crate::wake_probe::stamp("st.end", format_args!("bytes={sent}"));
         }
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,

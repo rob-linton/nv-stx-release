@@ -712,6 +712,18 @@ impl Sock {
             .and_then(|full| recv_frame(&self.sock, &self.pool, full.clamp(1, bound), bound));
         let ev = match got {
             Ok(p) => {
+                // nv6 wake probe (scratch): the session task took storage's packet (tail = it was polling a tail)
+                if crate::wake_probe::on() {
+                    crate::wake_probe::stamp(
+                        "lb.srx",
+                        format_args!(
+                            "len={} poll={} tail={}",
+                            p.len(),
+                            u8::from(self.polling()),
+                            u8::from(self.tail.load(Ordering::Relaxed))
+                        ),
+                    );
+                }
                 // storage is alive and sending: a blocked send keeps waiting (Sock::send)
                 self.progress.fetch_add(1, Ordering::Release);
                 Rx::Packet(p)
