@@ -598,6 +598,32 @@ fingerprint is approved automatically with the grant's `delegated_actions` and c
 any mismatch leaves the authorization `pending` for a human. Grants are never wildcards (OD-CON-15 shared with
 OD-ID-10).
 
+[PROPOSED] As built (#1229, WP-D1-01 task 4, lane nv-stx4; `services/nv-stx-console/src/api/grants.rs`):
+- **Create.** `POST` takes `{allowed_fingerprints, delegated_actions, ttl_s}`: 1..=16 `NodeFingerprint` display forms,
+  1..=8 `ActionGroup` names and `ttl_s` 1..=86 400 (SEAM-13 `identity.enrollment.grant_max_ttl_s`). Anything else is
+  `ERR_MALFORMED_MESSAGE`. The 201 is the view plus `enrollment_grant`, the COSE_Sign1 (ES256, device-management CA)
+  in standard base64; this answer is the only place the signed bytes appear.
+- **Read.** `GET` (list, oldest first) and `GET /{eg}` answer the view `{enrollment_grant_id, allowed_fingerprints,
+  delegated_actions, issued_by, issued_at, not_after, state, consumed_by}`, never the bytes or their digest. `state`
+  is `active`, `consumed`, `revoked` or `expired`; `expired` is an active grant past `not_after`, derived at read and
+  never written.
+- **Revoke.** `POST /{eg}/revoke` `{reason}` (≤ 256 bytes, not stored) makes an active grant `revoked`, expired or
+  not. A repeat on a revoked grant answers the view and writes nothing; a consumed grant is
+  `CON_AUTHORIZATION_CONSUMED`; an unknown `eg` is the concealed 404.
+- **Session.** All four routes need an unrestricted console session not under `must_change`, else 403 `AUZ_DENIED`.
+- **Consumption at create (§3.4.2).** The console finds the grant by the SHA-256 of the presented bytes (≤ 4 KiB of
+  base64), so only a grant it minted can match. A usable grant is active, before `not_after`, allows the card's
+  fingerprint, shares at least one action with `requested_actions`, and the node has no registration under another
+  MK. It approves the authorization with grant ∩ requested (in request order; a production console never delegates
+  `dev`), with `approved_by` = the grant's issuer, and is consumed (`consumed_by` = the `dz`) in the same store batch.
+  Any other grant leaves the authorization pending for a human.
+- **Audit.** Each create, revoke, consumption and mismatch writes one `con.enrollment.grant_*` audit record in the
+  same store batch (kinds: SEAM-18), naming IDs and a code only, never the grant bytes or a user code. A mismatch
+  carries the nearest CON code: unknown grant `CON_AUTHORIZATION_DENIED`, consumed `CON_AUTHORIZATION_CONSUMED`,
+  revoked `CON_CREDENTIAL_REVOKED`, expired `CON_AUTHORIZATION_EXPIRED`, fingerprint not allowed
+  `CON_FINGERPRINT_MISMATCH`, no common action `CON_ACTION_NOT_DELEGATED`, another MK's registration
+  `CON_OWNER_CONFLICT`.
+
 #### 3.4.6 Pre-authentication budgets
 
 [ARCH] Enrollment preserves pre-authentication budgets and the no-0-RTT rule (MVP §15 L1023; MVP §12 L868);
@@ -1324,6 +1350,10 @@ sequenceDiagram
 
 [PROPOSED] (#1160, lane nv-stx3) HELLO key 12 uses SEAM-19 `NodeMode` wire codes; HELLO_ACK key 4 is `ConsoleRole`.
 
+[PROPOSED] (#1296 T6a, carried by #1316; lane nv-stx4) Keys 12 and 13 come from the node's development-mode state,
+read again before every connection attempt, never from a value cached at agent start. Key 13 is 1 when the node has
+never entered development. A card without development-mode state reports `Production`.
+
 #### 3.10.2 `HELLO_ACK` (console → card)
 
 | Key | Field | Type | Rule |
@@ -1339,6 +1369,7 @@ sequenceDiagram
 | 9 | `heartbeat_ms` | uint | default 30 000 |
 | 10 | `renew_nonce` | `bstr .size 32` | fresh per session |
 | 11 | `console_time_ms` | uint | informational only; never used for authorization (SEAM-06 owns trusted time) |
+| 12 | `features_enabled` | `? bstr .size 16` | (#1296 T6a, nv-stx3's ruling of 8 November 2026) [PROPOSED] the card's `features_supported` ∩ the console's own. Absent (an older console) means nothing beyond `features_required` is enabled. A bit the card did not offer, a `console_role` other than the role the card bound, or `channel.dev` enabled on a non-`pdk` binding ⇒ the card refuses with `ERR_MALFORMED_MESSAGE` |
 
 #### 3.10.3 Feature bits (`schemas/rpc/console/v1/features.toml`) [PROPOSED]
 
@@ -1359,6 +1390,9 @@ sequenceDiagram
 A message whose required feature is unknown is rejected, never stripped [ARCH] (MVP §4 L333).
 
 [PROPOSED] (#1160, lane nv-stx3) `FeatureSet` is a big-endian u128 in its 16 bytes: bit n = 1 << n.
+
+[PROPOSED] (#1296 T6a) Only a console of role `pdk` enables bit 4 `channel.dev`, and only when the card offered it.
+The card enables `dev.*` handling for the session only when HELLO_ACK key 12 contains the bit.
 
 ### 3.11 Request and response envelopes
 
@@ -1384,6 +1418,13 @@ A message whose required feature is unknown is rejected, never stripped [ARCH] (
 | 16 | `body` | `{1: inline bstr ≤ 65 536}` or `{2: length uint, 3: ? sha256 bstr .size 32}` | streamed bodies follow as `DATA` | [PROPOSED] |
 
 [PROPOSED] (#1160, lane nv-stx3) `pending_operations` idempotency keys are 16-128 bytes (§3.11.1).
+
+[PROPOSED] (#1296 T6a; keys by nv-stx3's ruling, 8 November 2026) Key 14 `DevBinding` is `{1: node_id id128, 2:
+binding_generation uint ≥ 1, 3: principal id128, 4: dev_session_id id128, 5: development_epoch uint ≥ 1, ? 6:
+grant_id id128 (non-zero; required by process-affecting operations only), 7: ttl_ms 1 000-900 000}`. Key 14 is
+present exactly when key 8 is a named `dev.*` operation; otherwise the request is malformed. An unknown key inside it
+is refused, never ignored: it carries authority, so a new key comes with a new feature bit
+(`nv_stx_console_proto::envelope::DevBinding`).
 
 #### 3.11.2 `channel-response`
 
@@ -1452,6 +1493,13 @@ order and codes [PROPOSED]:
 | 9 | Mutation without `operation_key` | `ERR_IDEMPOTENCY_KEY_REQUIRED` |
 | 10 | Dispatch into the node router with role `node.console-delegate` (SEAM-14 §3.19) and `origin = console_channel` (SEAM-17), `on_behalf_of` audit-only; route handlers apply their own checks (generations, If-Match, package verification) | route's own codes |
 
+[PROPOSED] As built (#1242, WP-D1-01 C3, lane nv-stx4; `services/nv-stx-agent/src/mgmt/console/delegation.rs`): the
+stream and `seq` half of check 4 is a protocol check, not a refusal. A console `REQUEST` opens an odd stream, strictly
+increasing per session, and its `seq` strictly increases from 1. Anything else, or an envelope that does not decode,
+is `SESSION_ERROR(ERR_MALFORMED_MESSAGE)` and the session closes. Check 4's RESPONSE refusal `CON_REPLAY_REJECTED`
+covers only a `request_id` among the session's last 4 096. Check 7 exempts `con.delegation.update`, the operation that
+sets the effective delegated set.
+
 ```rust
 // services/nv-stx-agent/src/console/authorize.rs (sketch)
 pub fn authorize(req: &ChannelRequest, s: &SessionState, b: &BindingRecord, mode: &ModeView,
@@ -1493,6 +1541,18 @@ SEAM-17 `dev.*` operations) [PROPOSED]:
 | `con.desired_state.put` | `observe` | verify and journal a signed desired-state receipt (§3.15.3); executes nothing |
 | `con.transfer.offer` | `transfer` | verify and store an owner-issued transfer authorization (§3.7.2) |
 | `con.delegation.update` | `observe` | carries the console's new approval set and proposed `delegation_revision`; the card intersects it with its local ceiling, journals the result in the `0x8021` record (keys 11, 13) and answers with the effective set; the console stores what the card answered. A card-side `nv-stxctl console deny` instead emits `BindingNotice` and the console adopts the card's narrower set |
+
+[PROPOSED] `con.delegation.update` as built (#1242, WP-D1-01 C3, lane nv-stx4; `nv-stx-console-proto` `envelope.rs`):
+- **Bodies.** The request body is `{1: [+ uint] approval set (§3.5.3 codes, strictly ascending), 2: uint proposed
+  delegation_revision}`. The 200 body is `{1: [* uint] effective set (approval ∩ the card's key-12 ceiling, strictly
+  ascending, possibly empty), 2: uint delegation_revision}`. The highest key of both is 2. The console waits 30 s
+  (`ttl_ms`) for the answer.
+- **The card.** Under the journal lock, the card applies a proposed revision of current + 1 by journalling the
+  `0x8021` update (key 11 the effective set, key 13 the proposed revision, every other key kept) and the
+  `con.delegation.updated` audit record (0x000B0004, SEAM-18) in one batch; with no audit record, nothing is
+  journalled. A proposed revision equal to the current one, whose effective set equals the stored key 11, is an exact
+  replay: the same answer, nothing journalled. Anything else is `CON_BINDING_STALE`. The session's own checks use the
+  new set and revision from the next request, once the batch is durable.
 
 ### 3.14 Flow control, queues, heartbeat and reconnect
 
@@ -1600,7 +1660,7 @@ failure reason (ADMIN §3 L103).
 | `observed` | `DeviceObserved` | latest HELLO and fetched documents |
 | `desired` | `DeviceDesiredState` | revisioned |
 | `effective` | per desired item: rollout state, observed generation, reason, operation IDs | |
-| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only |
+| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only. A device may name only a live group: a PATCH naming any other is refused as a malformed `groups` field with nothing written. Deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE` (#1416) |
 | `revision` | u64 (ETag) | |
 | `registered_at`, `approved_by` | | audit links |
 
@@ -1611,6 +1671,25 @@ authority); topology tags as reported (scheduling hint) [ARCH] rack tags never a
 installed and staged artifacts with kind, digest, state and generation; the card's selected profile identity, claim
 coverage and negotiated capabilities as published in `/v1/capabilities` [ARCH] exposed in enrollment from M1
 (MVP §4 L345); `capabilities_digest`; `inventory_revision`; `as_of`.
+
+[PROPOSED] Delegation change as built (#1244, WP-D1-01 T5b, lane nv-stx4; `services/nv-stx-console/src/api/enroll.rs`
+`patch_device`, `api/channel.rs`):
+- **The PATCH.** `PATCH /v1/system/registered-devices/{device_id}` accepts `delegated_actions` (1..=8 `ActionGroup`
+  names) beside labels and groups, under the same `If-Match: "r<revision>"`. The set must lie within the card's
+  `requested_actions`, else `CON_ACTION_NOT_DELEGATED` with nothing written. A second change while one is pending is
+  `CON_CHANNEL_BUSY`, and a revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`.
+- **Pending first.** The change is stored as the device's `pending_delegation` `{approval, proposed}` at the stored
+  `delegation_revision` + 1 and narrows the console's own use of the device at once. The registered-devices view
+  shows `pending_delegation` while the card's answer is not stored.
+- **Live session.** The console sends the change as `con.delegation.update` (§3.13). The card's 200 answers 200 with
+  its effective set and the new revision. Its refusal is relayed and the pending change cleared. A timeout or a
+  disconnect answers 202 with the change still pending, before the HTTP deadline.
+- **Stale refusal.** `CON_BINDING_STALE` on a first send (key 6 the stored revision) and `ERR_OUTCOME_UNKNOWN` are not
+  refusals: the card may already hold the change from an older session whose answer was lost. The change stays
+  pending, the session closes and the next HELLO's revision settles it. A stale refusal of the replay (key 6 =
+  proposed) is a refusal.
+- **No session.** A narrowing answers 202 pending and is sent after the card's next HELLO. A widening is
+  `CON_CHANNEL_DISCONNECTED` with nothing written.
 
 #### 3.15.2 `DeviceDesiredState` [PROPOSED] (scope OD-CON-10)
 
@@ -1646,6 +1725,21 @@ A compromised package can be suspended centrally without erasing the owner's des
 (MKT §13 L665). [PROPOSED] Likewise the console keeps a `DeviceDesiredState` item that names a revoked digest, shows
 the suspension reason in the device's `effective` entry and never re-delivers that digest until the desired state
 is changed.
+
+[PROPOSED] As built (#1287, WP-D1-01 T5, lane nv-stx4; on main through #1316 at 6685fa674;
+`services/nv-stx-console/src/api/desired.rs`), `GET` and `PUT /v1/system/registered-devices/{device_id}/desired-state`
+(`console:devices.admin`):
+- **View.** `{node_id, revision, source, core?, staged, installations, node_config?, receipt?,
+  desired_state_revision_seen?}`. A device never `PUT` answers revision 0 and no items, and `source` is `manual` (a
+  job's write is a later slice). `receipt` and `desired_state_revision_seen` are §3.15.3's.
+- **PUT.** `If-Match: "r<revision>"` is required: missing is 428 `ERR_PRECONDITION_REQUIRED`, any other value 412
+  `ERR_REVISION_CONFLICT`. The body replaces the whole document and unknown fields are refused. Digests are `sha256:`
+  plus 64 lowercase hex, `package_id` is a package manifest name, and there are at most 64 `staged` and 64
+  `installations`, one per package. An installation is `{package_id, artifact_digest, desired_state}`: its `config`
+  is not accepted until `ConfigDocRef` is defined. A revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`. A
+  re-registration of the node keeps the document at its revision.
+- **Durability and audit.** The record at revision + 1 and its C1 record `con.desired_state.updated` (SEAM-17 audit
+  code 21, details `from_revision`/`to_revision`) are one durable batch before the answer.
 
 #### 3.15.3 Desired-state receipts [PROPOSED] (OD-CON-10)
 
@@ -2193,7 +2287,7 @@ mutations require `Idempotency-Key`; updates require `If-Match` [ARCH] conventio
 | `…/{device_id}/credentials/revoke` | POST | `console:devices.admin` | [ARCH] (ADMIN §1.3 L64) |
 | `…/{device_id}/transfer` | POST | `console:devices.admin` | [PROPOSED] (§3.7.2) |
 | `…/{device_id}/channel` | POST (h2 duplex) | card, mTLS | [ARCH] (ADMIN §1.3 L65) |
-| `S/device-groups` | CRUD | `console:devices.admin` | [PROPOSED] (DIST §4 L113 "groups") |
+| `S/device-groups` | CRUD: POST `{name}`; GET list (live groups by name); GET, PATCH `{name}` (rename), DELETE `/{gp}`; rename and delete take `If-Match: "r<revision>"` (428 missing, 412 stale) (#1416) | create, rename and delete `console:devices.admin`; list and get `console:devices.read` | [PROPOSED] (DIST §4 L113 "groups") |
 | `S/package-sources` | CRUD | `console:sources.admin` | [PROPOSED] (OD-CON-09) |
 | `/v1/plugin-catalog` and release detail/config-schema | GET | `console:packages.read` | [ARCH] reuse (ADMIN §5.2 L198; PCFG §3 L68) |
 | `S/plugin-packages` | POST (import by reference); GET | `console:packages.import` | [ARCH] (ADMIN §5.2 L198) |
@@ -2275,7 +2369,7 @@ pub enum CommitGuard { None, DeviceLease(DeviceSessionLease), Revision { key: St
 | `budget_counter` | (kind, key, window) | §3.4.6 counters shared by replicas |
 | `registered_device` | `node_id` | §3.15.1 (including tombstones and floors) |
 | `device_lease` | `node_id` | §3.14.5 |
-| `device_group` | `gp` | name, members, revision |
+| `device_group` | `gp` | Family `0xC011`, JSON, upserted by `gp`, with a tombstone on delete (#1416). The record is `{id (gp), name, revision, created_unix_ms, deleted}`, and the view renders `created_at`. `members` is derived at read time from the registered devices' `groups` (§3.15.1) and is never stored. A name is `^[a-z0-9][a-z0-9._-]{0,62}$` and unique among live groups (409 `CON_LOGIN_TAKEN`), with at most 256 live groups (`ERR_LIMIT_EXCEEDED`). Each write is one batch with its `con.device_group.changed` audit record |
 | `package_source` | `po` | §3.16.1 (credential as reference only) |
 | `cache_entry` | artifact digest | §3.16.4 (bytes in the cache directory, not the store) |
 | `trust_policy` | singleton | console precheck policy (SEAM-19 shape) |
@@ -2303,6 +2397,30 @@ Backend [PROPOSED] (OD-CON-01): M1 uses one active replica with an append-only l
 frame (`NVJ1`, deterministic CBOR payloads, record types in a console-owned `0xC0xx` range) plus snapshots, with an
 operator backup/restore procedure; replicated HA (one logical identity, several replicas) is qualified in M3. The
 backend is never the storage TiKV/PD deployment.
+
+[PROPOSED] (#1229, WP-D1-01 task 4, lane nv-stx4) Console store family `0xC00B` `enrollment_grant`
+(`services/nv-stx-console/src/store.rs`): JSON, upserted by `eg`. It holds the grant's metadata (allowed
+fingerprints, delegated actions by name, issuer, `issued_unix_ms`, `not_after_unix_ms`), its state (`active`,
+`consumed` or `revoked`), `consumed_by` (`dz`), `revoked_by` and the SHA-256 of the signed COSE bytes, by which a
+create's grant is found (§3.4.5). The signed bytes are never stored. Expiry is read from `not_after` and never
+written as a state.
+
+[PROPOSED] (#1254, WP-D1-01 C1a, lane nv-stx4; on main through #1316 at 6685fa674; nv-stx3's rulings of
+8 November 2026) Console store family `0xC00C` `audit` (append; `services/nv-stx-console/src/store.rs`) is the
+console's C1 audit stream (SEAM-18 §3.7). Each record is written in the same batch as the change it records, before
+the answer.
+- **Payload v2** is `index u64 (BE) ‖ prev [32] ‖ event`: one canonical SEAM-18 `AuditEvent` on stream C1, whose
+  source is the console's `console_id` with service `console`, scope System and an empty partition. The index is
+  assigned at write (from 1, the highest stored + 1, never reused), and `prev` is the SHA-256 of the previous
+  payload. The chain is unsigned until anchored (SEAM-18 OD-TEL-22 (a) interim).
+- **Refusals.** A batch carrying a record out of chain is refused before anything is written. The open refuses a
+  broken chain, a v2 frame of another family and a v2 payload that is not a C1 event.
+- **Payload v1**, the interim JSON of WP-D1-01 task 4 (a development bed only), is read explicitly as legacy and is
+  never a C1 event. A batch that carries one through `transact` is refused. One writer is an exception on main: the
+  store's `change_admin` (console-administrator create and role change, `con.admin.role_changed`) still writes its
+  audit record as a v1 JSON `0xC00C` frame, outside the hash chain, because the kind has no registered C1 code yet
+  (owed: `0x000B000E`). That exception ends when SEAM-18 registers the kind and the record moves onto the C1 path; until
+  then administrator privilege changes are audited but not chained.
 
 ### 3.25 Audit and telemetry obligations
 
@@ -2901,4 +3019,11 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 0 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1103, #1122, #1142, #1153, #1156, #1160, #1170, #1171, #1175, #1178, #1183, #1187 and #1196 (WP-D0-09 console binding, redeem and activation; S1.9 nvcc/1 channel and credential renewal): §3.4.1-§3.4.4 (register, claim seal, console pin, deny, redeem and poll rules), §3.5.1 (journal payloads), §3.6.1 (renewal), §3.8 (channel transport rules), §3.9.1, §3.9.3, §3.10.1 and §3.10.3 (frame and HELLO body rules), §3.11 and §3.11.1 (envelope codec), §3.14.6 (limits map), §3.25 (audit kinds), §5 and §10. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1227 (lane nv-stx4): §3.19 "Bootstrap record" and §3.24, console store family 0xC00A `core_bootstrap` (insert by (ds, seq), PDK role only; the SSH host-key fingerprint, account, installed core package, verification, actor and receipt time; never a credential). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1229 (WP-D1-01 task 4, lane nv-stx4): §3.4.5 records `S/enrollment-grants` as built (create bounds 1..=16 fingerprints, 1..=8 action groups, `ttl_s` 1..=86 400; the 201's one-time standard-base64 COSE_Sign1; the view and its derived `expired` state; revoke idempotent on a revoked grant, `CON_AUTHORIZATION_CONSUMED` on a consumed one; unrestricted session not under `must_change`, else `AUZ_DENIED`), consumption at create (found by the SHA-256 of the presented bytes; grant ∩ requested, `approved_by` the issuer, consumed in the same batch; a mismatch stays pending and is audited with the nearest CON code), and §3.24 records family `0xC00B` `enrollment_grant` (JSON, upsert by `eg`, the digest and never the bytes, expiry never written). The audit kinds' rows are SEAM-18's (C1a). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1242 (WP-D1-01 C3) and #1244 (T5b), lane nv-stx4: §3.12 check 4's stream and `seq` half is a protocol check (`SESSION_ERROR(ERR_MALFORMED_MESSAGE)`, then close), the RESPONSE refusal `CON_REPLAY_REJECTED` covers only a repeated `request_id`, and check 7 exempts `con.delegation.update`; §3.13 records that operation's request and answer bodies (keys 1-2), the card's one-batch apply with `con.delegation.updated` (0x000B0004), the exact-replay rule and `CON_BINDING_STALE` otherwise; §3.15.1 records the registered-device PATCH of `delegated_actions` (within `requested_actions`, one pending change, `pending_delegation` in the view, 200 / relayed refusal / 202 pending, an ambiguous stale refusal keeps the change pending, a widening with no session is `CON_CHANNEL_DISCONNECTED`). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1296 (WP-D1-01 T6a, carried by #1316; lane nv-stx4; keys by SEAM-23 owner nv-stx3's ruling of 8 November 2026). §3.10.1: HELLO keys 12/13 come from the node's development-mode state, read before every attempt. §3.10.2: HELLO_ACK key 12 `features_enabled` = the card's offer ∩ the console's; absent means only `features_required`; an unoffered bit, a role mismatch or `channel.dev` on a non-`pdk` binding is `ERR_MALFORMED_MESSAGE`. §3.10.3: only a `pdk` console enables bit 4. §3.11.1: `DevBinding` keys 1-7, present exactly for named `dev.*` operations, unknown keys refused. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1254 (WP-D1-01 C1a, lane nv-stx4), on main through #1316 (6685fa674); nv-stx3's rulings of 8 November 2026: §3.24 console store family `0xC00C` `audit`, the C1 stream: payload v2 = `index u64 ‖ prev [32] ‖ event` (one canonical SEAM-18 `AuditEvent` on C1, source `console_id`, index from 1 assigned at write, `prev` the SHA-256 of the previous payload, unsigned until anchored), written in the batch of the change before the answer; an out-of-chain record is refused before any write, and the open refuses a broken chain, a v2 frame of another family or a non-C1 payload; v1 (task 4's interim JSON) is read as legacy and refused through `transact`, with one exception on main: `change_admin` still writes `con.admin.role_changed` as a v1 frame outside the chain until SEAM-18 registers its C1 kind (owed `0x000B000E`). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1287 (WP-D1-01 T5, lane nv-stx4), on main through #1316 (6685fa674): §3.15.2 "As built", `GET`/`PUT /v1/system/registered-devices/{device_id}/desired-state`: the view `{node_id, revision, source, core?, staged, installations, node_config?, receipt?, desired_state_revision_seen?}`; `PUT` needs `If-Match: "r<revision>"` (428/412), replaces the whole document, refuses unknown fields (an installation's `config` until `ConfigDocRef` exists), at most 64 `staged` and 64 `installations`; a revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`; the record and its C1 `con.desired_state.updated` (audit code 21) are one durable batch. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | §3.12 checks 6 and 8 as the card runs them for `dev.*` operations (#1313 T6c: `channel.dev` plus the binding's own `pdk` role from `0x8021` key 16; `DevBinding` target, generation, mode/epoch read per request, and deadline), with the node-route dev gate of #1648. §3.20.1: `D/start` session admission and the HELLO epoch fence as built (#1303 T6b, #1313); a mode change is fenced at the next HELLO, because no `ModeChanged` EVENT exists yet. Via combined B 6685fa674, lane nv-stx4. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | #1416 (WP-D3-29 task 5, lane nv-stx3, owner rulings D329g-R1..R8): the `S/device-groups` route row (create, rename and delete need `console:devices.admin`; list and get need `console:devices.read`; rename and delete take `If-Match`). §3.24 `device_group`: family `0xC011`, the record `{id (gp), name, revision, created_unix_ms, deleted}` (the view renders `created_at`), and `members` derived from the devices' `groups` and never stored. §3.15.1 `groups`: a device may name only a live group, and deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE`. Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

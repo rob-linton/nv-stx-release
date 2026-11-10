@@ -1,0 +1,255 @@
+//! `nv-stxctl console dev sessions …` (WP-D1-04 with WP-D1-14's console authority): the PDK console's development
+//! sessions (`/dev/v1/sessions`, per SEAM-17 §3.18.5 and SEAM-23 §3.20.1), through the console client of [`super`].
+//!
+//! - `console dev sessions create --card nd_… [--card nd_…]… --workspace <ws> --operations <a,b,…>
+//!   [--endpoint-allow <e>]… [--ttl <s>]`: `POST /dev/v1/sessions` `{cards, workspace, permitted_operations,
+//!   external_test_endpoints, ttl_s}` (`ttl_s` only when `--ttl` is given; the console's default is 8 h). On 201 the
+//!   session view is printed.
+//! - `console dev sessions list`: `GET /dev/v1/sessions`, the caller's own sessions.
+//! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
+//! - `console dev sessions stop <ds>`: `POST /dev/v1/sessions/{ds}/stop` `{}`. Only the session's creator may stop it;
+//!   a repeat (or an already stopped session) answers the session unchanged.
+//!
+//! Every argument is checked to the console's own bounds and forms before any connection (exit 2, nothing sent):
+//! 1-16 distinct cards, each a node ID; a workspace and each operation 1-64 of `[a-z0-9._-]`; 1-64 operations; at most
+//! 16 endpoints, each 1-256 bytes of printable ASCII without spaces; a ttl of 60-86400 seconds; a session ID that is a
+//! `ds_…` ID, so neither ID can reshape the path. The five create options belong to `create` only.
+//!
+//! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
+//! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
+//! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
+//! none, is the concealed 404 (5) on show and stop alike. A lost answer to create or stop is `outcome_unknown` (12),
+//! with a stderr line saying the session may have been created or stopped.
+
+use std::io::Write;
+use std::ops::RangeInclusive;
+
+use nv_stx_mgmt_api::health::get_request;
+use nv_stx_types::id::{DevSessionId, NodeId};
+
+use super::{ConsoleRemote, USER_AGENT, answer, failed, head_for, send};
+use crate::remote::EXIT_USAGE;
+
+/// The session collection (`D/sessions`, per SEAM-17 §3.18.5).
+const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
+/// The `D/stop` suffix.
+const STOP_SUFFIX: &str = "/stop";
+/// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
+const MAX_CARDS: usize = 16;
+const MAX_OPERATIONS: usize = 64;
+const MAX_ENDPOINTS: usize = 16;
+const MAX_ENDPOINT_LEN: usize = 256;
+const TTL_S: RangeInclusive<u64> = 60..=86_400;
+
+/// The options of `create`; each takes a value, as `profile::parse`'s option scan assumes.
+pub(crate) const FLAGS: [&str; 5] = [
+    "--card",
+    "--workspace",
+    "--operations",
+    "--endpoint-allow",
+    "--ttl",
+];
+
+const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
+                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>` and `stop <ds>`";
+
+/// A `console dev sessions` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DevSessionsCommand {
+    /// `create …`.
+    Create(Create),
+    /// `list`.
+    List,
+    /// `show <ds>`.
+    Show(String),
+    /// `stop <ds>`.
+    Stop(String),
+}
+
+/// A checked `create` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Create {
+    /// The cards, canonical `nd_…`, in the order given.
+    cards: Vec<String>,
+    /// The disposable workspace.
+    workspace: String,
+    /// The permitted operations, in the order given.
+    operations: Vec<String>,
+    /// The external test endpoints, in the order given.
+    endpoints: Vec<String>,
+    /// The lifetime; `None` leaves the console's default.
+    ttl_s: Option<u64>,
+}
+
+/// The console's name rule for a workspace and an operation: 1-64 of `[a-z0-9._-]`.
+fn name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// The console's endpoint rule: 1-256 bytes of printable ASCII without spaces.
+fn endpoint(e: &str) -> bool {
+    (1..=MAX_ENDPOINT_LEN).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn session_id(s: &str) -> Result<String, String> {
+    DevSessionId::parse_text(s)
+        .map(|d| d.to_text())
+        .map_err(|_| format!("{s} is not a development session ID (ds_…)"))
+}
+
+fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
+    let (mut cards, mut endpoints) = (Vec::new(), Vec::new());
+    let (mut workspace, mut operations, mut ttl) = (None, None, None);
+    for &(f, v) in flags {
+        let once = match f {
+            "--card" => {
+                let n = NodeId::parse_text(v)
+                    .map_err(|_| format!("--card {v} is not a node ID (nd_…)"))?
+                    .to_text();
+                if cards.contains(&n) {
+                    return Err(format!("--card {n} given twice"));
+                }
+                cards.push(n);
+                continue;
+            }
+            "--endpoint-allow" => {
+                if !endpoint(v) {
+                    return Err(format!(
+                        "--endpoint-allow is 1-{MAX_ENDPOINT_LEN} bytes of printable ASCII without spaces"
+                    ));
+                }
+                endpoints.push(v.to_owned());
+                continue;
+            }
+            "--workspace" => &mut workspace,
+            "--operations" => &mut operations,
+            "--ttl" => &mut ttl,
+            _ => {
+                return Err(format!(
+                    "{f} does not apply to `console dev sessions create`"
+                ));
+            }
+        };
+        if once.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
+        }
+    }
+    if cards.is_empty() || cards.len() > MAX_CARDS {
+        return Err(format!("create needs 1-{MAX_CARDS} --card nd_…"));
+    }
+    if endpoints.len() > MAX_ENDPOINTS {
+        return Err(format!("at most {MAX_ENDPOINTS} --endpoint-allow"));
+    }
+    let workspace = workspace
+        .filter(|w| name(w))
+        .ok_or("create needs --workspace <ws>: 1-64 of [a-z0-9._-]")?;
+    let operations: Vec<String> = operations
+        .ok_or("create needs --operations <a,b,…>")?
+        .split(',')
+        .map(|o| name(o).then(|| o.to_owned()))
+        .collect::<Option<_>>()
+        .filter(|o: &Vec<String>| o.len() <= MAX_OPERATIONS)
+        .ok_or_else(|| {
+            format!("--operations is 1-{MAX_OPERATIONS} comma-separated names of [a-z0-9._-]")
+        })?;
+    let ttl_s = ttl
+        .map(|t| {
+            t.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| t.parse::<u64>().ok())
+                .flatten()
+                .filter(|s| TTL_S.contains(s))
+                .ok_or_else(|| format!("--ttl is {}-{} seconds", TTL_S.start(), TTL_S.end()))
+        })
+        .transpose()?;
+    Ok(Create {
+        cards,
+        workspace: workspace.to_owned(),
+        operations,
+        endpoints,
+        ttl_s,
+    })
+}
+
+/// Parses the words after `console dev sessions`, with the create options in the order given.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSessionsCommand, String> {
+    if let (Some((f, _)), false) = (flags.first(), words == ["create"]) {
+        return Err(format!("{f} belongs to `console dev sessions create` only"));
+    }
+    Ok(match words {
+        ["create"] => DevSessionsCommand::Create(create(flags)?),
+        ["list"] => DevSessionsCommand::List,
+        ["show", ds] => DevSessionsCommand::Show(session_id(ds)?),
+        ["stop", ds] => DevSessionsCommand::Stop(session_id(ds)?),
+        _ => return Err(USAGE.to_owned()),
+    })
+}
+
+/// Runs `d` against the console of `c` (`host` its `host:port`).
+pub(crate) fn run(
+    c: &ConsoleRemote,
+    d: &DevSessionsCommand,
+    host: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let (path, body, lost) = match d {
+        DevSessionsCommand::List => (DEV_SESSIONS_PATH.to_owned(), None, None),
+        DevSessionsCommand::Show(ds) => (format!("{DEV_SESSIONS_PATH}/{ds}"), None, None),
+        DevSessionsCommand::Create(x) => {
+            let mut v = serde_json::json!({
+                "cards": x.cards,
+                "workspace": x.workspace,
+                "permitted_operations": x.operations,
+                "external_test_endpoints": x.endpoints,
+            });
+            if let (Some(t), Some(m)) = (x.ttl_s, v.as_object_mut()) {
+                m.insert("ttl_s".to_owned(), t.into());
+            }
+            (
+                DEV_SESSIONS_PATH.to_owned(),
+                Some(v.to_string()),
+                Some(
+                    "the console may have created the session: run `console dev sessions list` before creating \
+                     another",
+                ),
+            )
+        }
+        DevSessionsCommand::Stop(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{STOP_SUFFIX}"),
+            Some("{}".to_owned()),
+            Some(
+                "the console may have stopped the session: run `console dev sessions show` to see",
+            ),
+        ),
+    };
+    let head = match &body {
+        Some(b) => head_for("POST", &path, host, token, Some(b.len())),
+        None => get_request(&path, host, token, USER_AGENT).ok(),
+    };
+    let Some(head) = head else {
+        let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+        return EXIT_USAGE;
+    };
+    let parts: Vec<&[u8]> = [Some(head.as_bytes()), body.as_deref().map(str::as_bytes)]
+        .into_iter()
+        .flatten()
+        .collect();
+    match send(c, &parts) {
+        Ok((status, b)) => answer(c, host, status, &b, out, err),
+        Err(f) => {
+            // a lost answer to a write is never "nothing done" (per SEAM-20 INV-ERR-14)
+            if let (true, Some(what)) = (f.sent, lost) {
+                let _ = writeln!(err, "nv-stxctl: {what}");
+            }
+            failed(host, &f, lost.is_some(), err)
+        }
+    }
+}

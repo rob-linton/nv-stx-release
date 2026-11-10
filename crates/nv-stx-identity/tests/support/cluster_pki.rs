@@ -12,7 +12,7 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair};
 use nv_stx_identity::trust::{
-    TrustBundleContent, TrustBundleError, cert_spki_sha256, sign_trust_bundle,
+    TrustBundleContent, TrustBundleError, cert_spki_sha256, sign_catalog, sign_trust_bundle,
 };
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -136,12 +136,100 @@ pub(crate) fn load_root(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
     Ca::reload(ROOT_CN, pkcs8, cert_der)
 }
 
+/// The interim endpoint CA's common name: the stand-in for the customer's PKI (SEAM-13 §3.18 rule 8), self-signed
+/// and outside the cluster root.
+pub(crate) const ENDPOINT_CA_CN: &str = "nv-stx interim endpoint CA";
+
+/// A fresh P-256 endpoint CA, self-signed, valid `[not_before_s, not_after_s]`; it issues endpoint leaves directly.
+///
+/// # Errors
+/// A message when the key or certificate cannot be made.
+pub(crate) fn new_endpoint_ca(not_before_s: u64, not_after_s: u64) -> Result<Ca, String> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(err)?;
+    let mut params = ca_params(ENDPOINT_CA_CN);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    validity(&mut params, not_before_s, not_after_s)?;
+    params.serial_number = Some(serial()?);
+    let der = params.self_signed(&key).map_err(err)?.der().to_vec();
+    Ok(Ca {
+        key,
+        params: ca_params(ENDPOINT_CA_CN),
+        der,
+    })
+}
+
+/// The endpoint CA reloaded from its PKCS#8 key and certificate.
+///
+/// # Errors
+/// A message when the key does not load.
+pub(crate) fn load_endpoint_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
+    Ca::reload(ENDPOINT_CA_CN, pkcs8, cert_der)
+}
+
 /// The svc CA reloaded from its PKCS#8 key and certificate.
 ///
 /// # Errors
 /// A message when the key does not load.
 pub(crate) fn load_svc_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
     Ca::reload(SVC_CA_CN, pkcs8, cert_der)
+}
+
+/// The meta issuing CA's common name (SEAM-13 §3.1 `meta` plane: TiKV, PD and CP-019's broker).
+pub(crate) const META_CA_CN: &str = "nv-stx meta issuing CA";
+
+/// The meta CA reloaded from its PKCS#8 key and certificate.
+///
+/// # Errors
+/// A message when the key does not load.
+pub(crate) fn load_meta_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
+    Ca::reload(META_CA_CN, pkcs8, cert_der)
+}
+
+impl Ca {
+    /// As [`Ca::issue_leaf`] with `uri`, plus the listener names `dns` and addresses `ips` as SAN DNS / IP (the §3.12
+    /// `meta` leaf a TiKV or PD server presents; serverAuth and clientAuth, since PD and TiKV also dial each other),
+    /// valid `[not_before_s, not_after_s]`.
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_leaf_with_sans(
+        &self,
+        point: &[u8],
+        cn: &str,
+        uri: &str,
+        (dns, ips): (&[String], &[std::net::IpAddr]),
+        (not_before_s, not_after_s): (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        let mut sans = vec![SanType::URI(
+            Ia5String::try_from(uri.to_owned()).map_err(err)?,
+        )];
+        for d in dns {
+            sans.push(SanType::DnsName(
+                Ia5String::try_from(d.clone()).map_err(err)?,
+            ));
+        }
+        sans.extend(ips.iter().map(|ip| SanType::IpAddress(*ip)));
+        p.subject_alt_names = sans;
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
 }
 
 impl Ca {
@@ -215,6 +303,39 @@ impl Ca {
             .to_vec())
     }
 
+    /// An endpoint server certificate for the P-256 point `point`, naming `alias` as its CN and one DNS SAN, signed by
+    /// this issuer. Extended key usage serverAuth only (SEAM-13 §3.18).
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_endpoint_leaf(
+        &self,
+        point: &[u8],
+        alias: &str,
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, alias);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        p.subject_alt_names = vec![SanType::DnsName(
+            Ia5String::try_from(alias.to_owned()).map_err(err)?,
+        )];
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
+
     /// Signs `content` as a trust bundle with this (root) key.
     ///
     /// # Errors
@@ -227,6 +348,22 @@ impl Ca {
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
             .map_err(|_| TrustBundleError::Malformed("root key is not P-384"))?;
         sign_trust_bundle(content, &self.der, |tbs| {
+            pair.sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+    }
+
+    /// `document` signed by this root as a v1 metadata catalog at `generation` (S1.23 P6; `trust::sign_catalog`).
+    pub(crate) fn sign_catalog(
+        &self,
+        generation: u64,
+        document: &[u8],
+    ) -> Result<Vec<u8>, TrustBundleError> {
+        let pkcs8 = self.pkcs8();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
+            .map_err(|_| TrustBundleError::Malformed("root key is not P-384"))?;
+        sign_catalog(generation, document, &self.der, |tbs| {
             pair.sign(&SystemRandom::new(), tbs)
                 .ok()
                 .map(|s| s.as_ref().to_vec())

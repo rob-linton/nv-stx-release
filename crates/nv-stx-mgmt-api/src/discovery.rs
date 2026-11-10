@@ -272,7 +272,8 @@ impl HostFacts {
 }
 
 /// The host dependency a registry row's handler needs (S4-R4): exactly the operations whose agent handler answers
-/// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes and the trust update).
+/// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes, the trust update and, since
+/// S1.7 PR-2, the installation create).
 #[must_use]
 pub fn row_dependency(operation: &str) -> Option<HostDependency> {
     match operation {
@@ -281,7 +282,8 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_packages.uploads.delete"
         | "system.plugin_packages.uploads.chunks.update"
         | "system.plugin_packages.uploads.complete"
-        | "system.trust.update" => Some(HostDependency::PackagesStore),
+        | "system.trust.update"
+        | "system.plugin_installations.create" => Some(HostDependency::PackagesStore),
         _ => None,
     }
 }
@@ -883,7 +885,8 @@ mod tests {
             .filter(|r| row_dependency(r.operation.0).is_some())
             .map(|r| r.operation.0)
             .collect();
-        assert_eq!(named.len(), 6, "{named:?}");
+        // 7: S1.7 PR-2 adds system.plugin_installations.create
+        assert_eq!(named.len(), 7, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(
@@ -969,12 +972,9 @@ mod tests {
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
             } else if matches!(r.class, RouteClass::LocalOnly) {
-                // served on agent.mgmt.local only: the network document has no path for it
-                assert!(
-                    doc["paths"].get(r.path_template).is_none(),
-                    "{} is LocalOnly",
-                    r.operation.0
-                );
+                // served on agent.mgmt.local only: the network document has no operation for it (its path may still
+                // carry a network row of another method, as the console-binding item's GET beside its local DELETE)
+                assert!(op.is_null(), "{} is LocalOnly", r.operation.0);
             } else {
                 assert_eq!(op["operationId"], r.operation.0);
             }

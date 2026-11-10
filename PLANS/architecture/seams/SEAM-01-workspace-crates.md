@@ -442,10 +442,14 @@ allowed-literals = [      # exact (byte) equality, only in the listed packages; 
 [mint.kinds]              # call-site restriction for non-kernel minters of mint-ids: TypedId::generate only for
                           # these SEAM-02 §3.2 kind codes; never a ResolvedVersion/ObjectVersionIdentity constructor
 "nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]   # AdmissionId; SEAM-13 ChallengeId..TrustBundleId (OD-ID-12); 0x00E8 is the console's
-"nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x004E", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
                   # RequestId (console /v1 and /dev/v1 requests, each ChannelRequest it originates); OperationId
                   # (console-side operations); DevSessionId (PDK role, POST /dev/v1/sessions); ConsoleId and the CON
-                  # kinds 0x00C1-0x00C6 (SEAM-23 §3.3); EnrollmentGrantId (console-issued, SEAM-13 §3.6 rule 7)
+                  # kinds 0x00C1-0x00C6 (SEAM-23 §3.3); EnrollmentGrantId (console-issued, SEAM-13 §3.6 rule 7);
+                  # PrincipalId, CredentialId and RealmId of its own broker (WP-D0-10 slice 1); AuditEventId, one per
+                  # C1 audit record (WP-D1-01 C1a); (#1652) PackageUploadId, one per upload session (WP-D1-14, `pu_`),
+                  # from the OS CSPRNG through the kind's generate path. As main's layers.toml L145; CT-WS-23's
+                  # ct_ws_23_console_mints_its_c1_audit_event_ids pins the list
 "nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00A3", "0x00D0"]   # its SEAM-02 §3.2 issuer kinds (0.29; 0.52; 0.63)
 [mint.kernel-kinds]       # 0.53, §3.5: the kernel-issued kinds (SEAM-02 §3.2 "Issued by") each kernel-linked package
                           # draws, only as nv-stx-kernel::ids::mint::<its marker, kind>; "*": every kind, marker
@@ -1522,6 +1526,8 @@ pub fn fail_stop_scope(reason: &'static str) -> FailStopGuard;
 | `nv-stx-kernel/test-doubles` (0.39; since 0.49 its seal also covers `AuthenticatedPeer::for_test`, since 0.78 `AcceptedDecision::for_test`) | `[dev-dependencies]` of `nv-stx-storage` and `nv-stx-object-io` only, sealed by `layers.toml` `[mint.dev-only]` (§3.5) | [PROPOSED] |
 | `nv-stx-identity/bed-test-pki` (0.49) | `[dev-dependencies]` of `nv-stx-storage` and `nv-stx-lb` only, sealed by `layers.toml` `[mint.dev-only]` (§3.5); `xtask dist` refuses it in every artifact graph (INV-WS-15) | [PROPOSED] |
 | `nv-stx-agent/bed-probe-root` (0.58) | No grantee: enabled only from the cargo command line for the agent's own tests (`--features bed-probe-root`, the `bluefield` half; `--all-features`, the `generic-host` half). Its scope is `--probe-root`, `--preset-dir` and the `<probe-root>/nv-stx-test/card-facts` file (SEAM-19 §3.12, §3.27). Sealed by `layers.toml` `[mint.dev-only]` (§3.5); `xtask dist` refuses it in every artifact graph (`audit_graph`, `forbidden_feature`); the agent refuses it without `debug_assertions` (INV-WS-15). It adds no dependency | [PROPOSED] |
+| `nv-stx-storage/dev-failpoints` (#1661, S6.20 E3, with co-owner nv-stx4) | No grantee: bed-only, and its code needs `bed-config-source` (the `io.w7.after_ack` failpoint, SEAM-05 §3.29, armed only through `NVSTX_BED_FAILPOINTS`). It names nothing and no other entry names it, so neither release set reaches it (`dev_failpoints_is_never_in_a_release_set`); it is a forbidden feature in `nv-stx-build` `graph.rs` (`forbidden_feature`), so `xtask dist` refuses it in every release build (INV-WS-15). It adds no dependency | [PROPOSED] |
+| `nv-stx-verifier/dev-host-verifier` (#1606, operator ruling q74 (c)) | No grantee: a command-line development tool. It compiles the host development verifier `serve`, which loads a card's development root off the card (SEAM-13 §3.17). It is in neither `default` nor `generic`, no other feature or dependency edge enables it (xtask `dist.rs` asserts neither profile's resolved graph has it), and it is a forbidden feature in `nv-stx-build` `graph.rs` (`forbidden_feature`), so `xtask dist` refuses it in every artifact (INV-WS-15). It adds no dependency | [PROPOSED] |
 | `nv-stx-cp-019-tikv-metadata/test-doubles` (0.42) | `[dev-dependencies]` of `nv-stx-storage` only, sealed by `layers.toml` `[mint.dev-only]` (§3.5). Since 0.45 it adds no dependency: `aws-lc-rs`, which the fixture uses to seal its secrets, is a normal CP-019 dependency (the token envelope, SEAM-03 §3.10) | [PROPOSED] |
 
 `deny.toml` sketch [PROPOSED]:
@@ -1768,6 +1774,12 @@ committed under `src/generated/` with a header naming generator, generator versi
 SHA-256; `cargo xtask codegen` regenerates and `cargo xtask codegen --check` fails on drift; schema-derived
 code is not generated in `build.rs`. SEAM-10 runs a pinned `bindgen` over the shim header and commits its
 output in `nv-stx-nvidia-sys` under the same `--check` rule.
+
+As built (#1396) [PROPOSED]: a generator whose crate already has a `src/generated/` written by another generator
+writes to `src/<module>/generated/` instead. `metrics-registry`, for example, writes
+`crates/nv-stx-telemetry/src/metric/generated/metrics.rs`. The same header and `--check` rule apply, and
+`schemas/workspace/seam-derived.toml`'s `codegen-hash` row covers both forms (`crates/*/src/generated/**.rs` and
+`crates/*/src/*/generated/**.rs`).
 
 Generated outputs the architecture requires [ARCH], with their generator owner:
 
@@ -2759,4 +2771,9 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 1.0 | 7 November 2026 | §3.3 L8 row, §3.6 tool row, `layers.toml` `[artifacts]` and check-layers' L8 rule: `nv-stx-plugin`, and no other tool, may depend on `nv-stx-extension`, with its feature `local-launch`, for `dev --invoke`, which uses only the SEAM-16 §3.21 local-development launch (`sandbox::local_dev`) and its `nvwk/1` session (WP-D1-07 slice 1, XO GO of 7 November 2026); check-layers refuses `nv-stx-extension/local-launch` on every other package (normal or build edge, feature forward, another `nv-stx-extension` feature); a tool-to-library edge, nothing in a core-only artifact or a service; xtask tests `l8_only_the_plugin_tool_links_the_extension_host` and `local_launch_is_compiled_only_for_the_plugin_tool`; clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1103, #1126, #1170, #1171 and #1210: §3.3 (console-proto to dcbor edge), §3.5 (agent mint grants 0x001A and 0x0017), §3.6 (agent edge to nvwk and the owed linkage rows, tokio macros) and §3.14 (the confined h2 row). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | WP-M0-07 task 8 Gate A confirmation (XO ruling: "closed in draft" does not count for the gate): §12 OD-WS-10 (c) and OD-WS-17 (a) move from closed in draft to Closed. The frozen §3.20 text settles both, and main builds them that way. Clarified in place at 1.0. No section, ID, code or default changed |
+| 1.0 | 9 November 2026 | Merged #1661 (S6.20 E3a, lane nv-stx3; row by owner lane nv-stx with co-owner nv-stx4): the confined-features table gains `nv-stx-storage/dev-failpoints`, bed-only and needing `bed-config-source` for the SEAM-05 §3.29 `io.w7.after_ack` failpoint; no release set reaches it, and `nv-stx-build` `graph.rs` `forbidden_feature` makes `xtask dist` refuse it in every release build (INV-WS-15). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1652 (WP-D1-14 combined, lane nv-stx4): nv-stx-console's mint grant gains PackageUploadId 0x004E for package upload sessions; CT-WS-23's pinned list updated. §3.5's `[mint.kinds]` sketch now shows main's whole console list (`layers.toml` L145), which also names the console broker's kinds (0x000F, 0x0018, 0x00D0) and AuditEventId 0x00A3. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1606 (operator ruling q74 (c), lane nv-stx7): the confined-features table gains `nv-stx-verifier/dev-host-verifier`, no grantee, in neither `default` nor `generic`, enabled by nothing else, and a `nv-stx-build` `graph.rs` `forbidden_feature`, so `xtask dist` refuses it in every artifact (INV-WS-15). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1396 (S4.22 step 1, lane nv-stx3): §3.17 notes that a generator whose crate already has a `src/generated/` from another generator writes to `src/<module>/generated/` (the `metrics-registry` output `crates/nv-stx-telemetry/src/metric/generated/metrics.rs`), under the same header and `--check` rule. `seam-derived.toml`'s `codegen-hash` row already covers `crates/*/src/*/generated/**.rs` on main; this row does not change it. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | The §3.6 `nv-stx-helper` row and the §3.3 `layers.toml` sketch follow main's `layers.toml` `[artifacts]` (#1447 3fbdc8620). They add net (`proc_ids` only), plus dcbor and mgmt-api (`pcfg`, no `client`) for the core update (#1323). The bin path is `src/bin/nv-stx-helper/main.rs`. Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

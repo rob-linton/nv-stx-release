@@ -1998,6 +1998,11 @@ dependencies = [
 [[package]]
 name = "nv-stx-admission"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-admission",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-agent"
@@ -2027,6 +2032,7 @@ dependencies = [
  "nv-stx-platform",
  "nv-stx-runtime",
  "nv-stx-telemetry",
+ "nv-stx-testkit",
  "nv-stx-topology",
  "nv-stx-types",
  "prost 0.14.4",
@@ -2068,6 +2074,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "serde_json",
  "zeroize",
 ]
@@ -2076,8 +2083,13 @@ dependencies = [
 name = "nv-stx-authn-reference"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-auth",
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "prost 0.14.4",
+ "tracing",
 ]
 
 [[package]]
@@ -2273,7 +2285,6 @@ dependencies = [
  "rcgen",
  "rustix",
  "rustls",
- "serde",
  "serde_json",
  "tikv-client",
  "tokio",
@@ -2522,6 +2533,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-kernel-clock"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nv-stx-kms"
 version = "0.1.0"
 dependencies = [
@@ -2615,6 +2633,7 @@ dependencies = [
  "nv-stx-fabric-transport",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2630,6 +2649,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "prost 0.14.4",
+ "rcgen",
  "rustix",
  "rustls",
  "rustls-webpki",
@@ -2658,9 +2678,12 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
+ "serde",
+ "serde_json",
  "toml",
  "zeroize",
 ]
@@ -2757,6 +2780,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
+ "rustix",
  "serde_json",
 ]
 
@@ -2845,6 +2869,7 @@ dependencies = [
 name = "nv-stx-runtime"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tokio",
  "tracing",
 ]
@@ -2915,6 +2940,7 @@ dependencies = [
  "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2929,6 +2955,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "prost 0.14.4",
+ "rcgen",
  "rustix",
  "rustls",
  "serde",
@@ -2946,6 +2973,7 @@ dependencies = [
  "aws-lc-rs",
  "prost 0.14.4",
  "serde_json",
+ "toml",
  "tracing",
 ]
 
@@ -3027,6 +3055,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "nv-stx-testkit",
  "nv-stx-types",
  "rustix",
  "rustls",
