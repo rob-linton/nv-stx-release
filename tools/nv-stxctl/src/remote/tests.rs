@@ -724,6 +724,7 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins upload", client.session(PU).unwrap()),
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
+        ("plugins install", client.install_head(key, 2).unwrap()),
         (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
@@ -790,6 +791,19 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("system health show", get(Command::SystemHealthShow)),
         ("config show", get(Command::ConfigShow)),
+        ("accounts list", get(Command::AccountsList)),
+        (
+            "accounts create",
+            client
+                .account_create_head("ik_accounts000000000000001", 2)
+                .unwrap(),
+        ),
+        (
+            "accounts disable",
+            client
+                .account_disable(PR, "ik_accounts000000000000001")
+                .unwrap(),
+        ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
         ("trust show", get(Command::TrustShow)),
@@ -1066,6 +1080,195 @@ fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
     }
     assert!(parse(&["trust", "update", "--if-match", "7"]).is_err());
     assert!(parse(&["trust", "update", "--file", "/p.json"]).is_err());
+}
+
+const INSTALL_DIGEST: &str =
+    "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
+/// `plugins install` (S1.7 PR-2). ALLOW: the verb parses with `--expected-generation` absent (0, the SEAM-17 owner
+/// ruling) and given, with and without a key. DENY: a malformed digest, an instance outside `HOSTABLE_PROVIDERS`, no
+/// `--instance`, a non-canonical generation, an invalid key, `--if-match` or `--file` on it, and `--instance` on
+/// another verb are usage errors.
+#[test]
+fn plugins_install_parses_and_refuses_bad_arguments() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let install = |generation: u64, key: Option<&str>| Command::Install {
+        artifact: INSTALL_DIGEST.to_owned(),
+        instance: "cp-023".to_owned(),
+        expected_generation: generation,
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&["plugins", "install", INSTALL_DIGEST, "--instance", "cp-023"]),
+        Ok(install(0, None))
+    );
+    assert_eq!(
+        parse(&[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "4",
+            "--idempotency-key",
+            "ik_install_key_000001",
+        ]),
+        Ok(install(4, Some("ik_install_key_000001")))
+    );
+    for bad in [
+        &["plugins", "install", "sha256:XYZ", "--instance", "cp-023"][..],
+        &["plugins", "install", INSTALL_DIGEST, "--instance", "cp-099"],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "../cp-023",
+        ],
+        &["plugins", "install", INSTALL_DIGEST],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "01",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--expected-generation",
+            "-1",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--if-match",
+            "7",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+            "--file",
+            "/p.json",
+        ],
+        &[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "extra",
+            "--instance",
+            "cp-023",
+        ],
+        &["trust", "show", "--instance", "cp-023"],
+        &["operations", "list", "--expected-generation", "0"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// `plugins install` builds the right request (S1.7 PR-2): `POST /v1/system/plugin-installations` with the session
+/// token, the key it was given (or a generated `ik_…` one), the JSON Content-Type and exactly the v1 body, which the
+/// server's own `InstallationCreate` reads and passes. The 202 exits 0 with the body on stdout; a refusal exits by its
+/// kind and ends with the key line naming the replay.
+#[test]
+fn plugins_install_sends_the_v1_body_under_its_key() {
+    use nv_stx_mgmt_api::installation::InstallationCreate;
+    let accepted = r#"{"installation_id":"in_x"}"#;
+    for (key, answer, tag) in [
+        (
+            Some("ik_install_key_000001"),
+            (202, accepted.to_owned()),
+            "inst-key",
+        ),
+        (None, (202, accepted.to_owned()), "inst-gen"),
+        (
+            Some("ik_install_key_000002"),
+            (
+                409,
+                r#"{"type":"about:blank","title":"t","status":409,"detail_code":"DEP_GENERATION_CONFLICT"}"#
+                    .to_owned(),
+            ),
+            "inst-409",
+        ),
+    ] {
+        let d = tmp(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        let (cfg, ca) = card(&d);
+        let (port, rx) = serve_trust(cfg, vec![Some(answer.clone())]);
+        let mut r = remote(port, ca);
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::Install {
+            artifact: INSTALL_DIGEST.to_owned(),
+            instance: "cp-020".to_owned(),
+            expected_generation: 3,
+            key: key.map(str::to_owned),
+        };
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/plugin-installations HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.plugin_installations.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "release": {"artifact_digest": INSTALL_DIGEST},
+                "target_instance": "cp-020",
+                "expected_generation": "3",
+                "desired_state": "active",
+            })
+        );
+        let parsed: InstallationCreate = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.check(), Ok(()));
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_slice()), (0, accepted.as_bytes()), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert_eq!(
+                key_lines(&err),
+                [install_replay_line(&sent, INSTALL_DIGEST, "cp-020", 3).as_str()]
+            );
+        }
+    }
 }
 
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
@@ -3275,6 +3478,147 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+}
+
+/// A canonical principal ID.
+const PR: &str = "pr_00000000000000000000000017";
+
+/// `accounts list|create|disable` (S0.7 WP-M0-07 task 7). ALLOW: each verb parses with its options; the create's
+/// password is read from a 0600 file, its trailing newline dropped and its spaces kept; the list prints its table.
+/// DENY: a missing option, a malformed key or principal, an account option on another verb, a password file others can
+/// read, one of another owner, an empty one or one of two lines are refused before any connection.
+#[test]
+fn the_accounts_verbs() {
+    use std::os::unix::fs::PermissionsExt;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "ik_accounts000000000000001";
+    assert_eq!(parse(&["accounts", "list"]), Ok(Command::AccountsList));
+    assert_eq!(
+        parse(&[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only,node.operator",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            key
+        ]),
+        Ok(Command::AccountCreate {
+            login: "ro".to_owned(),
+            roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
+            password_file: PathBuf::from("/p"),
+            key: key.to_owned(),
+        })
+    );
+    assert_eq!(
+        parse(&["accounts", "disable", PR, "--idempotency-key", key]),
+        Ok(Command::AccountDisable {
+            principal: PR.to_owned(),
+            key: key.to_owned()
+        })
+    );
+    for u in [
+        "accounts list",
+        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>",
+        "accounts disable <principal_id> --idempotency-key <key>",
+    ] {
+        assert!(USAGE.contains(u), "{u}");
+    }
+    for bad in [
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--idempotency-key",
+            key,
+        ][..],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only,",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            key,
+        ],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/p",
+            "--idempotency-key",
+            "short",
+        ],
+        &["accounts", "disable", PR],
+        &["accounts", "disable", "pr_x", "--idempotency-key", key],
+        &["accounts", "disable", "/../x", "--idempotency-key", key],
+        &["accounts", "list", "--login", "ro"],
+        &[
+            "accounts",
+            "disable",
+            PR,
+            "--idempotency-key",
+            key,
+            "--roles",
+            "node.operator",
+        ],
+        &["config", "show", "--idempotency-key", key],
+        &["accounts", "list", "extra"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = std::env::temp_dir().join(format!("nvstxctl-accounts-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let file = |name: &str, text: &str, mode: u32| {
+        let p = d.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    let mine = |_: &std::fs::Metadata| true;
+    let theirs = |_: &std::fs::Metadata| false;
+    let ok = file("ok", "correct horse battery staple\n", 0o600);
+    assert_eq!(
+        load_password(&ok, &mine).as_deref(),
+        Ok("correct horse battery staple")
+    );
+    assert!(
+        load_password(
+            &file("open", "correct horse battery staple\n", 0o644),
+            &mine
+        )
+        .is_err()
+    );
+    assert!(load_password(&ok, &theirs).is_err());
+    assert!(load_password(&file("empty", "\n", 0o600), &mine).is_err());
+    assert!(load_password(&file("two", "a\nb\n", 0o600), &mine).is_err());
+    let e = load_password(&file("cr", "secret-text\r\n", 0o600), &mine).unwrap_err();
+    assert!(!e.contains("secret-text"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+
+    let list = br#"{"accounts":[{"principal_id":"pr_00000000000000000000000017","login":"op","roles":["node.operator"],"state":"active","credential_generation":"1"},{"principal_id":"pr_00000000000000000000000018","login":"ro","roles":["node.read-only"],"state":"disabled","credential_generation":"2"}]}"#;
+    assert_eq!(
+        accounts_table(list).unwrap(),
+        "LOGIN  PRINCIPAL                      ROLES           STATE     GENERATION\n\
+         op     pr_00000000000000000000000017  node.operator   active    1\n\
+         ro     pr_00000000000000000000000018  node.read-only  disabled  2\n"
+    );
+    assert!(accounts_table(br#"{"accounts":[{"login":"x"}]}"#).is_none());
 }
 
 /// `api matrix` (S0.7 WP-M0-07 task 7). ALLOW: the verb parses, sends `GET /v1/openapi.json`, and over the committed
