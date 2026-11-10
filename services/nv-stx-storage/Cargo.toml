@@ -14,9 +14,18 @@ provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
 provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
+# P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
+# crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
+first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
+# P1 of the product data path (XO GO, 10 November 2026; option (A) of small-put-parity.md): the format storage's PUT
+# and GET write and read in every build that has a data path: the OBJECT_META TLV codec (SEAM-04), its CP-014 scan,
+# object-io's commit lane and the kernel's recovery mint (SEAM-01 `[kernel-features]` grants it to storage alone). In
+# `default`, `generic` and `bed-config-source`, so a product build and the bed read and write the same records
+# (xtask `dist::tests::option_a_is_on_the_data_path_and_its_bench_names_are_gone`). It adds no exec server, pool source or identity: those are P3, P7 and P2.
+data-path = ["nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -40,11 +49,16 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # (tests/bed_log.rs).
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "data-path", "nv-stx-kernel/outbox-scan-mint"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+# WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
+# (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
+# Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
+# nv-stx-extension/local-launch here only through a bed feature outside every release set.
+dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
 # BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
 # PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
 # unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
@@ -82,6 +96,9 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-auth = { workspace = true }
 nv-stx-identity = { workspace = true }
+# S1.23 P9: the product start's time, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened to storage's start-up
+# identity checks); its unsafe lives in that crate, so this one stays forbid(unsafe_code)
+nv-stx-kernel-clock = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
@@ -104,7 +121,9 @@ tracing = { workspace = true }
 # Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension). `sync` (D9 EXEC E2a): the
 # readiness bridge's `watch` (`src/engines.rs`), named here rather than relying on feature unification.
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
-rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
+# q90 Q4: rustix `time` for the window read lease's CLOCK_BOOTTIME (`exec::node_window::Boottime`), as nv-stx-lb's
+# `BoottimeClock`.
+rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"] }
 # D9-1b (the bed nvrpc/1 acceptor, SEAM-08 §3.6): prost to decode `proto::Hello` and encode `HelloAck`/RESPONSE bodies
 # (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` for the HELLO_ACK nonce, the per-process `InstanceId` and the per-session
 # `cap_key_id`; zeroize for the frame buffers (SEAM-08 INV-RPC-19). All three [library], already in the graph.
@@ -146,6 +165,10 @@ nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 # (the MK and agent sessions, a blocking rustls client) before storage reads its feed; dev edge only, [library], the
 # TLS stack nv-stx-identity already carries
 rustls = { workspace = true }
+# P3a of the product data path: the acceptor's product-identity tests build a cluster PKI (a P-384 root signing the
+# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library],
+# already in the graph through nv-stx-identity
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

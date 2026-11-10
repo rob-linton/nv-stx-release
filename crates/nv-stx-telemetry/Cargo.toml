@@ -19,6 +19,9 @@ serde_json = { workspace = true }  # CT-TEL-59: written stage-meter lines parse 
 # CT-TEL-10 (WP-D0-11 (e) slice 2b): the SHA-256 the batch codec takes from its caller, in tests only; the crate itself
 # stays crypto-free (the services pass aws-lc-rs, SEAM-01 INV-WS-10)
 aws-lc-rs = { workspace = true }
+# CT-TEL-20 mapping half (S4.22 S0+): the test reads schemas/telemetry/prometheus-mapping.v1.toml (tests only; already
+# [library] in dependency-policy.toml, the nv-stx-metadata dev precedent)
+toml = { workspace = true }
 
 [lints]
 workspace = true

@@ -24,6 +24,8 @@ pub mod outbox;
 pub mod audit_batch;
 // The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
 pub mod principal_mirror;
+// PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
+pub mod plugin_binding;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
 // ProtectedTimestampLease 0x05 of the Deployment domain (SEAM-03 §3.6.9, §3.14; WP-D3-02 task 3).
 pub mod deployment_gc;
@@ -36,3 +38,7 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
+pub mod node_window;
+// P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
+pub mod cluster_bootstrap;

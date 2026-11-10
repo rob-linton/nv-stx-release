@@ -80,7 +80,7 @@ use nv_stx_console_proto::frame::{
 };
 use nv_stx_console_proto::hello::{
     ChannelLimits, CredentialStatus, DEFAULT_HEARTBEAT_MS, FeatureSet, Hello, HelloAck, ModeCode,
-    PROTO_MINOR, feature,
+    PROTO_MINOR, ProcessInstance, feature,
 };
 use nv_stx_console_proto::receipt::{DesiredStatePut, RECEIPT_TTL_MS};
 use nv_stx_console_proto::session::{GoAway, PING_BODY_LEN, SessionError, StatusFields};
@@ -91,8 +91,9 @@ use nv_stx_identity::cert::{
     CredentialRefusal, check_mgmt_credential, renew_digest, renew_operation_key,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{
-    ChannelSessionId, ConsoleBindingId, DevSessionId, NodeId, PrincipalId, RequestId,
+    ChannelSessionId, ConsoleBindingId, DevSessionId, NodeId, OperationId, PrincipalId, RequestId,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
@@ -237,11 +238,21 @@ fn busy_or_gone<T>(e: mpsc::error::TrySendError<T>) -> ErrorCode {
 
 /// What a live session's accepted HELLO and its HELLO_ACK said (WP-D1-01 T6b): the card's mode and development
 /// epoch, and whether `channel.dev` is enabled on the session. `POST /dev/v1/sessions/{ds}/start` pins from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// WP-D1-02 task 6 adds the core the card runs (HELLO keys 14-16) and its `pending_operations` (key 21), which a
+/// core-upgrade job reads after the card's restart (SEAM-23 §3.19).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Observed {
     pub(crate) mode: ModeCode,
     pub(crate) epoch: u64,
     pub(crate) dev: bool,
+    /// Key 14: the card's process instance (a new one after any restart).
+    pub(crate) process: ProcessInstance,
+    /// Key 15: the running core's artifact digest.
+    pub(crate) loaded_core: ArtifactDigest,
+    /// Key 16: SEAM-19's journal `core_generation`.
+    pub(crate) core_generation: u64,
+    /// Key 21: the operations the card reports non-terminal, by ID.
+    pub(crate) pending_operations: Vec<OperationId>,
     /// `channel.desired-state-receipt` enabled on the session (T5).
     pub(crate) receipts: bool,
 }
@@ -393,7 +404,7 @@ impl Channels {
 
     /// What `node`'s current live session's HELLO said, or `None` without one (T6b; never an earlier session's).
     pub(crate) fn observed(&self, node: &str) -> Option<Observed> {
-        self.table().get(node).map(|l| l.observed)
+        self.table().get(node).map(|l| l.observed.clone())
     }
 
     /// Hands `pending` to `node`'s live session, which sends it as `con.delegation.update` and settles the record;
@@ -963,6 +974,11 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     match r {
         Ok(()) => Ok(()),
         Err(TxnError::Refused(code)) => Err(code),
+        // the batch may be durable and carries no C1 record, so no reconcile identity exists on this wire: the caller
+        // closes with no answer, never a definite failure (SEAM-20 INV-ERR-13)
+        Err(TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
         Err(TxnError::Store(_)) => Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
     }
 }
@@ -996,6 +1012,10 @@ async fn session(
     if let Err(code) =
         check_hello(&hello, a, console).and_then(|()| pin_binding(&hello, a, console))
     {
+        if code == err::ERR_OUTCOME_UNKNOWN {
+            tracing::error!(f.node_id = %a.record.node_id, "nvcc/1 HELLO: the binding write's outcome is unknown; the session closes with no answer");
+            return;
+        }
         tracing::warn!(
             f.node_id = %a.record.node_id,
             f.code = registry::lookup(code).map_or("unregistered", |e| e.name()),
@@ -1047,6 +1067,10 @@ async fn session(
         mode: hello.mode,
         epoch: hello.development_epoch.get(),
         dev: features_enabled.contains(feature::CHANNEL_DEV),
+        process: hello.process,
+        loaded_core: hello.loaded_core,
+        core_generation: hello.core_generation,
+        pending_operations: hello.pending_operations.iter().map(|p| p.op_id).collect(),
         receipts,
     };
     let (mut superseded, mut commands) =
@@ -1329,6 +1353,11 @@ async fn run(
                                     if send.send_data(f, false).is_err() {
                                         return;
                                     }
+                                }
+                                // an unknown outcome: no SESSION_ERROR (a definite failure), the session just closes
+                                Err(code) if code == err::ERR_OUTCOME_UNKNOWN => {
+                                    tracing::error!("nvcc/1 renewal: the batch's outcome is unknown; the session closes with no answer");
+                                    return;
                                 }
                                 Err(code) => return session_error(send, code),
                             }
@@ -2144,6 +2173,11 @@ fn renew(
             Ok(answer)
         }
         Err(TxnError::Refused(refusal)) => Err(refusal),
+        // the batch may be durable (RN-5 replays it by operation key) and the response codec carries no reconcile: the
+        // session closes with no answer, never a definite failure (SEAM-20 INV-ERR-13)
+        Err(TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+            Err(Violation(err::ERR_OUTCOME_UNKNOWN))
+        }
         Err(TxnError::Store(_)) => Err(Status(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
     }
 }
