@@ -1810,7 +1810,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         match (staged, marked) {
             (true, _) => Ok(()),
-            // SEAM-20 INV-ERR-13 (nv-stx3's E3b-2 residual): the carrier and its mark are durable, so the next start
+            // SEAM-20 INV-ERR-13: (nv-stx3's E3b-2 residual) the carrier and its mark are durable, so the next start
             // replays this PUT. A step after the write failed: the outcome is open, never the step's own refusal
             (false, true) => Err(self.mark_durable_refused()),
             // a plain record (the synchronous fallback) carries no mark: nothing replays it, the refusal is definite
@@ -1861,7 +1861,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let settled = publisher
             .reconcile(&self.ctx, &self.req, self.commit_id)
             .await;
-        // SEAM-18: the CommitId pairs this answer with the replay's line for the same mark
+        // the CommitId pairs this answer (SEAM-18 fields) with the replay's line for the same mark
         let commit = u128::from_be_bytes(*self.commit_id.as_bytes());
         match settled {
             // SEAM-05 INV-IO-21: the commit can never land (the replay skips an Abandoned marker): a definite refusal
