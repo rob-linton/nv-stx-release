@@ -280,6 +280,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: S3OperationId::DeleteObject,
             key: Some(key),
+            names_version: false,
             evidence: b.ev,
             grant: b.grant,
             restriction: b.restriction,

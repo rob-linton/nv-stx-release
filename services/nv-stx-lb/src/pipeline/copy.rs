@@ -119,6 +119,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op,
             key: Some(key),
+            names_version: false,
             evidence: c.ev,
             grant: c.grant,
             restriction: c.restriction,

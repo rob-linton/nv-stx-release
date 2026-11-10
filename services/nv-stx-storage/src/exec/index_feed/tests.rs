@@ -239,7 +239,7 @@ fn s42d_the_watermark_is_behind_until_the_consumer_runs_then_names_the_partition
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     // before the consumer runs: no definition, no entry
     assert!(definition(&mem, &c).is_none());
     assert!(entry_rows(&mem).is_empty());
@@ -321,7 +321,7 @@ fn s42d_no_content_type_a_gone_version_and_a_bad_payload_advance_with_no_entry()
         committed(b"gone", 0x32),
     );
     emitted(&mem, P, 3, EventClass::ObjectCommitted, vec![0xFF; 3]);
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let run = block_on(f.run_once(&mem));
     assert_eq!((run.indexed, run.pages, run.failed), (0, 1, 0));
@@ -346,7 +346,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
         );
     }
     version(&mem, &c, b"k7", 0x41, b"text/csv");
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = mem.counts();
     let run = block_on(f.run_once(&mem));
@@ -360,7 +360,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
 #[test]
 fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = block_on(f.run_once(&mem));
     version(&mem, &c, b"lost", 0x51, b"text/plain");
@@ -388,7 +388,7 @@ fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
 #[test]
 fn s42d_first_sight_is_building_and_a_stored_ready_state_is_kept() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     version(&mem, &c, b"k1", 0x21, b"text/plain");
     emitted(
         &mem,
@@ -456,7 +456,7 @@ fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_re
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     // the consumer alone: Building, only k1's entry
@@ -564,7 +564,7 @@ fn s42d_an_interrupted_backfill_resumes_from_its_stored_position_in_a_fresh_feed
         .unwrap()
         .retain(|k, _| read_header(k).unwrap().0.record_family != FAMILY_INDEX_ENTRY);
     // a fresh process: one PUT notes the namespace (no event names the bucket)
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     let run = block_on(f.backfill_once(&mem));
@@ -592,7 +592,7 @@ fn s42d_a_building_definition_no_page_names_is_backfilled_after_the_first_drain(
     let (mem, c) = (Mem::default(), ctx());
     let objects = objects_without_events(&mem, &c, 3);
     store_definition(&mem, &c, &building_at(b""));
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     // nothing queued before a drain of the namespace
     assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
     f.committed(&c, bucket(), P);
@@ -702,7 +702,7 @@ fn s42h_one_event_writes_the_content_type_and_size_entries_from_one_version() {
         EventClass::ObjectCommitted,
         committed(b"untyped", 0x22),
     );
-    let f = IndexFeed::new(BOTH);
+    let f = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = mem.counts();
     let run = block_on(f.run_once(&mem));
@@ -745,7 +745,7 @@ fn s42h_each_switch_writes_only_its_own_field() {
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::new(SIZE_ONLY);
+    let f = IndexFeed::new(SIZE_ONLY, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).indexed, 1);
     assert_eq!(entry_rows(&mem), encoded(&c, &[size_entry(7, b"k1", 0x21)]));
@@ -761,7 +761,7 @@ fn s42h_each_switch_writes_only_its_own_field() {
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).indexed, 1);
     assert_eq!(
@@ -789,7 +789,7 @@ fn s42h_the_backfill_writes_both_fields_and_readies_both_definitions() {
         &c,
         &IndexDefinition::builtin_size(*bucket().as_bytes(), IndexState::Building, ct.watermark),
     );
-    let f = IndexFeed::new(BOTH);
+    let f = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     let run = block_on(f.backfill_once(&mem));
@@ -912,7 +912,7 @@ fn s42h_m1_a_switched_off_field_goes_back_to_building_and_is_backfilled_when_on_
     let (mem, c) = (Mem::default(), ctx());
     // both on: k1's PUT, Building, then the backfill readies both
     put_with_event(&mem, &c, 1, b"k1", 0x21, b"text/plain", 5);
-    let on = IndexFeed::new(BOTH);
+    let on = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     on.committed(&c, bucket(), P);
     block_on(on.run_once(&mem));
     let run = block_on(on.backfill_once(&mem));
@@ -924,7 +924,7 @@ fn s42h_m1_a_switched_off_field_goes_back_to_building_and_is_backfilled_when_on_
     // the size switch off: k2 and k3 published, their events acknowledged by the content-type consumer
     put_with_event(&mem, &c, 2, b"k2", 0x22, b"image/png", 6);
     put_with_event(&mem, &c, 3, b"k3", 0x23, b"text/csv", 7);
-    let off = IndexFeed::new(IndexFields::CONTENT_TYPE);
+    let off = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     off.committed(&c, bucket(), P);
     let _ = mem.counts();
     let run = block_on(off.run_once(&mem));
@@ -964,7 +964,7 @@ fn s42h_m1_a_switched_off_field_goes_back_to_building_and_is_backfilled_when_on_
     assert_eq!(block_on(off.backfill_once(&mem)), IndexRun::default());
 
     // the switch on again: picked up Building, backfilled from the heads, then Ready
-    let again = IndexFeed::new(BOTH);
+    let again = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     again.committed(&c, bucket(), P);
     let drained = block_on(again.run_once(&mem));
     assert_eq!((drained.pages, drained.failed), (0, 0), "no new event");
@@ -1039,7 +1039,7 @@ fn s42h_a_deleted_or_marked_heads_entries_are_removed_and_a_siblings_stay() {
     put_with_event(&mem, &c, 1, b"gone", 0x21, b"text/plain", 5);
     put_with_event(&mem, &c, 2, b"sibling", 0x22, b"text/plain", 5);
     put_with_event(&mem, &c, 3, b"marked", 0x23, b"image/png", 9);
-    let f = IndexFeed::new(BOTH);
+    let f = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).indexed, 6);
     let sibling = [
@@ -1063,7 +1063,7 @@ fn s42h_a_deleted_or_marked_heads_entries_are_removed_and_a_siblings_stay() {
         removal(b"marked", 0x23, b"image/png", 9),
     );
     // the content-type switch alone: the size entries are removed too
-    let ct_only = IndexFeed::new(IndexFields::CONTENT_TYPE);
+    let ct_only = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
     ct_only.committed(&c, bucket(), P);
     let run = block_on(ct_only.run_once(&mem));
     assert_eq!((run.indexed, run.pages, run.failed), (0, 1, 0));
@@ -1161,7 +1161,7 @@ fn s42h_m1b_a_start_with_the_switches_off_moves_ready_definitions_back_for_the_n
         block_on(demote_switched_off_at_start(&mem, &[ns], BOTH)).unwrap(),
         0
     );
-    let on = IndexFeed::new(BOTH);
+    let on = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     on.committed(&c, bucket(), P);
     block_on(on.run_once(&mem));
     assert_eq!(block_on(on.backfill_once(&mem)).readied, 2);
@@ -1203,7 +1203,7 @@ fn s42h_m1b_a_start_with_the_switches_off_moves_ready_definitions_back_for_the_n
         block_on(demote_switched_off_at_start(&mem, &[ns], BOTH)).unwrap(),
         0
     );
-    let again = IndexFeed::new(BOTH);
+    let again = IndexFeed::new(BOTH, crate::stamp::tests::ANY);
     again.committed(&c, bucket(), P);
     block_on(again.run_once(&mem));
     for f in [FIELD_CONTENT_TYPE, FIELD_SIZE] {

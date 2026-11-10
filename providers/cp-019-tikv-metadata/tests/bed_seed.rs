@@ -724,16 +724,25 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     let mirror = nv_stx_metadata::authority::PrincipalMirrorKey { principal: p }
         .encode_in(&scope)
         .unwrap();
+    // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) the namespace is created with its BackupCoverage row
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
     let mut want: Vec<&Vec<u8>> = stripes
         .iter()
-        .chain([&k08, &k45, &fence, &mirror])
+        .chain([&k08, &k45, &fence, &mirror, &coverage])
         .collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
     assert_eq!(
         got, want,
-        "exactly the credential pair, the 16 stripes, the fence and the mirror row"
+        "exactly the credential pair, the 16 stripes, the fence, the mirror row and the coverage row"
     );
+    let c: nv_stx_metadata::records::backup::BackupCoverage =
+        support::decode(&coverage, &store[&coverage]);
+    assert_eq!(c.first_accepted_seq, None, "created as never accepted");
     let m: nv_stx_metadata::records::principal_mirror::PrincipalMirror =
         support::decode(&mirror, &store[&mirror]);
     assert_eq!((m.generation, m.membership_active().unwrap()), (1, true));
@@ -797,6 +806,17 @@ fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
         .encode_in(&scope)
         .unwrap();
     assert!(inserts.contains(&mirror));
+    // XO ruling (ii) amendment: a namespace that existed before the rule gets no coverage row (no backfill: it reads
+    // Unknown until an operator-decided one), and its re-seed still commits
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
+    assert!(
+        !store.contains_key(&coverage),
+        "a coverage row was backfilled"
+    );
     // a further seed in the same namespace keeps the fence and the principal's mirror row as stored: no second
     // insert of either
     let rec2 = support::credential(scope, p, [0x68; 16], 'E');

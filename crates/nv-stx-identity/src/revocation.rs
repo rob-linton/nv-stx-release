@@ -28,6 +28,7 @@ use crate::decision::{
 use crate::evidence::IdCode;
 
 pub mod client;
+pub mod quorum;
 
 /// The protected-header content type of every v1 feed message (§3.16, 0.30 r11).
 pub const CONTENT_TYPE: &str = "application/nvstx-revocation-feed+cbor;v=1";
@@ -317,6 +318,11 @@ pub enum FeedError {
     /// (§3.16 rule 3, 0.30 r10) `issued_at_ms` is later than the consumer's time plus the allowed skew: refused and
     /// not applied, so a future-dated message cannot keep the feed fresh.
     FutureDated,
+    /// (§3.3 item 8, 0.30 r10) A restart-read answer issued more than the staleness bound before the consumer's time:
+    /// it does not count.
+    Stale,
+    /// (§3.3 item 8, r10) A restart-read answer that is not a snapshot (`base_generation` 0).
+    NotASnapshot,
 }
 
 impl FeedError {
@@ -666,7 +672,9 @@ impl RevocationView {
         let new: Vec<&RevocationEntry> = f
             .entries
             .iter()
-            .filter(|e| !self.entries.iter().any(|h| h.id == e.id))
+            // SEAM-13 INV-ID-10: an entry is the same only if it is equal whole: an `id` reused with another subject or
+            // bound (a decoy) never hides the entry it collides with; both are kept (fail closed)
+            .filter(|e| !self.entries.contains(e))
             .collect();
         if self.entries.len().saturating_add(new.len()) > MAX_VIEW_ENTRIES {
             return Err(FeedError::ViewFull);
@@ -679,6 +687,51 @@ impl RevocationView {
                 .map_or(f.issued_at_ms, |t| t.max(f.issued_at_ms)),
         );
         Ok(f.generation)
+    }
+
+    /// (§3.3 item 8, r11) Enforces `entries` now (each kept unless an equal one is held, never removed; an `id` reused
+    /// with other content is a second entry) without moving anything else: the
+    /// generation, the age and so freshness stay as they are. A restart-read answer's entries are enforced on receipt
+    /// this way, before the quorum completes.
+    ///
+    /// # Errors
+    /// [`FeedError::ViewFull`]; nothing is added then.
+    pub fn enforce(&mut self, entries: &[RevocationEntry]) -> Result<(), FeedError> {
+        let mut new: Vec<&RevocationEntry> = Vec::new();
+        for e in entries {
+            // SEAM-13 INV-ID-10: whole-entry equality, so a decoy reusing an `id` hides nothing
+            if !self.entries.contains(e) && !new.contains(&e) {
+                new.push(e);
+            }
+        }
+        if self.entries.len().saturating_add(new.len()) > MAX_VIEW_ENTRIES {
+            return Err(FeedError::ViewFull);
+        }
+        self.entries.extend(new.into_iter().cloned());
+        Ok(())
+    }
+
+    /// (§3.3 item 8, r10) Installs a completed restart read ([`quorum::QuorumRead::complete`]): its union of entries,
+    /// at its generation, dated by its oldest answer. Returns the generation now held.
+    ///
+    /// # Errors
+    /// [`FeedError::TrustDomainMismatch`] for another feed's read, [`FeedError::NotNext`] below the held generation,
+    /// [`FeedError::ViewFull`]. A refused install changes nothing.
+    pub fn install_quorum(&mut self, q: &quorum::QuorumSnapshot) -> Result<u64, FeedError> {
+        if q.trust_domain() != self.trust_domain || q.cluster_id() != self.cluster_id {
+            return Err(FeedError::TrustDomainMismatch);
+        }
+        // SEAM-13 INV-ID-10: the generation never goes back
+        if self.generation.is_some_and(|held| q.generation() < held) {
+            return Err(FeedError::NotNext);
+        }
+        self.enforce(q.entries())?;
+        self.generation = Some(q.generation());
+        self.last_issued_at_ms = Some(
+            self.last_issued_at_ms
+                .map_or(q.issued_at_ms(), |t| t.max(q.issued_at_ms())),
+        );
+        Ok(q.generation())
     }
 
     /// Whether an installed entry revokes `d`.

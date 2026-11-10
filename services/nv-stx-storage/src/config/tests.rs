@@ -734,13 +734,41 @@ fn the_bed_admission_files_and_topology_are_required_and_checked() {
     assert!(parse_t(&file(v, ROLE)).is_ok());
 }
 
-/// A production build refuses the bed-only topology table as an unknown key (it is sent only in the bed's HELLO_ACK).
+/// S1.23 P3b (replaces D9-1b's "a production build refuses the topology table": the product acceptor's HELLO_ACK now
+/// carries it). ALLOW: a production build takes `[topology]` with its three labels; absent, there is none (the start
+/// refuses a product identity without it). DENY: an unknown topology key, an empty and a 64-byte label.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
-fn a_production_build_refuses_the_topology_table() {
+fn a_production_build_takes_the_topology_table_under_the_label_rules() {
     let mut v = values("prod-topo");
-    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "s" });
-    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    assert_eq!(
+        c.topology.as_ref().map(|t| t.server.as_str()),
+        Some("storage-0")
+    );
+    assert!(valid_config("prod-topo-none").topology.is_none());
+    let mut bad = v.clone();
+    bad["topology"]["power_domain"] = json!("pd-1");
+    assert_eq!(refused(bad).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut bad = v.clone();
+    bad["topology"]["rack"] = json!("");
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.rack",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    let mut bad = v;
+    bad["topology"]["site"] = json!("s".repeat(64));
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.site",
+            rule: "must be 1-63 bytes"
+        }
+    );
 }
 
 /// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
@@ -1251,7 +1279,7 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
 #[test]
 fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
-    if cfg!(not(feature = "bed-config-source")) {
+    if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
     }
     for on in [true, false] {
@@ -1266,7 +1294,7 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
@@ -1282,8 +1310,9 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
 }
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
-/// one-sync under the cross-node window (never a refused start), and a single node needs no window.
-#[cfg(feature = "bed-config-source")]
+/// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
+/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
+#[cfg(feature = "data-path")]
 #[test]
 fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
@@ -1292,6 +1321,30 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     assert!(on, "q76: absent is on");
     assert!(crate::exec::bench_ack::cluster_window(on, 2));
     assert!(!crate::exec::bench_ack::cluster_window(on, 1));
+}
+
+/// S1.23 P3b-2 S6, ALLOW: a product build (`default`, `generic`: `data-path` without the bed's file identity) takes
+/// `object_meta_one_sync` beside `[identity.store]`, `[topology]` and the signed catalog, ON when absent (q76, as on the
+/// bed) and off only for an explicit `false`; its multi-node and versioning fallbacks are the start's
+/// (`bench_ack::catalog_fallback`), never a refused parse. The DENY half (a build without the data path refuses the key)
+/// is `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_accepts_object_meta_one_sync_default_on() {
+    let product = |tag: &str, one_sync: Option<bool>| {
+        let mut v = with_catalog(tag, json!(3), "/var/lib/nv-stx/storage/catalog.floor");
+        v["identity"] = json!({ "store": store_values() });
+        v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+        if let Some(on) = one_sync {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(on);
+        }
+        parse_t(&file(v, ROLE)).expect("a valid product config")
+    };
+    let absent = product("p-1sync-absent", None);
+    assert!(absent.identity_store.is_some() && absent.catalog.is_some());
+    assert!(absent.object_meta_one_sync, "q76: absent is on in product");
+    assert!(product("p-1sync-on", Some(true)).object_meta_one_sync);
+    assert!(!product("p-1sync-off", Some(false)).object_meta_one_sync);
 }
 
 fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {
