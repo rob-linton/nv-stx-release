@@ -4,6 +4,8 @@
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+// S4.22 S6: GET /v1/system/observability/alerts, the built-in alerts
+pub(crate) mod alerts;
 pub(crate) mod audit_read;
 pub(crate) mod claim_audit;
 pub(crate) mod console;

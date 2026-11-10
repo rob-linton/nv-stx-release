@@ -532,6 +532,31 @@
       }
     },
     {
+      "operation": "system.observability.alerts.list",
+      "method": "GET",
+      "path_template": "/v1/system/observability/alerts",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.alerts.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ObservabilityAlertsView",
+      "openapi": {
+        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the three rules AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
+        "success": { "status": 200, "description": "The three built-in alerts" },
+        "problems": [401, 403, 422, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",
