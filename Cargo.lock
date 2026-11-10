@@ -2904,6 +2904,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-config",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
