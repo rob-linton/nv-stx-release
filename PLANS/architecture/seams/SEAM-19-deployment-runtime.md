@@ -149,6 +149,10 @@ Rules:
   instance (MVP §5 L361; MVP §16 L1171; ADMIN §1 L17).
 - [ARCH] `nv-stx-lb` and `nv-stx-storage` are separate supervised services sharing libraries and versioned
   schemas; a same-process implementation is not required (MVP §3 L218; MVP §4 L288).
+- [PROPOSED] (SEAM-03/SEAM-19 owner decision, lane nv-stx, 11 November 2026) A metadata catalog change is applied to
+  `nv-stx-storage` by restarting it. Product storage loads the signed catalog once at start and has no reload: it
+  ignores `SIGHUP` (`services/nv-stx-storage/src/product_meta.rs`, `serve.rs`). Until the restart it serves the
+  generation it loaded (SEAM-03 §3.18).
 - [ARCH] No dedicated nv-stx debug relay, debug daemon, second listener or channel-preservation process
   exists (MVP §3 L252; ADMIN §9.5 L340; MVP §23 L1752, L1756).
 - [ARCH] Vendor containers, inspection engines and collectors stay outside the minimal empty-core resident
