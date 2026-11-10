@@ -4503,3 +4503,6 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
     );
     assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
 }
+
+/// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
+mod supplied;

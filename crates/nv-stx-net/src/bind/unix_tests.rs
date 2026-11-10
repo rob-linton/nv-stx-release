@@ -13,13 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use super::unix::{dir_verdict, existing_verdict, runtime_dir_is_plain, verify_verdict};
+use super::unix::{
+    dir_verdict, existing_verdict, runtime_dir_is_plain, type_verdict, verify_verdict,
+};
 use super::*;
 use crate::error::NetError;
 use crate::proc_ids;
 use crate::registry::{
     EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
 };
+use nv_stx_types::topology::ServiceRole;
 
 /// SEAM-12 §3.3 0x0002 `agent.mgmt.local`, with the mode under test.
 fn mgmt(mode: Option<u32>) -> ListenerSpec {
@@ -776,4 +779,374 @@ fn ct_net_48_codes() {
         .code(),
         net::NET_BIND_SOCKET_FAILED
     );
+}
+
+// The seqpacket half (`bind_unix_seqpacket`). It shares every step with the stream half, so the verdict tables above
+// cover its directory, existing-inode and verify decisions (the unmapped INV-ID-58 view included); the cases below run
+// what differs or what its first consumer, SEAM-12 0x0005 `svc.supervisor`, needs, on a real kernel.
+
+/// The registry's own row 0x0005 `svc.supervisor` (SEAM-19 §3.7: socket 0660, group `nvstx-agent`; the test uses its
+/// own gid), with the mode under test.
+fn supervisor(mode: Option<u32>) -> ListenerSpec {
+    let mut s = crate::registry::listener_by_name("svc.supervisor")
+        .expect("registry row 0x0005")
+        .clone();
+    s.socket_mode = mode;
+    s
+}
+
+/// The row's per-role plan, as `plan_bind` returns it for a unix row: the registry path, `<role>` unresolved.
+const SUP: BindPlan = BindPlan::Unix {
+    path: "supervisor/<role>/supervisor.sock",
+};
+
+/// The kms instance's resolved path, for a stream spec at the same place.
+const SUP_KMS: BindPlan = BindPlan::Unix {
+    path: "supervisor/kms/supervisor.sock",
+};
+
+/// The process role of every seqpacket case: nv-stx-kms, nv-stx7's first consumer.
+const KMS: ServiceRole = ServiceRole::Kms;
+
+/// The same row as a stream row.
+fn supervisor_stream() -> ListenerSpec {
+    let mut s = supervisor(Some(0o660));
+    s.transport = ListenerTransport::UnixStream;
+    s
+}
+
+/// A runtime directory with `supervisor/` (0755) and `supervisor/kms/` (0750, SEAM-19 §3.7's mode), both ours.
+fn sup_runtime() -> Runtime {
+    let rt = runtime();
+    for (d, mode) in [("supervisor", 0o755), ("supervisor/kms", 0o750)] {
+        std::fs::create_dir(rt.join(d)).expect("HARNESS: mkdir");
+        std::fs::set_permissions(rt.join(d), std::fs::Permissions::from_mode(mode))
+            .expect("HARNESS: chmod");
+    }
+    rt
+}
+
+/// A blocking `SOCK_SEQPACKET` client connected to `path`.
+fn seq_client(path: &Path) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    let s = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::connect(&s, &rustix::net::SocketAddrUnix::new(path)?)?;
+    Ok(s)
+}
+
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err()
+}
+
+/// ALLOW: the registry row 0x0005 (mode 0660) bound by the kms role resolves to `supervisor/kms/supervisor.sock` and
+/// binds with a member group; a `SOCK_SEQPACKET` peer connects (a stream peer is refused by the kernel); accept seals
+/// the peer's credential; two sends read as two packets through `UnixSeqpacketConn::recv`, and a 64 KiB message
+/// (SEAM-19 §3.7's bound) sent by `UnixSeqpacketConn::send` comes back as one. Oracles: the mode and group read back
+/// with `std::fs`, the type with `SO_TYPE` on both ends, the client side with raw `send`/`recv`, the boundaries by
+/// reads into a buffer larger than both messages together.
+#[test]
+fn ct_net_48_seqpacket_binds_0660_accepts_and_keeps_packet_boundaries() {
+    use rustix::net::{RecvFlags, SendFlags, SocketType, recv, send, sockopt::socket_type};
+    unprivileged();
+    let row = crate::registry::listener_by_name("svc.supervisor").expect("row 0x0005");
+    assert_eq!(
+        row.default_socket,
+        Some("supervisor/<role>/supervisor.sock")
+    );
+    assert_eq!(row.socket_mode, Some(0o660));
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let h = bind_unix_seqpacket(row, &SUP, &rt, Some(gid), KMS).expect("bind");
+    assert_eq!(h.path(), rt.join("supervisor/kms/supervisor.sock"));
+    assert_socket(h.path(), 0o660, gid);
+    // the inode is a seqpacket socket: a stream connect gets EPROTOTYPE from the kernel
+    let e = UnixStream::connect(h.path()).expect_err("a stream peer is refused");
+    assert_eq!(
+        e.raw_os_error(),
+        Some(rustix::io::Errno::PROTOTYPE.raw_os_error())
+    );
+    let c = seq_client(h.path()).expect("seqpacket connect");
+    let (s, cred) = h.accept().expect("accept");
+    assert_eq!(cred.uid(), euid());
+    assert_eq!(cred.gid(), gid);
+    assert_eq!(cred.pid(), i32::try_from(std::process::id()).expect("pid"));
+    assert_eq!(socket_type(&s).expect("SO_TYPE"), SocketType::SEQPACKET);
+    assert_eq!(socket_type(&c).expect("SO_TYPE"), SocketType::SEQPACKET);
+    assert_eq!(
+        socket_type(h.listener()).expect("SO_TYPE"),
+        SocketType::SEQPACKET
+    );
+
+    // two sends, two packets: a stream would hand both back in one read of 12 bytes
+    assert_eq!(send(&c, b"hello", SendFlags::empty()).expect("send"), 5);
+    assert_eq!(send(&c, b"world!!", SendFlags::empty()).expect("send"), 7);
+    let mut buf = [0u8; 64];
+    let n = s.recv(&mut buf).expect("recv 1");
+    assert_eq!(buf.get(..n), Some(&b"hello"[..]));
+    let n = s.recv(&mut buf).expect("recv 2");
+    assert_eq!(buf.get(..n), Some(&b"world!!"[..]));
+
+    // the other way, one 64 KiB message in one packet
+    let msg: Vec<u8> = (0..65_536u32)
+        .map(|i| u8::try_from(i % 251).expect("byte"))
+        .collect();
+    s.send(&msg).expect("send 64 KiB");
+    let mut big = vec![0u8; 65_536 + 64];
+    let (n, full) = recv(&c, &mut big[..], RecvFlags::empty()).expect("recv 64 KiB");
+    assert_eq!((n, full), (65_536, 65_536));
+    assert_eq!(big.get(..n), Some(msg.as_slice()));
+
+    // DENY: a packet longer than the buffer is an error, never a silent cut; PRESERVE: the next packet reads whole
+    assert_eq!(
+        send(&c, &[7u8; 100], SendFlags::empty()).expect("send"),
+        100
+    );
+    assert_eq!(send(&c, b"next", SendFlags::empty()).expect("send"), 4);
+    let mut small = [0u8; 64];
+    assert_eq!(
+        s.recv(&mut small).expect_err("100 bytes into 64").kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let n = s.recv(&mut small).expect("recv next");
+    assert_eq!(small.get(..n), Some(&b"next"[..]));
+
+    // the peer closed: recv reads 0, send is an error (EPIPE under MSG_NOSIGNAL, no SIGPIPE)
+    drop(c);
+    assert_eq!(s.recv(&mut small).expect("eof"), 0);
+    assert!(s.send(b"gone").is_err());
+}
+
+/// DENY: a process whose role is no role service (every `ServiceRole` but lb, storage and kms) binding the per-role
+/// row is refused with the distinct `SocketRoleUnknown` before anything is created; the stream half never binds a
+/// `<role>` path literally. PRESERVE: kms binds the same row in the same directory.
+#[test]
+fn ct_net_48_seqpacket_refuses_an_unknown_role() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let unknown: Vec<ServiceRole> = ServiceRole::ALL
+        .into_iter()
+        .filter(|r| !matches!(r, ServiceRole::Lb | ServiceRole::Storage | ServiceRole::Kms))
+        .collect();
+    assert_eq!(unknown.len(), ServiceRole::ALL.len() - 3, "HARNESS");
+    for role in unknown {
+        assert_eq!(
+            bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), role).unwrap_err(),
+            NetError::SocketRoleUnknown,
+            "{role:?}"
+        );
+    }
+    assert_eq!(
+        NetError::SocketRoleUnknown.code(),
+        nv_stx_errors::net::NET_BIND_SOCKET_UNSAFE
+    );
+    // the stream half has no role: a `<role>` path is unsafe there, and no `<role>` directory is ever used
+    let mut stream = supervisor_stream();
+    stream.default_socket = Some("supervisor/<role>/supervisor.sock");
+    std::fs::create_dir(rt.join("supervisor/<role>")).expect("HARNESS: a literal <role> dir");
+    std::fs::set_permissions(
+        rt.join("supervisor/<role>"),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .expect("HARNESS: chmod");
+    assert_eq!(
+        bind_unix(&stream, &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert_eq!(
+        std::fs::read_dir(rt.join("supervisor/<role>"))
+            .expect("dir")
+            .count(),
+        0,
+        "nothing bound at the literal template"
+    );
+    assert_eq!(
+        std::fs::read_dir(rt.join("supervisor/kms"))
+            .expect("dir")
+            .count(),
+        0,
+        "nothing created by a refusal"
+    );
+    let h =
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS).expect("PRESERVE");
+    assert_eq!(h.path(), rt.join("supervisor/kms/supervisor.sock"));
+}
+
+/// The pure resolution, for every role: lb, storage and kms resolve to their own directory (SEAM-19 §3.9
+/// `supervisor/<role>/`), every other role is `SocketRoleUnknown`; a path without the placeholder ignores the role;
+/// any other bracketed component is unsafe.
+#[test]
+fn ct_net_48_role_paths_resolve() {
+    let tmpl = "supervisor/<role>/supervisor.sock";
+    for role in ServiceRole::ALL {
+        let want = match role {
+            ServiceRole::Lb => Ok("supervisor/lb/supervisor.sock".to_owned()),
+            ServiceRole::Storage => Ok("supervisor/storage/supervisor.sock".to_owned()),
+            ServiceRole::Kms => Ok("supervisor/kms/supervisor.sock".to_owned()),
+            _ => Err(NetError::SocketRoleUnknown),
+        };
+        assert_eq!(resolve_socket_path(tmpl, role), want, "{role:?}");
+        assert_eq!(
+            resolve_socket_path("storage/rpc.sock", role),
+            Ok("storage/rpc.sock".to_owned()),
+            "{role:?}"
+        );
+    }
+    for bad in [
+        "supervisor/<node>/supervisor.sock",
+        "supervisor/x<role>/supervisor.sock",
+        "supervisor/<role/supervisor.sock",
+    ] {
+        assert_eq!(
+            resolve_socket_path(bad, KMS),
+            Err(NetError::SocketPathUnsafe),
+            "{bad}"
+        );
+    }
+}
+
+/// DENY: no mode, an "other" bit, a special bit, a group bit with no group, gid 4294967295; a stream row given to the
+/// seqpacket half and the seqpacket row given to the stream half; a non-Unix plan. Nothing is created.
+/// PRESERVE: the same directory then binds.
+#[test]
+fn ct_net_48_seqpacket_refuses_an_unsafe_mode_or_the_other_transport() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let path = rt.join("supervisor/kms/supervisor.sock");
+    for (mode, group) in [
+        (None, Some(gid)),
+        (Some(0o666), Some(gid)),
+        (Some(0o662), Some(gid)),
+        (Some(0o4660), Some(gid)),
+        (Some(0o660), None),
+        (Some(0o660), Some(u32::MAX)),
+    ] {
+        assert_eq!(
+            bind_unix_seqpacket(&supervisor(mode), &SUP, &rt, group, KMS).unwrap_err(),
+            NetError::SocketModeInvalid,
+            "{mode:?} {group:?}"
+        );
+        assert!(gone(&path), "{mode:?} {group:?}: nothing created");
+    }
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor_stream(), &SUP, &rt, Some(gid), KMS).unwrap_err(),
+        NetError::SocketModeInvalid,
+        "a stream row to the seqpacket half"
+    );
+    assert_eq!(
+        bind_unix(&supervisor(Some(0o660)), &SUP_KMS, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid,
+        "the seqpacket row to the stream half"
+    );
+    assert_eq!(
+        bind_unix_seqpacket(
+            &supervisor(Some(0o660)),
+            &BindPlan::Skip,
+            &rt,
+            Some(gid),
+            KMS
+        )
+        .unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    assert!(gone(&path));
+    let h =
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS).expect("PRESERVE");
+    assert_socket(h.path(), 0o660, gid);
+}
+
+/// DENY: a group this process is not in (the kernel's `EPERM`, or `EINVAL` where the gid is not mapped into the
+/// test's user namespace) refuses, and the socket bound before the chown is removed. PRESERVE: the own gid binds.
+#[test]
+fn ct_net_48_seqpacket_refuses_a_group_the_process_is_not_in() {
+    unprivileged();
+    let rt = sup_runtime();
+    let foreign = foreign_gid(&rt);
+    let path = rt.join("supervisor/kms/supervisor.sock");
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(foreign), KMS).unwrap_err(),
+        NetError::SocketGroupDenied
+    );
+    assert!(gone(&path), "the refused socket must not remain");
+    let gid = own_gid(&rt);
+    let h =
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS).expect("PRESERVE");
+    assert_socket(h.path(), 0o660, gid);
+}
+
+/// DENY: a live seqpacket listener at the path is never stolen and stays reachable; a live listener of the other type
+/// at the path (stream at the seqpacket half's path, seqpacket at the stream half's) is in use too, never stale.
+/// PRESERVE: once dropped, a stale socket of either type is unlinked and the path rebinds.
+#[test]
+fn ct_net_48_seqpacket_refuses_a_live_socket_and_replaces_a_stale_one() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let live =
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS).expect("first");
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS).unwrap_err(),
+        NetError::SocketInUse
+    );
+    assert_eq!(
+        bind_unix(&supervisor_stream(), &SUP_KMS, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketInUse,
+        "the stream half meets a live seqpacket listener"
+    );
+    let _c = seq_client(live.path()).expect("the live listener still accepts");
+    live.accept().expect("accept");
+
+    // a live stream listener at the seqpacket half's path
+    let other = sup_runtime();
+    let stream = bind_unix(&supervisor_stream(), &SUP_KMS, &other, Some(gid)).expect("stream");
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &other, Some(gid), KMS).unwrap_err(),
+        NetError::SocketInUse,
+        "the seqpacket half meets a live stream listener"
+    );
+    let queued = UnixStream::connect(stream.path()).expect("the stream listener still accepts");
+
+    let spawn = spawn_lock();
+    drop(live);
+    drop(queued);
+    drop(stream);
+    assert!(!gone(&rt.join("supervisor/kms/supervisor.sock")));
+    assert!(!gone(&other.join("supervisor/kms/supervisor.sock")));
+    let h = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS)
+        .expect("stale seqpacket replaced");
+    let second = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &other, Some(gid), KMS)
+        .expect("stale stream socket replaced");
+    drop(spawn);
+    for h in [h, second] {
+        let _c = seq_client(h.path()).expect("connect");
+        h.accept().expect("accept");
+    }
+}
+
+/// Step 7's `SO_TYPE` decision: exactly the row's type.
+#[test]
+fn ct_net_48_socket_type_verdicts() {
+    use rustix::net::SocketType;
+    for (got, want, ok) in [
+        (SocketType::SEQPACKET, SocketType::SEQPACKET, true),
+        (SocketType::STREAM, SocketType::STREAM, true),
+        (SocketType::STREAM, SocketType::SEQPACKET, false),
+        (SocketType::SEQPACKET, SocketType::STREAM, false),
+        (SocketType::DGRAM, SocketType::SEQPACKET, false),
+    ] {
+        assert_eq!(
+            type_verdict(got, want),
+            if ok {
+                Ok(())
+            } else {
+                Err(NetError::SocketVerifyFailed)
+            },
+            "{got:?} {want:?}"
+        );
+    }
 }
