@@ -136,26 +136,29 @@ as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m
 | File | Installed as | SEAM-19 |
 |---|---|---|
 | `libexec/nv-stx-worker-slots-userdb` | `/usr/lib/nv-stx/storage/libexec/`, root:root 0755 | §3.4: the root generator of each slot's static userdb records (`nvstx-w-<uid>.user`/`.group` and the `<uid>.user`/`.group` symlinks in `/run/userdb`; uid = gid, home `/`, shell nologin, no membership). systemd 255 needs them to resolve `User=<uid>` (217/USER otherwise) |
-| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator at boot (multi-user, before `nv-stx-storage`; 3.6 s on the BF3), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
+| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator for the storage pool only (`... storage`) at boot (multi-user, before `nv-stx-storage`; 0.16 s on the fleet box with the links made in one process, 3.6 s on the BF3 before that), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
 | `polkit-1/rules.d/50-nv-stx-worker.rules` | `/usr/share/polkit-1/rules.d/` | §3.5: `nvstx-storage` may start, stop and kill an in-range `nvstx-worker@<uid>.service`, and nothing else |
 | `systemd/nvstx-worker@.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`) | §3.5: the worker template (SEAM-16 §12.2). `User=`/`Group=` are the slot, `ExecStart` is the trusted launcher `nv-stx-worker-launch --slot-uid %i` (a second bin of nv-stx-storage, installed beside it under `roles/storage/active/bin/`), an empty root with the runtime libraries, the launcher and the slot's own socket `/run/nv-stx/workers/<uid>.sock` bound in. The per-worker limits are the §3.8 defaults until the agent renders the preset drop-in. Not yet created by any unit: `/run/nv-stx/workers` (`nvstx-storage:nvstx-storage 0711`, R-21) |
 
 The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
 `crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
-`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it. Since S2.7 the generator
-also writes the lb slots' records (`nvstx-lw-<uid>`, [1065536, 1069631]; `lb/` below).
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it, per pool. Since S2.7 the
+same generator, shipped by the lb release, writes the lb slots' records (`nvstx-lw-<uid>`, [1065536, 1069631]) with
+`lb`; each release writes its own range only (the SEAM-19 owner's ruling, 10 November 2026; `lb/` below).
 
 ## lb/: the lb's worker template, nested slice and polkit rule (S2.7, SEAM-16 OD-EXT-04 (a))
 
 What the lb release carries so that nv-stx-lb (only `CAP_NET_BIND_SERVICE`) can run its own `put.admit` plugin workers,
-with the values the SEAM-19 owner ruled: 4,096 lb slot uids [1065536, 1069631] (records from storage's generator
-above), at most 4 workers of 64 MiB in a 256 MiB nested slice.
+with the values the SEAM-19 owner ruled: 4,096 lb slot uids [1065536, 1069631] (records written by the lb release's own
+oneshot, below), at most 4 workers of 64 MiB in a 256 MiB nested slice.
 
 | File | Installed as | Rule |
 |---|---|---|
 | `polkit-1/rules.d/51-nv-stx-lbworker.rules` | `/usr/share/polkit-1/rules.d/` | `nvstx-lb` may start, stop and kill an in-range `nvstx-lbworker@<uid>.service`, and nothing else (no transient unit, no storage worker) |
 | `systemd/nvstx-lbworker@.service` | `/usr/local/lib/systemd/system/`, root:root 0444, never enabled | storage's `nvstx-worker@.service` with `PartOf=nv-stx-lb.service`, `Slice=nvstx-data-workers-lb.slice`, `MemoryMax=64M`, the lb's launcher under `roles/lb/active/bin/` and the socket `/run/nv-stx/lbworkers/<uid>.sock`, bound at the launcher's fixed path `/run/nv-stx/workers/<uid>.sock` inside the unit |
 | `systemd/nvstx-data-workers-lb.slice` | `/usr/local/lib/systemd/system/` | the child of `nvstx-data-workers.slice` (by name), `MemoryMax=256M` |
+| `../storage/libexec/nv-stx-worker-slots-userdb` (the same source) | `/usr/lib/nv-stx/lb/libexec/`, root:root 0755 | §3.4: the lb release's copy of the generator, run for the lb pool only |
+| `systemd/nv-stx-lbworker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: storage's oneshot for the lb pool (`... lb`), `Before=nv-stx-lb.service`; nv-stx-lb.service carries `Requires=` and `After=` on it (SEAM-19). Disjoint from storage's records, so a combined card needs no cross-ordering |
 | `tmpfiles.d/nv-stx-lb.conf` | the release's tmpfiles fragment | §3.9: `/run/nv-stx/lbworkers` (`nvstx-lb:nvstx-lb 0711`, R-21), the lb's per-slot broker sockets |
 | bin `nv-stx-worker-launch` (a second bin of nv-stx-lb, `xtask dist -p nv-stx-lb --bin nv-stx-worker-launch`) | `roles/lb/active/bin/`, beside `nv-stx-lb` | the lb's trusted launcher (R-20): lb slots only (`LbSlotUid`); storage's launcher takes storage slots only. Both run `nv_stx_extension::sandbox::unit_launch::launcher` |
 
