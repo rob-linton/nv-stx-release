@@ -52,3 +52,4 @@ pub mod tagging;
 pub mod versioning;
 pub mod write;
 pub mod writer_lock;
+pub mod writer_lock_events;

@@ -456,6 +456,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// S4.6 slice 3: the writer lock the holder's PUT publishes under (`Guard::WriterLockHeld`), from the admission
+    /// whose fingerprint-matched token the handler opened; `None` for an unlocked PUT (`Guard::NoWriterLock`).
+    writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
     #[cfg(feature = "bed-config-source")]
     object_meta: bool,
@@ -617,6 +620,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             written: Vec::new(),
             publish_began: false,
             lease,
+            writer: admitted.writer,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -1348,6 +1352,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 gate: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
+                // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
+                writer: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1415,6 +1421,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
+            // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
+            writer: self.writer,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -1662,6 +1670,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = true;
         self.outcome == Outcome::Pending
             && self.part.is_none()
+            // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
+            && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             && (ready.inline().is_none() || self.holds_deferred())
             && chunk_count(ready.receipts().len()) == 0

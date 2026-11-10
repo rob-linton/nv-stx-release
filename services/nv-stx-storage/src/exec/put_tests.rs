@@ -232,6 +232,8 @@ struct Seen {
     leases: Vec<[u8; 16]>,
     /// B4: the inline body publication received.
     inline: Option<Vec<u8>>,
+    /// S4.6 slice 3: the writer lock the publication was asked to hold (`Guard::WriterLockHeld`), if any.
+    writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
     /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
     tso_ordered: bool,
     unconditional: bool,
@@ -365,6 +367,7 @@ impl Publish for Pub {
                 .map(|r| *r.staging_lease_id.as_bytes())
                 .collect(),
             inline: req.inline.map(|b| b.bytes().to_vec()),
+            writer: req.writer,
             tso_ordered: req.tso_ordered,
             unconditional: matches!(
                 req.put.conditional,
@@ -5501,4 +5504,62 @@ fn a_committed_version_is_seam_02_text() {
         crate::exec::put::public_version_text(g, true),
         want.as_bytes()
     );
+}
+
+/// S4.6 slice 3 (SEAM-06 §3.9, nv-stx7's ruling): the holder's PutObject. Its admission matched its token with the
+/// capability's io fingerprint; once the handler opened it (`writer`, set here as `serve` sets it), the PUT is never
+/// answered before its publication (no one-sync) and its publication is asked to hold exactly that lock
+/// (`Guard::WriterLockHeld`). PRESERVE: the unlocked twin stays eligible and publishes with no lock (`NoWriterLock`).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_locked_put_is_never_early_and_publishes_under_its_lock() {
+    use nv_stx_object_io::pipeline::publication::HeldWriter;
+    use nv_stx_types::generation::{FencingCounter, NamespaceEpoch, WriterFenceRef};
+    let held = HeldWriter {
+        fence: WriterFenceRef {
+            identity_digest: [0x1D; 32],
+            fencing_counter: FencingCounter::new(4).unwrap(),
+            session: nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap(),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        },
+        owner: nv_stx_types::id::PrincipalId::from_bytes(raw(0x08)).unwrap(),
+    };
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put_with(
+        A,
+        &lb_put_claim(A),
+        v("token-put-stage-a-io-fp"),
+        GEN,
+        Some(3),
+        g,
+    );
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(px::target_identity::Kind::Put(t)) => t.lock_token = v("put-lock-token"),
+            _ => unreachable!("put_with targets a PUT"),
+        },
+        _ => unreachable!("put_with builds a Dispatch"),
+    }
+    set_attempt(&mut env, 1);
+    let mut a = admitted(fx.admit(&env, fx.at(1)));
+    assert!(a.lock.is_some(), "harness: the fingerprints match");
+    a.writer = Some(held);
+    let mut put = accept(&fx, a, &store, Seq(0xC1));
+    send(&fx, &mut put, b"abc");
+    assert!(!put.early_eligible(), "a locked PUT is two-sync");
+    let publisher = Pub::new(Then::Commit);
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.seen.borrow()[0].writer, Some(held));
+
+    // PRESERVE: the unlocked PUT
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    assert!(put.early_eligible());
+    let publisher = Pub::new(Then::Commit);
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.seen.borrow()[0].writer, None);
 }

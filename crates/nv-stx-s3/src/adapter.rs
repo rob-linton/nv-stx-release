@@ -230,8 +230,8 @@ impl core::fmt::Debug for CreatedPrincipalCredential {
 }
 
 /// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
-/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire only, the token's 280-character
-/// text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
+/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire and reconcile only, the token's
+/// 280-character text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
 pub struct WriterLockGranted {
     state: &'static str,
     fencing_counter: u64,
@@ -322,8 +322,8 @@ pub enum SuccessOutcome<'a> {
         /// The new principal and its first credential.
         created: &'a CreatedPrincipalCredential,
     },
-    /// The three S4.6 writer-lock operations (58-60; pilot, SEAM-07 text owed in the docs PR): `200` with the
-    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's carries the lock token.
+    /// The five S4.6 writer-lock operations (58-62; pilot, SEAM-07 text owed in the docs PR): `200` with the
+    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's and reconcile's carry the lock token.
     WriterLock {
         /// The lock's state after the operation.
         result: &'a WriterLockGranted,
@@ -865,7 +865,9 @@ impl ErrorTarget {
             // S4.6 writer locks: a lock is on the object key, including a key not yet created (SEAM-06 §3.5)
             | S3OperationId::WriterLockAcquire
             | S3OperationId::WriterLockHeartbeat
-            | S3OperationId::WriterLockRelease => S3Resource::Object,
+            | S3OperationId::WriterLockRelease
+            | S3OperationId::WriterLockReconcile
+            | S3OperationId::WriterLockBreak => S3Resource::Object,
             S3OperationId::UploadPart
             | S3OperationId::UploadPartCopy
             | S3OperationId::CompleteMultipartUpload

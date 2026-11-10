@@ -707,6 +707,59 @@ fn put_target_metadata_bounds() {
     assert_eq!(without.encode_to_vec(), expected);
 }
 
+/// S4.6 slice 3: `PutTarget.lock_token` (field 8). PRESERVE: absent (empty) and exactly 210 bytes validate as a PUT,
+/// and an absent token adds no wire byte. DENY: 1, 209 and 211 bytes are `Length` (PROTOCOL_VIOLATION). `Debug`
+/// shows the token's length, never its bytes.
+#[test]
+fn put_target_lock_token_both_halves() {
+    use prost::Message as _;
+    fn put_with(token: Vec<u8>) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => p.lock_token = token,
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    for len in [0, LOCK_TOKEN_LEN] {
+        assert!(
+            matches!(
+                validate_envelope(&put_with(vec![0x3C; len]), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{len} bytes"
+        );
+    }
+    for len in [1, LOCK_TOKEN_LEN - 1, LOCK_TOKEN_LEN + 1] {
+        let r = validate_envelope(&put_with(vec![0x3C; len]), negotiated()).expect_err("length");
+        assert_eq!(
+            r,
+            ExecError::Length {
+                field: "target.lock_token"
+            },
+            "{len} bytes"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    }
+    let bare = PutTarget {
+        bucket: vec![0x66; 16],
+        ..PutTarget::default()
+    };
+    let with = PutTarget {
+        lock_token: vec![0x3C; LOCK_TOKEN_LEN],
+        ..bare.clone()
+    };
+    assert_eq!(
+        with.encode_to_vec().len(),
+        bare.encode_to_vec().len() + 1 + 2 + LOCK_TOKEN_LEN
+    );
+    let d = format!("{with:?}");
+    assert!(
+        d.contains("lock_token_len: 210") && !d.contains("60, 60"),
+        "{d}"
+    );
+}
+
 /// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved
 /// generation validates as `TargetKind::Delete`, and its `Completed` (the removed generation, the DELETE's own commit,
 /// no ETag) passes with no `Accepted` commit to compare. DENY: a zero generation, a release token, any `Accepted`, an
@@ -1053,6 +1106,146 @@ fn a_legal_hold_metadata_target_is_validated() {
             &[]
         )
         .is_err()
+    );
+}
+
+/// S4.6 writer locks: `TargetIdentity` field 11, ops 1-5 (4 RECONCILE and 5 BREAK since slice 3). PRESERVE: acquire
+/// with nothing, heartbeat, release and reconcile with a 210-byte token, break with an expected counter >= 1 and a
+/// printable reason of 1 or 1,024 bytes, each under its own S3OperationId; the members survive a prost round trip.
+/// DENY: another op's bytes; op 0 and 6; a token on acquire or break, none or 209 bytes on reconcile; a break with
+/// counter 0, an empty, 1,025-byte or non-printable reason; a counter or reason on any other op. `Completed`: ACTIVE
+/// with a token (reconcile) and RELEASED without one (break) pass; another state is refused.
+#[test]
+fn writer_lock_target_both_halves() {
+    fn lock(op: u32, wire: u16, token: Vec<u8>, counter: u64, reason: &str) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::WriterLock(WriterLockTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"logs/a.bin".to_vec(),
+                lock_token: token,
+                expected_counter: counter,
+                reason: reason.to_owned(),
+            })),
+        });
+        e
+    }
+    use crate::exec::{
+        WRITER_LOCK_OPERATION_ACQUIRE as ACQ, WRITER_LOCK_OPERATION_BREAK as BRK,
+        WRITER_LOCK_OPERATION_HEARTBEAT as HB, WRITER_LOCK_OPERATION_RECONCILE as REC,
+        WRITER_LOCK_OPERATION_RELEASE as REL,
+    };
+    let tok = || vec![0xAB; LOCK_TOKEN_LEN];
+    let r1024 = "r".repeat(1024);
+    let r1025 = "r".repeat(1025);
+    // ALLOW
+    for e in [
+        lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 0, ""),
+        lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RELEASE, REL, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "host lost"),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), u64::MAX, &r1024),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::WriterLock));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            back, e,
+            "the member and its fields survive a prost round trip"
+        );
+        assert_eq!(dispatched(&back), Ok(TargetKind::WriterLock));
+    }
+    // DENY
+    for (e, why) in [
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, HB, tok(), 0, ""),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, REL, Vec::new(), 7, "x"),
+            "Inconsistent",
+        ),
+        (lock(0, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(6, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, tok(), 7, "x"), "Unexpected"),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, tok(), 0, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, Vec::new(), 0, ""),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, vec![1; 209], 0, ""),
+            "Length",
+        ),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 0, "x"), "Zero"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, ""), "Length"),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, &r1025),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "tab\there"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "café"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 7, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, "x"),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 7, ""),
+            "Unexpected",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why), "{e:?}");
+    }
+    let done = |state: u32, token: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::WriterLock(WriterLockDone {
+                state,
+                fencing_counter: 4,
+                namespace_epoch: 2,
+                heartbeat_seq: 0,
+                lock_token: token,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_ACTIVE, tok()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_RELEASED, Vec::new()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_completed(&done(2, Vec::new()), TargetKind::WriterLock, &[])
+            .map_err(ExecError::name),
+        Err("BadCode"),
+        "an orphaned state is never a committed lock operation's answer"
     );
 }
 

@@ -134,12 +134,13 @@ pub(crate) use endpoint::EndpointDirectory;
 /// CreateDestinationGrant and RevokeDestinationGrant likewise (WP-D2-05 task 2 PR-2, pilot): their oracles are CP-021's
 /// `create_destination_grant_args` and `revoke_destination_grant_args`, authorized on the bucket target for its owner
 /// alone, and dispatched as `Bucket` targets whose storage mints a create's grant ID.
-/// The three writer-lock operations likewise (S4.6 writer locks): their oracle is CP-021's `writer_lock_args`; each is
-/// dispatched as a `WriterLock` target under a kind 15 `WriterLock` token (`writer_lock`), never normalized.
+/// The five writer-lock operations likewise (S4.6 writer locks; reconcile and break since slice 3): their oracle is
+/// CP-021's `writer_lock_args`; each is dispatched as a `WriterLock` target under a kind 15 `WriterLock` token
+/// (`writer_lock`), never normalized.
 /// PutObjectLegalHold and GetObjectLegalHold likewise (S4.6 Object Lock slice 1): their oracles are CP-021's
 /// `put_object_legal_hold_args` and `get_object_legal_hold_args`; the named or current version is resolved, then one
 /// `Metadata` dispatch (`legal_hold`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 37] = [
+pub(crate) const SERVED: [S3OperationId; 39] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -177,6 +178,8 @@ pub(crate) const SERVED: [S3OperationId; 37] = [
     S3OperationId::WriterLockRelease,
     S3OperationId::PutObjectLegalHold,
     S3OperationId::GetObjectLegalHold,
+    S3OperationId::WriterLockReconcile,
+    S3OperationId::WriterLockBreak,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -720,13 +723,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Err(e) = tagging_args {
             return fail(e, Stage::Parse);
         }
-        // S4.6 writer locks: target, no body, refused headers and the token rule, before any lookup
-        if matches!(
-            p.op(),
-            S3OperationId::WriterLockAcquire
-                | S3OperationId::WriterLockHeartbeat
-                | S3OperationId::WriterLockRelease
-        ) && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
+        // S4.6 writer locks: target, no body, refused headers, the token rule and a break's headers, before any lookup
+        if writer_lock::is_lock_op(p.op())
+            && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -1459,12 +1458,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.legal_hold(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
-                } else if matches!(
-                    p.op(),
-                    S3OperationId::WriterLockAcquire
-                        | S3OperationId::WriterLockHeartbeat
-                        | S3OperationId::WriterLockRelease
-                ) {
+                } else if writer_lock::is_lock_op(p.op()) {
                     // S4.6 writer locks: one unary WriterLock dispatch, never relayed
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
@@ -1509,7 +1503,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
                     S3OperationId::WriterLockAcquire
                     | S3OperationId::WriterLockHeartbeat
-                    | S3OperationId::WriterLockRelease => false,
+                    | S3OperationId::WriterLockRelease
+                    | S3OperationId::WriterLockReconcile
+                    | S3OperationId::WriterLockBreak => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

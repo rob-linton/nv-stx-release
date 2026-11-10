@@ -5015,6 +5015,9 @@ struct PutSeen {
     /// `PutTarget` fields 5 and 6 as storage received them: the content type, and (name, value) in wire order.
     content_type: Vec<u8>,
     user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
+    lock_token: Vec<u8>,
+    capability: Vec<u8>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -5076,6 +5079,8 @@ fn put_script(
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
                             .collect(),
+                        lock_token: t.lock_token.clone(),
+                        capability: x.capability.clone(),
                     });
                     let (status, code) = refusals
                         .get(n)
@@ -5340,6 +5345,145 @@ fn a_put_carries_its_content_type_and_user_metadata_and_over_bound_metadata_is_n
     );
     assert!(seen[1].content_type.is_empty() && seen[1].user_metadata.is_empty());
     assert_refused(&a[2], 400, "MetadataTooLarge", "DENY: over 2,048 bytes");
+}
+
+/// A sealed SEAM-06 §3.8 writer-lock token for bucket `[0x0B; 16]` of namespace (T, `ns`) under the pipeline's
+/// cluster `[0x5C; 16]`. The lb never opens it, so the key is arbitrary.
+fn sealed_lock_token(ns: [u8; 16]) -> nv_stx_locks::token::LockToken {
+    use nv_stx_locks::token::{LockTokenHeader, LockTokenPayload, seal};
+    use nv_stx_types::generation::{FencingCounter, LockTokenKeyGeneration, NamespaceEpoch};
+    let header = LockTokenHeader {
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes(T).unwrap(),
+            namespace: NamespaceId::from_bytes(ns).unwrap(),
+        },
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x0B; 16]).unwrap(),
+        scope_generation: NamespaceEpoch::new(1).unwrap(),
+        expires_at_ms: NonZeroU64::MAX,
+        sealing_key_id: LockTokenKeyGeneration::new(1).unwrap(),
+    };
+    let payload = LockTokenPayload {
+        workflow: true,
+        identity_digest: [0x1D; 32],
+        namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        fencing_counter: FencingCounter::new(4).unwrap(),
+        lock_session_id: nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap(),
+        owner_principal_id: PrincipalId::from_bytes(OWNER).unwrap(),
+        issued_at_ms: 0,
+    };
+    seal(
+        &header,
+        &payload,
+        &[0x42; 32],
+        [0x3B; nv_stx_types::token::NONCE_LEN],
+    )
+    .unwrap()
+}
+
+/// S4.6 slice 3, the lb's half of the holder's own PutObject under its lock (`put_lock`, the oracle being
+/// `IoCapabilityFields`' own decoder and `lock_token_fp` over the sealed bytes). ALLOW: a token of the endpoint's
+/// namespace gives its 210 bytes and io `IoCapabilityFields { Some(lock_token_fp(bytes)) }`. PRESERVE: no token gives
+/// neither (io stays `None`). DENY: a token of another namespace, of another cluster, and text that is not a token are
+/// each the one `LK_TOKEN_INVALID`.
+#[test]
+fn put_lock_names_the_forwarded_token_in_io_and_refuses_a_foreign_one() {
+    use nv_stx_types::Cbe as _;
+    use nv_stx_types::io_capability::IoCapabilityFields;
+    let cluster = nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap();
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(T).unwrap(),
+        namespace: NamespaceId::from_bytes(A).unwrap(),
+    };
+    let token = sealed_lock_token(A);
+    let (bytes, io) = super::relay::put_lock(Some(&token.to_text()), cluster, &scope).unwrap();
+    assert_eq!(
+        bytes.as_deref().map(Vec::as_slice),
+        Some(&token.as_bytes()[..])
+    );
+    let io = IoCapabilityFields::from_cbe_slice(&io.unwrap()).unwrap();
+    assert_eq!(
+        io.lock_token_fp,
+        Some(nv_stx_locks::token::lock_token_fp(token.as_bytes()))
+    );
+    let (none, no_io) = super::relay::put_lock(None, cluster, &scope).unwrap();
+    assert!(none.is_none() && no_io.is_none());
+    let other_cluster = nv_stx_types::id::ClusterId::from_bytes([0x5D; 16]).unwrap();
+    for (what, text, cluster) in [
+        ("another namespace", sealed_lock_token(B).to_text(), cluster),
+        ("another cluster", token.to_text(), other_cluster),
+        ("not a token", "AAAA".to_owned(), cluster),
+    ] {
+        let e = super::relay::put_lock(Some(&text), cluster, &scope).unwrap_err();
+        assert_eq!(
+            e.error().code(),
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+            "{what}"
+        );
+    }
+}
+
+/// S4.6 slice 3 through the pipeline and a scripted storage. ALLOW: the owner's PutObject presenting its signed
+/// `x-nv-stx-lock-token` is dispatched with the token's 210 bytes in `PutTarget.lock_token`, and the capability carries
+/// the io bytes naming its `lock_token_fp` (found as the length-prefixed `IoCapabilityFields` in the token: the oracle
+/// is the fingerprint of the bytes sealed here). PRESERVE: a PUT without one carries an empty field and no io. DENY: a
+/// token of another namespace is `400 InvalidArgument` (`LK_TOKEN_INVALID`) and is never dispatched.
+#[test]
+fn the_holders_put_carries_its_token_and_the_io_fingerprint() {
+    use nv_stx_types::Cbe as _;
+    use nv_stx_types::io_capability::IoCapabilityFields;
+    let token = sealed_lock_token(A);
+    let with = signed(
+        "PUT",
+        "/own/k",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("x-nv-stx-lock-token", &token.to_text()),
+        ],
+    );
+    let foreign = signed(
+        "PUT",
+        "/own/k",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("x-nv-stx-lock-token", &sealed_lock_token(B).to_text()),
+        ],
+    );
+    let (a, seen, _, _) = put_through_storage(
+        "p-put-lock",
+        world(),
+        vec![ENDED, ENDED],
+        1,
+        vec![(0, with), (0, expect_put("plain")), (0, foreign)],
+    );
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED, "ALLOW: dispatched");
+    assert_eq!(a[1].code, err::ERR_UNSUPPORTED, "PRESERVE: dispatched");
+    assert_eq!(
+        seen.len(),
+        2,
+        "DENY: the foreign token was never dispatched"
+    );
+    assert_eq!(seen[0].lock_token, token.as_bytes().to_vec());
+    let io = IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(token.as_bytes())),
+    }
+    .to_cbe_vec();
+    let mut prefixed = u16::try_from(io.len()).unwrap().to_be_bytes().to_vec();
+    prefixed.extend_from_slice(&io);
+    let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        holds(&seen[0].capability, &prefixed),
+        "ALLOW: io names the fingerprint"
+    );
+    assert!(seen[1].lock_token.is_empty(), "PRESERVE: no token");
+    assert!(
+        !holds(&seen[1].capability, &io[..4]),
+        "PRESERVE: no io struct in the token"
+    );
+    assert_refused(&a[2], 400, "InvalidArgument", "a foreign namespace's token");
+    assert_eq!(a[2].code, nv_stx_errors::lk::LK_TOKEN_INVALID);
 }
 
 /// D37 item C (b) step 2, bounded and fail-closed re-decision:
@@ -6074,7 +6218,26 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     const POLICY: Headers = &[("content-length", "64")];
     // S4.6 writer locks: CP-021 checks only the token's presence and ASCII (its shape is the kernel's and storage's)
     const LOCK: Headers = &[("x-nv-stx-lock-token", "t")];
-    let cases: [Case; 37] = [
+    // slice 3: a break's two signed headers (CP-021 checks their forms)
+    const BREAK: Headers = &[
+        ("x-nv-stx-lock-expected-counter", "3"),
+        ("x-nv-stx-lock-reason", "owner host lost"),
+    ];
+    let cases: [Case; 39] = [
+        (
+            O::WriterLockReconcile,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-reconcile",
+            LOCK,
+        ),
+        (
+            O::WriterLockBreak,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-break",
+            BREAK,
+        ),
         (
             O::CreateDestinationGrant,
             "POST",
@@ -6243,7 +6406,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(p).map(|_| ())
             } else if matches!(
                 p.op(),
-                O::WriterLockAcquire | O::WriterLockHeartbeat | O::WriterLockRelease
+                O::WriterLockAcquire
+                    | O::WriterLockHeartbeat
+                    | O::WriterLockRelease
+                    | O::WriterLockReconcile
+                    | O::WriterLockBreak
             ) {
                 // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
                 nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
@@ -6290,6 +6457,16 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert!(
         SERVED.iter().all(|op| normalized.contains(op)) && SERVED.len() == normalized.len(),
         "SERVED {SERVED:?} against normalized {normalized:?}"
+    );
+    // S4.6 slice 3: the SEAM-14 owner's action names; the break is the administrative override the owner-only
+    // evaluator denies (CT-AUZ-64)
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockReconcile),
+        Some("nvstx:WriterLockReconcile")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockBreak),
+        Some("nvstx:WriterLockBreak")
     );
     assert_eq!(
         authz::action_of(S3OperationId::GetObject),

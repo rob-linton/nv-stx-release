@@ -4220,3 +4220,258 @@ mod put_admit_gate {
         assert_eq!(read.get(), 1);
     }
 }
+
+// =====================================================================================================================
+// S4.6 slice 3: the holder's own PutObject under its lock, fingerprint first (nv-stx7's ruling, 9 November 2026). The
+// tokens are the oracle's (`d91_dispatch_admission_ref.py`): A's PUT token whose SEAM-05 io (IoCapabilityFields 0x0501)
+// names `lock_token_fp(put-lock-token)`, names none, or is malformed
+// =====================================================================================================================
+
+mod put_lock {
+    use super::*;
+
+    /// A PUT in namespace A presenting the oracle's `token`, with `lock_token` in `PutTarget.lock_token` (field 8).
+    fn locked_put(fx: &mut Fx, token: &str, lock_token: Vec<u8>) -> proto::Envelope {
+        let g = reserve_write(fx, A, 1);
+        let mut env = put(A, token, GEN, Some(3), g);
+        let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.lock_token = lock_token;
+        env
+    }
+
+    /// Admits `token` with `lock_token` on a fresh session; returns the result, the debug events, and whether the
+    /// request's write grant was still unspent afterwards.
+    fn try_admit(token: &str, lock_token: Vec<u8>) -> (Result<Admission, Refused>, String, bool) {
+        let mut fx = Fx::std();
+        let env = locked_put(&mut fx, token, lock_token);
+        let at = fx.at(1);
+        let (r, events) = captured(|| fx.admit(&env, at));
+        let grant = match env.body.as_ref() {
+            Some(Body::Dispatch(d)) => match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+                Some(px::credit_ref::Kind::GrantId(g)) => *g,
+                _ => unreachable!("put() spends a grant"),
+            },
+            _ => unreachable!("put() builds a Dispatch"),
+        };
+        let what = GrantFor {
+            scope: ns(A),
+            class: CreditClass::Write,
+            request_id: raw(REQUEST),
+            route_attempt: 1,
+        };
+        let unspent = r.is_err()
+            && fx.s.dedupe_len() == 0
+            && fx.credits.redeem(fx.s.session.unwrap(), grant, what, at);
+        (r, events, unspent)
+    }
+
+    #[track_caller]
+    fn deny_lock(r: Result<Admission, Refused>) -> Refused {
+        deny(
+            r,
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+        )
+    }
+
+    /// DENY (fingerprint first): the PUT token's io names fingerprint A and the PUT presents token B. Refused at b2,
+    /// right after `verify`, before `revalidate`, the dedupe and the grant: nothing recorded, the grant unspent, and no
+    /// `LockFpMatched` exists, which is the only thing the open takes (so nothing was opened). The log names only the
+    /// case: no token or fingerprint bytes (SEAM-06 INV-LK-40).
+    #[test]
+    fn deny_a_token_the_io_fingerprint_does_not_name_before_any_open() {
+        let (r, events, unspent) = try_admit("token-put-stage-a-io-fp", v("put-lock-token-other"));
+        deny_lock(r);
+        assert!(unspent, "refused before the dedupe and the grant");
+        assert!(events.contains("case=\"fp_mismatch\""), "{events}");
+        let other = v("put-lock-token-other");
+        for secret in [
+            &other[..8],
+            &nv_stx_locks::token::lock_token_fp(&v("put-lock-token"))[..8],
+        ] {
+            let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+            let dbg = format!("{secret:?}");
+            let dbg = dbg.trim_end_matches(']');
+            assert!(!events.contains(&hex) && !events.contains(dbg), "{events}");
+        }
+    }
+
+    /// DENY each side missing: a token with no io fingerprint (no io at all, or an io that names none) and an io
+    /// fingerprint with no token. Every case is the same bytes as the mismatch (INV-LK-17: no oracle), each logged by
+    /// its case only.
+    #[test]
+    fn deny_each_side_missing_with_the_same_bytes() {
+        let (mismatch, _, _) = try_admit("token-put-stage-a-io-fp", v("put-lock-token-other"));
+        let mismatch = wire(&deny_lock(mismatch));
+        for (token, lock_token, case) in [
+            ("token-put-stage-a", v("put-lock-token"), "missing_fp"),
+            (
+                "token-put-stage-a-io-none",
+                v("put-lock-token"),
+                "missing_fp",
+            ),
+            ("token-put-stage-a-io-fp", Vec::new(), "unexpected_fp"),
+        ] {
+            let (r, events, unspent) = try_admit(token, lock_token);
+            assert_eq!(wire(&deny_lock(r)), mismatch, "{token}");
+            assert!(unspent, "{token}");
+            assert!(
+                events.contains(&format!("case=\"{case}\"")),
+                "{token}: {events}"
+            );
+        }
+    }
+
+    /// DENY: a malformed io (version 2; one trailing byte) is `AUZ_CAPABILITY_INVALID` at decode, before any token
+    /// work, whether or not the PUT presents the matching token (the agreed codes; `IO_CAPABILITY_INVALID` stays HELD).
+    #[test]
+    fn deny_a_malformed_io_at_decode() {
+        for token in ["token-put-stage-a-io-v2", "token-put-stage-a-io-trailing"] {
+            for lock_token in [v("put-lock-token"), Vec::new()] {
+                let (r, events, unspent) = try_admit(token, lock_token);
+                deny(
+                    r,
+                    AdmitCheck::IoFields,
+                    RpcStatus::CapabilityInvalid,
+                    auz::AUZ_CAPABILITY_INVALID,
+                );
+                assert!(unspent, "{token}");
+                assert!(!events.contains("case="), "no token work: {events}");
+            }
+        }
+    }
+
+    /// ALLOW: the holder's PUT (its token under its own io fingerprint) is admitted with the fingerprint proof and no
+    /// writer yet (the handler opens the proof); the dedupe is recorded as for any PUT. ALLOW: an unlocked PUT, with no
+    /// io or an io that names no fingerprint, carries no proof.
+    #[test]
+    fn allow_the_holders_put_and_an_unlocked_put() {
+        let (r, _, _) = try_admit("token-put-stage-a-io-fp", v("put-lock-token"));
+        let a = admitted(r);
+        assert!(a.lock.is_some());
+        assert!(a.writer.is_none());
+        for token in ["token-put-stage-a", "token-put-stage-a-io-none"] {
+            let (r, _, _) = try_admit(token, Vec::new());
+            let a = admitted(r);
+            assert!(a.lock.is_none() && a.writer.is_none(), "{token}");
+        }
+    }
+
+    /// The handler's open (`writer_lock::open_put_lock`) over a really sealed token. ALLOW: the holder's token for
+    /// this namespace, bucket and exact key names its fence and the requesting principal as the owner. DENY (each
+    /// `None`, answered as the one `LK_TOKEN_INVALID`): another cluster, a token for another key, a token of namespace
+    /// B, and a ring that does not hold the sealing key.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn the_opened_token_names_its_fence_and_the_requesting_owner() {
+        use crate::exec::lock_fp::match_put_lock;
+        use crate::exec::writer_lock::{lock_token_key, open_put_lock};
+        use nv_stx_cp_019_tikv_metadata::token_seal::{RingKey, RingKeyState, TokenRootRing};
+        use nv_stx_locks::token::{LockTokenHeader, LockTokenPayload, lock_token_fp, seal};
+        use nv_stx_object_io::pipeline::publication::HeldWriter;
+        use nv_stx_types::generation::{FencingCounter, LockTokenKeyGeneration, WriterFenceRef};
+        use zeroize::Zeroizing;
+
+        struct Ring(Zeroizing<[u8; 32]>, u32);
+        impl TokenRootRing for Ring {
+            fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+                (key_id == self.1).then_some(RingKey {
+                    secret: &self.0,
+                    state: RingKeyState::Active,
+                    not_after_ms: u64::MAX,
+                })
+            }
+            fn active(&self) -> Option<u32> {
+                Some(self.1)
+            }
+        }
+        let ring = Ring(Zeroizing::new([0x42; 32]), 1);
+        let cluster = nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap();
+        let epoch = NamespaceEpoch::new(1).unwrap();
+        let session = nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap();
+        let counter = FencingCounter::new(4).unwrap();
+        let identity_in = |n: u8, key: &[u8]| nv_stx_locks::LockIdentity {
+            tenant: tid(0x01),
+            namespace: tid(n),
+            bucket: tid(BUCKET),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        };
+        let sealed = |n: u8, key: &[u8]| {
+            let identity = identity_in(n, key);
+            let header = LockTokenHeader {
+                cluster,
+                scope: ns(n),
+                bucket: tid(BUCKET),
+                scope_generation: epoch,
+                expires_at_ms: core::num::NonZeroU64::MAX,
+                sealing_key_id: LockTokenKeyGeneration::new(1).unwrap(),
+            };
+            let payload = LockTokenPayload {
+                workflow: true,
+                identity_digest: identity.digest(),
+                namespace_epoch: epoch,
+                fencing_counter: counter,
+                lock_session_id: session,
+                owner_principal_id: tid(0x08),
+                issued_at_ms: 0,
+            };
+            let key = lock_token_key(&ring, 1, &ns(n), true).unwrap();
+            seal(
+                &header,
+                &payload,
+                &key,
+                [0x3B; nv_stx_types::token::NONCE_LEN],
+            )
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+        };
+        let proof = |bytes: &[u8]| {
+            match_put_lock(bytes, Some(&lock_token_fp(bytes)))
+                .unwrap()
+                .unwrap()
+        };
+        // the admitted context of A's PUT of "k" by principal 08
+        let (r, _, _) = try_admit("token-put-stage-a", Vec::new());
+        let a = admitted(r);
+        let holder = sealed(A, KEY);
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, cluster, &ring),
+            Some(HeldWriter {
+                fence: WriterFenceRef {
+                    identity_digest: identity_in(A, KEY).digest(),
+                    fencing_counter: counter,
+                    session,
+                    namespace_epoch: epoch,
+                },
+                owner: a.ctx.principal().principal,
+            })
+        );
+        let other_cluster = nv_stx_types::id::ClusterId::from_bytes([0x5D; 16]).unwrap();
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, other_cluster, &ring),
+            None
+        );
+        assert_eq!(
+            open_put_lock(&proof(&sealed(A, b"k2")), &a.ctx, cluster, &ring),
+            None
+        );
+        assert_eq!(
+            open_put_lock(&proof(&sealed(B, KEY)), &a.ctx, cluster, &ring),
+            None
+        );
+        let empty = Ring(Zeroizing::new([0x42; 32]), 2);
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, cluster, &empty),
+            None
+        );
+    }
+}

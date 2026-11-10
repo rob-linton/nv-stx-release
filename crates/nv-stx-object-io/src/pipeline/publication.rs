@@ -150,6 +150,45 @@ pub struct PublishRequest<'a> {
     /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
     /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 slice 3 (nv-stx5's ruling): the writer lock this PUT holds, from the token the storage kernel opened after
+    /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
+    /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
+    pub writer: Option<HeldWriter>,
+}
+
+/// The writer lock a publication holds (S4.6 slice 3; SEAM-06 §3.9 rows 4-13): the opened token's fence (its counter,
+/// session and namespace epoch) and the publishing principal, which must be the lock's owner (row 6). `Debug` shows the
+/// counter only (SEAM-06 INV-LK-40: no token, fingerprint or session in a log).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeldWriter {
+    /// The token's writer fence (SEAM-02 §3.8).
+    pub fence: nv_stx_types::generation::WriterFenceRef,
+    /// The request's principal (`RequestContext::principal`), never the token's own claim.
+    pub owner: nv_stx_types::id::PrincipalId,
+}
+
+impl core::fmt::Debug for HeldWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldWriter")
+            .field("fencing_counter", &self.fence.fencing_counter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeldWriter {
+    /// The guard that checks this holding inside the publication transaction.
+    fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
+        Guard::WriterLockHeld {
+            bucket,
+            key,
+            holder: nv_stx_metadata::records::writer_lock::LockHolder {
+                fencing_counter: self.fence.fencing_counter.get(),
+                session: *self.fence.session.as_bytes(),
+                owner: *self.owner.as_bytes(),
+                namespace_epoch: self.fence.namespace_epoch.get(),
+            },
+        }
+    }
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -1307,11 +1346,17 @@ async fn attempt<T: GuardedTxn + Send>(
     // so its key joins the lock request (D37 cut 4). D37 cut 5a: the fenced BucketRecord read goes with the lock request,
     // concurrently (one round trip, not two); a refused fence or bucket fails this attempt after the locks were taken,
     // and the caller rolls them back, as after any error
-    txn.guard(Guard::NoWriterLock {
-        bucket: head_key.bucket,
-        key: head_key.key.clone(),
-    })
-    .await?;
+    // S4.6 slice 3 (nv-stx5's ruling): the holder's own PUT declares WriterLockHeld instead, on the same key, joining
+    // the same lock request; CP-019 answers it from the value that lock read, never a snapshot
+    // SEAM-06 INV-LK-04: the lock record is checked inside the publication transaction
+    let writer_guard = match &req.writer {
+        Some(w) => w.guard(head_key.bucket, head_key.key.clone()),
+        None => Guard::NoWriterLock {
+            bucket: head_key.bucket,
+            key: head_key.key.clone(),
+        },
+    };
+    txn.guard(writer_guard).await?;
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let bucket_key = BucketRecordKey {
         bucket: head_key.bucket,

@@ -304,10 +304,11 @@ impl OwnerOnlyEvaluator {
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
     /// `Object`): the object rows of the §3.10 S3 action map, and (S4.6 writer locks, SEAM-14 owner's OK of 9 November
     /// 2026, `s46-locks-nvstx7-ok`; the §3.13 row's Heartbeat is owed in the docs PR) the writer-lock acquire,
-    /// heartbeat and release, which the bucket owner takes as it takes `s3:PutObject`. Not here, so only a provider can
-    /// grant them: `s3:BypassGovernanceRetention`, `nvstx:WriterLockBreak` (denied even for the owner, CT-AUZ-64) and
-    /// the security-descriptor actions. The Object Lock actions are not here either: see
-    /// [`Self::OBJECT_LOCK_ACTIONS`].
+    /// heartbeat, release and (slice 3, the SEAM-14 owner's ruling of 9 November 2026) reconcile, which the bucket
+    /// owner takes as it takes `s3:PutObject`; storage adds the record-owner and old-token checks. Not here, so only a
+    /// provider can grant them: `s3:BypassGovernanceRetention`, `nvstx:WriterLockBreak` (an administrative override,
+    /// denied for everyone here, the namespace owner included, CT-AUZ-64) and the security-descriptor actions. The
+    /// Object Lock actions are not here either: see [`Self::OBJECT_LOCK_ACTIONS`].
     pub const OWNER_OBJECT_ACTIONS: &'static [&'static str] = &[
         "s3:PutObject",
         "s3:GetObject",
@@ -327,6 +328,7 @@ impl OwnerOnlyEvaluator {
         // the state (storage answers 501 with none installed)
         "s3:PutObjectLegalHold",
         "s3:GetObjectLegalHold",
+        "nvstx:WriterLockReconcile",
     ];
 
     /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair to
@@ -851,6 +853,15 @@ mod ct_auz_64 {
                 effect(&r, &snap(Some(OWNER))),
                 DecisionEffect::Deny(DenyReason::ActionNotPermitted),
                 "{a}"
+            );
+        }
+        // S4.6 slice 3 (the SEAM-14 owner's ruling of 9 November 2026): the administrative break is denied for the
+        // namespace owner too, on the object and on its bucket; only a selected evaluator grants it
+        for target in [obj(), AuthzTarget::Bucket(bucket(BKT))] {
+            let r = req(NS_OWNER, "nvstx:WriterLockBreak", target);
+            assert!(
+                matches!(effect(&r, &snap(Some(NS_OWNER))), DecisionEffect::Deny(_)),
+                "the namespace owner breaks no lock"
             );
         }
     }

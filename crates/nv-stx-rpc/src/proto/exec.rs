@@ -215,13 +215,13 @@ pub mod target_identity {
 
 /// (S4.6 writer locks, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One SEAM-06 §3.13 lock
 /// operation on one exact key, carrying a SEAM-14 kind 15 `WriterLock` token with exactly `LOCK`. `Dispatch.op` is the
-/// 2-byte big-endian `S3OperationId` of its operation (58, 59 or 60). `Debug` shows the lock token's length only, and
-/// the token is wiped on drop.
+/// 2-byte big-endian `S3OperationId` of its operation (58-62). `Debug` shows the lock token's and the reason's lengths
+/// only, and the token is wiped on drop.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct WriterLockTarget {
-    /// [`WRITER_LOCK_OP_ACQUIRE`], [`WRITER_LOCK_OP_HEARTBEAT`] or [`WRITER_LOCK_OP_RELEASE`]; 0 and every other code
-    /// are refused.
+    /// [`WRITER_LOCK_OP_ACQUIRE`], [`WRITER_LOCK_OP_HEARTBEAT`], [`WRITER_LOCK_OP_RELEASE`],
+    /// [`WRITER_LOCK_OP_RECONCILE`] or [`WRITER_LOCK_OP_BREAK`]; 0 and every other code are refused.
     #[prost(uint32, tag = "1")]
     pub op: u32,
     /// 16-byte `BucketId`.
@@ -230,19 +230,28 @@ pub struct WriterLockTarget {
     /// `ObjectKey` bytes, exactly as signed.
     #[prost(bytes = "vec", tag = "3")]
     pub key: Vec<u8>,
-    /// HEARTBEAT and RELEASE: the client's SEAM-06 §3.8 lock token, exactly 210 bytes; ACQUIRE: empty.
+    /// HEARTBEAT, RELEASE and RECONCILE: the client's SEAM-06 §3.8 lock token, exactly 210 bytes; ACQUIRE and BREAK:
+    /// empty.
     #[prost(bytes = "vec", tag = "4")]
     pub lock_token: Vec<u8>,
+    /// (slice 3) BREAK: the client's `expected_fencing_counter`, >= 1; every other op: 0.
+    #[prost(uint64, tag = "5")]
+    pub expected_counter: u64,
+    /// (slice 3) BREAK: the client's reason, 1..=1,024 printable ASCII bytes; every other op: empty.
+    #[prost(string, tag = "6")]
+    pub reason: String,
 }
 
 impl core::fmt::Debug for WriterLockTarget {
-    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows (the reason likewise: operator text)
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WriterLockTarget")
             .field("op", &self.op)
             .field("bucket_len", &self.bucket.len())
             .field("key_len", &self.key.len())
             .field("lock_token_len", &self.lock_token.len())
+            .field("expected_counter", &self.expected_counter)
+            .field("reason_len", &self.reason.len())
             .finish()
     }
 }
@@ -260,6 +269,10 @@ pub const WRITER_LOCK_OP_ACQUIRE: u32 = 1;
 pub const WRITER_LOCK_OP_HEARTBEAT: u32 = 2;
 /// `WriterLockTarget.op`: WriterLockRelease.
 pub const WRITER_LOCK_OP_RELEASE: u32 = 3;
+/// `WriterLockTarget.op`: WriterLockReconcile (slice 3).
+pub const WRITER_LOCK_OP_RECONCILE: u32 = 4;
+/// `WriterLockTarget.op`: WriterLockBreak (slice 3).
+pub const WRITER_LOCK_OP_BREAK: u32 = 5;
 
 /// (S4.6 tagging slice 2; the SEAM-08 §3.10 row is owed in the docs PR) A write of one resolved version's metadata,
 /// carrying a SEAM-14 kind 14 `ObjectMetadata` token with exactly `TAG` bound to the same version. `Dispatch.op` is the
@@ -549,8 +562,9 @@ pub struct RangeSpec {
     pub suffix_len: Option<u64>,
 }
 
-/// A PUT target.
+/// A PUT target. `Debug` shows the lock token's length only (S4.6 slice 3).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct PutTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -576,6 +590,28 @@ pub struct PutTarget {
     /// [`crate::exec::MAX_TAGS`] tags.
     #[prost(message, repeated, tag = "7")]
     pub tags: Vec<Tag>,
+    /// S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly [`crate::exec::LOCK_TOKEN_LEN`] bytes, or
+    /// empty for none (zero wire bytes). The capability's SEAM-05 `io` names its `lock_token_fp`; storage compares the
+    /// two before anything opens the token.
+    #[prost(bytes = "vec", tag = "8")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for PutTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them (the key and metadata were shown before; their own redaction is not this slice's)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PutTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("declared_len", &self.declared_len)
+            .field("generation", &self.generation)
+            .field("content_type", &self.content_type)
+            .field("user_metadata", &self.user_metadata)
+            .field("tags", &self.tags)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// One S3 tag (S4.6). `Debug` shows lengths only.
@@ -809,8 +845,9 @@ pub mod outcome {
     }
 }
 
-/// (S4.6 writer locks, pilot) The lock record a committed `WriterLockTarget` left. The acquire's new token is a bearer
-/// secret carried once from storage to the lb: `Debug` shows its length only, and it is wiped on drop.
+/// (S4.6 writer locks, pilot) The lock record a committed `WriterLockTarget` left: ACTIVE after acquire, heartbeat and
+/// reconcile, RELEASED after release and break. The acquire's or reconcile's new token is a bearer secret carried once
+/// from storage to the lb: `Debug` shows its length only, and it is wiped on drop.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct WriterLockDone {
@@ -826,7 +863,7 @@ pub struct WriterLockDone {
     /// The record's `heartbeat_seq` after the operation.
     #[prost(uint64, tag = "4")]
     pub heartbeat_seq: u64,
-    /// ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty.
+    /// ACQUIRE and RECONCILE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty.
     #[prost(bytes = "vec", tag = "5")]
     pub lock_token: Vec<u8>,
     /// 16-byte storage-minted `CommitId`.

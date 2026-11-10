@@ -3,8 +3,9 @@
 //! No I/O and no clock reads: the caller reads the record, the namespace fence and the counter floor inside one
 //! quorum-backed transaction, calls a transition here and writes the result (with the SEAM-03 `0x18` index and the
 //! `lock.changed` outbox event) in the same transaction. Times are passed in as [`UnixMillis`] and are informational
-//! only; nothing here decides on them. This slice covers acquire, heartbeat and owner release; orphaning, reconcile,
-//! transfer, administrative break and restore land with their work packages.
+//! only; nothing here decides on them. Acquire, heartbeat and owner release (S4.6 slice 2), and orphaning by observation,
+//! owner reconcile (reactivate) and administrative break of an orphaned lock (slice 3); transfer, resolve-and-release,
+//! reconcile of a recovery-blocked lock and restore land with their work packages.
 //!
 //! The caller has already authorized the request (INV-LK-17), checked that the namespace is active and its epoch is the
 //! one it pinned (§3.9 row 1), opened the presented token ([`crate::token::open`]) and matched it to the identity
@@ -167,6 +168,8 @@ impl fmt::Debug for ClientSessionLabel {
 pub enum LockAction {
     /// The acquire that created the current lock.
     Acquire,
+    /// The owner reconcile that reactivated the current lock under a new session (slice 3).
+    Reconcile,
 }
 
 /// One idempotency entry: the digest of the request's `Idempotency-Key` and the action it performed.
@@ -497,6 +500,192 @@ pub fn release(
     let mut next = rec.clone();
     // SEAM-06 INV-LK-03: the tombstone keeps the counter, so the next acquire starts above it
     next.state = WriterLockState::Released;
+    next.state_changed_at = now;
+    next.record_revision = next_revision(rec.record_revision)?;
+    Ok(Transition {
+        record: next,
+        changed: true,
+    })
+}
+
+/// Orphan detection by observation (§3.11 steps 2-4): an active lock becomes orphaned only when the observer saw this
+/// same `heartbeat_seq` at this same `record_revision` (the CAS of step 3) and at least `orphan_after_ms` of its own
+/// local elapsed time has passed since (`elapsed_ms`, read from the observer's monotonic clock, never a wall clock).
+/// Anything else returns the record unchanged (`changed == false`): a heartbeat or any other write since the
+/// observation, too little elapsed time, or a lock that is not active.
+///
+/// The caller commits the orphaned record only in the transaction that read `rec`, written at the revision read (so
+/// a heartbeat that commits in between conflicts it), and only together with the reconcile or break it serves (slice
+/// 3: orphaning at the use site; the sweeper job of §3.11 step 1 is owed).
+///
+/// # Errors
+/// `LK_UNSUPPORTED_RECORD` for an unknown record, or an exhausted revision.
+pub fn orphan(
+    rec: &WriterLockRecord,
+    observed_seq: u64,
+    observed_revision: u64,
+    elapsed_ms: u64,
+    now: UnixMillis,
+) -> Result<Transition, LkRefusal> {
+    check_format(rec)?;
+    // SEAM-06 INV-LK-36: an unchanged heartbeat_seq (and revision) over observer-local elapsed time, compared here
+    // with the record read in the caller's transaction; never a wall clock, never early
+    let due = rec.state == WriterLockState::Active
+        && rec.kind == LockKind::Workflow
+        && rec.heartbeat_seq == observed_seq
+        && rec.record_revision == observed_revision
+        && elapsed_ms >= u64::from(rec.orphan_after_ms);
+    if !due {
+        return Ok(Transition {
+            record: rec.clone(),
+            changed: false,
+        });
+    }
+    let mut next = rec.clone();
+    // SEAM-06 INV-LK-06: lost contact orphans a lock, never releases it; the counter and session are kept
+    next.state = WriterLockState::Orphaned;
+    next.state_changed_at = now;
+    next.record_revision = next_revision(rec.record_revision)?;
+    Ok(Transition {
+        record: next,
+        changed: true,
+    })
+}
+
+/// An owner `reconcile(reactivate)` request (§3.7, §3.11), already authorized (`nvstx:WriterLockReconcile`), with the
+/// presented old token opened and matched to the identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcileRequest<'a> {
+    /// The authenticated caller; must be the record's owner principal.
+    pub caller: PrincipalId,
+    /// The old token's payload (the lock's current owner, session and counter).
+    pub presented: &'a LockTokenPayload,
+    /// A fresh random session for the reactivated lock (the caller's CSPRNG).
+    pub session: LockSessionId,
+    /// The digest of the request's idempotency identity.
+    pub idempotency_key_digest: [u8; 32],
+    /// The namespace epoch read in this transaction; the reactivated lock is held under it.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The effective lock-policy generation read in this transaction.
+    pub lock_policy_generation: LockPolicyGeneration,
+    /// The ring key the new token will be sealed under.
+    pub token_key_generation: LockTokenKeyGeneration,
+    /// Informational.
+    pub now: UnixMillis,
+}
+
+/// Owner `reconcile(reactivate)` (§3.7 row "orphaned → reconcile reactivate", §3.11): an orphaned lock whose old token
+/// names its owner, session and counter becomes active again under a new session with counter + 1, so any pre-orphan
+/// in-flight I/O under the old counter is fenced. An active lock reconciled again by its owner with the same
+/// idempotency key is a replay (`changed == false`).
+///
+/// The caller orphans an active lock first ([`orphan`]) in the same transaction; this function never orphans. Resolving
+/// the old counter's in-doubt publications (§3.11) is owed with the PUT under a lock (slice 3 step 3): until then no
+/// publication runs under a lock token, so none can be in doubt.
+///
+/// # Errors
+/// `LK_LOCK_HELD` (an active lock, or another principal), `LK_FENCED` (a released lock, or a token of another kind,
+/// owner, session, counter or epoch), `LK_LOCK_RECOVERY_BLOCKED` (not served yet), and `LK_UNSUPPORTED_RECORD` for an
+/// unknown record or an exhausted counter or revision.
+pub fn reconcile(
+    rec: &WriterLockRecord,
+    req: &ReconcileRequest<'_>,
+) -> Result<Transition, LkRefusal> {
+    check_format(rec)?;
+    match rec.state {
+        WriterLockState::Orphaned => {}
+        WriterLockState::Active => {
+            let replay = rec.kind == LockKind::Workflow
+                && rec.owner_principal == req.caller
+                && rec.idempotency.iter().any(|e| {
+                    e.op == LockAction::Reconcile && e.key_digest == req.idempotency_key_digest
+                });
+            if replay {
+                return Ok(Transition {
+                    record: rec.clone(),
+                    changed: false,
+                });
+            }
+            // SEAM-06 INV-LK-07: an active lock is not reconciled; it is held by its session
+            return Err(LkRefusal::LockHeld);
+        }
+        WriterLockState::RecoveryBlocked => return Err(LkRefusal::LockRecoveryBlocked),
+        // a released lock is gone for its old token (§3.9 row 4)
+        WriterLockState::Released => return Err(LkRefusal::Fenced),
+        WriterLockState::Unknown(_) => return Err(LkRefusal::UnsupportedRecord),
+    }
+    match_owner(rec, req.presented, req.caller)?;
+    // SEAM-06 INV-LK-37: the old token names the epoch the lock was held under, compared by equality
+    if req.presented.namespace_epoch != rec.acquired_epoch {
+        return Err(LkRefusal::Fenced);
+    }
+    // SEAM-06 INV-LK-03: reactivate is counter + 1, checked, never wrapping
+    let counter = rec
+        .fencing_counter
+        .get()
+        .checked_add(1)
+        .and_then(FencingCounter::new)
+        .ok_or(LkRefusal::UnsupportedRecord)?;
+    let mut next = rec.clone();
+    // SEAM-06 INV-LK-07: only reconcile reactivates, with a new counter and a new session
+    next.state = WriterLockState::Active;
+    next.owner_session = req.session;
+    next.fencing_counter = counter;
+    next.acquired_epoch = req.namespace_epoch;
+    next.lock_policy_generation = req.lock_policy_generation;
+    next.token_key_generation = req.token_key_generation;
+    next.heartbeat_seq = 0;
+    next.last_heartbeat_at = req.now;
+    next.state_changed_at = req.now;
+    // a new session starts a new replay window: no earlier key replays it
+    next.idempotency = vec![IdempotencyEntry {
+        key_digest: req.idempotency_key_digest,
+        op: LockAction::Reconcile,
+    }];
+    next.record_revision = next_revision(rec.record_revision)?;
+    Ok(Transition {
+        record: next,
+        changed: true,
+    })
+}
+
+/// `administrative-break(expected_counter, reason)` of an orphaned lock (§3.7 row "orphaned → administrative-break",
+/// §3.11): released, counter + 1. The caller has the decision's `nvstx:WriterLockBreak` grant (never the owner-only
+/// evaluator's) and records the reason in the audit event; this function checks only the lock's state and the counter.
+///
+/// The caller orphans an active lock first ([`orphan`]) in the same transaction; an active lock is never broken here.
+///
+/// # Errors
+/// `LK_LOCK_HELD` (an active lock), `LK_FENCED` (a released lock, or `expected_counter` not the record's counter),
+/// `LK_LOCK_RECOVERY_BLOCKED` (not served yet), and `LK_UNSUPPORTED_RECORD` for an unknown record or an exhausted
+/// counter or revision.
+pub fn break_lock(
+    rec: &WriterLockRecord,
+    expected_counter: u64,
+    now: UnixMillis,
+) -> Result<Transition, LkRefusal> {
+    check_format(rec)?;
+    match rec.state {
+        WriterLockState::Orphaned => {}
+        WriterLockState::Active => return Err(LkRefusal::LockHeld),
+        WriterLockState::RecoveryBlocked => return Err(LkRefusal::LockRecoveryBlocked),
+        WriterLockState::Released => return Err(LkRefusal::Fenced),
+        WriterLockState::Unknown(_) => return Err(LkRefusal::UnsupportedRecord),
+    }
+    // SEAM-06 INV-LK-08: a break names the counter it breaks; another incarnation of the lock is fenced
+    if expected_counter != rec.fencing_counter.get() {
+        return Err(LkRefusal::Fenced);
+    }
+    // SEAM-06 INV-LK-03: a break is counter + 1, so the broken owner's token and in-flight I/O are fenced
+    let counter = rec
+        .fencing_counter
+        .get()
+        .checked_add(1)
+        .and_then(FencingCounter::new)
+        .ok_or(LkRefusal::UnsupportedRecord)?;
+    let mut next = rec.clone();
+    next.state = WriterLockState::Released;
+    next.fencing_counter = counter;
     next.state_changed_at = now;
     next.record_revision = next_revision(rec.record_revision)?;
     Ok(Transition {

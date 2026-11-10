@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use nv_stx_auth::capability::{
     CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderContext, Refusal, RequestFacts,
-    SeenTable, SessionCapKey, VerifiedCapability, device_context_digest, guard_digest, verify,
+    SeenTable, SessionCapKey, VerifiedCapability, WriterLockBodyClaim, WriterLockCurrencyCheck,
+    WriterLockRequestFacts, device_context_digest, guard_digest, verify, verify_writer_lock,
 };
 use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::Deadline;
 use nv_stx_kernel::authority::capability::{
     BucketIssueRequest, HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm,
-    issue, issue_bucket_admin, op,
+    WriterLockIssue, issue, issue_bucket_admin, issue_writer_lock, op,
 };
 use nv_stx_kernel::authority::{
     AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
@@ -2799,6 +2800,180 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         assert!(
             issue_delete(&ctx, &as_action(own), b"").is_ok(),
             "the {own} acceptance for its own context"
+        );
+    }
+}
+
+// ---- S4.6 slice 3: kind 15 issuance for WriterLockReconcile (61) and WriterLockBreak (62) ----
+
+const FP_OLD: [u8; 32] = [0xA1; 32];
+
+/// Issues a kind 15 token for `ctx` under an acceptance of `action` (the sealed test constructor stands in for the
+/// decision of an evaluator: for a break, a selected evaluator that grants `nvstx:WriterLockBreak` at bucket scope; the
+/// owner-only evaluator never does, CT-AUZ-64 in nv-stx-auth's `decision` tests).
+fn lock_issue(
+    ctx: &RequestContext,
+    action: &str,
+    token_fp: Option<[u8; 32]>,
+    expected: Option<u64>,
+) -> Result<IssuedCapability, AuthError> {
+    let accepted = AcceptedDecision::for_test(
+        guards(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(ctx)),
+        action.parse().unwrap(),
+    );
+    let authority = authority_in(*ctx.scope());
+    issue_writer_lock(
+        &WriterLockIssue {
+            ctx,
+            accepted: &accepted,
+            authority: &authority,
+            token_fp,
+            expected_fencing_counter: expected,
+            holder: holder(),
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+struct LockCurrent;
+
+impl WriterLockCurrencyCheck for LockCurrent {
+    fn is_current(&self, _: &CapHeader, _: &WriterLockBodyClaim) -> Result<bool, AuthError> {
+        Ok(true)
+    }
+    fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+}
+
+/// The holder's steps 1-7 for a lock request on this fixture's bucket and key.
+fn lock_at_holder(
+    token: &[u8],
+    operation: OperationCode,
+    token_fp: Option<&[u8; 32]>,
+    expected: Option<u64>,
+) -> Result<WriterLockBodyClaim, Refusal> {
+    let key = session_key();
+    verify_writer_lock(
+        token,
+        &HolderContext {
+            key: &key,
+            instance: InstanceRef {
+                id: tid(40),
+                generation: InstanceGeneration::new(3).unwrap(),
+            },
+            device_context_digest: device(),
+            now_ns: 1_000,
+            trusted_now_ms: None,
+        },
+        &WriterLockRequestFacts {
+            scope: &ns(NS),
+            bucket: &tid(3),
+            key: KEY,
+            operation,
+            token_fp,
+            expected_fencing_counter: expected,
+        },
+        &LockCurrent,
+        &mut SeenTable::new(16),
+    )
+    .map(|v| v.body().clone())
+}
+
+/// ALLOW: a break granted by a selected evaluator (`nvstx:WriterLockBreak`) issues a token binding no fingerprint and
+/// the expected counter, and it verifies at its holder for exactly that counter. DENY: the holder with a stale counter;
+/// issuance without a counter, with 0, with a fingerprint, or under an acceptance of another action (a reconcile's).
+#[test]
+fn ct_auz_68_a_break_token_needs_the_break_grant_and_binds_its_expected_counter() {
+    let ctx = Spec::new(op::WRITER_LOCK_BREAK, AccessClass::Write).unresolved();
+    let t = lock_issue(&ctx, "nvstx:WriterLockBreak", None, Some(5)).unwrap();
+    let body = lock_at_holder(t.token(), op::WRITER_LOCK_BREAK, None, Some(5)).unwrap();
+    assert_eq!(body.binding.expected_fencing_counter, Some(5));
+    assert_eq!(body.binding.token_fp, None);
+    assert_eq!(body.binding.key, KEY);
+    assert_eq!(body.principal, ctx.principal().principal);
+    assert_eq!(
+        lock_at_holder(t.token(), op::WRITER_LOCK_BREAK, None, Some(4))
+            .unwrap_err()
+            .error,
+        AuthError::CapabilityInvalid,
+        "a stale expected counter"
+    );
+    for (action, fp, expected, why) in [
+        ("nvstx:WriterLockBreak", None, None, "no counter"),
+        ("nvstx:WriterLockBreak", None, Some(0), "counter 0"),
+        (
+            "nvstx:WriterLockBreak",
+            Some(FP_OLD),
+            Some(5),
+            "a fingerprint",
+        ),
+        (
+            "nvstx:WriterLockReconcile",
+            None,
+            Some(5),
+            "a reconcile acceptance",
+        ),
+    ] {
+        assert_eq!(
+            lock_issue(&ctx, action, fp, expected).map(|_| ()),
+            Err(AuthError::CapabilityInvalid),
+            "{why}"
+        );
+    }
+}
+
+/// ALLOW: an owner's reconcile (`nvstx:WriterLockReconcile`) issues a token binding the old token's fingerprint and no
+/// counter, verifying for exactly that token. DENY: issuance without the fingerprint, with a counter, or under an
+/// acceptance of another action (a heartbeat's); the holder presenting another token.
+#[test]
+fn ct_auz_68_a_reconcile_token_binds_the_old_tokens_fingerprint() {
+    let ctx = Spec::new(op::WRITER_LOCK_RECONCILE, AccessClass::Write).unresolved();
+    let t = lock_issue(&ctx, "nvstx:WriterLockReconcile", Some(FP_OLD), None).unwrap();
+    let body = lock_at_holder(t.token(), op::WRITER_LOCK_RECONCILE, Some(&FP_OLD), None).unwrap();
+    assert_eq!(body.binding.token_fp, Some(FP_OLD));
+    assert_eq!(body.binding.expected_fencing_counter, None);
+    assert_eq!(
+        lock_at_holder(
+            t.token(),
+            op::WRITER_LOCK_RECONCILE,
+            Some(&[0xB2; 32]),
+            None
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "another token's fingerprint"
+    );
+    for (action, fp, expected, why) in [
+        ("nvstx:WriterLockReconcile", None, None, "no fingerprint"),
+        (
+            "nvstx:WriterLockReconcile",
+            Some(FP_OLD),
+            Some(5),
+            "a counter",
+        ),
+        (
+            "nvstx:WriterLockHeartbeat",
+            Some(FP_OLD),
+            None,
+            "a heartbeat acceptance",
+        ),
+    ] {
+        assert_eq!(
+            lock_issue(&ctx, action, fp, expected).map(|_| ()),
+            Err(AuthError::CapabilityInvalid),
+            "{why}"
         );
     }
 }

@@ -1527,26 +1527,164 @@ fn normalized_signed(
     a.normalize(&p, &evidence(PayloadMode::Unsigned))
 }
 
-/// SEAM-07 §3.17 L1315 and §3.19: the 0.3 operation model has no field to carry a writer-lock token or the
-/// processing-state opt-in to the kernel. DENY: a signed `x-nv-stx-lock-token` on a PUT and a signed
-/// `x-nv-stx-processing-state` on a GET are `501`, never dropped. PRESERVE: the same signed requests without them.
+/// SEAM-07 §3.19: the 0.3 operation model has no field to carry the processing-state opt-in to the kernel. DENY: a
+/// signed `x-nv-stx-processing-state` on a GET is `501`, never dropped. PRESERVE: the same signed GET without it. (The
+/// writer-lock token, refused on a PUT here until S4.6 slice 3, is carried on a whole PutObject since: the next test.)
 #[test]
-fn ct_s3_49_signed_lock_token_and_processing_state_are_501() {
-    for (method, name, value) in [
-        ("PUT", "x-nv-stx-lock-token", "opaque-token"),
-        ("GET", "x-nv-stx-processing-state", "include"),
-    ] {
-        let e = normalized_signed(method, &[(name, value)]).unwrap_err();
-        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{method} {name}");
-        assert_eq!(
-            rendered(&e),
-            (501, "NotImplemented".into()),
-            "{method} {name}"
-        );
-        assert!(
-            normalized_signed(method, &[]).is_ok(),
-            "{method} without {name}"
-        );
+fn ct_s3_49_signed_processing_state_on_a_get_is_501() {
+    let (method, name, value) = ("GET", "x-nv-stx-processing-state", "include");
+    let e = normalized_signed(method, &[(name, value)]).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{method} {name}");
+    assert_eq!(
+        rendered(&e),
+        (501, "NotImplemented".into()),
+        "{method} {name}"
+    );
+    assert!(
+        normalized_signed(method, &[]).is_ok(),
+        "{method} without {name}"
+    );
+}
+
+/// S4.6 slice 3 (SEAM-07 §3.17 L1315, SEAM-06 §3.8 step 1). ALLOW: a signed `x-nv-stx-lock-token` on a whole PutObject
+/// classifies as PutObject, normalizes, and `put_lock_token` hands the lb its text. PRESERVE: the PUT without one
+/// carries none. DENY: the same signed token on every other mutation is `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`)
+/// until it is served there, never ignored (INV-S3-22): UploadPart, CreateMultipartUpload, CompleteMultipartUpload,
+/// AbortMultipartUpload and DeleteObject through `normalize`; CopyObject, UploadPartCopy, PutObjectTagging and
+/// DeleteObjectTagging through their head checks. Each DENY is paired with the same request without the token.
+#[test]
+fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
+    use nv_stx_cp_021_s3::adapter::{
+        copy_object_args, delete_object_tagging_args, put_lock_token, put_object_tagging_args,
+        upload_part_copy_args,
+    };
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    const TOKEN: (&str, &str) = ("x-nv-stx-lock-token", "opaque-token");
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let ev = evidence(PayloadMode::Unsigned);
+    let head = |method: &'static str, query: &str, extra: &[(&str, &str)]| {
+        wire(
+            &signed_with(
+                method,
+                "ep",
+                "/bk1/k",
+                query,
+                extra,
+                Payload::Unsigned,
+                "s3",
+                "us-east-1",
+            )
+            .0,
+        )
+    };
+    let without = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        extra.iter().copied().filter(|h| *h != TOKEN).collect()
+    };
+    // ALLOW
+    let w = head("PUT", "", &[("content-length", "5"), TOKEN]);
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert_eq!(p.op(), S3OperationId::PutObject);
+    assert!(matches!(
+        a.normalize(&p, &ev).unwrap().args,
+        OperationArgs::PutObject(_)
+    ));
+    assert_eq!(put_lock_token(&p).unwrap().as_deref(), Some("opaque-token"));
+    // PRESERVE
+    let w = head("PUT", "", &[("content-length", "5")]);
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert!(a.normalize(&p, &ev).is_ok());
+    assert_eq!(put_lock_token(&p).unwrap(), None);
+    // DENY through normalize
+    let part = format!("partNumber=7&{UP}");
+    type Headers<'h> = &'h [(&'static str, &'static str)];
+    let normalized_ops: [(&'static str, &str, Headers<'_>, S3OperationId); 5] = [
+        (
+            "PUT",
+            part.as_str(),
+            &[("content-length", "5"), TOKEN],
+            S3OperationId::UploadPart,
+        ),
+        (
+            "POST",
+            "uploads",
+            &[TOKEN],
+            S3OperationId::CreateMultipartUpload,
+        ),
+        (
+            "POST",
+            UP,
+            &[("content-length", "100"), TOKEN],
+            S3OperationId::CompleteMultipartUpload,
+        ),
+        ("DELETE", UP, &[TOKEN], S3OperationId::AbortMultipartUpload),
+        ("DELETE", "", &[TOKEN], S3OperationId::DeleteObject),
+    ];
+    for (method, query, extra, op) in normalized_ops {
+        let w = head(method, query, extra);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert_eq!(p.op(), op);
+        let e = a.normalize(&p, &ev).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{op:?}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{op:?}");
+        let w = head(method, query, &without(extra));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(a.normalize(&p, &ev).is_ok(), "{op:?} without the token");
+    }
+    // DENY through the head checks of the operations the lb answers without normalizing
+    type Check = fn(&ParsedRequest<'_>) -> Result<(), S3Error>;
+    let copy: Check = |p| copy_object_args(p).map(drop);
+    let part_copy: Check = |p| upload_part_copy_args(p).map(drop);
+    let put_tags: Check = |p| put_object_tagging_args(p).map(drop);
+    let delete_tags: Check = delete_object_tagging_args;
+    let checked: [(&'static str, &str, Headers<'_>, S3OperationId, Check); 4] = [
+        (
+            "PUT",
+            "",
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/bk1/src"),
+                TOKEN,
+            ],
+            S3OperationId::CopyObject,
+            copy,
+        ),
+        (
+            "PUT",
+            part.as_str(),
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/bk1/src"),
+                TOKEN,
+            ],
+            S3OperationId::UploadPartCopy,
+            part_copy,
+        ),
+        (
+            "PUT",
+            "tagging",
+            &[("content-length", "64"), TOKEN],
+            S3OperationId::PutObjectTagging,
+            put_tags,
+        ),
+        (
+            "DELETE",
+            "tagging",
+            &[TOKEN],
+            S3OperationId::DeleteObjectTagging,
+            delete_tags,
+        ),
+    ];
+    for (method, query, extra, op, check) in checked {
+        let w = head(method, query, extra);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert_eq!(p.op(), op);
+        let e = check(&p).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{op:?}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{op:?}");
+        let w = head(method, query, &without(extra));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(check(&p).is_ok(), "{op:?} without the token");
     }
 }
 

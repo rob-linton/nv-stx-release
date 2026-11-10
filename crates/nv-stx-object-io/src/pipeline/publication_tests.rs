@@ -132,6 +132,10 @@ pub(crate) struct MemTxn {
     store: Arc<Mutex<Store>>,
     scope: MetadataScope,
     ops: Vec<Op>,
+    /// S4.6 slice 3: each `Guard::WriterLockHeld` declared, as (encoded 0x0602 key, holder). Evaluated at commit, after
+    /// `before_commit`, against the rows as they then stand, as CP-019 evaluates it inside apply's one locked batch
+    /// (nv-stx5's condition), never from a read earlier in the attempt.
+    held: Vec<(Vec<u8>, nv_stx_metadata::records::writer_lock::LockHolder)>,
 }
 
 /// A §3.7b read snapshot of the double: the rows as committed when it opened, read through `snapshot_key` (as every
@@ -196,6 +200,7 @@ impl MetadataAuthority for Mem {
             store: self.0.clone(),
             scope: scope.clone(),
             ops: Vec::new(),
+            held: Vec::new(),
         })
     }
     async fn resolve(
@@ -367,6 +372,16 @@ impl GuardedTxn for MemTxn {
                     None => Ok(()),
                 }
             }
+            // S4.6 slice 3: declared now, evaluated at commit (see `held`)
+            Guard::WriterLockHeld {
+                bucket,
+                key,
+                holder,
+            } => {
+                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
+                self.held.push((k, holder));
+                Ok(())
+            }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
         }
     }
@@ -424,6 +439,21 @@ impl GuardedTxn for MemTxn {
             // as CP-019 reports it: outcome unknown, reconciled by the CommitId (SEAM-20 INV-ERR-13)
             let commit = marker.as_ref().unwrap().key().commit();
             return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
+        }
+        // S4.6 slice 3, as CP-019's `writer_lock_held`: the 0x0602 row as it stands now, absent → LK_FENCED, present →
+        // the record's own `held_refusal` (SEAM-06 §3.9 for the holder's path)
+        for (k, holder) in &self.held {
+            use nv_stx_metadata::records::writer_lock::{WriterLock, held_absent_refusal};
+            let refusal = match s.rows.get(k) {
+                None => Some(held_absent_refusal()),
+                Some((b, _)) => {
+                    <WriterLock as Record>::decode_body(b, <WriterLock as Record>::SCHEMA_VERSION)?
+                        .held_refusal(holder)
+                }
+            };
+            if let Some(code) = refusal {
+                return Err(refuse(code));
+            }
         }
         // every conditional write is checked first; any miss aborts the whole transaction
         for op in &self.ops {
@@ -788,6 +818,7 @@ impl Case {
             committed_event_id: None,
             gate: None,
             versioning: None,
+            writer: None,
         }
     }
 }
@@ -823,6 +854,7 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
         store: md.0.clone(),
         scope: scope(ctx),
         ops: vec![],
+        held: vec![],
     }
     .read::<R>(k)
     .unwrap()
@@ -1094,6 +1126,131 @@ fn a_writer_lock_refuses_the_put_of_its_key_by_state_and_a_released_one_admits_i
         let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
         assert_eq!(e.code(), code, "state {state}");
         assert_eq!(counts(&md).1, 0, "state {state}: nothing committed");
+    }
+}
+
+/// S4.6 slice 3 (SEAM-06 §3.9, the holder's path; nv-stx5's ruling): a PUT whose `writer` names the lock it holds
+/// declares `Guard::WriterLockHeld`, evaluated inside the commit's one locked batch (the double: at commit, after
+/// `before_commit`), never from a read earlier in the attempt. ALLOW: the Active record's own holder (counter, session,
+/// owner, epoch) commits. DENY, nothing published: a lock broken between the attempt's reads and its commit (same
+/// token) → `LK_FENCED`; an absent record → `LK_FENCED`; another counter or session → `LK_FENCED`; another owner or
+/// acquired epoch → `LK_LOCK_HELD`; an orphaned or recovery-blocked record → its own code. The PRESERVE of a no-token
+/// PUT on a locked key keeping SEAM-06's codes is `a_writer_lock_refuses_the_put_of_its_key_by_state_...` above.
+#[test]
+fn the_holders_put_commits_only_under_its_exact_active_lock() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
+    use nv_stx_types::generation::{FencingCounter, WriterFenceRef};
+    let ctx = context();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let lock_key = WriterLockKey {
+        bucket: head_key().bucket,
+        key: head_key().key,
+    }
+    .encode(&scope)
+    .unwrap();
+    let owner = *ctx.principal().principal.as_bytes();
+    let record = |state: u32, counter: u64, session: u8, owner: [u8; 16], epoch: u64| {
+        let lock = WriterLock {
+            format_version: 1,
+            kind: 1,
+            state,
+            owner_principal: owner.to_vec(),
+            owner_session: vec![session; 16],
+            fencing_counter: counter,
+            acquired_epoch: epoch,
+            lock_policy_generation: 1,
+            token_key_generation: 1,
+            ..WriterLock::default()
+        };
+        let mut body = Vec::new();
+        lock.encode_body(&mut body).unwrap();
+        body
+    };
+    let holder = HeldWriter {
+        fence: WriterFenceRef {
+            identity_digest: [0x1D; 32],
+            fencing_counter: FencingCounter::new(4).unwrap(),
+            session: nv_stx_types::id::LockSessionId::from_bytes([9; 16]).unwrap(),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        },
+        owner: ctx.principal().principal,
+    };
+    let with_lock = |body: Option<Vec<u8>>| {
+        let md = Mem::default();
+        seed_fence(&md, &ctx, &NamespaceFence::active(1));
+        if let Some(b) = body {
+            md.0.lock().unwrap().rows.insert(lock_key.clone(), (b, 1));
+        }
+        md
+    };
+    let held_put = |md: &Mem| {
+        let c = Case::new(0x11, 0x61, &[10]);
+        let mut req = c.req(&ctx);
+        req.writer = Some(holder);
+        block_on(publish_paced(md, &req, &TestPacer::new()))
+    };
+    // ALLOW: the exact Active holder
+    let md = with_lock(Some(record(1, 4, 9, owner, 1)));
+    held_put(&md).unwrap();
+    assert_eq!(counts(&md).2, 1, "published");
+    // DENY: broken between the attempt's reads and its commit, the same token presented (the breaker's counter + 1,
+    // released; or already re-acquired by another session)
+    for broken in [record(4, 5, 9, owner, 1), record(1, 6, 7, [8; 16], 1)] {
+        let md = with_lock(Some(record(1, 4, 9, owner, 1)));
+        let (k, b) = (lock_key.clone(), broken);
+        md.0.lock().unwrap().before_commit = Some(Box::new(move |_, rows: &mut Rows| {
+            rows.insert(k.clone(), (b.clone(), 2));
+        }));
+        let rows = md.0.lock().unwrap().rows.len();
+        let e = held_put(&md).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::lk::LK_FENCED);
+        assert_eq!(counts(&md).2, 0, "nothing published");
+        assert_eq!(md.0.lock().unwrap().rows.len(), rows, "nothing written");
+    }
+    // DENY: every other mismatch, by its §3.9 code
+    for (body, code, what) in [
+        (None, nv_stx_errors::lk::LK_FENCED, "absent"),
+        (
+            Some(record(1, 5, 9, owner, 1)),
+            nv_stx_errors::lk::LK_FENCED,
+            "other counter",
+        ),
+        (
+            Some(record(1, 4, 7, owner, 1)),
+            nv_stx_errors::lk::LK_FENCED,
+            "other session",
+        ),
+        (
+            Some(record(1, 4, 9, [8; 16], 1)),
+            nv_stx_errors::lk::LK_LOCK_HELD,
+            "other owner",
+        ),
+        (
+            Some(record(1, 4, 9, owner, 2)),
+            nv_stx_errors::lk::LK_LOCK_HELD,
+            "other epoch",
+        ),
+        (
+            Some(record(2, 4, 9, owner, 1)),
+            nv_stx_errors::lk::LK_LOCK_ORPHANED,
+            "orphaned",
+        ),
+        (
+            Some(record(3, 4, 9, owner, 1)),
+            nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED,
+            "recovery-blocked",
+        ),
+    ] {
+        let md = with_lock(body);
+        let rows = md.0.lock().unwrap().rows.len();
+        let e = held_put(&md).unwrap_err();
+        assert_eq!(e.code(), code, "{what}");
+        assert_eq!(counts(&md).2, 0, "{what}: nothing published");
+        assert_eq!(
+            md.0.lock().unwrap().rows.len(),
+            rows,
+            "{what}: nothing written"
+        );
     }
 }
 
