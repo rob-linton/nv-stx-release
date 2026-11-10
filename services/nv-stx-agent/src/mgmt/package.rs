@@ -1470,7 +1470,7 @@ impl PackageHost {
                 pid: *pid,
             },
             CoreAsk::Plan { by, .. } | CoreAsk::Start { by, .. } => {
-                super::upgrade_audit::Asker::Route(*by)
+                super::upgrade_audit::Asker::Route(by)
             }
         };
         let (digest, planned, queue, starting) = match ask {
