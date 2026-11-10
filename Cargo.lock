@@ -2545,8 +2545,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-cp-022-kms-adapters",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-kernel",
@@ -2554,6 +2556,7 @@ dependencies = [
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
  "nv-stx-locks",
+ "nv-stx-mgmt-api",
  "nv-stx-net",
  "nv-stx-runtime",
  "nv-stx-telemetry",
@@ -2584,6 +2587,8 @@ name = "nv-stx-kms-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-auth",
+ "nv-stx-dcbor",
  "nv-stx-identity",
  "nv-stx-kms-proto",
  "nv-stx-locks",
@@ -2591,6 +2596,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-types",
  "openraft",
+ "prost 0.14.4",
  "redb",
  "rustix",
  "rustls",
