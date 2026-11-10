@@ -851,7 +851,16 @@ async fn route<S: AsyncRead + Unpin>(
     if let Some(p) = jobs::path(&head.target) {
         return match (head.method.as_str(), p) {
             ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
-                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Ok(key) => {
+                    jobs::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
                 Err(code) => Answer::Problem(code, None),
             },
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
@@ -933,8 +942,19 @@ async fn route<S: AsyncRead + Unpin>(
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
         .filter(|r| !r.is_empty());
+    // `S/audit`'s request_id lookup: the bare path (no query, refused by the handler) or the path and a query
+    let audit_query = head.target.strip_prefix(audit::AUDIT_PATH).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('?')
+        }
+    });
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("GET", _) if audit_query.is_some() => {
+            audit::lookup(audit_query.unwrap_or_default(), console)
+        }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
             change_password(&body, &session, source.clone(), console).await
