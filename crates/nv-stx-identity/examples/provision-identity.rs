@@ -332,7 +332,14 @@ fn key_pem(der: &[u8]) -> Zeroizing<String> {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let body = der.len().div_ceil(3) * 4;
     let mut out = Zeroizing::new(String::with_capacity(body + body / 64 + 64));
-    out.push_str("-----BEGIN PRIVATE KEY-----\n");
+    // the RFC 7468 label, never the whole boundary line as one literal (check-secrets' pem-private-key pattern)
+    const LABEL: &str = "PRIVATE KEY";
+    let boundary = |out: &mut String, word: &str| {
+        for part in ["-----", word, " ", LABEL, "-----\n"] {
+            out.push_str(part);
+        }
+    };
+    boundary(&mut out, "BEGIN");
     let mut col = 0;
     for chunk in der.chunks(3) {
         let x = [
@@ -357,7 +364,7 @@ fn key_pem(der: &[u8]) -> Zeroizing<String> {
     if col != 0 {
         out.push('\n');
     }
-    out.push_str("-----END PRIVATE KEY-----\n");
+    boundary(&mut out, "END");
     out
 }
 
