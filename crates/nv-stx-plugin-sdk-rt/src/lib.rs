@@ -2,7 +2,11 @@
 //! §3.1: "nvwk/1 client, worker main, abort-on-panic hook").
 //!
 //! Skeleton created by WP-M0-02; WP-M0-15 slice 2 adds the worker side of the worker RPC: the frame header, the
-//! protobuf bodies, the session loop, the panic policy and the adoption of fd 3. It works on wire types only. The
+//! protobuf bodies, the session loop, the panic policy and the adoption of fd 3; WP-D2-02 slice 3 adds `host`, the
+//! synchronous host-call link of a running handler (`HOST_CALL`/`HOST_RESULT`, method `log`), slice 4 `config`,
+//! the binding's settings from `HELLO_ACK`, which that link exposes to the handler, and slice 5 the binding state
+//! methods and the invocation's correlation on the same link. It works on wire types
+//! only. The
 //! author-facing contexts and `Decision` live in `nv-stx-plugin-sdk`, whose `#[hook]` expansion adapts them. It
 //! depends on no first-party crate (`layers.toml` L5p). Interim prototype until the Gate B2 freeze (SEAM-16 §9 M0).
 #![deny(unsafe_code)]
@@ -13,7 +17,9 @@ pub const SEAM_VERSION: &str = "1.0";
 /// The `nvwk` RPC version this runtime speaks.
 pub const RPC_VERSION: u16 = 1;
 
+pub mod config;
 pub mod frame;
+pub mod host;
 pub mod panic;
 pub mod proto;
 pub mod session;
@@ -24,8 +30,10 @@ pub mod generated;
 
 use std::process::ExitCode;
 
-/// A metadata gate on the wire: request metadata in, decision out. `#[hook]` generates one per handler.
-pub type WireHookFn = fn(&proto::MetadataInput) -> proto::Decision;
+/// A metadata gate on the wire: request metadata in, a `Decision` or a typed error out (WP-D2-02 slice 6: a decision
+/// code outside the SDK's syntax is an author error, never a `Decision` without its code). `#[hook]` generates one per
+/// handler.
+pub type WireHookFn = fn(&proto::MetadataInput) -> proto::hook_result::Result;
 
 /// An `object.committed` observer on the wire: the committed object in, `Ok` (an `Ack`) or a typed error out.
 pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerError>;
@@ -69,7 +77,7 @@ pub fn main_with(hooks: &[HookEntry], entry: &str) -> ExitCode {
         features: 0,
         features_required: 0,
     };
-    match session::run(&sock, hooks, &cfg) {
+    match session::run(sock, hooks, &cfg) {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

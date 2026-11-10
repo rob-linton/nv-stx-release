@@ -99,6 +99,7 @@ fn start(msgs: Vec<Vec<u8>>) -> (Result<BrokerSession<Tx>, StartFailure>, Rc<Ref
         pinned_digest: [0x22; 32],
         launched_digest: [0x22; 32],
         spawn_nonce: [0x11; 32],
+        config: Default::default(),
     };
     (
         BrokerSession::start(Tx(Rc::clone(&s)), &offer, Duration::from_secs(5), &PEER),
@@ -191,6 +192,7 @@ fn deny(e: &BTreeLike) -> Vec<u8> {
             result: Some(bp::hook_result::Result::Decision(bp::Decision {
                 kind: bp::decision::Kind::Deny as i32,
                 reason: "dataset-id metadata is required".into(),
+                code: String::new(),
             })),
         }),
         extensions: Default::default(),
@@ -278,7 +280,8 @@ fn ct_ext_84_paired_positive_a_message_at_the_cap_is_read() {
     assert_eq!(
         invoke(&mut s),
         Ok(GateOutcome::Deny {
-            reason: BoundedReason::new("dataset-id metadata is required")
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
         })
     );
     assert!(!s.is_closed());
@@ -316,6 +319,79 @@ fn ct_ext_84_a_critical_entry_within_the_cap_is_still_refused() {
     let mut s = r.unwrap();
     assert_eq!(invoke(&mut s), Err(ExtError::WorkerCrashed));
     assert!(s.is_closed());
+}
+
+/// WP-D2-02 slice 3: a `HOST_CALL` is a worker message like the others. DENY: 17 entries are refused by the reader and,
+/// during an invocation, as a protocol violation. PRESERVE: 16 entries are read, and the call is answered (here
+/// `EXT_CAPABILITY_DENIED`, the default empty host policy) while the invocation goes on to its result.
+#[test]
+fn ct_ext_84_a_host_call_over_the_cap_is_refused() {
+    let call = |e: &BTreeLike| {
+        let mut m = bp::HostCall {
+            invocation_id: vec![1, 2, 3, 4],
+            method: 0x000B,
+            args: Vec::new(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        m.extend_from_slice(&e.bytes());
+        m
+    };
+    assert_eq!(
+        recv::read_host_call(&call(&ext(CAP + 1, false, None))),
+        Err(ReadError::TooManyExtensions)
+    );
+    assert_eq!(
+        recv::read_host_call(&call(&ext(CAP + 1, true, None))),
+        Err(ReadError::TooManyExtensions)
+    );
+    let at_cap = call(&ext(CAP, false, None));
+    let v = recv::read_host_call(&at_cap).unwrap();
+    assert_eq!(
+        (v.invocation_id, v.method, v.unknown_critical),
+        (&[1u8, 2, 3, 4][..], 0x000B, false)
+    );
+    let ctx = || bp::InvocationContext {
+        invocation_id: vec![1, 2, 3, 4],
+        ..Default::default()
+    };
+    let md = HookId::from_name("put.admit").unwrap();
+    // DENY through the session
+    let (r, sc) = start(vec![
+        frame(FrameType::Hello, 0, &hello(&ext(0, false, None))),
+        frame(FrameType::HostCall, 2, &call(&ext(CAP + 1, false, None))),
+    ]);
+    let mut s = r.unwrap();
+    let got = s.invoke(
+        md,
+        ctx(),
+        bp::MetadataInput::default(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(got, Err(ExtError::WorkerCrashed));
+    assert!(s.is_closed());
+    assert_eq!(sent_types(&sc).last(), Some(&FrameType::SessionError));
+    // PRESERVE: at the cap the call is answered and the invocation's DENY still arrives
+    let (r, sc) = start(vec![
+        frame(FrameType::Hello, 0, &hello(&ext(0, false, None))),
+        frame(FrameType::HostCall, 2, &at_cap),
+        frame(FrameType::InvokeResult, 1, &deny(&ext(0, false, None))),
+    ]);
+    let mut s = r.unwrap();
+    let got = s.invoke(
+        md,
+        ctx(),
+        bp::MetadataInput::default(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        got,
+        Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
+        })
+    );
+    assert!(sent_types(&sc).contains(&FrameType::HostResult));
 }
 
 #[test]
@@ -741,4 +817,94 @@ fn ct_ext_84_the_reader_reads_as_prost_does() {
         recv::read_invoke_result(&over).map(|_| ()),
         Err(ReadError::TooManyExtensions)
     );
+}
+
+/// The args of `host-call-emit-metric.hex` (WP-D2-02 slice 7): the gauge `queue_depth`, -5, kind 2.
+const EMIT_METRIC_GOLDEN: [u8; 17] = [
+    0x0A, 0x0B, b'q', b'u', b'e', b'u', b'e', b'_', b'd', b'e', b'p', b't', b'h', 0x10, 0x09, 0x18,
+    0x02,
+];
+
+/// WP-D2-02 slice 7: `EmitMetricArgs` is read in place as prost decodes it, and allocates nothing. The `sint64` value
+/// is zigzag-decoded at its edges (0, -1, 1, i64::MIN, i64::MAX), and the reader refuses what prost refuses: a wrong
+/// wire type, a name that is not UTF-8, a length past the end. A critical extension is read as prost reads it.
+#[test]
+fn ct_ext_84_emit_metric_args_read_as_prost_and_allocate_nothing() {
+    let zz = |v: i64| -> Vec<u8> {
+        let mut n = ((v << 1) ^ (v >> 63)) as u64;
+        let mut out = vec![0x10];
+        loop {
+            let b = (n & 0x7F) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    };
+    let mut bodies: Vec<(String, Vec<u8>)> =
+        vec![("golden".to_owned(), EMIT_METRIC_GOLDEN.to_vec())];
+    for v in [0, -1, 1, i64::MIN, i64::MAX, -5, 3] {
+        bodies.push((
+            format!("value {v}"),
+            [vec![0x0A, 0x01, b'r'], zz(v), vec![0x18, 0x01]].concat(),
+        ));
+    }
+    for (name, b) in [
+        (
+            "duplicate value: last wins",
+            [EMIT_METRIC_GOLDEN.to_vec(), zz(7)].concat(),
+        ),
+        (
+            "kind keeps the low 32 bits",
+            [
+                EMIT_METRIC_GOLDEN.to_vec(),
+                vec![0x18, 0x81, 0x80, 0x80, 0x80, 0x10],
+            ]
+            .concat(),
+        ),
+        ("value with a wrong wire type", vec![0x12, 0x00]),
+        ("name not UTF-8", vec![0x0A, 0x01, 0xFF]),
+        ("length past the end", vec![0x0A, 0x05, b'a']),
+        (
+            "unknown field skipped",
+            [EMIT_METRIC_GOLDEN.to_vec(), vec![0x48, 0x01]].concat(),
+        ),
+        (
+            "a critical extension",
+            [EMIT_METRIC_GOLDEN.to_vec(), ext(1, false, Some(0)).bytes()].concat(),
+        ),
+    ] {
+        bodies.push((name.to_owned(), b));
+    }
+    for (name, b) in &bodies {
+        let p = bp::EmitMetricArgs::decode(b.as_slice());
+        let (r, s) = count(|| recv::read_emit_metric_args(b));
+        assert_eq!((s.allocs, s.reallocs, s.bytes), (0, 0, 0), "{name}");
+        match (&p, &r) {
+            (Err(_), Err(ReadError::Malformed)) => {}
+            (Ok(m), Ok(v)) => {
+                assert_eq!(
+                    (v.name, v.value, v.kind),
+                    (m.name.as_str(), m.value, m.kind),
+                    "{name}"
+                );
+                assert_eq!(
+                    v.unknown_critical,
+                    has_unknown_critical(&m.extensions),
+                    "{name}"
+                );
+            }
+            (p, r) => panic!("{name}: prost {p:?}, reader {r:?}"),
+        }
+    }
+    // the golden and the edges read as their values (an oracle beside prost: the fixture's annotation)
+    let g = recv::read_emit_metric_args(&EMIT_METRIC_GOLDEN).unwrap();
+    assert_eq!(
+        (g.name, g.value, g.kind, g.unknown_critical),
+        ("queue_depth", -5, 2, false)
+    );
+    let min = recv::read_emit_metric_args(&bodies[4].1).unwrap();
+    assert_eq!(min.value, i64::MIN, "{}", bodies[4].0);
 }

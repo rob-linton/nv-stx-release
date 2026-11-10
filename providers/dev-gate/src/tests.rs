@@ -65,6 +65,7 @@ fn dataset_rule(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     } else {
         GateOutcome::Deny {
             reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None,
         }
     };
     dev_gate::encode_reply(&outcome).map_err(|_| "EXT_PROVIDER_UNAVAILABLE")

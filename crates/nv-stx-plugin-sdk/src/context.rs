@@ -1,23 +1,131 @@
 //! What a metadata gate and an `object.committed` observer see (SEAM-16 §3.9 "Input"; INV-EXT-32: no body handle).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use nv_stx_plugin_sdk_rt::config::{self as rt_config, BindingSettings};
+use nv_stx_plugin_sdk_rt::host::{self as rt_host, CORRELATION_LEN};
 use nv_stx_plugin_sdk_rt::proto;
+
+use crate::host::{self, BindingKey, HostError, Level};
+
+/// The binding's settings every context offers (WP-D2-02 slice 4; SEAM-16 §3.13, §3.16, INV-EXT-45). The runtime
+/// fills them from the session's `HELLO_ACK`; a context built with `::new` (a unit-test fixture) has `{}` and the
+/// SHA-256 of `{}`.
+macro_rules! config_methods {
+    () => {
+        /// The binding's validated settings as canonical JSON (RFC 8785, JCS), or `{}` for a configless package.
+        /// Parse them with the JSON crate of your choice; a typed form arrives with the SDK's `#[config]`.
+        pub fn config_json(&self) -> &str {
+            self.config.json()
+        }
+
+        /// SHA-256 of [`Self::config_json`]'s bytes: the `config_digest` the broker's receipts carry.
+        pub fn config_digest(&self) -> [u8; 32] {
+            self.config.digest()
+        }
+    };
+}
+
+/// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`; slice 5: binding state and the
+/// correlation key; slice 7: metrics). They reach the host only while the runtime runs this handler; on a context built
+/// with `::new` (a
+/// unit-test fixture) they return `Err` with code `no_invocation` and send nothing.
+macro_rules! host_methods {
+    () => {
+        /// This binding's version and value of `key` (method 0x0006, capability `state.private`), or `None` when the
+        /// key is absent. Versions start at 1 and grow by 1 on each successful exchange. `Err` when the binding does
+        /// not grant `state.private` (`EXT_CAPABILITY_DENIED`), past 64 state calls in this invocation
+        /// (`EXT_WORKER_RESOURCE_EXCEEDED`), when the host keeps no state for this binding (`EXT_UNSUPPORTED`), or
+        /// outside a running handler (`no_invocation`).
+        pub fn state_get(&self, key: &BindingKey) -> Result<Option<(u64, Vec<u8>)>, HostError> {
+            host::state_get(key)
+        }
+
+        /// Stores `value` (at most 61,440 bytes, 60 KiB) under `key` if the key's current version is `expected`, where `None` means
+        /// "only if the key is absent" (method 0x0007, capability `state.private`), and returns the new version: 1 for
+        /// a created key, the old version + 1 otherwise. When the version does not match, nothing is stored and the
+        /// error is [`crate::host::STATE_VERSION_MISMATCH`] with [`HostError::current_version`]. The other errors are
+        /// as for `state_get`, plus `EXT_WORKER_RESOURCE_EXCEEDED` for a value over 61,440 bytes or a new key past the
+        /// binding's state limits. A call at the value cap with a 256-byte key fits one control frame.
+        pub fn state_compare_exchange(
+            &self,
+            key: &BindingKey,
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<u64, HostError> {
+            host::state_compare_exchange(key, expected, value)
+        }
+
+        /// The key of the operation this invocation gates (WP-D2-02 slice 5): the 16 bytes of its SEAM-20
+        /// `ReconcileRef` ID, or `None` when the host sent none (and on a context built with `::new`). It is a
+        /// reconcile key, never a deduplication key: the parts of one upload share it, so state stored under it
+        /// collects what one operation's hooks saw. It is scoped to this binding: it names only this binding's state.
+        pub fn correlation_key(&self) -> Option<BindingKey> {
+            host::correlation_key(self.correlation)
+        }
+
+        /// Logs `message` at `level` through the host (method 0x000B, capability `log.emit`). The message is data,
+        /// never a format string, and is shown as untrusted plugin output. `Err` when the binding does not grant
+        /// `log.emit` (`EXT_CAPABILITY_DENIED`), when the record is over a bound or past 32 calls in this invocation
+        /// (`EXT_WORKER_RESOURCE_EXCEEDED`), or outside a running handler (`no_invocation`).
+        pub fn log(&self, level: Level, message: &str) -> Result<(), HostError> {
+            host::log(level, message, &[])
+        }
+
+        /// As [`Self::log`], with up to 16 `(key, value)` fields: key `[a-z][a-z0-9_]{0,31}`, value at most 256
+        /// bytes, no control characters, the whole record at most 4 KiB.
+        pub fn log_fields(
+            &self,
+            level: Level,
+            message: &str,
+            fields: &[(&str, &str)],
+        ) -> Result<(), HostError> {
+            host::log(level, message, fields)
+        }
+
+        /// Emits `value` for the metric `name` (method 0x000A, capability `metric.emit`; SEAM-16 §3.13's
+        /// `emit_metric`). It sends a gauge value, so `name` must be declared `kind = "gauge"` in the package's
+        /// `[[metrics]]`; use [`Self::emit_counter`] for a counter. Metrics are observability only: never billing,
+        /// never a decision. `Err` when the binding does not grant `metric.emit` or `name` is not declared
+        /// (`EXT_CAPABILITY_DENIED`), when the declaration's kind differs, past 64 metric calls in this invocation or
+        /// past the binding's 256 events per second (`EXT_WORKER_RESOURCE_EXCEEDED`), when the package declares no
+        /// metric (`EXT_UNSUPPORTED`), or outside a running handler (`no_invocation`). A name outside
+        /// `[a-z][a-z0-9_]{0,47}`, or starting with `nvstx_`, is refused before sending.
+        pub fn emit_metric(&self, name: &str, value: i64) -> Result<(), HostError> {
+            host::emit_gauge(name, value)
+        }
+
+        /// Sets the declared gauge `name` to `value` (any i64); the same call as [`Self::emit_metric`].
+        pub fn emit_gauge(&self, name: &str, value: i64) -> Result<(), HostError> {
+            host::emit_gauge(name, value)
+        }
+
+        /// Adds `delta` to the declared counter `name` (`kind = "counter"`). A delta over `i64::MAX` is refused before
+        /// sending; the other errors are [`Self::emit_metric`]'s.
+        pub fn emit_counter(&self, name: &str, delta: u64) -> Result<(), HostError> {
+            host::emit_counter(name, delta)
+        }
+    };
+}
 
 /// Read-only request metadata given to a metadata gate. It holds no handle to object bytes.
 ///
 /// [DESIGN] interim: SEAM-16 §3.13 sketches `MetadataContext<Settings>` passed by value with typed configuration.
-/// Configuration (`#[config]`, PCFG) is not in WP-M0-15 slice 2, so the context has no settings parameter yet; a
-/// defaulted type parameter can add it without breaking authors (Gate B2 SDK freeze).
+/// Typed configuration (`#[config]`, PCFG) is not here yet, so the context has no settings parameter; since WP-D2-02
+/// slice 4 the settings are offered as canonical JSON (`config_json`, `config_digest`). A defaulted type parameter
+/// can add the typed form without breaking authors (Gate B2 SDK freeze).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataContext {
     hook: String,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl MetadataContext {
-    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         hook: &str,
         user_metadata: BTreeMap<String, String>,
@@ -27,11 +135,17 @@ impl MetadataContext {
             hook: hook.to_owned(),
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(hook: &str, input: &proto::MetadataInput) -> MetadataContext {
-        MetadataContext::new(hook, input.user_metadata.clone(), &input.content_type)
+        MetadataContext {
+            config: rt_config::current(),
+            correlation: rt_host::correlation(),
+            ..MetadataContext::new(hook, input.user_metadata.clone(), &input.content_type)
+        }
     }
 
     /// The hook being run, for example `put.admit`.
@@ -53,6 +167,9 @@ impl MetadataContext {
     pub fn content_type(&self) -> &str {
         &self.content_type
     }
+
+    host_methods!();
+    config_methods!();
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate (SEAM-16 §3.9 0x0006, W5 before the commit
@@ -60,8 +177,8 @@ impl MetadataContext {
 /// object bytes (the hook's byte access is none, INV-EXT-32).
 ///
 /// [DESIGN] interim (WP-D2-02 slice 1): SEAM-16 §3.13 sketches `CandidateContext<Settings>` by value with binding
-/// state and the candidate's validation receipts; state calls (`state_get`, §3.12.4 0x0006) and receipts arrive with
-/// the host-call runtime and WP-D2-03.
+/// state and the candidate's validation receipts; the state calls arrived in slice 5 (`state_get`,
+/// `state_compare_exchange`, `correlation_key`), and the receipts arrive with WP-D2-03.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CandidateContext {
     bucket: String,
@@ -69,10 +186,12 @@ pub struct CandidateContext {
     size: u64,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl CandidateContext {
-    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         bucket: &str,
         key: &str,
@@ -86,17 +205,23 @@ impl CandidateContext {
             size,
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(input: &proto::CandidateInput) -> CandidateContext {
-        CandidateContext::new(
-            &input.bucket,
-            &input.key,
-            input.size,
-            input.user_metadata.clone(),
-            &input.content_type,
-        )
+        CandidateContext {
+            config: rt_config::current(),
+            correlation: rt_host::correlation(),
+            ..CandidateContext::new(
+                &input.bucket,
+                &input.key,
+                input.size,
+                input.user_metadata.clone(),
+                &input.content_type,
+            )
+        }
     }
 
     /// The bucket name.
@@ -128,6 +253,9 @@ impl CandidateContext {
     pub fn content_type(&self) -> &str {
         &self.content_type
     }
+
+    host_methods!();
+    config_methods!();
 }
 
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
@@ -143,10 +271,12 @@ pub struct CommittedEvent {
     size: u64,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl CommittedEvent {
-    /// Builds an event (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds an event (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         bucket: &str,
         key: &str,
@@ -160,17 +290,23 @@ impl CommittedEvent {
             size,
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(input: &proto::CommittedInput) -> CommittedEvent {
-        CommittedEvent::new(
-            &input.bucket,
-            &input.key,
-            input.size,
-            input.user_metadata.clone(),
-            &input.content_type,
-        )
+        CommittedEvent {
+            config: rt_config::current(),
+            correlation: rt_host::correlation(),
+            ..CommittedEvent::new(
+                &input.bucket,
+                &input.key,
+                input.size,
+                input.user_metadata.clone(),
+                &input.content_type,
+            )
+        }
     }
 
     /// The bucket name.
@@ -201,5 +337,35 @@ impl CommittedEvent {
     /// The content type.
     pub fn content_type(&self) -> &str {
         &self.content_type
+    }
+
+    host_methods!();
+    config_methods!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A context built with `::new` (a unit-test fixture) has the configless settings `{}` and their SHA-256; so does
+    /// one the runtime builds outside a session (the runtime fills the session's settings while a handler runs:
+    /// `nv-stx-plugin-sdk-rt` and `ct_ext_21_session` test that half).
+    #[test]
+    fn fixture_contexts_have_the_empty_settings() {
+        // printf '{}' | sha256sum
+        const EMPTY: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let m = MetadataContext::new("put.admit", BTreeMap::new(), "text/csv");
+        let c = CandidateContext::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let e = CommittedEvent::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let r = MetadataContext::from_input("put.admit", &proto::MetadataInput::default());
+        for (json, digest) in [
+            (m.config_json(), m.config_digest()),
+            (c.config_json(), c.config_digest()),
+            (e.config_json(), e.config_digest()),
+            (r.config_json(), r.config_digest()),
+        ] {
+            assert_eq!((json, hex(digest).as_str()), ("{}", EMPTY));
+        }
     }
 }

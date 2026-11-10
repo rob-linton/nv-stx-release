@@ -27,9 +27,11 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod context;
 pub mod decision;
+pub mod host;
 pub mod prepublish;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext};
+pub use host::{BindingKey, HostError, Level};
 pub use nv_stx_plugin_sdk_macros::hook;
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use prepublish::PrePublish;
@@ -70,7 +72,7 @@ pub mod __private {
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
-        CandidateInput, CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
+        CandidateInput, CommittedInput, MetadataInput, WorkerError,
     };
 
     /// Runs the typed `object.pre-publish` gate `f` on a candidate input: `Ok` becomes its checked wire answer (a
@@ -86,10 +88,11 @@ pub mod __private {
         }
     }
 
-    /// Runs the typed handler `f` of `hook` on a wire input and returns the wire decision. The parameter type
-    /// pins the handler signature: a `#[hook]` function with another signature does not compile.
-    pub fn dispatch(hook: &str, input: &MetadataInput, f: HookFn) -> WireDecision {
-        f(&MetadataContext::from_input(hook, input)).to_proto()
+    /// Runs the typed handler `f` of `hook` on a wire input and returns the wire decision, or a typed author error
+    /// for a decision code without V12's syntax (WP-D2-02 slice 6). The parameter type pins the handler signature: a
+    /// `#[hook]` function with another signature does not compile.
+    pub fn dispatch(hook: &str, input: &MetadataInput, f: HookFn) -> WireResult {
+        f(&MetadataContext::from_input(hook, input)).to_wire()
     }
 
     /// Runs the typed observer `f` on a committed-object input: `Ok` becomes the wire `Ack`, `Err` a typed author
@@ -104,7 +107,10 @@ pub mod __private {
 
 /// What plugin authors import.
 pub mod prelude {
-    pub use crate::decision::{Decision, Reason};
+    pub use crate::decision::{Code, Decision, Reason};
     pub use crate::hook;
-    pub use crate::{CandidateContext, CommittedEvent, HookEntry, MetadataContext, PrePublish};
+    pub use crate::{
+        BindingKey, CandidateContext, CommittedEvent, HookEntry, HostError, Level, MetadataContext,
+        PrePublish,
+    };
 }
