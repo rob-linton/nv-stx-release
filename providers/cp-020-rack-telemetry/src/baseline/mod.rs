@@ -3,8 +3,8 @@
 //!
 //! - Intake takes NVTC checkpoints only (layout SEAM-18 §3.20; [`Baseline::ingest`], ruling R1). There is no NVTB or
 //!   NVTF path, so no datagram can feed a baseline; bytes that do not decode as NVTC are counted and change nothing
-//!   else. The provider's nvpv/1 `checkpoint` method (host-local) and, in a later slice, the collectors'
-//!   `cp020.telemetry.checkpoint` listener both feed this one intake.
+//!   else. The provider's nvpv/1 `checkpoint` method (host-local) and the collectors' `cp020.telemetry.checkpoint`
+//!   listener (`crate::intake`, which calls that method) both feed this one intake.
 //! - Interval `k` closes at `interval_end + 400 ms` ([`Baseline::close_due`], ruling R2). Every instant comes from the
 //!   caller: the core reads no clock. The first accepted checkpoint anchors the schedule: its interval ends at its
 //!   arrival, and interval `k` ends `k - k0` periods later.
