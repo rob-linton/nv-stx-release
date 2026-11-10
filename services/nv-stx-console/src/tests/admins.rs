@@ -9,7 +9,7 @@
 //!     not count as another administrator;
 //!   - a login already held is `CON_LOGIN_TAKEN` (409); a role outside the two presets is 400;
 //!   - a read-only administrator can neither create nor change roles (`AUZ_DENIED`, 403).
-//! - AUDIT: one C1 `con.admin.role_changed` (action 25) per write, naming the actor (in its session), the target and
+//! - AUDIT: one C1 `con.admin.role_changed` (action 25) per write, naming the actor, the target and
 //!   the role codes only; refusals write none; no interim v1 record; the password appears in no response and no audit
 //!   record.
 

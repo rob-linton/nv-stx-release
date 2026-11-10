@@ -22,6 +22,8 @@ mod core_update;
 mod development;
 mod local;
 mod profile;
+// WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
+mod recovery;
 mod remote;
 mod reprovision;
 mod s3;
@@ -40,7 +42,8 @@ fn main() -> ExitCode {
     if argv.as_deref().is_some_and(profile::profile_on_local) {
         let _ = writeln!(
             stderr,
-            "nv-stxctl: --profile does not apply to a local verb (core, development, trust reprovision, node claim)"
+            "nv-stxctl: --profile does not apply to a local verb (core, development, trust reprovision, node claim, \
+             console unregister)"
         );
         return ExitCode::from(remote::EXIT_USAGE);
     }
@@ -76,7 +79,12 @@ fn main() -> ExitCode {
     if let Some(argv) = argv.as_deref().filter(|a| reprovision::is_reprovision(a)) {
         return ExitCode::from(reprovision::cli(argv, &mut stdout, &mut stderr));
     }
-    // WP-D0-05 S1.5 PR-2: `node claim` and `node claim-info` are the agent.mgmt.local path
+    // WP-D1-18 slice 1a: `recovery policy set|show`, agent.mgmt.local only (no remote form)
+    if let Some(argv) = argv.as_deref().filter(|a| recovery::is_recovery(a)) {
+        return ExitCode::from(recovery::cli(argv, &mut stdout, &mut stderr));
+    }
+    // WP-D0-05 S1.5 PR-2: `node claim` and `node claim-info` are the agent.mgmt.local path, and (WP-D1-01 S2.1)
+    // `console unregister`
     if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {
         return match local::parse_local(argv) {
             Ok(c) => ExitCode::from(local::run_local(&c, &mut stdout, &mut stderr)),

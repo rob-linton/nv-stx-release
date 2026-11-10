@@ -63,7 +63,7 @@ use super::put::Publish as _;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, committed_at_ns, ingest_derived, ordered_at_ns};
 use super::serve::DataPath;
-use crate::meta_host::SharedAuthority;
+use crate::meta_serve::SharedAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 
 /// How long one derived publication may take, from its fresh read to its commit.
@@ -202,6 +202,11 @@ fn refused(code: ErrorCode) -> PublishFailure {
     PublishFailure::Refused(code)
 }
 
+/// The grant check's clock: the bed's system clock in Unix ms (the grant writer's own clock).
+pub(crate) fn bed_now_ms() -> u64 {
+    crate::acceptor::bed_system_clock().0
+}
+
 /// The bed's derived-output sink: the handles a PUT's publication uses, held for the feed's thread.
 pub(crate) struct DerivedSink {
     pub(crate) meta: SharedAuthority,
@@ -218,6 +223,8 @@ pub(crate) struct DerivedSink {
     pub(crate) grant: Option<DestinationGrantId>,
     /// The grant check's clock, Unix ms.
     pub(crate) now_ms: fn() -> u64,
+    /// The host's stamp clock (P3b-2 S2): the commit time's informational stamp with option (A) off.
+    pub(crate) stamp: crate::stamp::StampClock,
     pub(crate) ext: ExtensionRef,
     /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
     /// as a PUT's; `None`: never configured, the commit clock's wall time).
@@ -453,7 +460,16 @@ impl DerivedSink {
         let committed_at_ns = if ordered {
             ordered_commit_time(self.reads.fresh_ts(&scope).await)?
         } else {
-            committed_at_ns()
+            // P3b-2 S2 (main): the informational stamp from the host's `StampClock` only; no reading, no publication
+            // (retried), never stamped from another clock
+            match self.stamp.unix_ns() {
+                Some(wall) => committed_at_ns(wall),
+                None => {
+                    return Err(PublishFailure::Retry(
+                        nv_stx_errors::auz::AUZ_TIME_UNTRUSTED,
+                    ));
+                }
+            }
         };
         let req = PublishRequest {
             ctx: &ctx,
