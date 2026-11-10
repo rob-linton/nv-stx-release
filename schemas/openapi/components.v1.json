@@ -74,6 +74,36 @@
           "restricted_host_maintenance": { "type": "boolean" }
         }
       },
+      "AccountCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["login", "password", "roles"],
+        "properties": {
+          "login": { "type": "string" },
+          "password": { "type": "string", "writeOnly": true },
+          "roles": { "type": "array", "items": { "type": "string", "enum": ["node.operator", "node.read-only"] }, "minItems": 1, "maxItems": 2, "uniqueItems": true }
+        }
+      },
+      "AccountView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal_id", "login", "roles", "state", "credential_generation"],
+        "properties": {
+          "principal_id": { "type": "string" },
+          "login": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "state": { "type": "string", "enum": ["active", "disabled", "revoked"] },
+          "credential_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "AccountList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accounts"],
+        "properties": {
+          "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountView" } }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "additionalProperties": false,

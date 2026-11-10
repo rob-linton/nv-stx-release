@@ -1866,6 +1866,19 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // SEAM-01 INV-WS-09: S6.25 (F), a kernel minting feature (`*-mint`: `recovery-mint`, `outbox-scan-mint`)
+            // compiles a sealed constructor's only product caller, so it is enabled only by a package whose
+            // [kernel-features] row lists it. A package with no row (a library) is refused too: Cargo would unify the
+            // feature into every artifact that links it (the rule above checks listed packages only)
+            if dep == "nv-stx-kernel"
+                && feat.ends_with("-mint")
+                && !layers.kernel_features.contains_key(&p.name)
+            {
+                f.err(format!(
+                    "INV-WS-09: {} enables kernel minting feature {feat}, which only a [kernel-features] row may grant",
+                    p.name
+                ));
+            }
         }
     }
     f
@@ -4901,6 +4914,10 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("CapabilityBinding", "new"),
     // B3: the unresolved-Current read binding, the kernel issuer's alone
     ("CapabilityBinding", "new_unresolved_read"),
+    // S6.25 (F) D1 (SEAM-14 ruling of 9 November 2026): the read-only outbox grant and its per-page pass, built only by
+    // the kernel's `mint_outbox_scan_grant` and `revalidate_outbox_scan` (kernel feature `outbox-scan-mint`)
+    ("OutboxScanGrant", "mint"),
+    ("OutboxScanPass", "new"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -6983,6 +7000,67 @@ mod tests {
             let bad = ws(vec![kernel(), p]);
             assert!(check_feature_grants(&bad, &l).has("INV-WS-09"), "{kind:?}");
         }
+    }
+
+    /// S6.25 (F) (SEAM-14 ruling of 9 November 2026, D1/ruling 2): the kernel minting features `outbox-scan-mint` and
+    /// `recovery-mint` are granted to nv-stx-storage alone. PRESERVE: storage's data-path feature enabling both, and
+    /// the real tree's `bed-config-source` reaching `outbox-scan-mint`. DENY: lb (listed, without them), the agent
+    /// (listed, empty) and an unlisted library (object-io), each by a normal edge and by a `[features]` entry.
+    #[test]
+    fn s625f_kernel_minting_features_are_storage_only() {
+        let l = layers();
+        assert!(
+            l.kernel_features
+                .get("nv-stx-storage")
+                .is_some_and(|v| v.iter().any(|f| f == "outbox-scan-mint")),
+            "the storage row grants outbox-scan-mint"
+        );
+        let kernel = || {
+            let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
+            for feat in [
+                "object",
+                "keys",
+                "buffers",
+                "recovery-mint",
+                "outbox-scan-mint",
+            ] {
+                p.features.insert(feat.into(), vec![]);
+            }
+            p
+        };
+        let via_feature = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &["nv-stx-kernel"]);
+            p.features
+                .insert("data-path".into(), vec![format!("nv-stx-kernel/{feat}")]);
+            p
+        };
+        for feat in ["outbox-scan-mint", "recovery-mint"] {
+            let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
+            let f = check_feature_grants(&ok, &l);
+            assert!(f.ok(), "storage {feat}: {f:?}");
+            for pkg in ["nv-stx-lb", "nv-stx-agent", "nv-stx-object-io"] {
+                let edge = format!("nv-stx-kernel/{feat}");
+                let bad = ws(vec![kernel(), test_pkg(pkg, json!({}), &[edge.as_str()])]);
+                assert!(
+                    check_feature_grants(&bad, &l).has("INV-WS-09"),
+                    "{pkg} normal edge {feat}"
+                );
+                let bad = ws(vec![kernel(), via_feature(pkg, feat)]);
+                assert!(
+                    check_feature_grants(&bad, &l).has("INV-WS-09"),
+                    "{pkg} [features] entry {feat}"
+                );
+            }
+        }
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            feature_closure(storage, "bed-config-source")
+                .contains("nv-stx-kernel/outbox-scan-mint"),
+            "storage's data path enables the grant mint"
+        );
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
     }
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
