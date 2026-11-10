@@ -70,6 +70,35 @@ fn the_lb_template_is_storages_with_the_ruled_differences_only() {
     );
 }
 
+/// The lb's broker-socket directory exists by deployment, never by hand: the release's tmpfiles fragment creates
+/// exactly `/run/nv-stx/lbworkers`, owned by the lb's account, 0711 (R-21), and it is the directory the template binds
+/// from.
+#[test]
+fn the_lb_release_creates_its_worker_socket_directory() {
+    let lines = directives(&read("lb/tmpfiles.d/nv-stx-lb.conf"));
+    let fields: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        fields,
+        [vec![
+            "d",
+            "/run/nv-stx/lbworkers",
+            "0711",
+            "nvstx-lb",
+            "nvstx-lb",
+            "-"
+        ]]
+    );
+    let unit = directives(&read("lb/systemd/nvstx-lbworker@.service"));
+    assert!(
+        unit.iter()
+            .any(|l| l.starts_with("BindPaths=/run/nv-stx/lbworkers/%i.sock:")),
+        "the template binds from the created directory"
+    );
+}
+
 #[test]
 fn the_lb_slice_is_nested_and_bounded_at_256_mib() {
     let s = directives(&read("lb/systemd/nvstx-data-workers-lb.slice"));

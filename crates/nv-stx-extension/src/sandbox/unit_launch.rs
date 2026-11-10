@@ -513,6 +513,8 @@ pub(crate) fn start_checked(
     })
 }
 
+pub mod launcher;
+
 #[cfg(feature = "systemd-units")]
 pub mod systemd;
 

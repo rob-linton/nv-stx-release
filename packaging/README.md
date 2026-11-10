@@ -156,10 +156,12 @@ above), at most 4 workers of 64 MiB in a 256 MiB nested slice.
 | `polkit-1/rules.d/51-nv-stx-lbworker.rules` | `/usr/share/polkit-1/rules.d/` | `nvstx-lb` may start, stop and kill an in-range `nvstx-lbworker@<uid>.service`, and nothing else (no transient unit, no storage worker) |
 | `systemd/nvstx-lbworker@.service` | `/usr/local/lib/systemd/system/`, root:root 0444, never enabled | storage's `nvstx-worker@.service` with `PartOf=nv-stx-lb.service`, `Slice=nvstx-data-workers-lb.slice`, `MemoryMax=64M`, the lb's launcher under `roles/lb/active/bin/` and the socket `/run/nv-stx/lbworkers/<uid>.sock`, bound at the launcher's fixed path `/run/nv-stx/workers/<uid>.sock` inside the unit |
 | `systemd/nvstx-data-workers-lb.slice` | `/usr/local/lib/systemd/system/` | the child of `nvstx-data-workers.slice` (by name), `MemoryMax=256M` |
+| `tmpfiles.d/nv-stx-lb.conf` | the release's tmpfiles fragment | §3.9: `/run/nv-stx/lbworkers` (`nvstx-lb:nvstx-lb 0711`, R-21), the lb's per-slot broker sockets |
+| bin `nv-stx-worker-launch` (a second bin of nv-stx-lb, `xtask dist -p nv-stx-lb --bin nv-stx-worker-launch`) | `roles/lb/active/bin/`, beside `nv-stx-lb` | the lb's trusted launcher (R-20): lb slots only (`LbSlotUid`); storage's launcher takes storage slots only. Both run `nv_stx_extension::sandbox::unit_launch::launcher` |
 
 `crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds the rule and `LbSlotUid::parse` to the numeric range, and
-`crates/nv-stx-config/tests/lb_worker_units.rs` holds the template to storage's with the ruled differences only. Not yet
-shipped: the lb's `nv-stx-worker-launch` bin, the lb's launcher (at most 4 workers) and storage's 7-worker ceiling
-with lb gates on (the next part of this slice).
+`crates/nv-stx-config/tests/lb_worker_units.rs` holds the template to storage's with the ruled differences only and the
+fragment to its one directory. Not yet: the lb's launcher cap (at most 4 workers; one worker key exists today) and
+storage's 7-worker ceiling with lb gates on (no storage pool ceiling exists in code yet).
 
 Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.
