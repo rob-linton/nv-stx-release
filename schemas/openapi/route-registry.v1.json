@@ -1389,6 +1389,40 @@
       }
     },
     {
+      "operation": "system.plugin_installations.revoke",
+      "method": "POST",
+      "path_template": "/v1/system/plugin-installations/{installation_id}/revoke",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.revoke" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 77,
+      "response_schema": "InstallationRevoked",
+      "openapi": {
+        "summary": "Revoke an active installation (SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 Active -> Revoked and §3.3 RevocationFloor; code first). No body (one sent is read and ignored) and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation answers the first revoke and writes nothing; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or a removed ID is the same concealed 404). Revocable: an active installation (desired enabled or disabled) with nothing pending; activating or pending, failed, or already revoked is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. The revocation floor is the revoked release's manifest security_version + 1, raised to the highest floor already recorded for the installation's instance or the release's package and never lowered. One host-journal batch (the 0x8032 revoked record with the floor as key 7, the plugin_installation operation already succeeded, ext.installation.revoked action 77) before the 202. A later create of a release in that scope (the same instance, or the same package name) below the floor is 403 DEP_ROLLBACK_REFUSED, after removal too; the revoked digest itself stays 403 DEP_ARTIFACT_REVOKED. The provider unit is not stopped by this slice (the unit edge is a later slice)",
+        "success": {
+          "status": 202,
+          "description": "Revoked (or the replay of the same key): the installation, state revoked, its prior state, the revocation floor, the plugin_installation operation, the installation's revision and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 500, 503]
+      }
+    },
+    {
       "operation": "operations.list",
       "method": "GET",
       "path_template": "/v1/operations",

@@ -250,6 +250,39 @@ pub struct InstallationRemoved {
     pub warnings: Vec<WarningView>,
 }
 
+/// The action segment of `POST /v1/system/plugin-installations/{installation_id}/revoke` (SEAM-17 §3.14.3).
+pub const REVOKE_SUFFIX: &str = "/revoke";
+
+/// The path of installation `id`'s revoke action.
+#[must_use]
+pub fn revoke_path(id: &InstallationId) -> String {
+    format!("{}{REVOKE_SUFFIX}", installation_path(id))
+}
+
+/// The 202 of `POST /v1/system/plugin-installations/{installation_id}/revoke` (`system.plugin_installations.revoke`,
+/// SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 `Active -> Revoked`; code first): the installation is `revoked`, its
+/// revocation floor recorded (SEAM-16 §3.3 `RevocationFloor`), and its `plugin_installation` operation, already
+/// `succeeded` (the provider unit is not stopped by this slice). No request body is read.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRevoked {
+    /// The installation revoked.
+    pub installation_id: InstallationId,
+    /// `revoked`.
+    pub state: String,
+    /// The effective state read in the revoking transaction (`active`).
+    pub prior_state: String,
+    /// The revocation floor the `0x8032` record holds (key 7): a release of this scope installs again only at a
+    /// manifest `security_version` at or above it. A canonical decimal string.
+    pub revocation_floor: DesiredGeneration,
+    /// The `plugin_installation` operation of the revoke.
+    pub operation: Operation,
+    /// The installation's revision after the revoke (the number of its journal records).
+    pub revision: Revision,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
 /// `GET /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.get`; S2.2 task 5b, code
 /// first): one installation. `ETag` is its revision ([`Revision::etag`]), the `If-Match` of its `PATCH`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -278,6 +311,9 @@ pub struct InstallationView {
     /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
+    /// A revoked installation's revocation floor (`0x8032` key 7, kept by its removal too); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_floor: Option<DesiredGeneration>,
 }
 
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
