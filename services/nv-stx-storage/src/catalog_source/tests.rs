@@ -44,9 +44,14 @@ struct Cluster {
 
 impl Cluster {
     fn sign(&self, generation: u64) -> Vec<u8> {
+        self.sign_doc(generation, &doc())
+    }
+
+    /// `doc` at `generation`, root-signed.
+    fn sign_doc(&self, generation: u64, doc: &serde_json::Value) -> Vec<u8> {
         sign_catalog(
             generation,
-            &serde_json::to_vec(&doc()).unwrap(),
+            &serde_json::to_vec(doc).unwrap(),
             &self.root_der,
             |tbs| {
                 self.root_key
@@ -211,6 +216,125 @@ fn allow_a_signed_catalog_answers_and_raises_the_floor() {
     assert_eq!(floor_file(&cfg).as_deref(), Some(&b"9\n"[..]));
     assert!(!dir.join(".catalog.floor.tmp").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3b-2 S4, ALLOW: a product exec source over a root-signed catalog serves the catalog's assignment rows and its node's
+/// pool row (`exec::source::ProductSource`), and nothing for a node the catalog does not name (the DENY half with no
+/// catalog is `exec::source::tests`).
+#[cfg(feature = "data-path")]
+#[test]
+fn allow_a_product_exec_source_serves_the_catalogs_rows() {
+    use crate::exec::source::{ExecSource, ProductSource};
+    use nv_stx_types::id::{InstanceId, PoolId};
+    let c = cluster();
+    let node = NodeId::from_bytes([0x4C; 16]).unwrap();
+    let pool = PoolId::from_bytes([0x70; 16]).unwrap();
+    let mut d = doc();
+    d["holders"] = serde_json::json!([{
+        "node": node.to_text(),
+        "instance": InstanceId::from_bytes([0x71; 16]).unwrap().to_text(),
+        "instance_generation": 1,
+    }]);
+    d["pools"] = serde_json::json!([{
+        "node": node.to_text(),
+        "mount": "/srv/nvstx-pool",
+        "pool": pool.to_text(),
+        "fs_uuid": "0f0e0d0c-0b0a-4908-8706-050403020100",
+        "attachment": "dpu-pcie",
+    }]);
+    let (dir, cfg) = scratch("exec-source", 5);
+    std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+    let s = stand_ins(Some(&cfg), &c.bundle);
+    assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+    let src = ProductSource::new(
+        s,
+        std::sync::Arc::new(crate::exec::source::tests::rings_with_active()),
+    );
+    assert_eq!(src.assigned_namespaces(&node), vec![scope()]);
+    assert_eq!(
+        src.pool_row(&node),
+        Some((PathBuf::from("/srv/nvstx-pool"), pool))
+    );
+    assert!(src.stand_ins().namespace_authority(&scope()).is_some());
+    // DENY: a node the catalog names in no row
+    let other = NodeId::from_bytes([0x4D; 16]).unwrap();
+    assert!(src.assigned_namespaces(&other).is_empty());
+    assert!(src.pool_row(&other).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S1.23 P3b-2 S6, DENY: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two
+/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`: a product start keeps no
+/// q90 NodeWindow rows, so the multi-node rule falls back where a bed's window would not): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
+/// an early place; the start is never refused. PRESERVE: the same catalog with one `holders[]` row keeps one-sync, after
+/// reading the versioning of every namespace the catalog lists.
+#[cfg(feature = "data-path")]
+#[test]
+fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
+    use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
+    use nv_stx_types::id::{BucketId, InstanceId};
+    let c = cluster();
+    let holder = |n: u8| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+            "instance": InstanceId::from_bytes([n.wrapping_add(0x20); 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for (tag, holders, two_sync) in [
+        ("1sync-two", vec![holder(0x4C), holder(0x4D)], true),
+        ("1sync-one", vec![holder(0x4C)], false),
+    ] {
+        let mut d = doc();
+        d["holders"] = serde_json::Value::Array(holders);
+        let (dir, cfg) = scratch(tag, 5);
+        std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+        let s = stand_ins(Some(&cfg), &c.bundle);
+        assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+        let reads = std::cell::Cell::new(Vec::new());
+        let f = rt.block_on(catalog_fallback(
+            true,
+            &s,
+            std::time::Duration::from_secs(1),
+            |ns| {
+                let mut r = reads.take();
+                r.push(ns);
+                reads.set(r);
+                async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) }
+            },
+        ));
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
+        if two_sync {
+            let why = f.process.as_deref().expect("two-sync for the process");
+            assert!(why.contains("2 storage nodes"), "{why}");
+            assert!(
+                reads.take().is_empty(),
+                "no versioning read once the process is two-sync"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_none(),
+                "an early place on a multi-holder catalog"
+            );
+        } else {
+            assert_eq!(f.process, None);
+            assert_eq!(
+                reads.take(),
+                vec![scope()],
+                "every namespace the catalog lists is read"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_some(),
+                "a single holder keeps one-sync"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// DENY, no catalog: no `[metadata] catalog` is NoStandIns, and nothing is read or written.
