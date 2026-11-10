@@ -1458,7 +1458,7 @@ unsupported; installed services with missing dependencies report unavailable (PC
 
 [PROPOSED] (#1201, lane nv-stx3) **SEAM-17 §3.12, Node group:** `GET /v1/system/nodes/{node_id}` is served as `system.nodes.get`, self only (another ID gets not_found), with the trimmed v1 `NodeView` (S6-R7). The route is already in the table at L1346.
 
-[PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.12, Node group:** `/roles` is served as `system.nodes.roles.list` and `/services` as `system.nodes.services.list`. Both are self only and need node.admin (S6-R11).
+[PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.12, Node group:** `/roles` is served as `system.nodes.roles.list` and `/services` as `system.nodes.services.list`. Both are self only and need node.admin (S6-R11). (#1591, WP-D3-21 slice 3) The empty host's `/services` list has six entries: `nv-stx-agent`, `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-provider@cp-023` and, sixth, `nv-stx-provider@cp-020` (unit `nv-stx-provider@cp-020.service`). Each provider entry takes its state from its own supervisor only (CP-023's session, CP-020's management session), `not_installed` when node.toml does not host it, so one provider down fails only its own entry (INV-MGT-06; SEAM-19 §3.10).
 
 [PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.12, Trust:** `GET /v1/system/trust` at node authority is served as `system.trust.get`, with node.admin and the trimmed v1 `TrustView`: it shows the verifier's own policy; KeyView carries fingerprints, never key bytes; `source` is operator, builtin or none; `ETag` is the generation. The record `0x8011` and the `PUT` follow in the next slice (S6-R20).
 

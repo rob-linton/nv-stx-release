@@ -161,7 +161,9 @@ def body_schemas(fams):
             else:
                 assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
                 m = re.search(r"`([a-z0-9-]+\.v1\.proto)`", c[2])
-                src = m.group(1) if m else "publication.v1.proto"
+                # a body that is not protobuf (ReadLease 0x1A, R20) names the Rust source that lays its bytes
+                r = re.search(r"`((?:crates|providers)/[A-Za-z0-9_/.-]+\.rs)`", c[2])
+                src = m.group(1) if m else r.group(1) if r else "publication.v1.proto"
             assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
             assert 1 <= ver <= 0xFFFF, f"schema_version {ver} out of range"
             seen.add(sid)
