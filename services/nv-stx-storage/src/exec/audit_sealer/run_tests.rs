@@ -795,7 +795,7 @@ fn a_quarantine_audit_with_no_later_put_is_sealed_and_readable() {
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     let (mem, c) = (Mem::default(), ctx());
     // a fresh sealer (a restart): nothing has queued any partition, and no PUT follows
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.events), (0, 0));
     let q = QuarantineAudit {

@@ -4721,7 +4721,12 @@ mod bed_rerun {
                     scope_ctx: &RequestContext,
                     draft: nv_stx_metadata::authority::OutboxEventDraft,
                 ) -> Result<(), NvStxError> {
-                    let sealer = crate::exec::audit_sealer::AuditSealer::new([1; 16], None, None);
+                    let sealer = crate::exec::audit_sealer::AuditSealer::new(
+                        [1; 16],
+                        None,
+                        None,
+                        crate::stamp::tests::ANY,
+                    );
                     block_on(crate::exec::bench_replay::commit_quarantine_audit(
                         &self.mem, &sealer, scope_ctx, draft,
                     ))

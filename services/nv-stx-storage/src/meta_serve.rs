@@ -91,13 +91,13 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset when neither is on. S1.23 P3b-2 S6:
     /// every `data-path` build (a product start sets it when one-sync is on).
     #[cfg(feature = "data-path")]
-    bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
+    pub(crate) bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
     /// Option (A), review M1 raised to HIGH by the XO: the start's crash replay finished (set by the exec host). Until
     /// it has, every object read (`ResolveRead`, listing) is refused as unavailable, whatever `object_meta_one_sync`
     /// says now: a crash with it on may have left answered PUTs only the replay publishes. Unset: no exec host, no gate.
     /// (P3b-2 S4: every `data-path` build; a product exec host sets it from S5.)
     #[cfg(feature = "data-path")]
-    replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
