@@ -55,6 +55,8 @@ use crate::store::{CacheEntry, DeploymentJob, DeviceRollout, Enrollment, ROLE_PD
 pub(crate) const DEPLOYMENT_JOBS_PATH: &str = "/v1/system/deployment-jobs";
 /// `con.job.created`'s job kind for the `stage` action (the registry row's code 1).
 const JOB_KIND_STAGE: u32 = 1;
+/// `con.job.created`'s job kind for the `core_upgrade` action (code 2): the record names the operation the job runs.
+const JOB_KIND_CORE_UPGRADE: u32 = 2;
 /// Jobs the console keeps (no retention policy yet): more is `ERR_LIMIT_EXCEEDED`.
 const MAX_JOBS: usize = 1024;
 /// The precheck steps that must have passed (SEAM-19 §3.15 steps the console evaluates whatever its trust policy).
@@ -549,7 +551,12 @@ pub(crate) fn create_blocking(
                 refused: verdict.as_ref().err().copied(),
                 details: Some(Details::ConJobCreated(ConJobCreated {
                     job_id: dj_id.as_bytes().to_vec(),
-                    job_kind: JOB_KIND_STAGE,
+                    // SEAM-18 INV-TEL-43: the record names the operation the job runs
+                    job_kind: if job.action == CORE_UPGRADE {
+                        JOB_KIND_CORE_UPGRADE
+                    } else {
+                        JOB_KIND_STAGE
+                    },
                     device_count: u32::try_from(job.targets.len())
                         .map_err(|_| err::ERR_INTERNAL)?,
                 })),

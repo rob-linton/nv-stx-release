@@ -638,7 +638,7 @@ def validate_member(name, m):
              "details.changed_fields")
     elif name == "con_job_created":
         need(id16(m.get("job_id", b"")), "details.job_id")
-        need(m.get("job_kind", 0) == 1, "details.job_kind")
+        need(m.get("job_kind", 0) in (1, 2), "details.job_kind")
         need(m.get("device_count", 0) >= 1, "details.device_count")
     elif name == "con_dev_session_created":
         need(id16(m.get("session_id", b"")), "details.session_id")
