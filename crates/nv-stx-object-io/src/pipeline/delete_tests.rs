@@ -25,6 +25,11 @@ fn generation(g: u8) -> InternalGenerationId {
 
 /// The bucket's record, with `versioning`, as the bed seeds it.
 fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    seed_bucket_with(md, ctx, versioning, Vec::new());
+}
+
+/// [`seed_bucket`] with field 64 `field64` (S4.6 slice 2: present = Object Lock enabled).
+fn seed_bucket_with(md: &Mem, ctx: &RequestContext, versioning: Versioning, field64: Vec<u8>) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -37,7 +42,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
         bucket_policy_generation: 1,
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
-        provider_attachment: Vec::new(),
+        provider_attachment: field64,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -807,7 +812,13 @@ fn a_version_with_provider_state_is_removed_only_while_its_provider_answers() {
 
 use crate::pipeline::legal_hold::{LegalHoldRequest, get_legal_hold, put_legal_hold};
 use crate::pipeline::versioning::LegalHold;
-use crate::pipeline::versioning::tests::{Locking, held_field64};
+use crate::pipeline::versioning::tests::{Locking, held_field64, lock_enabled_field64};
+
+/// S4.6 slice 2: the bucket made Object Lock enabled (versioning Enabled with [`Locking`]'s field 64), as a lock-enabled
+/// CreateBucket or PutObjectLockConfiguration leaves it; a hold is placed only in such a bucket.
+fn lock_enable(md: &Mem, ctx: &RequestContext) {
+    seed_bucket_with(md, ctx, Versioning::Enabled, lock_enabled_field64());
+}
 
 /// A legal-hold write of `hold` on generation `g` as the request named it (`selector`), under a fresh commit ID.
 fn hold_with(
@@ -866,6 +877,7 @@ fn a_legal_hold_refuses_the_version_delete_until_it_is_off() {
     let ctx = context();
     let md = Mem::default();
     versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
     assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::Off);
     hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
     assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
@@ -899,6 +911,7 @@ fn a_legal_hold_write_changes_only_field_64() {
     let ctx = context();
     let md = Mem::default();
     versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
     let before = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
     hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
     assert_eq!(
@@ -939,6 +952,8 @@ fn a_legal_hold_is_refused_where_it_cannot_apply() {
     assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
     let md = Mem::default();
     versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    // lock-enabled, so each refusal below is for its own reason, not the bucket's
+    lock_enable(&md, &ctx);
     for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
         let e = hold_with(&md, id_of(GEN_B), GEN_B, LegalHold::On, p).unwrap_err();
         assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
@@ -962,13 +977,17 @@ fn a_legal_hold_is_refused_where_it_cannot_apply() {
 
 /// SEAM-03 R5 condition 3 on the paths that displace the null version. DENY: with the null version A held, a
 /// Suspended PUT (which would hand A off) and a Suspended key DELETE (whose `null` marker would) are refused
-/// `LK_LEGAL_HOLD_ACTIVE`, and A stays the null version. ALLOW: once A's hold is OFF, the Suspended PUT commits (clearing a hold is admitted in any bucket; placing one only in an Enabled one).
+/// `LK_LEGAL_HOLD_ACTIVE`, and A stays the null version. ALLOW: once A's hold is OFF, the Suspended PUT commits (clearing a hold is admitted in any bucket; placing one only in a lock-enabled one).
 #[test]
 fn a_held_null_version_is_never_displaced() {
     let ctx = context();
     let md = Mem::default();
     versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
     hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap();
+    // S4.6 slice 2: a lock-enabled bucket never becomes Suspended (BucketRecord check and CP-019's keeps_lock refuse
+    // it), so the Suspended bucket here has no field 64: the state slice-1 data can be in (a hold placed in an Enabled
+    // bucket that was later suspended). The destructive gates key on the version's lock state, however it got there.
     seed_bucket(&md, &ctx, Versioning::Suspended);
     let case = Case::new(0x33, 0x43, &[5]);
     let req = PublishRequest {
@@ -982,9 +1001,74 @@ fn a_held_null_version_is_never_displaced() {
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert_eq!(head.record.null_version, vec![GEN_A; 16]);
     assert_eq!(head.record.current, vec![GEN_B; 16]);
-    // OFF is admitted in the Suspended bucket (only placing a hold needs an Enabled one), and then the PUT commits
+    // OFF is admitted in the Suspended bucket (only placing a hold needs a lock-enabled one), and then the PUT commits
     hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::Off).unwrap();
     let e = hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
     block_on(publish(&md, &req)).unwrap();
+}
+
+// ---- S4.6 Object Lock slice 2: a hold only in a lock-enabled bucket (SEAM-16 nv-stx6 conditions 2 and 4) ----
+
+/// The pair nv-stx6 condition 4 asks for. DENY: versioning Enabled but the bucket not lock-enabled (no field 64):
+/// placing a hold is `LK_OBJECT_LOCK_NOT_ENABLED` and nothing is written (the version row keeps its revision and has no
+/// field 64). ALLOW: the same bucket once lock-enabled: the hold is placed.
+#[test]
+fn a_hold_needs_a_lock_enabled_bucket_not_only_an_enabled_one() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    let before = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    for selector in [id_of(GEN_B), PublicVersionSelector::Current] {
+        let e = hold(&md, selector, GEN_B, LegalHold::On).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    }
+    let after = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(after.revision, before.revision, "nothing written");
+    assert!(after.record.provider_attachment.is_empty());
+    lock_enable(&md, &ctx);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    let on = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(on.record.provider_attachment, held_field64());
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
+}
+
+/// nv-stx6 condition 2: a bucket field 64 the bound provider does not own (another release) is refused, never treated
+/// as an unlocked bucket: placing and clearing a hold are both `ERR_FEATURE_NOT_INSTALLED`, and the version keeps its
+/// hold. A provider that cannot decide refuses clearing as well as placing (`ERR_PROVIDER_UNAVAILABLE`, as
+/// `removal_gate` does), and the hold stays.
+#[test]
+fn a_foreign_bucket_attachment_or_an_unavailable_provider_changes_no_hold() {
+    use nv_stx_types::id::ReleaseId;
+    use nv_stx_types::{ProviderAttachment, ProviderRef};
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    let held = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    let down = crate::pipeline::versioning::tests::Down;
+    for h in [LegalHold::Off, LegalHold::On] {
+        let e = hold_with(&md, id_of(GEN_B), GEN_B, h, Some(&down)).unwrap_err();
+        assert_eq!(e.code(), err::ERR_PROVIDER_UNAVAILABLE);
+    }
+    let o = crate::pipeline::versioning::tests::lock_owner();
+    let foreign = ProviderAttachment::new(
+        ProviderRef {
+            release: ReleaseId::from_bytes([0x5E; 16]).unwrap(),
+            ..o.provider
+        },
+        o.schema,
+        vec![0xB1, 0, 0, 0],
+    )
+    .unwrap()
+    .to_cbe_vec();
+    seed_bucket_with(&md, &ctx, Versioning::Enabled, foreign);
+    for h in [LegalHold::Off, LegalHold::On] {
+        let e = hold(&md, id_of(GEN_B), GEN_B, h).unwrap_err();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+    }
+    let after = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(after.revision, held.revision, "nothing written");
+    assert_eq!(after.record.provider_attachment, held_field64());
 }

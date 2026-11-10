@@ -86,6 +86,42 @@ pub struct LockOwner {
     pub schema: u16,
 }
 
+/// An Object Lock retention mode (SEAM-06 §3.14; S4.6 Object Lock slice 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionMode {
+    /// `GOVERNANCE`: removable early only with the bypass permission and header.
+    Governance,
+    /// `COMPLIANCE`: never shortened or removed.
+    Compliance,
+}
+
+/// A default retention period: `Days` or `Years` (the provider checks the bounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPeriod {
+    /// `Days`.
+    Days(u32),
+    /// `Years`.
+    Years(u32),
+}
+
+/// A bucket's default retention: S3 `Rule/DefaultRetention`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultRetention {
+    /// The mode new versions get.
+    pub mode: RetentionMode,
+    /// How long from their creation.
+    pub period: RetentionPeriod,
+}
+
+/// A bucket's Object Lock configuration (S3 `ObjectLockConfiguration`). There is no "disabled" value: the bucket's
+/// attachment being present is what makes it lock-enabled, and once present it stays (owner rulings D2/D3, 10 November
+/// 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockConfig {
+    /// The default rule; `None`: lock-enabled with no default retention.
+    pub default_retention: Option<DefaultRetention>,
+}
+
 fn not_installed() -> NvStxError {
     NvStxError::builder(err::ERR_FEATURE_NOT_INSTALLED).build()
 }
@@ -135,13 +171,16 @@ pub trait VersionLifecycleProvider: Send + Sync {
         None
     }
 
-    /// Admits placing a legal hold in a bucket of `state`, or refuses it with the registered error the client sees
-    /// (for example `LK_OBJECT_LOCK_NOT_ENABLED`). Core never asks it to clear one: clearing is always admitted.
+    /// Admits placing a legal hold in a bucket whose Object Lock configuration is `bucket_lock` (the provider's own
+    /// bytes from the bucket's attachment, BucketRecord field 64; `None`: absent, the bucket is not lock-enabled), or
+    /// refuses it with the registered error the client sees (`LK_OBJECT_LOCK_NOT_ENABLED` for `None`). A hold is
+    /// admitted only in a lock-enabled bucket (owner ruling nv-stx6 condition 4, 10 November 2026). Core never asks it
+    /// to clear one: clearing is always admitted.
     ///
     /// # Errors
     /// The provider's refusal.
-    fn admit_legal_hold(&self, state: VersioningState) -> Result<(), NvStxError> {
-        let _ = state;
+    fn admit_legal_hold(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        let _ = bucket_lock;
         Err(not_installed())
     }
 
@@ -181,10 +220,117 @@ pub trait VersionLifecycleProvider: Send + Sync {
             Some(_) => Err(not_installed()),
         }
     }
+
+    // ---- S4.6 Object Lock slice 2: the bucket's Object Lock configuration (owner rulings of 10 November 2026) ----
+    //
+    // The configuration is the provider's own bytes in the bucket's attachment (BucketRecord field 64, wrapped by core
+    // in the `lock_owner()` header). `bucket_lock` is those bytes (`None`: absent, not lock-enabled). Each method is
+    // pure (nv-stx6 condition 1). The defaults fail closed (condition 2): with an attachment present they refuse, never
+    // reading it as "no lock".
+
+    /// The configuration `bucket_lock` records: `None` only when there is no attachment.
+    ///
+    /// # Errors
+    /// Bytes this provider cannot read; with the default, every attachment.
+    fn lock_config(&self, bucket_lock: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        match bucket_lock {
+            None => Ok(None),
+            Some(_) => Err(not_installed()),
+        }
+    }
+
+    /// Admits replacing the bucket's configuration `bucket_lock` (as read in the writing transaction) in a bucket of
+    /// versioning `state`. Monotonic: a bucket becomes lock-enabled and stays so (there is no "disabled" value to move
+    /// to), and the provider decides which buckets may become lock-enabled.
+    ///
+    /// # Errors
+    /// The provider's refusal; with the default, every change.
+    fn admit_lock_config_change(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        state: VersioningState,
+    ) -> Result<(), NvStxError> {
+        let _ = (bucket_lock, state);
+        Err(not_installed())
+    }
+
+    /// The whole new configuration bytes after setting `next` over `bucket_lock`: non-empty and at most 1,024 bytes
+    /// (SEAM-02 §3.13d payload bound). Core wraps them in the `lock_owner()` header and writes them in the same
+    /// transaction as the BucketRecord rewrite (nv-stx6 condition 3).
+    ///
+    /// # Errors
+    /// Bytes this provider cannot read, or a `next` it refuses; with the default, every call.
+    fn set_lock_config(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        next: &LockConfig,
+    ) -> Result<Vec<u8>, NvStxError> {
+        let _ = (bucket_lock, next);
+        Err(not_installed())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// A provider that overrides none of the lock methods.
+    struct Bare;
+    impl VersionLifecycleProvider for Bare {
+        fn available(&self) -> bool {
+            true
+        }
+        fn admit_change(&self, _: VersioningState, _: VersioningState) -> Result<(), NvStxError> {
+            Ok(())
+        }
+        fn on_publish(&self, _: VersioningState) -> PublishDisposition {
+            PublishDisposition {
+                version: PublicVersion::Null,
+                supersede: Supersede::Previous,
+            }
+        }
+        fn on_delete(&self, _: VersioningState) -> DeleteDisposition {
+            DeleteDisposition::RemoveCurrent
+        }
+        fn writes_attachment(&self) -> bool {
+            false
+        }
+    }
+
+    /// nv-stx6 condition 2 (10 November 2026): the defaults fail closed. ALLOW: no attachment reads as no
+    /// configuration. DENY: an attachment present is never read as "no lock" (refused), and every write and every
+    /// hold placement is refused `ERR_FEATURE_NOT_INSTALLED`.
+    #[test]
+    fn the_lock_defaults_fail_closed() {
+        let p = Bare;
+        assert_eq!(p.lock_config(None).unwrap(), None);
+        let some: &[u8] = &[0xB1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            p.lock_config(Some(some)).unwrap_err().code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+        let next = LockConfig {
+            default_retention: None,
+        };
+        for b in [None, Some(some)] {
+            assert_eq!(
+                p.admit_lock_config_change(b, VersioningState::Enabled)
+                    .unwrap_err()
+                    .code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+            assert_eq!(
+                p.set_lock_config(b, &next).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+            assert_eq!(
+                p.admit_legal_hold(b).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+    }
+
     /// XO ruling Q1: the trait has no async or I/O surface. The oracle is this file's own text, outside the tests:
     /// no `async`, no `Future`, and no I/O, clock, thread or sync module (the methods are plain `fn`s by their
     /// signatures, which the compiler checks).
