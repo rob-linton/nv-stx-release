@@ -70,6 +70,63 @@ base release declares none of them.
   path. Readiness, unsealed or not, is reported over the supervisor channel.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
+## console/: the console management-service package (WP-D3-29 task 8 slice 1)
+
+The production `nv-stx-console` runs off card on the x86_64 Linux `mgmt-host` (SEAM-19 §3.2, OD-DEP-16, operator
+decision D29 (4)). The mgmt-host runs no agent, so the package has no dependency on the core package and nothing on the
+host renders drop-ins for it.
+
+| File | Installed as | Notes |
+|---|---|---|
+| `systemd/nv-stx-console.service` | `/usr/lib/systemd/system/` | `Type=simple` as `nvstx-console` in `nvstx-mgmt.slice`; `CAP_NET_BIND_SERVICE` only; the agent unit's hardening; `LimitCORE=0` (the key store holds the device-management CA key) |
+| `sysusers.d/nv-stx-console.conf` | `/usr/lib/nv-stx/console/share/sysusers.d/` | the `nvstx-console` account (SEAM-19 §3.4), home `/var/lib/nv-stx/console` |
+| `tmpfiles.d/nv-stx-console.conf` | `/usr/lib/nv-stx/console/share/tmpfiles.d/` | `/var/lib/nv-stx/console`, 0700 `nvstx-console`, the unit's `StateDirectory` |
+| `system-preset/90-nv-stx-console.preset` | `/usr/lib/systemd/system-preset/` | `disable nv-stx-console.service` only (INV-DEP-01) |
+| `../core/systemd/nvstx.slice`, `../core/systemd/nvstx-mgmt.slice` | `/usr/lib/systemd/system/` | read byte for byte from `core/`, never copied here, so the slices exist with `IPAccounting=yes` on a host without the core; installing both packages on one host is refused by dpkg (the same files), which fails closed |
+
+The binary is installed as `/usr/lib/nv-stx/console/bin/nv-stx-console` (0555), with its build record and SBOM under
+`/usr/lib/nv-stx/console/share/`; there is no `/usr/bin` link. Build the package from one dist output of a clean
+revision, a `card` artifact for the `generic-host` profile on x86_64 (aarch64, `bluefield` and the `ws` PDK build are
+refused):
+
+```sh
+cargo xtask dist -p nv-stx-console --target x86_64-unknown-linux-gnu --profile release --builder-kind x86_64-native \
+  --artifact-class card --deployment-profile generic-host
+cargo xtask package-console --console target/dist/x86_64-unknown-linux-gnu/nv-stx-console \
+  --out target/package-console --source-date-epoch "$(git log -1 --format=%ct)"
+```
+
+It refuses a record that does not bind its bytes, a packaging tree (`console/` and the two core slices) that differs
+from the record's revision, and a budget row over its limit (binary 16 MiB, share 2 MiB, total 22 MiB), before writing
+anything. It writes `nv-stx-console_<version>_amd64.deb` (the `nv_stx_build::deb` dialect) and `package-console.json`.
+It builds no `.nvx` yet and never signs: no SEAM-19 verifier accepts a management-service artifact for the mgmt-host
+today.
+
+The package has no maintainer scripts and puts nothing in a boot-scanned directory, so the operator installs it in
+these steps (`init` reads the first administrator's password from stdin, so one manual step is unavoidable):
+
+```sh
+sudo dpkg -i nv-stx-console_<version>_amd64.deb
+sudo systemd-sysusers /usr/lib/nv-stx/console/share/sysusers.d/nv-stx-console.conf
+sudo systemd-tmpfiles --create /usr/lib/nv-stx/console/share/tmpfiles.d/nv-stx-console.conf
+sudo -u nvstx-console /usr/lib/nv-stx/console/bin/nv-stx-console init --state-dir /var/lib/nv-stx/console --admin <login>
+sudo systemctl edit nv-stx-console.service
+sudo systemctl enable --now nv-stx-console.service
+```
+
+The shipped `ExecStart` serves `console.api` on `127.0.0.1:443` with the default `--name`. The console has no
+configuration file, so the `systemctl edit` drop-in (`/etc/systemd/system/nv-stx-console.service.d/`) sets the real
+address and name by clearing and replacing `ExecStart`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/nv-stx/console/bin/nv-stx-console serve --state-dir /var/lib/nv-stx/console --listen <addr>:443 --name <host>
+```
+
+After the first start, `sudo -u nvstx-console /usr/lib/nv-stx/console/bin/nv-stx-console pin --state-dir
+/var/lib/nv-stx/console` prints the `ca_sha256` cards register.
+
 ## storage/: the worker slots' records and polkit rule (SEAM-19 §3.4, §3.5, §3.8; OD-DEP-06)
 
 What the storage release carries so that nv-stx-storage, which holds no capability, can run plugin and preview workers
@@ -79,12 +136,35 @@ as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m
 | File | Installed as | SEAM-19 |
 |---|---|---|
 | `libexec/nv-stx-worker-slots-userdb` | `/usr/lib/nv-stx/storage/libexec/`, root:root 0755 | §3.4: the root generator of each slot's static userdb records (`nvstx-w-<uid>.user`/`.group` and the `<uid>.user`/`.group` symlinks in `/run/userdb`; uid = gid, home `/`, shell nologin, no membership). systemd 255 needs them to resolve `User=<uid>` (217/USER otherwise) |
-| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator at boot (multi-user, before `nv-stx-storage`; 3.6 s on the BF3), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
+| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator for the storage pool only (`... storage`) at boot (multi-user, before `nv-stx-storage`; 0.16 s on the fleet box with the links made in one process, 3.6 s on the BF3 before that), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
 | `polkit-1/rules.d/50-nv-stx-worker.rules` | `/usr/share/polkit-1/rules.d/` | §3.5: `nvstx-storage` may start, stop and kill an in-range `nvstx-worker@<uid>.service`, and nothing else |
 | `systemd/nvstx-worker@.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`) | §3.5: the worker template (SEAM-16 §12.2). `User=`/`Group=` are the slot, `ExecStart` is the trusted launcher `nv-stx-worker-launch --slot-uid %i` (a second bin of nv-stx-storage, installed beside it under `roles/storage/active/bin/`), an empty root with the runtime libraries, the launcher and the slot's own socket `/run/nv-stx/workers/<uid>.sock` bound in. The per-worker limits are the §3.8 defaults until the agent renders the preset drop-in. Not yet created by any unit: `/run/nv-stx/workers` (`nvstx-storage:nvstx-storage 0711`, R-21) |
 
 The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
 `crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
-`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it.
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it, per pool. Since S2.7 the
+same generator, shipped by the lb release, writes the lb slots' records (`nvstx-lw-<uid>`, [1065536, 1069631]) with
+`lb`; each release writes its own range only (the SEAM-19 owner's ruling, 10 November 2026; `lb/` below).
 
-Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `storage/` added for OD-DEP-06.
+## lb/: the lb's worker template, nested slice and polkit rule (S2.7, SEAM-16 OD-EXT-04 (a))
+
+What the lb release carries so that nv-stx-lb (only `CAP_NET_BIND_SERVICE`) can run its own `put.admit` plugin workers,
+with the values the SEAM-19 owner ruled: 4,096 lb slot uids [1065536, 1069631] (records written by the lb release's own
+oneshot, below), at most 4 workers of 64 MiB in a 256 MiB nested slice.
+
+| File | Installed as | Rule |
+|---|---|---|
+| `polkit-1/rules.d/51-nv-stx-lbworker.rules` | `/usr/share/polkit-1/rules.d/` | `nvstx-lb` may start, stop and kill an in-range `nvstx-lbworker@<uid>.service`, and nothing else (no transient unit, no storage worker) |
+| `systemd/nvstx-lbworker@.service` | `/usr/local/lib/systemd/system/`, root:root 0444, never enabled | storage's `nvstx-worker@.service` with `PartOf=nv-stx-lb.service`, `Slice=nvstx-data-workers-lb.slice`, `MemoryMax=64M`, the lb's launcher under `roles/lb/active/bin/` and the socket `/run/nv-stx/lbworkers/<uid>.sock`, bound at the launcher's fixed path `/run/nv-stx/workers/<uid>.sock` inside the unit |
+| `systemd/nvstx-data-workers-lb.slice` | `/usr/local/lib/systemd/system/` | the child of `nvstx-data-workers.slice` (by name), `MemoryMax=256M` |
+| `../storage/libexec/nv-stx-worker-slots-userdb` (the same source) | `/usr/lib/nv-stx/lb/libexec/`, root:root 0755 | §3.4: the lb release's copy of the generator, run for the lb pool only |
+| `systemd/nv-stx-lbworker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: storage's oneshot for the lb pool (`... lb`), `Before=nv-stx-lb.service`; nv-stx-lb.service carries `Requires=` and `After=` on it (SEAM-19). Disjoint from storage's records, so a combined card needs no cross-ordering |
+| `tmpfiles.d/nv-stx-lb.conf` | the release's tmpfiles fragment | §3.9: `/run/nv-stx/lbworkers` (`nvstx-lb:nvstx-lb 0711`, R-21), the lb's per-slot broker sockets |
+| bin `nv-stx-worker-launch` (a second bin of nv-stx-lb, `xtask dist -p nv-stx-lb --bin nv-stx-worker-launch`) | `roles/lb/active/bin/`, beside `nv-stx-lb` | the lb's trusted launcher (R-20): lb slots only (`LbSlotUid`); storage's launcher takes storage slots only. Both run `nv_stx_extension::sandbox::unit_launch::launcher` |
+
+`crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds the rule and `LbSlotUid::parse` to the numeric range, and
+`crates/nv-stx-config/tests/lb_worker_units.rs` holds the template to storage's with the ruled differences only and the
+fragment to its one directory. Not yet: the lb's launcher cap (at most 4 workers; one worker key exists today) and
+storage's 7-worker ceiling with lb gates on (no storage pool ceiling exists in code yet).
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.

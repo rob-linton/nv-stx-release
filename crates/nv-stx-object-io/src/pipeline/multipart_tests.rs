@@ -2207,3 +2207,7 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
     assert_eq!(u.completions[0].commit_id, vec![0xC5; 16]);
     assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
+
+// q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
+#[path = "multipart_mp2c_tests.rs"]
+mod mp2c;
