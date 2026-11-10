@@ -790,6 +790,7 @@ mod bench {
             continuation,
             max_keys: 1000,
             encoding_url: false,
+            versions: None,
         })
         .unwrap()
     }

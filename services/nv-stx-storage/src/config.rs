@@ -1398,6 +1398,7 @@ fn parse_inner(
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
         size_index: v.namespace_profiles.size_index,
+        #[cfg(feature = "bed-config-source")]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,

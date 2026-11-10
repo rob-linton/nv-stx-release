@@ -36,6 +36,7 @@ fn emitted(mem: &Mem, p: u16, order: u64, class: EventClass, data: Vec<u8>) {
         event: id,
     };
     let e = OutboxEvent {
+        bytes_through: None,
         id: id.as_bytes().to_vec(),
         r#type: event_type(class),
         time_ns: 1,
@@ -1298,5 +1299,76 @@ fn s42h_m1b_the_start_pass_moves_only_switched_off_fields_and_fails_closed() {
         down.0.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "both on: no call"
+    );
+}
+
+/// WP-D3-02 task 2: the first page registers the index consumer for `object.committed` and
+/// (S4.2 (h)) the removal classes, and that stored
+/// registration, not the feed's code, bounds every later read. DENY: with the row's registration replaced by another
+/// class set, an `object.committed` event is never served, so nothing is indexed (the cursor still passes it, as a
+/// class-filter skip). ALLOW: under its own registration, the event is indexed.
+#[test]
+fn s42_the_stored_registration_bounds_the_index_consumers_reads() {
+    let (mem, c) = (Mem::default(), ctx());
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"a", 0x41),
+    );
+    version(&mem, &c, b"a", 0x41, b"text/csv");
+    let f = IndexFeed::new(IndexFields::CONTENT_TYPE, crate::stamp::tests::ANY);
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.indexed, run.failed), (1, 0), "ALLOW: indexed");
+    let ck = OutboxConsumerKey {
+        consumer_id: CONSUMER.into(),
+        partition: P,
+    };
+    let row = mem.get::<OutboxConsumer>(&scope(&c), &ck).unwrap();
+    let mut want: Vec<String> = [
+        EventClass::ObjectCommitted,
+        EventClass::ObjectVersionDeleted,
+        EventClass::ObjectDeleteMarker,
+    ]
+    .iter()
+    .map(|c| c.as_str().to_string())
+    .collect();
+    want.sort();
+    assert_eq!(row.class_filter, want);
+    // the stored registration is replaced by another class set
+    block_on(async {
+        let s = scope(&c);
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.put(
+            &ck,
+            &OutboxConsumer {
+                class_filter: vec!["metering.evidence".into()],
+                ..row.clone()
+            },
+        )
+        .unwrap();
+        commit_index(t, bucket()).await.unwrap();
+    });
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"b", 0x42),
+    );
+    version(&mem, &c, b"b", 0x42, b"text/csv");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.indexed, run.failed), (0, 0), "DENY: never served");
+    assert_eq!(entry_rows(&mem).len(), 1);
+    assert_eq!(
+        acked(&mem, &c),
+        2,
+        "the skipped event is passed, never a gap"
     );
 }

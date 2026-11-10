@@ -77,7 +77,7 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, IndexDefinitionKey, IndexEntryKey, MarkerPut, MetadataAuthority, MetadataScope,
-    ObjectVersionKey, OutboxConsumerKey, RecordKey, TxnOptions, commit_placed,
+    ObjectVersionKey, OutboxConsumerKey, OutboxConsumerPage, RecordKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::key::IndexValue;
 use nv_stx_metadata::outbox::EventClass;
@@ -521,20 +521,58 @@ async fn read_page<T: GuardedTxn + Send>(
     partition: u16,
     fields: IndexFields,
 ) -> Result<Page, NvStxError> {
-    let acked = t
-        .get::<OutboxConsumer>(ck)
-        .await?
-        .map_or(0, |c| c.record.acked_order);
-    let limit = CONSUMER_PAGE;
-    let rows = t.outbox_after(partition, acked, limit).await?;
-    let full = rows.len() >= limit as usize;
-    let last = rows.last().map_or(acked, |(k, _)| k.commit_order);
+    // WP-D3-02 task 2: the consumer's registration bounds the read (its `class_filter`: `object.committed` and, S4.2
+    // (h), the removal classes); before its first page commits there is none, and that first read is bounded by
+    // exactly the classes the commit registers ([`class_filter`]). A trimmed prefix (§3.12 retention) resets to the
+    // first retained event with one WARN and the gap-reset counter. A page takes at most [`CONSUMER_PAGE`] events.
+    let classes = [
+        EventClass::ObjectCommitted,
+        REMOVAL_CLASSES[0],
+        REMOVAL_CLASSES[1],
+    ];
+    let read = match t.outbox_consumer_after(ck, &[], CONSUMER_PAGE).await {
+        Ok(Some(r)) => r,
+        Ok(None) => OutboxConsumerPage {
+            acked: 0,
+            page: super::reclaim::outbox_classes_after_or_reset(
+                t,
+                CONSUMER,
+                partition,
+                0,
+                CONSUMER_PAGE,
+                &classes,
+            )
+            .await?,
+        },
+        Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
+            let acked = t
+                .get::<OutboxConsumer>(ck)
+                .await?
+                .map_or(0, |c| c.record.acked_order);
+            OutboxConsumerPage {
+                acked,
+                page: super::reclaim::outbox_classes_after_or_reset(
+                    t,
+                    CONSUMER,
+                    partition,
+                    acked,
+                    CONSUMER_PAGE,
+                    &classes,
+                )
+                .await?,
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let acked = read.acked;
+    let full = read.page.more;
+    let last = read.page.through;
     let wanted = event_type(EventClass::ObjectCommitted);
     let removal = REMOVAL_CLASSES.map(event_type);
     let mut entries = Vec::new();
     let mut removed = Vec::new();
     let mut buckets = BTreeSet::new();
-    for (k, ev) in rows {
+    for (k, ev) in read.page.events {
         if removal.contains(&ev.r#type) {
             let Some(r) = Removed::decode(&ev.data) else {
                 tracing::warn!(
@@ -759,6 +797,7 @@ async fn write_page<M: MetadataAuthority>(
         t.put_if_revision(
             ck,
             &OutboxConsumer {
+                bytes_acked: None,
                 consumer_id: CONSUMER.into(),
                 mandatory: false,
                 class_filter: class_filter(),

@@ -470,7 +470,7 @@ async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
     checked: &crate::product_start::Checked,
 ) -> Result<(), StartError> {
     // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
-    crate::first_tenant::start(authority, &|| own.admitted_now(), checked)
+    crate::first_tenant::start(authority, &|| own.admitted_now().ok(), checked)
         .await
         .map(|_| ())
         .map_err(|e| {

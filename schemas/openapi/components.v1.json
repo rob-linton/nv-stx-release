@@ -434,6 +434,16 @@
           "resources": { "description": "Refused (unsupported_feature)" }
         }
       },
+      "InstallationPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "properties": {
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "release": { "description": "Refused (unsupported_feature): a release change is a new POST at the next generation" },
+          "config": { "description": "Refused (unsupported_feature): PCFG configuration is not served" }
+        }
+      },
       "InstallationAccepted": {
         "type": "object",
         "additionalProperties": false,
@@ -442,6 +452,39 @@
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer" }
+        }
+      },
+      "InstallationView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "required": ["installation_id", "target_instance", "artifact_digest", "generation", "state", "desired_state", "revision"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled", "removed"], "description": "removed once the installation is removed (S2.2 task 5d-a)" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "dep_code": { "type": "string", "description": "failed only: the registered SEAM-20 code name that failed it" },
+          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)" }
+        }
+      },
+      "InstallationRemoved": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "required": ["installation_id", "state", "prior_state", "teardown", "state_reason", "revision", "warnings"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["removed"] },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "teardown": { "type": "string", "enum": ["drain", "cancel"] },
+          "state_reason": { "type": "string", "enum": ["release_kept_reclaim_pending"] },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },

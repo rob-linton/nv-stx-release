@@ -188,7 +188,7 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
     /// S4.2: the same host whose broker search admits the linked CP-018 for namespaces that select exactly `release`
     /// (`authz.cp018_provider`). `None` admits nothing, so a namespace that selects a provider stays 503
     /// `AUZ_EVALUATOR_UNAVAILABLE` in CP-019, as before.
-    #[cfg(feature = "provider-cp-018")]
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
     #[must_use]
     pub(crate) fn with_cp018(
         mut self,
@@ -210,7 +210,7 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
 /// S4.2: the broker's admitted authorization providers: CP-018's product evaluator exactly when the namespace's
 /// selected `ProviderRef` is `release`, and nothing for any other selection (the lb's admission rule,
 /// `pipeline::authz::admitted`). A stand-in for SEAM-16 package admission.
-#[cfg(feature = "provider-cp-018")]
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
 pub(crate) fn cp018_providers(
     release: nv_stx_types::profile::ProviderRef,
 ) -> nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders {
