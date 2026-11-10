@@ -1,0 +1,19 @@
+{
+ "boot": 0,
+ "clk": "unqualified",
+ "f": {
+  "name": "p1",
+  "pool_count": 3,
+  "ratio": 0.5,
+  "ready": true,
+  "target": "ct_tel_06"
+ },
+ "mono_ns": 42,
+ "msg": "pool opened",
+ "origin": "core",
+ "schema": "nvstx.log.v1",
+ "scope": "system",
+ "sev": "INFO",
+ "svc": "storage",
+ "ts": "2025-11-06T11:40:00.000000005Z"
+}

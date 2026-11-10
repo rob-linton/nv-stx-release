@@ -177,7 +177,24 @@ impl MemTxn<'_> {
         v: Option<&R>,
         expect: Expect,
     ) -> Result<(), MdError> {
+        // CP-019's rule: a scope writes only the families its purpose's gate admits (P9 9b-1: the bootstrap scope, its
+        // latch only)
+        let op = if v.is_some() {
+            nv_stx_metadata::scope_gate::FamilyOp::Put
+        } else {
+            nv_stx_metadata::scope_gate::FamilyOp::Delete
+        };
+        if !nv_stx_metadata::scope_gate::family_admitted(
+            self.scope.purpose(),
+            R::DOMAIN,
+            R::FAMILY,
+            op,
+        ) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
         let key = k.encode(&self.scope)?;
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero
+        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
@@ -189,8 +206,8 @@ impl MemTxn<'_> {
                     schema_id: R::SCHEMA_ID,
                     schema_version: R::SCHEMA_VERSION,
                     flags: 0,
-                    owner_tenant: *self.scope.tenant_id().unwrap().as_bytes(),
-                    owner_namespace: *self.scope.namespace_id().unwrap().as_bytes(),
+                    owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
+                    owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
                     record_revision: 0,
                     required_caps: Vec::new(),
                     ext: Vec::new(),
@@ -246,8 +263,9 @@ impl GuardedTxn for MemTxn<'_> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
-        if marker.is_none() && !self.writes.is_empty() {
+        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13), unless the scope is self-marked (P9 9b-1)
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.writes.is_empty()
+        {
             return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
         }
         if let Some(m) = &marker {
@@ -794,6 +812,74 @@ fn delete_bucket_refuses_a_bucket_with_a_multipart_upload() {
         md::MD_BUCKET_NOT_EMPTY
     );
     assert_eq!(mem.snapshot(), before);
+}
+
+/// q90 Q3 (XO ruling on review M2), two nodes: node X answered a one-sync PUT into the bucket after node B's barrier
+/// passed, so X's committed window row lists the bucket while no object head exists yet. DENY: B's fenced
+/// DeleteBucket refuses `MD_BUCKET_NOT_EMPTY` and writes nothing (the unfenced delete, today's path, frees the
+/// bucket here and X's acknowledged PUT is lost). ALLOW: a row of X listing only another bucket, an absent row and
+/// X's row in another namespace never block it.
+#[test]
+fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let absent = NodeId::from_bytes([0x59; 16]).unwrap();
+    let put_row = |s: &MetadataScope, b: u8| {
+        let key = NodeWindowKey { node: x }.encode(s).unwrap();
+        let row = NodeWindow {
+            node: x.as_bytes().to_vec(),
+            s: 200,
+            mark: 150,
+            buckets: vec![vec![b; 16]],
+            epoch: 1,
+            seen: 0,
+        };
+        let owner = nv_stx_types::NamespaceScope {
+            tenant: s.tenant_id().unwrap(),
+            namespace: s.namespace_id().unwrap(),
+        };
+        let bytes = crate::record_value::encode_owned(&owner, &key, &row).unwrap();
+        (key, bytes)
+    };
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let (k, v) = put_row(&d, 0x30);
+    mem.rows.lock().unwrap().insert(k.clone(), v);
+    let before = mem.snapshot();
+    // DENY: X lists the bucket; nothing changes
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            &[absent, x]
+        ))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: X's row in another namespace lists the same bucket ID, and X's row here lists only another bucket
+    let (kb, vb) = put_row(&scope(B, OWNER, None), 0x30);
+    mem.rows.lock().unwrap().insert(kb, vb);
+    let (k2, v2) = put_row(&d, 0x31);
+    mem.rows.lock().unwrap().insert(k2, v2);
+    block_on(delete_bucket_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        &[absent, x],
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
 }
 
 #[test]
@@ -1400,3 +1486,8 @@ fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_sti
 #[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
+
+// The first-tenant latch's unit half reuses it too (P9 9b-1)
+#[cfg(test)]
+#[path = "first_tenant_tests.rs"]
+mod first_tenant;
