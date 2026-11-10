@@ -2348,7 +2348,12 @@ MOUNT = ''
 # no session runs sudo: no code line of the driver names it, and the README gives no sudo step
 src = open(t1_bed_run.__file__).read().splitlines()
 out['sudo_lines'] = [l for l in src if 'sudo' in l.split('#')[0]]
-out['readme_sudo'] = 'sudo -n' in open(os.path.join(os.path.dirname(t1_bed_run.__file__), 'README.md')).read()
+# the one README section that may name sudo is the generic launcher's two-account switch on the bed host (S1.23
+# blocker 1, XO GO of 10 November 2026); no other part of the procedure gives a sudo step
+readme = open(os.path.join(os.path.dirname(t1_bed_run.__file__), 'README.md')).read()
+gen = readme.split('**The generic bring-up (S1.23')
+out['readme_sudo'] = len(gen) != 2 or 'sudo -n' in gen[0] + gen[1].split('**D9-1b coupling.**', 1)[-1] \
+    or 'sudo -n' not in gen[1].split('**D9-1b coupling.**', 1)[0]
 # the session id reaches minio-baseline.sh --session unchanged: its rule, and the precheck row (T1-37 r2's `_`)
 out['sid'] = {{n: t1_bed.session_id_ok(n) for n in (
     't1', 't1-37-x86-64-20261106-r3', 't1-37-x86_64-20261106-r2', 'T1', '-t1', 'a' * 64, 'a' * 65, '')}}

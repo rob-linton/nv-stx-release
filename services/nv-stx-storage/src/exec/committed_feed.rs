@@ -1314,6 +1314,7 @@ impl CommittedFeed {
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
+                    bytes_acked: None,
                     consumer_id: CONSUMER.into(),
                     mandatory: false,
                     class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
@@ -1435,15 +1436,17 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
-    let rows = t
-        .outbox_class_after(
-            partition,
-            acked,
-            MAX_OUTBOX_READ,
-            EventClass::ObjectCommitted,
-        )
-        .await?;
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed.
+    // A trimmed prefix resets to the first retained event (§3.12 retention).
+    let rows = super::reclaim::outbox_class_after_or_reset(
+        t,
+        &ck.consumer_id,
+        partition,
+        acked,
+        MAX_OUTBOX_READ,
+        EventClass::ObjectCommitted,
+    )
+    .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
     let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();

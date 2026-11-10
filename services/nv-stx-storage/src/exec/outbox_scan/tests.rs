@@ -195,6 +195,7 @@ fn emitted(mem: &Mem, p: u16, order: u64) {
                 policy_generation: 4,
                 trace_id: Vec::new(),
                 data: vec![1; 8],
+                bytes_through: None,
             },
         ),
     );
@@ -209,6 +210,7 @@ fn cursor(consumer: &str, acked: u64) -> OutboxConsumer {
         acked_order: acked,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     }
 }
 
