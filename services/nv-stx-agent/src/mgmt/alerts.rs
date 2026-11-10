@@ -144,7 +144,7 @@ pub(crate) fn list_route(target: &str, session: &VerifiedSession, host: &ClaimHo
     if target.contains('?') {
         return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
     }
-    // SEAM-18 §3.9: the tier the journal computes for its own admission, the one classifier; read only
+    // the tier the journal computes for its own admission (SEAM-18 §3.9, the one classifier), read only
     let (_, tier) = host.recovery.journal_state();
     let view = evaluate(tier, &host.alert_clock, host.now_ms(), |ms| {
         host.wall(ms).map(|w| w.as_str().to_owned())
