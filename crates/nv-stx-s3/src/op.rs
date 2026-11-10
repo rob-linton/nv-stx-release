@@ -132,7 +132,7 @@ pub enum S3OperationId {
     PutBucketLimits,
 }
 
-const CODES: [(S3OperationId, u16); 48] = [
+const CODES: [(S3OperationId, u16); 50] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
