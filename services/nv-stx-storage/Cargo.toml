@@ -54,6 +54,11 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+# WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
+# (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
+# Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
+# nv-stx-extension/local-launch here only through a bed feature outside every release set.
+dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
 # BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
 # PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
 # unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
@@ -161,8 +166,9 @@ nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 # TLS stack nv-stx-identity already carries
 rustls = { workspace = true }
 # P3a of the product data path: the acceptor's product-identity tests build a cluster PKI (a P-384 root signing the
-# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library],
-# already in the graph through nv-stx-identity
+# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; S1.23 P6 slice 2:
+# src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the bed CA is P-256
+# and cannot sign a bundle); dev edge only, [library], already in the graph through nv-stx-identity
 rcgen = { workspace = true }
 
 [lints]

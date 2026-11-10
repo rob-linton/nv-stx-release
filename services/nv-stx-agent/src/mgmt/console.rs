@@ -21,11 +21,13 @@
 //!
 //! Interim (nv-stx3's rulings R2 and R4 of 7 November 2026; seam rows in the docs PR):
 //! - `Idempotency-Key` is required and checked before the body is read. A `202` is recorded durably: batch 2 carries
-//!   its `0x0042` IdempotencyRecord ([`super::idempotency`], SEAM-17 §3.6), so the same binding (actor, key,
-//!   operation, target, body) gets the first `202` again with `Idempotent-Replayed: true` across restarts, and a
-//!   different body `ERR_IDEMPOTENCY_KEY_REUSED`. A refusal after batch 1 is not a committed outcome and is never
-//!   recorded (SEAM-20 §3.16); it is remembered in process memory only, keyed by (principal, key), at most
-//!   [`MAX_REPLAYS`] (the oldest is forgotten first), and a restart forgets it.
+//!   its `0x0042` IdempotencyRecord ([`super::idempotency`], SEAM-17 §3.6), so the same binding gets the first `202`
+//!   again with `Idempotent-Replayed: true` across restarts, and a different one `ERR_IDEMPOTENCY_KEY_REUSED`. "The
+//!   same" is SEAM-20 §3.16's binding digest (CT-ERR-14): node authority, the actor, the route's operationId and
+//!   template, and the RFC 8785 canonical body, so whitespace and member order do not matter and a body with no
+//!   canonical form is malformed. A refusal after batch 1 is not a committed outcome and is never recorded (SEAM-20
+//!   §3.16); it is remembered in process memory only, keyed by (principal, key), at most [`MAX_REPLAYS`] (the oldest
+//!   is forgotten first), and a restart forgets it.
 //! - Trust is the pinned anchor only (ruling G2): a register without `expected_trust.ca_sha256` is refused before the
 //!   batch (nv-stx-mgmt-api).
 //! - Served only on `agent.mgmt` to an unrestricted `node.admin` session; the cluster listener refuses every
@@ -84,6 +86,7 @@ use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_mgmt_api::console::{
     ConsoleBindingView, EnrollmentView, RegisterConsoleAccepted, RegisterConsoleRequest,
 };
+use nv_stx_mgmt_api::jcs;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_package::sha256;
 use nv_stx_types::id::{
@@ -127,6 +130,7 @@ enum Remembered {
 struct Replay {
     principal: PrincipalId,
     key: String,
+    /// The SEAM-20 §3.16 binding digest (`idempotency::Binding`), not a hash of the raw body.
     digest: [u8; 32],
     answer: Refusal,
 }
@@ -668,7 +672,13 @@ impl ConsoleHost {
                 groups
             }
         };
-        let body_digest = super::idempotency::body_digest(body);
+        // SEAM-20 INV-ERR-24 (CT-ERR-14): the binding's body digest is SHA-256 of the RFC 8785 canonical body, so
+        // whitespace and member order do not matter; a body with no canonical form (not I-JSON: a duplicate member,
+        // say) is malformed, never hashed raw. The register body holds no secret input (SEAM-17 §3.10.5).
+        let body_digest = match jcs::body_digest_input(body, true, &[]) {
+            Ok(canonical) => sha256(&canonical),
+            Err(_) => return refuse(Refusal::problem(err::ERR_MALFORMED_MESSAGE)),
+        };
         // one register at a time: a duplicate key waits for the first, then replays its answer
         let gate = Arc::clone(&self.gate).lock_owned().await;
         let reserved = match self.reserve(principal, key, body_digest, valid, ceiling) {
