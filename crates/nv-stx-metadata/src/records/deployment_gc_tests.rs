@@ -151,8 +151,9 @@ fn a_record_under_another_key_is_refused() {
 fn the_deployment_descriptor_carries_the_metadata_layout() {
     let k = deployment_descriptor_key().unwrap();
     assert_eq!(k, vec![0x01, 0x40, 0x01]);
-    // ALLOW: layout 2 (and 1, read so the gate can refuse it by name) round-trips
-    for layout in [METADATA_LAYOUT_GROUPED, 1] {
+    // ALLOW: the served layout, 3 since D37 K2 (and 1 and K1's 2, read so the gate can refuse them by name), round-trip
+    assert_eq!(METADATA_LAYOUT_GROUPED, 3);
+    for layout in [METADATA_LAYOUT_GROUPED, 1, 2] {
         let d = DeploymentDescriptor {
             metadata_layout: layout,
         };

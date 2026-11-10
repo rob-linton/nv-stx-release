@@ -125,6 +125,15 @@ def netdev_add(rx=0, tx=0):
         f.write("\n".join(out) + "\n")
 
 
+def rdma_add(rx=0, tx=0):
+    """The card SF's vport_rdma (rx, tx) byte counters `ethtool -S` prints: the stub fio adds the NVMe-oF bytes."""
+    p = os.path.join(shared(), "rdma.txt")
+    r, t = (int(x) for x in open(p).read().split()) if os.path.exists(p) else (1000, 2000)
+    with open(p, "w") as f:
+        f.write(f"{r + int(rx)} {t + int(tx)}\n")
+    return r + int(rx), t + int(tx)
+
+
 def disk_add(read_b=0, write_b=0):
     """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
     p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
@@ -134,6 +143,33 @@ def disk_add(read_b=0, write_b=0):
     cols[6] = str(int(cols[6]) + int(write_b) // 512)
     with open(p, "w") as f:
         f.write("  " + " ".join(cols) + "\n")
+
+
+def proc_io_path(role):
+    """The card's /proc/<pid>/io of an nv-stx arm role (the stub wrapper writes them), or None without an arm."""
+    try:
+        with open(os.path.join(shared(), "proc-io-pids.json")) as f:
+            pid = json.load(f)[role]
+    except (OSError, ValueError, KeyError):
+        return None
+    return os.path.join(shared(), "..", "card", "root", "proc", str(pid), "io")
+
+
+def proc_io_write(role, read_b, write_b):
+    p = proc_io_path(role)
+    if p:
+        write(p, f"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: {int(read_b)}\nwrite_bytes: {int(write_b)}\n"
+              "cancelled_write_bytes: 0\n")
+
+
+def proc_io_add(role, read_b=0, write_b=0):
+    """R4: what a stub client's window moved through an arm process's /proc/<pid>/io (a role without the file: none)."""
+    p = proc_io_path(role)
+    if not p or not os.path.exists(p):
+        return
+    with open(p) as f:
+        v = dict(ln.split(": ", 1) for ln in f.read().splitlines() if ": " in ln)
+    proc_io_write(role, int(v["read_bytes"]) + int(read_b), int(v["write_bytes"]) + int(write_b))
 
 
 def bump(name):
@@ -171,7 +207,7 @@ def build(d, opts):
     if o.get("snapshot_dirty_end"):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
-                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd"]),
                         ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
@@ -181,13 +217,18 @@ def build(d, opts):
     if o.get("known_file", True):
         write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
     cr = os.path.join(stub, "card", "root")
-    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
-    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
-    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    # `ramp_cores` n: the operator's core-count ramp (9 Nov 2026): nr_cpus gone from the boot line and grub, all 16
+    # cores present, cpu0..cpu<n-1> online (bf3-cpu-limit still boots at 8)
+    ramp = o.get("ramp_cores")
+    lim = "" if ramp else " nr_cpus=8"
+    write(os.path.join(cr, "proc", "cmdline"), f"BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2{lim} quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), f'GRUB_CMDLINE_LINUX="{lim.strip()}"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), f"linux /vmlinuz{lim}\n")
     # root 0600 on the card: a plain read is refused, only the stub sudo below reads it
     os.chmod(os.path.join(cr, "boot", "grub", "grub.cfg"), 0)
     for k in ("possible", "present", "online"):
-        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+        cpus = "0-7" if not ramp else (f"0-{ramp - 1}" if k == "online" else "0-15")
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), cpus + "\n")
     write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
     write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
     write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
@@ -491,6 +532,10 @@ def tool(host, name, argv):
         print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))
     elif name == "rdma":
         print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
+    elif name == "ethtool":
+        r, t = rdma_add()
+        print(f"NIC statistics:\n     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
+              f"     tx_vport_rdma_unicast_packets: 9\n     tx_vport_rdma_unicast_bytes: {t}")
     elif name == "ovs-vsctl":
         print("Bridge ovsbr1\n    Port p0")
     elif name == "journalctl":
@@ -515,6 +560,8 @@ def tool(host, name, argv):
         return warp_help(argv)
     elif name == "fio":
         return fio(argv, m)
+    elif name == "dd":
+        return dd(argv, m)
     return 0
 
 
@@ -600,6 +647,34 @@ def fio(argv, m):
         out["disk_util"] = [{"name": m.get("fio_disk", "nvme1n1"), **ios, "util": 99.1}]
     print(json.dumps(out, indent=1))
     return 1 if failed else 0
+
+
+def dd(argv, m):
+    """The NVMe-oF control session's dd on the card (the XO's ruling (b), 8 Nov 2026). `of=<file>` with oflag=direct
+    lays the file down (a few bytes, never 8 GiB); `if=<file>` with iflag=direct needs it. Each pass adds count x bs
+    to the data device and to the SF's vport_rdma counter at k (read 1.04, write 1.05) in its direction, plus a little
+    the other way (commands, completions), then prints dd's summary line on stderr. Modes: `rdma_flat` (the counters
+    do not move), `dd_short` (it copies one block less)."""
+    opt = dict(a.split("=", 1) for a in argv if "=" in a)
+    n = int(opt.get("count", "0")) - (1 if m.get("dd_short") else 0)
+    moved = n * (1 << 20) if opt.get("bs") == "1M" else 0
+    if opt.get("oflag") == "direct" and opt.get("if") == "/dev/zero":
+        write(opt["of"], "nvmeof-control\n")
+        disk_add(write_b=moved)
+        if not m.get("rdma_flat"):
+            rdma_add(tx=moved * 1.05, rx=4096)
+    elif opt.get("iflag") == "direct" and opt.get("of") == "/dev/null":
+        if not os.path.isfile(opt.get("if", "")):
+            print(f"dd: failed to open '{opt.get('if')}': No such file or directory", file=sys.stderr)
+            return 1
+        disk_add(read_b=moved)
+        if not m.get("rdma_flat"):
+            rdma_add(rx=moved * 1.04, tx=4096)
+    else:
+        return 1
+    print(f"{n}+0 records in\n{n}+0 records out\n{moved} bytes (8.6 GB, 8.0 GiB) copied, 4.0 s, 2.1 GB/s",
+          file=sys.stderr)
+    return 0
 
 
 def ip(host, argv, m):
@@ -750,6 +825,9 @@ def glue(argv):
         disk_add(write_b=moved)
     elif "--list-existing" in rest and not m.get("cached_get"):
         disk_add(read_b=moved)
+        # R4: on the nv-stx arm storage read the bytes and TiKV a little metadata (no pd file: unreadable)
+        proc_io_add("storage", read_b=moved)
+        proc_io_add("tikv", read_b=4096, write_b=512)
     log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
     bump("glue-count")
     report = (f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
@@ -875,6 +953,10 @@ def nvstx_wrapper(argv):
     write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
           f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
     write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    # R4: the card's /proc/<pid>/io of the lb, storage and TiKV (PD's is left unreadable: no file)
+    write(os.path.join(shared(), "proc-io-pids.json"), json.dumps(pids))
+    for role in ("lb", "storage", "tikv"):
+        proc_io_write(role, 1000, 2000)
     port = listen.rsplit(":", 1)[1]
     bind = f"0.0.0.0:{port}" if m.get("nvstx_wildcard") else listen
     rows = [f"LISTEN 0 1024 {bind} 0.0.0.0:* users:((\"nv-stx-lb\",pid={pids['lb']},fd=41))"]

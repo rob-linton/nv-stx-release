@@ -68,3 +68,15 @@ message RecordDirectoryEntry {
   uint64 protection_receipt_generation = 14;
   uint32 payload_crc32c = 15;
 }
+
+// D37 key layout K-2: the RecordOwner `0x2B` intent body v1 (`schema_id` 0x031B, `schema_version` 1), key `0x2B ‖
+// record_id`. Written in its own transaction before the record's grouped RecordDirectory `0x22` entry; it names the
+// object group that entry lives in and outlives it. Every field is required: ids are 16 bytes, non-zero (R1); `key` is a
+// SEAM-02 ObjectKey.
+message RecordOwner {
+  bytes record_id = 1;      // RecordId; equals the key's record_id (R9)
+  bytes bucket_id = 2;      // BucketId
+  bytes key = 3;            // SEAM-02 ObjectKey bytes
+  bytes generation = 4;     // InternalGenerationId
+  bytes staging_lease = 5;  // StagingLeaseId
+}

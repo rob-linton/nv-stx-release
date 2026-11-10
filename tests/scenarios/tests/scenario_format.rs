@@ -1,0 +1,316 @@
+//! `scenario.toml` v1 (WP-D1-09 task 1; `src/scenario/mod.rs`): the shipped scenario parses, and every table refuses
+//! what v1 does not define. Each DENY edits the shipped text, so the PRESERVE (it parses) is the same fixture.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use nv_stx_scenarios::scenario::{BodyExpect, Op, Probe, Scenario, object_index};
+use std::path::Path;
+
+const SHIPPED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/s3/put-get-head-delete/scenario.toml"
+);
+const KEY: &str = "scenarios/s3/put-get-head-delete/object-1";
+
+fn shipped() -> String {
+    std::fs::read_to_string(SHIPPED).unwrap()
+}
+
+/// The shipped text with `from` replaced once by `to`; the edit must land.
+fn edited(from: &str, to: &str) -> String {
+    let t = shipped();
+    assert!(
+        t.contains(from),
+        "fixture drift: `{from}` is not in the shipped scenario"
+    );
+    t.replacen(from, to, 1)
+}
+
+fn refused(text: &str, why: &str) {
+    match Scenario::parse(text) {
+        Ok(_) => panic!("accepted, expected a refusal mentioning `{why}`"),
+        Err(e) => assert!(e.contains(why), "refused for `{e}`, expected `{why}`"),
+    }
+}
+
+#[test]
+fn the_shipped_scenario_parses() {
+    let sc = Scenario::load(Path::new(SHIPPED)).unwrap();
+    assert_eq!(
+        (sc.code.as_str(), sc.name.as_str(), sc.seed),
+        ("s3", "put-get-head-delete", 20261109)
+    );
+    assert_eq!(sc.health.probes, [Probe::S3EndpointReachable]);
+    let ops: Vec<Op> = sc.steps.iter().map(|s| s.op).collect();
+    assert_eq!(
+        ops,
+        [Op::Put, Op::Get, Op::Head, Op::List, Op::Delete, Op::Head]
+    );
+    assert_eq!(sc.steps[0].size, Some(1 << 20), "a 1 MiB put");
+    assert_eq!(sc.steps[1].expected_body(), Some(BodyExpect::SameAsPut));
+    assert_eq!(sc.put_size_before(1, KEY), Some(1 << 20));
+    let statuses: Vec<u16> = sc.steps.iter().map(|s| s.expected_status()).collect();
+    assert_eq!(
+        statuses,
+        [200, 200, 200, 200, 204, 404],
+        "defaults and explicit expects"
+    );
+}
+
+#[test]
+fn an_unknown_field_is_refused() {
+    // PRESERVE: the unedited fixture parses
+    Scenario::parse(&shipped()).unwrap();
+    refused(
+        &edited("seed    =", "colour = \"red\"\nseed    ="),
+        "unknown field `colour`",
+    );
+    refused(
+        &edited("probes = [", "pre = []\nprobes = ["),
+        "unknown field `pre`",
+    );
+    refused(
+        &edited("size = 1048576", "size = 1048576\ntimeout_s = 3"),
+        "unknown field `timeout_s`",
+    );
+    refused(
+        &edited(
+            "expect = { status = 204 }",
+            "expect = { status = 204, etag = \"x\" }",
+        ),
+        "unknown field `etag`",
+    );
+}
+
+#[test]
+fn a_missing_or_wrong_schema_is_refused() {
+    refused(
+        &edited("schema  = \"nv-stx.scenario.v1\"\n", ""),
+        "no `schema`",
+    );
+    refused(
+        &edited("\"nv-stx.scenario.v1\"", "\"nv-stx.scenario.v2\""),
+        "is not \"nv-stx.scenario.v1\"",
+    );
+    refused(
+        &edited("\"nv-stx.scenario.v1\"", "1"),
+        "schema is a integer, not \"nv-stx.scenario.v1\"",
+    );
+    // a later version is refused for its schema, never half-read: its new field is not what is reported
+    let v2 = edited("\"nv-stx.scenario.v1\"", "\"nv-stx.scenario.v2\"").replacen(
+        "seed    =",
+        "repeat = 3\nseed    =",
+        1,
+    );
+    refused(&v2, "is not \"nv-stx.scenario.v1\"");
+}
+
+#[test]
+fn an_unknown_op_is_refused() {
+    refused(
+        &edited("op     = \"delete\"", "op     = \"copy\""),
+        "unknown variant `copy`",
+    );
+    refused(
+        &edited(
+            "probes = [\"s3-endpoint-reachable\"]",
+            "probes = [\"card-ssh\"]",
+        ),
+        "unknown variant `card-ssh`",
+    );
+    refused(
+        &edited("body = \"same-as-put\"", "body = \"empty\""),
+        "unknown variant `empty`",
+    );
+}
+
+#[test]
+fn the_rules_serde_cannot_express_are_enforced() {
+    refused(&edited("size = 1048576", ""), "a put needs `size`");
+    refused(
+        &edited("op  = \"list\"", "op  = \"list\"\nsize = 1"),
+        "`size` is for put only",
+    );
+    refused(
+        &edited("probes = [\"s3-endpoint-reachable\"]", "probes = []"),
+        "probes is empty",
+    );
+    refused(
+        &edited("code    = \"s3\"", "code    = \"S3\""),
+        "code `S3` is not a seam code",
+    );
+    // the pre-layout family name: a seam code has no hyphen (per SEAM-01 §3.19)
+    refused(
+        &edited("code    = \"s3\"", "code    = \"s3-basic\""),
+        "code `s3-basic` is not a seam code",
+    );
+    refused(
+        &edited(
+            "key  = \"scenarios/s3/put-get-head-delete/object-1\"",
+            "key  = \"../escape\"",
+        ),
+        "step 1: key `../escape`",
+    );
+    refused(
+        &edited(
+            "key    = \"scenarios/s3/put-get-head-delete/object-1\"\nexpect = { status = 200",
+            "key    = \"/abs\"\nexpect = { status = 200",
+        ),
+        "key `/abs`",
+    );
+    refused(
+        &edited(
+            "expect = { status = 204 }",
+            "expect = { status = 204, body = \"same-as-put\" }",
+        ),
+        "is for get only",
+    );
+    // a get that expects the PUT's bytes needs an earlier put of the same key
+    let other = edited(
+        "key    = \"scenarios/s3/put-get-head-delete/object-1\"\nexpect = { status = 200",
+        "key    = \"scenarios/other\"\nexpect = { status = 200",
+    );
+    refused(&other, "no earlier put of `scenarios/other`");
+    refused(
+        &edited("expect = { status = 404 }", "expect = { status = 999 }"),
+        "not an HTTP status",
+    );
+}
+
+#[test]
+fn object_bytes_follow_seed_and_key_only() {
+    assert_eq!(object_index(KEY), object_index(KEY));
+    assert_ne!(object_index(KEY), object_index("scenarios/other"));
+}
+
+/// A scratch copy of the shipped text at `<root>/<code_dir>/<name_dir>/scenario.toml`.
+fn placed(tag: &str, code_dir: &str, name_dir: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "nvstx-scenario-format-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(code_dir).join(name_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("scenario.toml");
+    std::fs::write(&file, shipped()).unwrap();
+    (root, file)
+}
+
+#[test]
+fn a_scenario_must_sit_in_its_seam_directory() {
+    // PRESERVE: the same text at <code>/<name>/scenario.toml loads
+    let (root, ok) = placed("ok", "s3", "put-get-head-delete");
+    Scenario::load(&ok).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    // DENY: another seam directory, the pre-layout `scenarios/s3-basic/` family directory, another scenario directory
+    for (tag, code_dir, name_dir, why) in [
+        (
+            "ws",
+            "ws",
+            "put-get-head-delete",
+            "code `s3` is not its seam directory `ws`",
+        ),
+        (
+            "family",
+            "s3-basic",
+            "put-get-head-delete",
+            "code `s3` is not its seam directory `s3-basic`",
+        ),
+        (
+            "name",
+            "s3",
+            "other",
+            "name `put-get-head-delete` is not its directory `other`",
+        ),
+    ] {
+        let (root, file) = placed(tag, code_dir, name_dir);
+        match Scenario::load(&file) {
+            Ok(_) => panic!("{tag}: accepted, expected `{why}`"),
+            Err(e) => assert!(
+                e.contains(why),
+                "{tag}: refused for `{e}`, expected `{why}`"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // DENY: a file not named scenario.toml
+    let (root, file) = placed("file", "s3", "put-get-head-delete");
+    let renamed = file.with_file_name("other.toml");
+    std::fs::rename(&file, &renamed).unwrap();
+    let e = Scenario::load(&renamed).unwrap_err();
+    assert!(e.contains("not named scenario.toml"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The seam codes, lower case, read from the seam registry (`PLANS/architecture/seams/README.md`, rows
+/// `| [SEAM-NN](...) (CODE) |`): an oracle independent of the scenario files and of the parser.
+fn registry_codes() -> std::collections::BTreeMap<String, String> {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../PLANS/architecture/seams/README.md"
+    ))
+    .unwrap();
+    let mut codes = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("| [SEAM-") else {
+            continue;
+        };
+        let (Some(num), Some(code)) = (
+            rest.get(..2),
+            rest.split_once(") (")
+                .and_then(|(_, r)| r.split_once(')'))
+                .map(|(c, _)| c),
+        ) else {
+            continue;
+        };
+        codes.insert(format!("SEAM-{num}"), code.to_ascii_lowercase());
+    }
+    codes
+}
+
+#[test]
+fn every_shipped_scenario_sits_under_a_registered_seam_code() {
+    let codes = registry_codes();
+    assert_eq!(
+        codes.len(),
+        26,
+        "the registry lists SEAM-01..SEAM-26: {codes:?}"
+    );
+    assert_eq!(codes["SEAM-07"], "s3", "SEAM-07's code");
+    assert_eq!(codes["SEAM-01"], "ws");
+    // no seam directory can shadow what cargo or this crate treat specially under tests/scenarios/
+    for reserved in [
+        "src", "tests", "examples", "benches", "fixtures", "target", "build",
+    ] {
+        assert!(
+            !codes.values().any(|c| c == reserved),
+            "seam code `{reserved}` collides with a cargo or crate directory"
+        );
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for seam_dir in std::fs::read_dir(root).unwrap() {
+        let seam_dir = seam_dir.unwrap().path();
+        if !seam_dir.is_dir() {
+            continue;
+        }
+        for sc_dir in std::fs::read_dir(&seam_dir).unwrap() {
+            let file = sc_dir.unwrap().path().join("scenario.toml");
+            if !file.is_file() {
+                continue;
+            }
+            let sc = Scenario::load(&file).unwrap();
+            assert!(
+                codes.values().any(|c| *c == sc.code),
+                "{}: code `{}` is no seam's code",
+                file.display(),
+                sc.code
+            );
+            found.push(format!("{}/{}", sc.code, sc.name));
+        }
+    }
+    assert!(
+        found.contains(&"s3/put-get-head-delete".to_owned()),
+        "the shipped scenario was not discovered: {found:?}"
+    );
+}

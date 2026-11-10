@@ -357,6 +357,27 @@ fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_READ.read_workers, 16);
 }
 
+/// Rule (SEAM-18 §3.12.1, the SEAM-18 owner's ruling of 8 November 2026): the GET read path's
+/// exported stages declare their most work at once, the workers plus the 32 streams whose one-window
+/// GETs read in place: read 16 + 32 = 48.
+#[test]
+fn the_get_read_stages_declare_workers_plus_streams() {
+    use nv_stx_object_io::pipeline::read::ReadMeters;
+    use nv_stx_telemetry::stage::StageMeter;
+    let m = ReadMeters {
+        read: std::sync::Arc::new(StageMeter::new()),
+        verify: std::sync::Arc::new(StageMeter::new()),
+        decode: std::sync::Arc::new(StageMeter::new()),
+        emit: std::sync::Arc::new(StageMeter::new()),
+    };
+    let declared: Vec<u32> = m
+        .sources(&GET_READ)
+        .iter()
+        .map(|s| s.concurrency.get())
+        .collect();
+    assert_eq!(declared, vec![48, 2 + 32, 1 + 32, 1 + 32]);
+}
+
 // ---- logging --------------------------------------------------------------------------------------------------
 
 /// §8a, §8b LOW 3: a mount is logged escaped. DENY: a newline or an escape never reaches the log raw. PRESERVE: an

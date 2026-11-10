@@ -349,11 +349,11 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
     assert_eq!(
         v["publishers"][0]["allowed_kinds"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(
         v["publishers"][0]["allowed_classes"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
     assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
@@ -628,6 +628,12 @@ fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
 
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
+
+/// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
+mod channel;
+
+/// WP-D1-03 T6a: the core-upgrade plan, start and view, on agent.mgmt and over the console channel.
+mod upgrades;
 
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
@@ -1105,10 +1111,21 @@ fn upload(
     settled(h, token, &id)
 }
 
+/// The staged trees (and anything else but a kept manifest) in `packages/staged`, sorted.
 fn staged(d: &Path) -> Vec<String> {
+    staged_entries(d, false)
+}
+
+/// The kept manifests (`<digest>.manifest.json`) in `packages/staged`, sorted.
+fn staged_manifests(d: &Path) -> Vec<String> {
+    staged_entries(d, true)
+}
+
+fn staged_entries(d: &Path, manifests: bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(d.join("packages/staged"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(staged_manifest::SUFFIX) == manifests)
         .collect();
     v.sort();
     v
@@ -1698,6 +1715,14 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
     let tree = d.0.join("packages/staged").join(SIGNED_DIGEST);
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // the verified manifest is kept beside the tree, the bytes the digest hashes (SEAM-19 owner ruling Q1)
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{SIGNED_DIGEST}{}", staged_manifest::SUFFIX)]
+    );
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let kept = staged_manifest::read(&d.0.join("packages/staged"), &digest).unwrap();
+    assert_eq!(nv_stx_package::sha256(&kept), digest.0);
     assert_eq!(
         fs::read_dir(d.0.join("packages/uploads")).unwrap().count(),
         0
@@ -1905,6 +1930,10 @@ fn refused_artifacts_stage_nothing() {
     );
     assert_eq!(v["failure"]["code"], "DEP_UPLOAD_UNBOUND", "{v}");
     assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(
+        staged_manifests(&d.0).is_empty(),
+        "a refused artifact keeps no manifest"
+    );
     // ALLOW: the same signed bytes under the right reservation are staged
     let v = upload(
         &h,
@@ -1976,6 +2005,28 @@ fn a_fixture_policy_is_honoured_only_in_a_bed_build() {
     assert_eq!(staged(&d.0).len(), n, "{:?}", staged(&d.0));
 }
 
+/// Operator ruling q78: an older peer's reservation of the retired `debug-tool` kind is 501 `ERR_UNSUPPORTED` (never
+/// the malformed-message answer), opens no session and binds no idempotency key; ALLOW: the same key then reserves a
+/// `core` upload.
+#[test]
+fn a_retired_debug_tool_reservation_is_unsupported() {
+    let d = tmp("retired");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &dbg);
+    assert_eq!((s, detail(&b)), (501, "ERR_UNSUPPORTED".to_owned()), "{b}");
+    // a kind that never existed stays the malformed-message answer
+    let unknown = reservation("firmware", "0.3.0", SIGNED_DIGEST, 10);
+    assert_eq!(
+        detail(&reserve(&h, &admin, "ik_unknown_0123456789", &unknown).1),
+        "ERR_MALFORMED_MESSAGE"
+    );
+    let core = reservation("core", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &core);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn chunks_are_bounded_checked_and_idempotent() {
     let d = tmp("chunks");
@@ -1997,12 +2048,7 @@ fn chunks_are_bounded_checked_and_idempotent() {
         detail(&reserve(&h, &admin, "ik_chunks_0123456789", &other).1),
         "ERR_IDEMPOTENCY_KEY_REUSED"
     );
-    // a debug tool needs development mode; a missing key is refused
-    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
-    assert_eq!(
-        detail(&reserve(&h, &admin, "ik_debug_0123456789", &dbg).1),
-        "MGT_DEV_MODE_REQUIRED"
-    );
+    // a missing key is refused
     let (s, _, b) = ask(&h, request("POST", UPLOADS_PATH, Some(&admin), "", &body));
     assert_eq!(
         (s, detail(&b)),
@@ -2205,6 +2251,87 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     assert!(!(200..300).contains(&s) && s != 413, "{s} {b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// #1405 review MED-1 (XO): settled sessions give their `MAX_SESSIONS` slots back. ALLOW: with the bound filled by
+/// settled (failed) sessions and open ones, a new create succeeds, and only the settled sessions are forgotten. DENY:
+/// with the bound filled by open sessions only, a create is the transient ERR_RESERVE_EXHAUSTED and every open
+/// session stays.
+#[test]
+fn settled_sessions_give_their_slots_back_at_the_session_bound() {
+    let d = tmp("settled-slots");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    // two settled sessions: a verification that fails (no release envelope, step 10)
+    let unsigned = fixture("unsigned-production.nvx");
+    let mut failed = Vec::new();
+    for i in 0..2 {
+        let v = upload(
+            &h,
+            &admin,
+            &format!("ik_fail_{i:02}_0123456789"),
+            &reservation("core", &format!("0.4.{i}"), SIGNED_DIGEST, unsigned.len()),
+            &unsigned,
+        );
+        assert_eq!(v["state"], "failed", "{v}");
+        failed.push(v["upload_id"].as_str().unwrap().to_owned());
+    }
+    // fill the rest of the bound with open sessions
+    let mut open = Vec::new();
+    for i in 0..(super::MAX_SESSIONS - 2) {
+        let (s, b) = reserve(
+            &h,
+            &admin,
+            &format!("ik_open_{i:02}_0123456789"),
+            &reservation("core", &format!("0.5.{i}"), SIGNED_DIGEST, 16),
+        );
+        assert_eq!(s, 201, "{b}");
+        open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    }
+    // ALLOW: the bound is full, but two of its sessions are settled: the create succeeds
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_after_settled_0123",
+        &reservation("core", "0.6.0", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "a settled session's slot comes back: {b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    for id in &failed {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            404,
+            "the settled session {id} is forgotten"
+        );
+    }
+    for id in &open {
+        assert_eq!(get(&h, &admin, id).0, 200, "the open session {id} stays");
+    }
+    // DENY: now 31 open sessions and one free slot; fill it, then the bound holds only open sessions
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_last_slot_01234567",
+        &reservation("core", "0.6.1", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "{b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    let frames = frame_count(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_over_open_01234567",
+        &reservation("core", "0.6.2", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    for id in &open {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            200,
+            "an open session is never forgotten: {id}"
+        );
+    }
 }
 
 /// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
@@ -2722,12 +2849,23 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
             let tree = d.0.join("packages/staged").join(digest.to_string());
             fs::create_dir_all(tree.join("bin")).unwrap();
             fs::write(tree.join("bin/tool"), b"tool").unwrap();
+            fs::write(
+                staged_manifest::path(&d.0.join("packages/staged"), &digest),
+                b"{}",
+            )
+            .unwrap();
         }
+        fs::write(d.0.join("packages/staged/stray.json"), b"{}").unwrap();
     }
     let h = host(&d.0, card_facts());
     let p = h.packages.as_ref().unwrap();
     // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
     assert_eq!(staged(&d.0), vec![recorded.to_string()]);
+    // a kept manifest lives and dies with its tree's record; a stray file goes too
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{recorded}{}", staged_manifest::SUFFIX)]
+    );
     assert!(matches!(
         p.staged_record(&unrecorded),
         Err(StagedRefusal::NotServed)
@@ -4150,4 +4288,215 @@ fn an_upload_verifies_under_the_builtin_anchors() {
     );
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(v["verification"]["signature_status"], "verified");
+}
+
+/// WP-D1-03 (#1466 review M1; XO ruling (a), 8 November 2026): `start_core_update` gates on the staged record's
+/// eligibility and kind, journals the plan's `0x8041` record, and queues the updater's request only for an all-pass
+/// plan, naming that record's seq. DENY: an unserved digest, a non-core artifact, a development-verified core outside
+/// its epoch and the product's sourceless plan each queue nothing (the plan's refusal is journalled); a second start
+/// while one is in flight is refused. ALLOW: an eligible core with every check passing (a test double) is queued.
+#[test]
+fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
+    use crate::upgrade::start::tests::AllPass;
+    use crate::upgrade::start::{BOOTSTRAP_FROM_DIGEST, NoSources};
+    use nv_stx_config::core_update::CoreUpdateRequest;
+    use nv_stx_config::upgrade_record as urec;
+    const CORE_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p"}"#;
+    const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core-dev"}"#;
+    let core = ArtifactDigest(sha256(CORE_MANIFEST));
+    let plugin = ArtifactDigest(sha256(PLUGIN_MANIFEST));
+    let dev_core = ArtifactDigest(sha256(DEV_MANIFEST));
+    let d = tmp("core-update");
+    {
+        let h = host(&d.0, card_facts());
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        for (digest, kind, mode, epoch) in [
+            (core, ArtifactKind::Core, Mode::Production, None),
+            (plugin, ArtifactKind::Plugin, Mode::Production, None),
+            (dev_core, ArtifactKind::Core, Mode::Development, Some(1)),
+        ] {
+            let rec = StagedArtifactRecord {
+                artifact: digest.0,
+                kind,
+                name: "nv-stx-fixture".to_owned(),
+                version: "0.3.0".to_owned(),
+                mode,
+                development_epoch: epoch,
+                signature_status: SignatureCode::Verified,
+                provenance_status: ProvenanceCode::Verified,
+                signers: Vec::new(),
+                builder: None,
+                trust_generation: 1,
+                trust_timestamp_sequence: None,
+                platform_match: vec![PlatformFact::Triple],
+                verified_at_journal_seq: 1,
+                verifier_version: VERIFIER_VERSION.to_owned(),
+                staged_state: StagedState::Staged,
+                upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+                owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+                release_id: "fixture-0.3.0".to_owned(),
+            };
+            journal
+                .append_batch(&[(
+                    staged_rec::RECORD_TYPE,
+                    staged_rec::PAYLOAD_VERSION,
+                    staged_rec::encode(&rec).unwrap(),
+                )])
+                .unwrap();
+        }
+        drop(journal);
+        for (digest, m) in [
+            (core, CORE_MANIFEST),
+            (plugin, PLUGIN_MANIFEST),
+            (dev_core, DEV_MANIFEST),
+        ] {
+            let staged_dir = d.0.join("packages/staged");
+            fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
+            staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
+        }
+    }
+    let h = host(&d.0, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let queued = || fs::read_dir(&queue).unwrap().count();
+    let upgrades = |p: &PackageHost| -> Vec<urec::CoreUpgradeRecord> {
+        p.journal
+            .lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == urec::RECORD_TYPE)
+            .map(|f| urec::decode(&f.payload, f.payload_version).unwrap())
+            .collect()
+    };
+    // DENY: nothing journalled or queued before a plan exists
+    let unknown = ArtifactDigest([0xdd; 32]);
+    assert_eq!(
+        p.start_core_update(&unknown, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        p.start_core_update(&plugin, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(
+        p.start_core_update(&dev_core, &queue, &AllPass)
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert!(upgrades(p).is_empty());
+    assert_eq!(queued(), 0);
+    // DENY: the product's sources fail the plan closed; the refusal is journalled, nothing is queued
+    let Err(CoreUpdateRefusal::Plan { code, upgrade_id }) =
+        p.start_core_update(&core, &queue, &NoSources)
+    else {
+        panic!("a sourceless plan must be refused");
+    };
+    assert_eq!(code, dep::DEP_NOT_READY);
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].upgrade_id, upgrade_id);
+    assert_eq!(recs[0].state, urec::StateCode::FailedBeforeBoundary);
+    assert_eq!(recs[0].from_digest, BOOTSTRAP_FROM_DIGEST);
+    assert_eq!(queued(), 0);
+    // ALLOW: an eligible core with an all-pass plan is queued, naming its started record's seq and manifest
+    let s = p.start_core_update(&core, &queue, &AllPass).unwrap();
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].state, urec::StateCode::Started);
+    assert_eq!(recs[1].upgrade_id, s.upgrade_id);
+    assert_eq!(queued(), 1);
+    let req = CoreUpdateRequest::parse(&fs::read(s.request.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(req.journal_seq, s.journal_seq);
+    assert_eq!(req.upgrade_id, s.upgrade_id);
+    assert_eq!(req.artifact, core);
+    assert_eq!(req.manifest, CORE_MANIFEST);
+    let started_seq = p
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rfind(|f| f.record_type == urec::RECORD_TYPE)
+        .unwrap()
+        .seq;
+    assert_eq!(started_seq, s.journal_seq);
+    // DENY: one upgrade at a time
+    assert_eq!(
+        p.start_core_update(&core, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(queued(), 1);
+}
+
+/// #1473 review M1 (XO: HIGH, fail closed): a development core is planned, journalled and queued with the mode's read
+/// lock held, so no disable can land between its eligibility check and its queued request. ALLOW: in Development at
+/// its epoch the core is queued, and while the plan runs a transition would have to wait. DENY: once disabled, a
+/// development core queues nothing (a disable racing the start lands before the re-check or after the queue write,
+/// never between them).
+#[test]
+fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
+    use crate::upgrade::start::{Check, PlanSources};
+    use nv_stx_config::upgrade_record::Drain;
+    use std::cell::Cell;
+    struct Probe<'a> {
+        dev: &'a crate::devmode::DevMode,
+        blocked: Cell<bool>,
+    }
+    impl PlanSources for Probe<'_> {
+        fn cpu_bsp_abi(&self) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn generations(&self) -> Result<(u64, u64), Check> {
+            Ok((0, 1))
+        }
+        fn resources(&self) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn drain(&self) -> Result<Drain, Check> {
+            self.blocked.set(self.dev.transition_blocked());
+            Ok(Drain::NotRequired)
+        }
+    }
+    let d = tmp("core-update-race");
+    let digest = ArtifactDigest::from_str(GENERIC_DIGEST).unwrap();
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    dev_enable(&c);
+    let v = upload(&h, &admin, "ik_corerace_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let probe = Probe {
+        dev: &c.dev,
+        blocked: Cell::new(false),
+    };
+    // ALLOW: queued at epoch 2, and a transition was held off while the plan ran
+    let s = p.start_core_update(&digest, &queue, &probe).unwrap();
+    assert!(
+        probe.blocked.get(),
+        "the plan ran without the mode's read lock"
+    );
+    assert!(
+        !c.dev.transition_blocked(),
+        "the lock is released after the queue write"
+    );
+    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(
+        &fs::read(s.request.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(req.expected_development_epoch.get(), 2);
+    // DENY: after the disable the development core is refused before any plan, and nothing more is queued
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    assert_eq!(
+        p.start_core_update(&digest, &queue, &probe).unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
 }

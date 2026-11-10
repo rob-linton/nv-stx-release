@@ -8,7 +8,7 @@ variants are text tags; a variant with data is the map {1: tag, 2..: fields}; cr
 sorted sets) with a hand CBOR encoder (RFC 8949 §4.2.1 deterministic: shortest heads, map keys sorted bytewise by
 their encoding), not from the Rust code. Standard library only.
 
-Run: python3 -I tools/fixture-ref/nvp_matrix_row.py --print-json | --print-hex | --check <dir>
+Run: python3 -I tools/fixture-ref/nvp_matrix_row.py --print-json | --print-hex | --check <dir> | --row-id <row.json>
 """
 import hashlib
 import json
@@ -155,6 +155,11 @@ def main(argv):
         sys.stdout.write(json.dumps(row, indent=2) + "\n")
     elif argv[1:] == ["--print-hex"]:
         sys.stdout.write(cbor.hex() + "\n")
+    elif len(argv) == 3 and argv[1] == "--row-id":
+        # any row instance (evidence/bom/matrix/*.json): its dimensions' row_id, by this encoder
+        with open(argv[2], encoding="utf-8") as f:
+            dims = json.load(f)["dimensions"]
+        sys.stdout.write(hashlib.sha256(enc(dims_value(dims))).hexdigest() + "\n")
     elif len(argv) == 3 and argv[1] == "--check":
         d = argv[2]
         ok = (open(f"{d}/dev-bf3-b3220-doca3.5.json").read() == json.dumps(row, indent=2) + "\n"

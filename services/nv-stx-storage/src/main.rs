@@ -10,13 +10,24 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "bed-file-identity")]
+// P3a of the product data path: built in every build. A product build has the product identity (`[identity.store]`) but
+// no SEAM-06 trusted time yet (P8), so it starts no acceptor: `serve` refuses the store (78, OD-LK-25) and keeps D9-1a's
+// accept-and-close otherwise
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no acceptor until P8")
+)]
 mod acceptor;
+// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
+#[cfg(feature = "bed-config-source")]
+mod broker;
 mod config;
 mod engines;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
+mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
@@ -32,6 +43,10 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
+// wired with the extension host's worker pool, unit-tested here
+#[allow(dead_code, reason = "wired with the worker pool")]
+mod workers;
 
 use std::process::ExitCode;
 
@@ -244,10 +259,13 @@ mod bed_config_source_feature_is_bed_only {
                 own.1
             );
         }
-        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2), itself a
-        // bed feature built on it; and no other entry names `dev-gate` either, so neither reaches a release set
+        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2) and the
+        // bench ceiling `bench-ack-before-publish`, each itself a bed feature built on it; and no other entry names
+        // either of those, so none of the three reaches a release set (the bench one: `bench_ack_feature_is_never_in_a_
+        // release_set` below)
+        const BUILT_ON_IT: [&str; 2] = ["dev-gate", "bench-ack-before-publish"];
         for (k, v) in &f {
-            if k != "bed-config-source" && k != "dev-gate" {
+            if k != "bed-config-source" && !BUILT_ON_IT.contains(&k.as_str()) {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
                 assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
@@ -271,6 +289,91 @@ mod bed_config_source_feature_is_bed_only {
             f.iter()
                 .any(|(k, v)| k == "default" && v.contains("provider-cp-015"))
         );
+    }
+
+    /// The feature names one `[features]` value lists (`"a", "dep:b", "c?/d"` → `a`, `dep:b`, `c?/d`).
+    fn members(value: &str) -> Vec<String> {
+        value
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every feature `root` enables in this manifest, transitively (itself included).
+    fn closure(f: &[(String, String)], root: &str) -> std::collections::BTreeSet<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_owned()];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            if let Some((_, v)) = f.iter().find(|(k, _)| *k == x) {
+                stack.extend(members(v));
+            }
+        }
+        seen
+    }
+
+    /// The bench ceiling's hard gate, manifest half (XO GO 8 November 2026): `bench-ack-before-publish` is in the
+    /// closure of neither feature set `xtask dist` builds (`default` for bluefield, `generic` for generic-host,
+    /// `xtask::dist::profile_features`), and no other entry names it. The dist half reads xtask's own selection
+    /// (`xtask::dist` `the_bench_ceiling_is_in_no_dist_build_and_refused_in_every_artifact`).
+    #[test]
+    fn bench_ack_feature_is_never_in_a_release_set() {
+        const BENCH: &str = "bench-ack-before-publish";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == BENCH)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        // it is a bed build: it carries bed-config-source (so its code sits behind the bed's own gates too)
+        assert!(own.1.contains("\"bed-config-source\""), "{}", own.1);
+        // DENY: neither release set reaches it, and no other entry names it (option (A) left the bench flag and is on
+        // the data path, `bed-config-source`; its old `bench-object-meta` entry is gone)
+        assert!(!f.iter().any(|(k, _)| k == "bench-object-meta"), "{f:?}");
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(BENCH), "{set} reaches {BENCH}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != BENCH {
+                assert!(!members(v).iter().any(|m| m == BENCH), "{k} = {v}");
+            }
+        }
+        // PRESERVE pair (the closure is not vacuous): the bench feature's own closure reaches the bed build and CP-019,
+        // and `generic`'s reaches CP-019
+        let own = closure(&f, BENCH);
+        assert!(
+            own.contains("bed-config-source") && own.contains("provider-cp-019"),
+            "{own:?}"
+        );
+        assert!(closure(&f, "generic").contains("provider-cp-019"));
+    }
+
+    /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
+    /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
+    /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
+    #[test]
+    fn dev_failpoints_is_never_in_a_release_set() {
+        const FP: &str = "dev-failpoints";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == FP)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert!(members(&own.1).is_empty(), "{}", own.1);
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != FP {
+                assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+            }
+        }
+        assert!(closure(&f, "default").contains("provider-cp-019"));
     }
 }
 

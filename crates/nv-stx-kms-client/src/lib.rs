@@ -4,7 +4,15 @@
 //! Bodies arrive with the work packages that own this crate. So far (WP-D0-13 task 7): [`KeyProviderHandle::Absent`],
 //! the handle of a service whose key-consumer set is empty, which makes no key call, opens no session and reports the
 //! data-KMS `not_used` (SEAM-15 §3.9, INV-KEY-02; the DEV-0 row).
+//!
+//! WP-D3-15 slice 1: [`session::KmsSession`], a blocking `nvkms/1` client of the colocated KMS on `kms.local`
+//! (`kms-mtls-v1`, `HELLO`, `AcquireLease`), and [`lease::Lease`], a grant's identifiers with a `local_deadline` on
+//! the monotonic clock that nothing moves later. No key material, cache, renewal scheduler or storage wiring yet.
 #![forbid(unsafe_code)]
+
+pub mod filter;
+pub mod lease;
+pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
 pub const SEAM_VERSION: &str = "1.0";
@@ -25,6 +33,16 @@ pub enum KeyError {
     /// The request selects a key-using feature and no key authority is configured: an explicit failure, never a
     /// fallback to the raw path.
     NotConfigured,
+    /// The lease's `local_deadline` has passed: nothing may use it, and only a new `AcquireLease` with full checks
+    /// gives a usable lease (SEAM-15 INV-KEY-07).
+    LeaseExpired,
+    /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
+    StaleAuthority,
+    /// The release mode would deliver key material, which this client cannot hold before its locked arena
+    /// (SEAM-15 OD-KEY-07).
+    ModeNotSupported,
+    /// The OS random source could not mint a request ID: no request is made.
+    RequestIdUnavailable,
 }
 
 /// The data-KMS status a service reports (SEAM-15 §6 status row).

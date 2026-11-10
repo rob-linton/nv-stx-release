@@ -1,0 +1,75 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 OD-MD-09: the broker protocol v1 on SEAM-12 `storage.broker.local` (listener 0x0026), the local channel by
+// which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage. It is never `nvrpc/1` (SEAM-08
+// OD-RPC-18 (b)). v1 carries one read-only operation: the §3.11 search with a `KeyPrefix` filter over one bucket, behind
+// `POST /v1/search` (S4.2 slice c).
+//
+// Frame: an 8-byte header, the ASCII magic "NVMB" and the body length as a big-endian u32, then one message of this
+// file. A request body is at most 65,536 bytes and an answer body at most 4,194,304 bytes; the reader checks the header
+// against its direction's bound before it reads or allocates any body byte. One request is in flight per connection.
+//
+// Field rules (every violation is refused before any read, ERR_MALFORMED_MESSAGE):
+// - An ID is exactly 16 bytes and never all zero.
+// - `trace` is empty (none) or exactly 32 bytes (SEAM-18 TraceContext v1, opaque). It is never a scope field.
+// - The request never carries a role or an authority: the broker takes the peer's role from the socket (SO_PEERCRED).
+//   `tenant`/`namespace` are the caller's selection, admitted only through the principal's Active membership.
+// - `bucket_name` is a SEAM-02 BucketName in UTF-8; `key_prefix` is 0..=1,024 bytes (empty = every key);
+//   `page_size` is 1..=1000; `cursor` is empty (first page) or 1..=4,096 bytes of a kind-6 sealed token.
+// - An answer is exactly one of `page` (present, `refused` 0) and `refused` (a registered SEAM-20 code, `page` unset).
+//   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
+//   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries.
+// - Unknown fields are ignored (proto3) and never echoed.
+//
+// The Rust mirror is `nv-stx-metadata::broker::pb`, hand-written from this file and held to it by the golden fixtures
+// in `schemas/rpc/fixtures/md-broker/v1/` (laid by `tools/fixture-ref/md_broker.py`).
+syntax = "proto3";
+
+package nvstx.md.broker.v1;
+
+message BrokerRequest {
+  bytes principal = 1;
+  bytes tenant = 2;
+  bytes namespace = 3;
+  bytes trace = 4;
+  // The one v1 operation. Tags 5-9 are reserved for request-wide fields; later operations take 11 and up.
+  SearchKeyPrefix search = 10;
+}
+
+message SearchKeyPrefix {
+  bytes bucket_name = 1;
+  bytes key_prefix = 2;
+  uint32 page_size = 3;
+  bytes cursor = 4;
+  // S4.2 (d): empty = no filter; otherwise 1..=1,024 bytes of UTF-8, the exact content type, answered through the
+  // bucket's built-in content_type index only when it is Ready (Building, Failed or absent: MD_INDEX_NOT_READY,
+  // INV-MD-28). The cursor binds it.
+  bytes content_type = 5;
+}
+
+message BrokerAnswer {
+  SearchPage page = 1;
+  uint32 refused = 2;
+}
+
+message SearchPage {
+  repeated SearchHit hits = 1;
+  bytes next = 2;
+  // Present exactly when the search went through an index (a content_type filter): what the hits reflect.
+  IndexWatermark watermark = 3;
+}
+
+// SEAM-03 §3.11 IndexWatermark: every outbox event of the namespace at or below `frontier` (the last commit_order per
+// partition) is reflected, as of TiKV timestamp `snapshot_ts` (>= 1); `frontier` holds 1..=256 entries.
+message IndexWatermark {
+  uint64 snapshot_ts = 1;
+  repeated uint64 frontier = 2;
+}
+
+message SearchHit {
+  bytes key = 1;
+  uint64 logical_length = 2;
+  bytes etag = 3;
+  uint64 last_modified_ms = 4;
+}

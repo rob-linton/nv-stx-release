@@ -1586,6 +1586,51 @@ fn deny_nproc_7_stops_before_staging() {
     product_shapes(&b, false);
 }
 
+/// The operator's core-count ramp (XO GO, 9 November 2026), ALLOW: `online_cores` 10 on a ramped card (no
+/// `nr_cpus`, 16 present, cpu0-9 online, bf3-cpu-limit still at 8) runs the whole session, and its label says the
+/// count and that it is not comparable with the 8-core records.
+#[test]
+fn allow_a_ramp_session_at_10_cores_runs_and_says_so() {
+    let b = Bed::new(
+        "ramp10",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(
+        l["label"],
+        "MinIO arm only; 10 cores, not comparable with 8-core records; EX-D0-16 NOT met by this record"
+    );
+    assert_eq!(steps(&l, "pre").len(), 1, "{l}");
+}
+
+/// The ramp, DENY: a ramped card under a plan that does not say so (the default 8) stops at `pre.cmdline`, and a plan
+/// for 10 cores on a card with 12 online stops at `pre.nproc`; neither stages anything.
+#[test]
+fn deny_a_core_count_the_plan_does_not_name_stops_before_staging() {
+    let b = Bed::new(
+        "ramp-unnamed",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.cmdline"), "{l}");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    let b = Bed::new(
+        "ramp-12-for-10",
+        json!({"ramp_cores": 12, "modes": {"nproc": 12}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
+    assert!(b.stop_detail().contains("nproc=12"), "the injection fired");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+}
+
 /// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.
 #[test]
 fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
@@ -1637,11 +1682,14 @@ fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("HARNESS: the driver starts");
+    // A harness bound, not a product check. Under the train's parallel load a whole stub session takes 100-160 s
+    // (backstop of 9 November 2026 at 61d385cfa), so the tier can start after 120 s. The driver ending first is still
+    // caught at once by the check below.
     let t0 = std::time::Instant::now();
     while !b.p("stub/shared/defs/t1-iperf.json").exists() {
         assert!(
-            t0.elapsed().as_secs() < 120,
-            "HARNESS: the tier never started"
+            t0.elapsed().as_secs() < 600,
+            "HARNESS: the tier never started within 600 s"
         );
         assert!(
             child.try_wait().unwrap().is_none(),
@@ -2610,6 +2658,40 @@ fn preserve_an_nvstx_session_counts_and_tears_down() {
     product_shapes(&b, true);
 }
 
+/// R4 (XO, 8 November 2026): each GET window of the nv-stx arm records `proc_io`, the `/proc/<pid>/io` bytes of the
+/// lb, storage, PD and TiKV (by nvstx.pids) between the window's start and end. PRESERVE: storage's read is the bytes
+/// the stub client moved, TiKV's its metadata bytes, and the lb's 0 (readable, unchanged). DENY: PD's file is
+/// unreadable, so its fields are null, never 0.
+#[test]
+fn preserve_an_nvstx_get_window_records_proc_io_and_an_unreadable_one_is_null() {
+    let b = Bed::new(
+        "nvprocio",
+        json!({"arm": "nvstx", "config": {"tiers": get_tier()}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        let io = &s["proc_io"];
+        // the stub client's GET: 0.5 GB/s for the 1 s window, read from the drive by storage
+        assert_eq!(io["storage"]["read_bytes"], json!(500_000_000), "{s}");
+        assert_eq!(io["storage"]["write_bytes"], json!(0), "{s}");
+        assert_eq!(
+            io["tikv"],
+            json!({"read_bytes": 4096, "write_bytes": 512}),
+            "{s}"
+        );
+        assert_eq!(io["lb"], json!({"read_bytes": 0, "write_bytes": 0}), "{s}");
+        assert_eq!(
+            io["pd"],
+            json!({"read_bytes": null, "write_bytes": null}),
+            "an unreadable file is null, never 0: {s}"
+        );
+    }
+}
+
 /// DENY: the nv-stx arm's listener rows. A wildcard lb bind, a TCP row of storage (unix sockets only), and a PD row
 /// on the SF address stop at `listener.*`; the teardown still completes and removes both directories and the hosts
 /// line.
@@ -2944,5 +3026,312 @@ fn credit_bytes_takes_the_prorated_figure_and_checks_the_counters_against_every_
         assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
         assert!(text(&o).contains(key), "{tag}: {}", text(&o));
         assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+/// RDMA R4's NVMe-oF control session (the XO's order and ruling (b), 8 November 2026): `session_kind: nvmeof-control`
+/// runs a guarded 8 GiB `dd` write (oflag=direct, conv=fsync) and then read (iflag=direct) of one file on the data
+/// disk, with the SF's vport_rdma counters read around each pass, and no arm, object, tier or fio.
+/// PRESERVE: k is the read pass's rx per disk byte read (the stub's 1.04) and the write pass's tx per disk byte written
+/// (1.05); it reaches the ledger and the summary, and a later session's `nvmeof_overhead: {from: <that summary>}`
+/// judges with it. Nothing S3 runs: no MinIO start, no client, no window; the control file is removed.
+#[test]
+fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
+    let b = Bed::new(
+        "nvmeof-ctl",
+        json!({"config": {"session_kind": "nvmeof-control", "tiers": []}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    for id in ["listener", "objcheck", "window"] {
+        assert!(steps(&l, id).is_empty(), "{id}: {l}");
+    }
+    for tool in ["drive-entries", "s3load", "mc", "fio"] {
+        assert!(!b.logged(tool), "{tool} ran in a control session");
+    }
+    // warp only answered stage's `put|get --help` capture (X12), never a load
+    for c in b.calls().iter().filter(|c| c["tool"] == "warp") {
+        assert!(
+            c["argv"].as_array().unwrap().contains(&json!("--help")),
+            "{c}"
+        );
+    }
+    let dd: Vec<Vec<String>> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["host"] == "card" && c["tool"] == "dd")
+        .map(|c| {
+            c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(dd.len(), 2, "{dd:?}");
+    let file = b.p("mnt/minio/.g1-nvmeof-control");
+    let of = format!("of={}", file.display());
+    let iff = format!("if={}", file.display());
+    for want in [
+        "if=/dev/zero",
+        of.as_str(),
+        "bs=1M",
+        "count=8192",
+        "oflag=direct",
+        "conv=fsync",
+    ] {
+        assert!(dd[0].iter().any(|a| a == want), "write pass {want}: {dd:?}");
+    }
+    for want in [
+        iff.as_str(),
+        "of=/dev/null",
+        "bs=1M",
+        "count=8192",
+        "iflag=direct",
+    ] {
+        assert!(dd[1].iter().any(|a| a == want), "read pass {want}: {dd:?}");
+    }
+    for rid in ["nvmeof-write", "nvmeof-read"] {
+        let g: Vec<_> = steps(&l, "guard")
+            .into_iter()
+            .filter(|g| g["run_id"] == rid)
+            .collect();
+        assert_eq!(g.len(), 1, "{rid} is a guarded run: {l}");
+        assert!(
+            b.p(&format!("outbox/{SESSION}/raw/{rid}.txt")).exists(),
+            "{rid}"
+        );
+    }
+    assert!(!file.exists(), "the control file is removed");
+    let k = &steps(&l, "stage-a.nvmeof")[0];
+    assert_eq!(k["decision"], "ok", "{k}");
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["session_kind"], "nvmeof-control", "{s}");
+    assert_eq!(s["media_ceiling"]["tool"], "dd", "{s}");
+    let m = &s["media_ceiling"]["nvmeof_overhead"];
+    for (rw, want) in [("read", 1.04), ("write", 1.05)] {
+        let got = m[rw].as_f64().unwrap_or(f64::NAN);
+        assert!((got - want).abs() < 1e-6, "{rw}: {m}");
+        assert_eq!(k[rw], m[rw], "ledger and summary agree");
+    }
+    assert_eq!(m["source"], SESSION, "{m}");
+    assert_eq!(m["passes"]["read"]["disk_read_B"], 8u64 << 30, "{m}");
+    assert_eq!(m["passes"]["write"]["disk_write_B"], 8u64 << 30, "{m}");
+    // a later session's windows judged with this k, by its summary path
+    let fx = rejudge_fixture(&b);
+    let from = json!({"from": b.p(&format!("outbox/{SESSION}/summary.json.raw"))}).to_string();
+    let rows = rejudge_rows(&b, &fx, Some(&from));
+    assert_eq!(rows[0]["verdict"], "ok", "{:?}", rows[0]);
+    assert!(
+        rows[0]["oracle_subtraction"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("k = 1.0400 measured by {SESSION}")),
+        "{:?}",
+        rows[0]
+    );
+}
+
+/// DENY: a control session whose counters do not carry the disk's bytes (`rdma_flat`: k = 0) stops at
+/// `stage-a.nvmeof`, and one whose dd copies short stops at `stage-a.dd`; neither writes a k. A control session with
+/// tiers or with fio, and an `nvmeof_overhead` outside [1, 1.5], without a source, or with a relative `from`, are
+/// refused before anything runs.
+#[test]
+fn deny_a_control_session_without_the_disk_on_the_counter_and_bad_k_configs() {
+    for (tag, mode, stop, detail) in [
+        ("flat", "rdma_flat", "stage-a.nvmeof", "outside [1.0, 1.5]"),
+        (
+            "short",
+            "dd_short",
+            "stage-a.dd",
+            "write pass: dd copied 8588886016 B",
+        ),
+    ] {
+        let b = Bed::new(
+            &format!("nvmeof-{tag}"),
+            json!({"config": {"session_kind": "nvmeof-control", "tiers": []}, "modes": {mode: true}}),
+        );
+        let o = b.run();
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert_eq!(
+            b.stop().as_deref(),
+            Some(stop),
+            "{tag}: {}",
+            b.stop_detail()
+        );
+        assert!(
+            b.stop_detail().contains(detail),
+            "{tag}: {}",
+            b.stop_detail()
+        );
+        let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+        assert!(
+            s["media_ceiling"].get("nvmeof_overhead").is_none(),
+            "{tag}: {s}"
+        );
+        assert_eq!(s["media_ceiling"]["measured"], false, "{tag}: {s}");
+    }
+    let k = |r: f64, w: Value, src: Value| json!({"read": r, "write": w, "source": src});
+    for (tag, extra, want) in [
+        (
+            "ctl-tiers",
+            json!({"config": {"session_kind": "nvmeof-control"}}),
+            "session_kind",
+        ),
+        (
+            "ctl-fio",
+            json!({"fio": true, "config": {"session_kind": "nvmeof-control", "tiers": []}}),
+            "session_kind",
+        ),
+        (
+            "ctl-kind",
+            json!({"config": {"session_kind": "other", "tiers": []}}),
+            "session_kind",
+        ),
+        (
+            "k-low",
+            json!({"config": {"nvmeof_overhead": k(0.9, json!(1.05), json!("ctl-a"))}}),
+            "nvmeof_overhead",
+        ),
+        (
+            "k-high",
+            json!({"config": {"nvmeof_overhead": k(1.04, json!(1.6), json!("ctl-a"))}}),
+            "nvmeof_overhead",
+        ),
+        (
+            "k-nosrc",
+            json!({"config": {"nvmeof_overhead": {"read": 1.04, "write": 1.05}}}),
+            "nvmeof_overhead",
+        ),
+        (
+            "k-bool",
+            json!({"config": {"nvmeof_overhead": k(1.04, json!(true), json!("ctl-a"))}}),
+            "nvmeof_overhead",
+        ),
+        (
+            "k-rel",
+            json!({"config": {"nvmeof_overhead": {"from": "out/summary.json.raw"}}}),
+            "nvmeof_overhead",
+        ),
+    ] {
+        let b = Bed::new(&format!("nvmeof-deny-{tag}"), extra);
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains(want), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+/// A stored summary for `rejudge`: credited 1e9 B per window (1 GB/s for 1 s), c1 of 10 MB (edge bound 0.01).
+/// 0: N-RDMA PUT, rx = the bodies at the RoCE overhead + 1.04 x 1e9 disk bytes read (was nodata-oracle);
+/// 1: N-RDMA GET, tx = the bodies + 1.05 x 5e8 disk bytes written, 9e8 read (share 0.9);
+/// 2: N-RDMA PUT with no disk stat; 3: an N-TCP window (not N-RDMA); 4: an N-RDMA window that drifted.
+fn rejudge_fixture(b: &Bed) -> PathBuf {
+    let roce = 19_142_218.0 / 17_781_312.0;
+    let body = 1e9 * roce;
+    let w = |tier: &str, rx: f64, tx: f64, dr: Value, dw: Value, cuobject: bool, verdict: &str| {
+        json!({"tier": tier, "size": 10_000_000u64, "c": 1, "GBps": 1.0, "seconds": 1, "rc": 0, "errors": 0,
+               "cuobject": cuobject, "rdma_rx": rx, "rdma_tx": tx, "rx": rx, "tx": tx, "disk_read_B": dr,
+               "disk_write_B": dw, "verdict": verdict})
+    };
+    let s = json!({"session_id": "r4-fixture", "windows": [
+        w("r4-put", body + 1.04e9, 1e6, json!(1e9), json!(0), true, "nodata-oracle"),
+        w("r4-get", 1e6, body + 1.05 * 5e8, json!(9e8), json!(5e8), true, "nodata-oracle"),
+        w("r4-put", body, 1e6, Value::Null, json!(0), true, "ok"),
+        w("r4-put", body, 1e6, json!(1e9), json!(0), false, "ok"),
+        w("r4-put", body + 1.04e9, 1e6, json!(1e9), json!(0), true, "nodata-drift"),
+    ]});
+    let p = b.p("fixture-summary.json.raw");
+    std::fs::write(&p, s.to_string()).unwrap();
+    p
+}
+
+fn rejudge_rows(b: &Bed, summary: &Path, nvmeof: Option<&str>) -> Vec<Value> {
+    let mut args = vec!["rejudge", "--summary", summary.to_str().unwrap()];
+    if let Some(k) = nvmeof {
+        args.extend(["--nvmeof", k]);
+    }
+    let o = b.driver(&args, false);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The NVMe-oF subtraction (the XO's order, 8 November 2026), offline over a stored summary (how windows 11-18 are
+/// re-judged). PRESERVE: with no k, the PUT window's ratio is the interval [rx - 1.0765 x disk, rx - 1 x disk] over
+/// the bodies, it meets the band and the window is `ok-oracle-bounded-not-decisive`, never `ok`; with the measured k
+/// (read 1.04, write 1.05) the PUT and the GET windows are `ok`, and the row states the subtraction. DENY: a wrong k
+/// (read 1.2) is `nodata-oracle`; a window with no disk stat is `nodata-no-disk-stat`; an N-TCP window and a drifted
+/// one keep their verdicts (`rejudged: false`); a bad `--nvmeof` is refused.
+#[test]
+fn rejudge_subtracts_the_disk_bytes_from_the_rdma_counter() {
+    let b = Bed::new("rejudge", json!({}));
+    let fx = rejudge_fixture(&b);
+    let near = |v: &Value, want: f64| (v.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6;
+    let roce = 19_142_218.0 / 17_781_312.0;
+    let rows = rejudge_rows(&b, &fx, None);
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    let put = &rows[0];
+    assert_eq!(put["verdict"], "ok-oracle-bounded-not-decisive", "{put:?}");
+    assert!(near(&put["oracle_ratio"], 1.0 + 0.04 / roce), "{put:?}");
+    assert!(
+        near(&put["oracle_ratio_k_max"], 1.0 + (1.04 - roce) / roce),
+        "{put:?}"
+    );
+    assert_eq!(put["oracle_disk_B"], 1e9, "{put:?}");
+    assert!(
+        put["oracle_subtraction"]
+            .as_str()
+            .unwrap()
+            .starts_with("rdma_rx - k x disk_read_B, k unmeasured"),
+        "{put:?}"
+    );
+    assert_eq!(rows[2]["verdict"], "nodata-no-disk-stat", "{:?}", rows[2]);
+    for i in [3, 4] {
+        assert_eq!(rows[i]["rejudged"], false, "{:?}", rows[i]);
+        assert_eq!(rows[i]["verdict"], rows[i]["verdict_was"], "{:?}", rows[i]);
+    }
+    let k = r#"{"read": 1.04, "write": 1.05, "source": "ctl-a"}"#;
+    let rows = rejudge_rows(&b, &fx, Some(k));
+    for i in [0, 1] {
+        assert_eq!(rows[i]["verdict"], "ok", "{:?}", rows[i]);
+        assert!(near(&rows[i]["oracle_ratio"], 1.0), "{:?}", rows[i]);
+    }
+    assert!(
+        rows[1]["oracle_subtraction"]
+            .as_str()
+            .unwrap()
+            .starts_with("rdma_tx - k x disk_write_B, k = 1.0500 measured by ctl-a"),
+        "{:?}",
+        rows[1]
+    );
+    let rows = rejudge_rows(
+        &b,
+        &fx,
+        Some(r#"{"read": 1.2, "write": 1.05, "source": "ctl-a"}"#),
+    );
+    assert_eq!(rows[0]["verdict"], "nodata-oracle", "{:?}", rows[0]);
+    for bad in [
+        r#"{"read": 1.04}"#,
+        "not json",
+        r#"{"from": "/nonexistent/summary.json.raw"}"#,
+    ] {
+        let o = b.driver(
+            &[
+                "rejudge",
+                "--summary",
+                fx.to_str().unwrap(),
+                "--nvmeof",
+                bad,
+            ],
+            false,
+        );
+        assert_ne!(o.status.code(), Some(0), "{bad}: {}", text(&o));
+        assert!(text(&o).contains("--nvmeof"), "{bad}: {}", text(&o));
     }
 }

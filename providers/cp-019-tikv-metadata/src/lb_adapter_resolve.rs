@@ -19,15 +19,16 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey,
-    RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
+    PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, PageSummary, ReadPlanToken,
-    UserMetadataEntry, release_state_from_code,
+    TagEntry, UserMetadataEntry, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
 };
@@ -90,6 +91,13 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
             }
             .encode_in(scope),
             VersionReleaseRowKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope),
+            // S4.6: the version's tag set, in the same round as the version (absent for an untagged version)
+            ObjectTagsKey {
                 bucket,
                 key: key.clone(),
                 generation,
@@ -341,32 +349,41 @@ where
             .and_then(NonZeroU64::new)
             .ok_or_else(|| error(err::ERR_INTERNAL))?;
         let version_seq = VersionSeq::new(version.version_seq).ok_or_else(malformed)?;
-        let common =
-            |kind, plan, logical_length, etag, pages, content_type, user_metadata, confidence| {
-                LbReadPlan {
-                    plan,
-                    generation,
-                    version_seq,
-                    kind,
-                    logical_length,
-                    etag,
-                    release_state,
-                    pages,
-                    placement_generation: version.placement_generation,
-                    ttl_ms: PLAN_TTL_MS,
-                    confidence,
-                    public_version,
-                    last_modified_ms,
-                    content_type,
-                    user_metadata,
-                }
-            };
+        let common = |kind,
+                      plan,
+                      logical_length,
+                      etag,
+                      pages,
+                      content_type,
+                      user_metadata,
+                      tags,
+                      confidence| {
+            LbReadPlan {
+                plan,
+                generation,
+                version_seq,
+                kind,
+                logical_length,
+                etag,
+                release_state,
+                pages,
+                placement_generation: version.placement_generation,
+                ttl_ms: PLAN_TTL_MS,
+                confidence,
+                public_version,
+                last_modified_ms,
+                content_type,
+                user_metadata,
+                tags,
+            }
+        };
         match EntryKind::try_from(version.kind) {
             // (v) a delete marker: no token, no pages (D-open-1); the LB never dispatches a read for it
             Ok(EntryKind::DeleteMarker) => Ok(common(
                 VersionKind::DeleteMarker,
                 ReadPlanToken(Vec::new()),
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -387,10 +404,33 @@ where
                     };
                     (vec![summary], 0, 1)
                 } else {
-                    self.one_page(snap, scope, &req.ctx.endpoint, &version)
+                    self.one_page(snap, scope, &req.ctx.endpoint, (req.bucket, key), &version)
                         .await?
                 };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
+                // S4.6: the version's ObjectTags 0x15 row at the same timestamp; absent is no tags. The body's own key
+                // must be the one it is read under (read_record's self-key check), so another version's set never
+                // answers
+                let tags = read_record::<ObjectTags, _>(
+                    snap,
+                    ObjectTagsKey {
+                        bucket: req.bucket,
+                        key: key.clone(),
+                        generation,
+                    }
+                    .encode_in(scope)?,
+                )
+                .await?
+                .map(|t| {
+                    t.tags
+                        .into_iter()
+                        .map(|t| TagEntry {
+                            key: t.key,
+                            value: t.value,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
                 Ok(common(
                     VersionKind::Object,
                     plan,
@@ -406,6 +446,7 @@ where
                             value: m.value.clone(),
                         })
                         .collect(),
+                    tags,
                     confidence,
                 ))
             }
@@ -415,14 +456,17 @@ where
 
     /// (vi) the object's root manifest page, verified against the version's root digest (SEAM-04 `verify_root`, R12),
     /// and its holders. Returns the `PageSummary` list, the plan's confidence and the manifest's page count. A
-    /// multi-page manifest answers page 0 with no candidates (OD-MD-29). `endpoint` is for the log only.
+    /// multi-page manifest answers page 0 with no candidates (OD-MD-29). `endpoint` is for the log only. `obj` is the
+    /// version's bucket and key, whose object group holds its pages and directory entries (D37 K2).
     async fn one_page<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
         scope: &NamespaceScope,
         endpoint: &EndpointId,
+        obj: (BucketId, &ObjectKey),
         version: &ObjectVersion,
     ) -> Result<(Vec<PageSummary>, u8, u32), MdError> {
+        let (bucket, key) = obj;
         let root = version.manifest_root.as_ref().ok_or_else(malformed)?;
         if root.page_count == 0 {
             return Err(malformed());
@@ -436,6 +480,8 @@ where
         let page = read_record::<ManifestPageBody, _>(
             snap,
             ManifestPageKey {
+                bucket,
+                key: key.clone(),
                 manifest: ManifestId::from_bytes(manifest_id).map_err(|_| malformed())?,
                 page: 0,
             }
@@ -487,6 +533,9 @@ where
                     .iter()
                     .map(|part| {
                         ManifestPageKey {
+                            // D37 K2: a part's pages sit in the upload's object group, the object assembled
+                            bucket,
+                            key: key.clone(),
                             manifest: ManifestId::from_bytes(part.part_manifest_id)
                                 .map_err(|_| malformed())?,
                             page: 0,
@@ -526,6 +575,8 @@ where
             .iter()
             .map(|e| {
                 RecordDirectoryKey {
+                    bucket,
+                    key: key.clone(),
                     record: RecordId::from_bytes(e.record_id).map_err(|_| malformed())?,
                 }
                 .encode_in(scope)

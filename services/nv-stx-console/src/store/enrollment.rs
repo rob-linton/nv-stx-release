@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::cache_evict::CacheEviction;
+use super::groups::{self, DeviceGroup};
+use super::sources::{self, PackageSource};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
+    REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
+    REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP,
+    REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE,
     REC_REGISTERED_DEVICE,
 };
 
@@ -148,6 +152,82 @@ pub(crate) struct RegisteredDevice {
     /// SEAM-23 owner ruling R-C3-2): at most one. Absent from the JSON while none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_delegation: Option<PendingDelegation>,
+    /// The administrator's desired state for the card (WP-D1-01 T5; SEAM-23 §3.15.2): absent until the first
+    /// `PUT …/desired-state`, and left out of the JSON while absent, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired: Option<Box<DesiredState>>,
+    /// The signed receipt of the desired state's revision (WP-D1-01 T5; SEAM-23 §3.15.3): what became of
+    /// `con.desired_state.put` for that revision and binding generation. Absent until the first receipt is due, and
+    /// left out of the JSON while absent, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_receipt: Option<DesiredReceipt>,
+    /// The card's last accepted desired-state revision, as its last admitted HELLO reported it (key 24,
+    /// `desired_state_revision_seen`). Absent while no HELLO carried it, and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_state_revision_seen: Option<u64>,
+}
+
+/// What became of a desired-state receipt (WP-D1-01 T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReceiptState {
+    /// Signed or to be signed, and not yet answered: sent when the device's session next opens, or now.
+    Pending,
+    /// The card answered 200, or a later HELLO reported the revision (key 24).
+    Delivered,
+    /// The card refused it with `code`; it is not sent again for that revision and binding generation.
+    Refused,
+}
+
+/// The receipt of desired-state `revision` for binding generation `binding_generation`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredReceipt {
+    pub(crate) revision: u64,
+    pub(crate) binding_generation: u64,
+    pub(crate) state: ReceiptState,
+    /// The card's refusal code (its registry name), only when `refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
+}
+
+/// A registered card's desired state (SEAM-23 §3.15.2; OD-CON-10 default: the node-authority items only) at its own
+/// `DesiredStateRevision` (at least 1). It is the console's record of intent: nothing in it executes by itself, and
+/// every change still reaches the card as an ordinary authorized node operation (§3.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredState {
+    pub(crate) revision: u64,
+    /// `core`: the core artifact, `sha256:…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<String>,
+    /// `staged`: artifacts to keep staged, `sha256:…`, sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged: Vec<String>,
+    /// `installations`: system-scope plugin installations, one per `package_id`, sorted by it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) installations: Vec<DesiredInstallation>,
+    /// `node_config`: the node configuration document to apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) node_config: Option<DesiredNodeConfig>,
+}
+
+/// One §3.15.2 `installations` entry (`config`, a `ConfigDocRef`, is not accepted until that type is defined).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredInstallation {
+    pub(crate) package_id: String,
+    pub(crate) artifact_digest: String,
+    /// `enabled`, `disabled` or `absent`.
+    pub(crate) desired_state: String,
+}
+
+/// The §3.15.2 `node_config` item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredNodeConfig {
+    pub(crate) document_digest: String,
+    pub(crate) revision: u64,
 }
 
 /// A delegation change awaiting the card's answer (R-C3-2, R-C3-3): the approved groups (names, in `ActionGroup`
@@ -426,9 +506,9 @@ pub(crate) struct EnrollmentGrant {
     pub(crate) revoked_by: Option<String>,
 }
 
-/// One interim `con.*` audit record (WP-D1-01 task 4), written in the same store batch as the change it records until
-/// the console's SEAM-18 path C1 exists. It names IDs and outcomes only: never grant bytes, a device code or a
-/// credential.
+/// One interim `con.*` audit record (WP-D1-01 task 4; `0xC00C` payload v1). Legacy since C1a: nothing writes one, a
+/// store that holds one (a development bed) reads it here, and it is never presented or counted as a C1 event. It
+/// names IDs and outcomes only: never grant bytes, a device code or a credential.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditRecord {
@@ -467,10 +547,79 @@ pub(crate) enum Rec {
     CoreBootstrap(CoreBootstrap),
     Grant(EnrollmentGrant),
     Audit(AuditRecord),
+    /// A device group (`0xC011`, [`groups`]).
+    Group(DeviceGroup),
+    Cache(CacheEntry),
+    /// A deployment job (`0xC00E`).
+    Job(DeploymentJob),
+    /// One card's rollout in a job (`0xC00F`).
+    Rollout(DeviceRollout),
+    C1(C1Record),
+    CacheEvicted(CacheEviction),
+    /// Interim, written ONLY for a `con.*` kind SEAM-18 has not registered on the C1 path yet (as `change_admin`
+    /// writes its record): the legacy v1 `0xC00C` record, read back as [`Rec::Audit`]. It moves onto the C1 path, and
+    /// this variant goes, when the kind is registered.
+    InterimAudit(AuditRecord),
+    /// A package source (`0xC012`, [`sources`]).
+    Source(PackageSource),
 }
 
+/// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
+/// the console's C1 stream (from 1, assigned at write, strictly increasing, never reused), the SHA-256 of the previous
+/// record's payload (zeros before the first: the records are hash-chained, unsigned until anchored, OD-TEL-22 (a)) and
+/// one canonical SEAM-18 `AuditEvent` on stream C1. Payload: `index u64 BE ‖ prev [32] ‖ event`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct C1Record {
+    pub(crate) index: u64,
+    pub(crate) prev: [u8; 32],
+    pub(crate) event: Vec<u8>,
+}
+
+impl C1Record {
+    pub(crate) fn payload(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(40 + self.event.len());
+        p.extend_from_slice(&self.index.to_be_bytes());
+        p.extend_from_slice(&self.prev);
+        p.extend_from_slice(&self.event);
+        p
+    }
+
+    /// A v2 payload: an index from 1 and an event that decodes as a valid C1 event; anything else is `None`.
+    fn from_payload(p: &[u8]) -> Option<Self> {
+        let index = u64::from_be_bytes(p.get(..8)?.try_into().ok()?);
+        let prev: [u8; 32] = p.get(8..40)?.try_into().ok()?;
+        let event = p.get(40..)?.to_vec();
+        let d = nv_stx_telemetry::audit::decode(&event).ok()?;
+        let c1 = d.event().stream.as_ref().is_some_and(|s| {
+            s.stream_kind == nv_stx_telemetry::audit::proto::StreamKind::C1 as i32
+        });
+        (index >= 1 && c1).then_some(Self { index, prev, event })
+    }
+
+    /// The chain link the next record carries: SHA-256 of this record's payload.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.payload());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+}
+
+/// `0xC00C`'s payload versions: v1 the legacy interim JSON, v2 a [`C1Record`]; every other family is v1.
+pub(crate) const PAYLOAD_V1: u16 = 1;
+pub(crate) const PAYLOAD_C1: u16 = 2;
+
 impl Rec {
-    pub(crate) fn encode(&self) -> Option<(u16, Vec<u8>)> {
+    /// The record type, payload version and payload.
+    pub(crate) fn encode(&self) -> Option<(u16, u16, Vec<u8>)> {
+        if let Self::C1(x) = self {
+            return Some((REC_AUDIT, PAYLOAD_C1, x.payload()));
+        }
+        let (t, p) = self.encode_v1()?;
+        Some((t, PAYLOAD_V1, p))
+    }
+
+    fn encode_v1(&self) -> Option<(u16, Vec<u8>)> {
         match self {
             Self::Authorization(a) => Some((REC_DEVICE_AUTHORIZATION, serde_json::to_vec(a).ok()?)),
             Self::Device(d) => Some((REC_REGISTERED_DEVICE, serde_json::to_vec(d).ok()?)),
@@ -481,11 +630,34 @@ impl Rec {
             Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
-            Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
+            Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
+            Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
+            Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
+            Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
+            Self::CacheEvicted(x) => Some((REC_CACHE_EVICTED, x.encode()?)),
+            // never a way around C1: a kind SEAM-18 has registered refuses to encode, so its batch writes nothing
+            Self::InterimAudit(x)
+                if nv_stx_telemetry::audit::kinds::KINDS
+                    .iter()
+                    .any(|k| k.name == x.kind) =>
+            {
+                None
+            }
+            Self::InterimAudit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
+            // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
+            Self::Audit(_) | Self::C1(_) => None,
+            Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
         }
     }
 
-    pub(crate) fn decode(record_type: u16, payload: &[u8]) -> Option<Self> {
+    /// The record of `record_type` at `version`: v2 only for `0xC00C` (a C1 record), v1 for every family (`0xC00C`
+    /// v1 decodes as the legacy interim record).
+    pub(crate) fn decode(record_type: u16, version: u16, payload: &[u8]) -> Option<Self> {
+        match (record_type, version) {
+            (REC_AUDIT, PAYLOAD_C1) => return C1Record::from_payload(payload).map(Self::C1),
+            (_, PAYLOAD_V1) => {}
+            _ => return None,
+        }
         match record_type {
             REC_DEVICE_AUTHORIZATION => serde_json::from_slice(payload)
                 .ok()
@@ -501,8 +673,155 @@ impl Rec {
                 .map(Self::CoreBootstrap),
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
+            REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
+            REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
+            REC_DEPLOYMENT_JOB => serde_json::from_slice(payload).ok().map(Self::Job),
+            REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
+            REC_CACHE_EVICTED => CacheEviction::decode(payload).map(Self::CacheEvicted),
+            REC_PACKAGE_SOURCE => serde_json::from_slice(payload).ok().map(Self::Source),
             _ => None,
         }
+    }
+}
+
+/// One SEAM-19 §3.15 step of a console precheck (SEAM-23 §3.16.3, nv-stx3's C-PRE-3): `pass`, `fail` with its code,
+/// or `not_evaluated` (a target-dependent step the card decides; never shown as passed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheStep {
+    pub(crate) step: u8,
+    /// `pass` | `fail` | `not_evaluated`.
+    pub(crate) result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
+}
+
+/// §3.16.4's `precheck` fields and the per-step results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorePrecheck {
+    pub(crate) signature_status: String,
+    pub(crate) provenance_status: String,
+    pub(crate) development_only: bool,
+    pub(crate) trust_generation: u64,
+    pub(crate) verified_at_unix_ms: u64,
+    pub(crate) steps: Vec<CacheStep>,
+}
+
+/// A package-cache entry (SEAM-23 §3.16.4; `0xC00D`). `last_used_at_unix_ms` equals `imported_at_unix_ms` until a
+/// transfer reads the entry (no eviction yet, OD-CON-17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheEntry {
+    /// `sha256:<hex>`, the `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// Lowercase hex SHA-256 of the cached byte stream.
+    pub(crate) stream_sha256: String,
+    pub(crate) size: u64,
+    /// SEAM-19 `artifact_kind`.
+    pub(crate) kind: String,
+    pub(crate) package_id: String,
+    pub(crate) release_id: String,
+    pub(crate) version: String,
+    pub(crate) precheck: CorePrecheck,
+    /// `global_admitted` | `development` (PDK role only).
+    pub(crate) visibility: String,
+    /// The deployment jobs that pin it (`dj_…`); none until jobs exist.
+    pub(crate) pinned_by: Vec<String>,
+    /// `upload`.
+    pub(crate) source: String,
+    /// The administrator who uploaded it, `pr_…`.
+    pub(crate) uploaded_by: String,
+    pub(crate) imported_at_unix_ms: u64,
+    pub(crate) last_used_at_unix_ms: u64,
+}
+
+/// A deployment job (SEAM-23 §3.18.1;`0xC00E`; WP-D1-02 slice 1): one frozen artifact digest, one card and the
+/// action, created by one administrator under one `Idempotency-Key`. The per-card state is its [`DeviceRollout`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeploymentJob {
+    /// `dj_…`.
+    pub(crate) id: String,
+    /// `sha256:<hex>`, the frozen `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// SEAM-19 `artifact_kind` of the cache entry at create (empty when the digest was not cached).
+    pub(crate) artifact_kind: String,
+    /// `stage` (the only action this slice runs).
+    pub(crate) action: String,
+    /// The frozen targets, `nd_…` (exactly one in this slice).
+    pub(crate) targets: Vec<String>,
+    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist).
+    pub(crate) desired_generation: u64,
+    /// §3.18.4: `created` | `running` | `completed` | `failed`.
+    pub(crate) state: String,
+    /// Bumped on every write.
+    pub(crate) revision: u64,
+    /// The creating administrator, `pr_…` (re-checked before every action, §3.18.1).
+    pub(crate) created_by: String,
+    /// Unix milliseconds.
+    pub(crate) created_unix_ms: u64,
+    /// The create's `Idempotency-Key` and the SHA-256 of its body (lowercase hex): a replay by the same
+    /// administrator with the same body answers this job; another body is `ERR_IDEMPOTENCY_KEY_REUSED`.
+    pub(crate) idempotency_key: String,
+    pub(crate) request_sha256: String,
+}
+
+/// One card's rollout in a job (SEAM-23 §3.18.2; `0xC00F`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceRollout {
+    /// `dj_…`.
+    pub(crate) job: String,
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    /// The §3.18.2 `RolloutState` name (`desired`, `waiting`, `downloading`, `verifying`, `staged`, `failed`, …).
+    pub(crate) state: String,
+    /// The `WaitReason` name, only in `waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait_reason: Option<String>,
+    /// The registered code of a failure (in `failed`), or `ERR_OUTCOME_UNKNOWN` beside a `waiting` whose last call's
+    /// outcome is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_code: Option<String>,
+    /// The card's upload session, `pu_…` (canonical text only), once the card reserved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload_id: Option<String>,
+    /// From 1; a later retry (owed) adds 1 and derives new keys.
+    pub(crate) attempt: u16,
+    /// Bytes the card acknowledged in this attempt's session.
+    pub(crate) verified_bytes: u64,
+    /// Unix milliseconds.
+    pub(crate) updated_unix_ms: u64,
+}
+
+/// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
+/// or whether it is a refused sign-in record (`mgt.session.login_failed` or `_login_throttled`).
+enum C1Fact {
+    Expired([u8; 16]),
+    RefusedSignIn,
+    CeilingReached,
+    Other,
+}
+
+fn c1_fact(event: &[u8]) -> C1Fact {
+    use nv_stx_telemetry::audit::kinds::{
+        MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED,
+    };
+    let Ok(d) = nv_stx_telemetry::audit::decode(event) else {
+        return C1Fact::Other;
+    };
+    let ev = d.event();
+    match ev.kind_code {
+        MGT_SESSION_EXPIRED => ev
+            .target
+            .as_ref()
+            .and_then(|t| <[u8; 16]>::try_from(t.resource_id.as_slice()).ok())
+            .map_or(C1Fact::Other, C1Fact::Expired),
+        MGT_SESSION_LOGIN_FAILED | MGT_SESSION_LOGIN_THROTTLED => C1Fact::RefusedSignIn,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED => C1Fact::CeilingReached,
+        _ => C1Fact::Other,
     }
 }
 
@@ -518,10 +837,49 @@ pub(crate) struct Enrollment {
     pub(crate) bundles: Vec<DevBundle>,
     pub(crate) core_bootstraps: Vec<CoreBootstrap>,
     pub(crate) grants: Vec<EnrollmentGrant>,
+    /// Legacy interim `0xC00C` v1 records (read, never written; never C1 events).
     pub(crate) audit: Vec<AuditRecord>,
+    /// The device groups, tombstones included ([`groups`]).
+    pub(crate) device_groups: Vec<DeviceGroup>,
+    pub(crate) cache: Vec<CacheEntry>,
+    /// The deployment jobs, in creation order.
+    pub(crate) jobs: Vec<DeploymentJob>,
+    /// Every job's per-card rollouts.
+    pub(crate) rollouts: Vec<DeviceRollout>,
+    /// The C1 audit records, in index order.
+    pub(crate) c1: Vec<C1Record>,
+    /// The console sessions (`CredentialId` bytes) a C1 `mgt.session.expired` record already names, rebuilt from C1 at
+    /// open: an expiry is written once per session even across a crash between its record and the in-memory mark
+    /// (nv-stx3's C1b condition, 8 November 2026).
+    pub(crate) expired_sessions: std::collections::BTreeSet<[u8; 16]>,
+    /// How many refused sign-in records C1 holds (counted at open and as written): the ceiling's measure.
+    pub(crate) refused_sign_ins: u64,
+    /// Whether C1 holds the `tel.audit.refusal_ceiling_reached` marker (written once).
+    pub(crate) refusal_ceiling_reached: bool,
+    /// The package sources, tombstones included ([`sources`]).
+    pub(crate) package_sources: Vec<PackageSource>,
 }
 
 impl Enrollment {
+    /// The index and chain link of the next C1 record: the highest stored index + 1 (from 1) and the last record's
+    /// digest (zeros before the first).
+    pub(crate) fn c1_next(&self) -> (u64, [u8; 32]) {
+        self.c1
+            .last()
+            .map_or((1, [0; 32]), |r| (r.index.saturating_add(1), r.digest()))
+    }
+
+    /// Whether the C1 records form one chain: indices strictly increasing from at least 1, each record linking the
+    /// previous one's digest (the first links zeros).
+    pub(crate) fn c1_chained(&self) -> bool {
+        let mut link = (0u64, [0u8; 32]);
+        self.c1.iter().all(|r| {
+            let ok = r.index > link.0 && r.prev == link.1;
+            link = (r.index, r.digest());
+            ok
+        })
+    }
+
     /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
@@ -597,7 +955,48 @@ impl Enrollment {
                     self.grants.push(x);
                 }
             }
-            Rec::Audit(x) => self.audit.push(x),
+            Rec::Audit(x) | Rec::InterimAudit(x) => self.audit.push(x),
+            Rec::Group(x) => groups::apply(&mut self.device_groups, x),
+            Rec::Cache(x) => {
+                if let Some(slot) = self.cache.iter_mut().find(|y| y.artifact == x.artifact) {
+                    *slot = x;
+                } else {
+                    self.cache.push(x);
+                }
+            }
+            Rec::Job(x) => {
+                if let Some(slot) = self.jobs.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.jobs.push(x);
+                }
+            }
+            Rec::Rollout(x) => {
+                if let Some(slot) = self
+                    .rollouts
+                    .iter_mut()
+                    .find(|y| y.job == x.job && y.node_id == x.node_id)
+                {
+                    *slot = x;
+                } else {
+                    self.rollouts.push(x);
+                }
+            }
+            Rec::C1(x) => {
+                match c1_fact(&x.event) {
+                    C1Fact::Expired(s) => {
+                        self.expired_sessions.insert(s);
+                    }
+                    C1Fact::RefusedSignIn => {
+                        self.refused_sign_ins = self.refused_sign_ins.saturating_add(1);
+                    }
+                    C1Fact::CeilingReached => self.refusal_ceiling_reached = true,
+                    C1Fact::Other => {}
+                }
+                self.c1.push(x);
+            }
+            Rec::CacheEvicted(x) => x.apply(&mut self.cache),
+            Rec::Source(x) => sources::apply(&mut self.package_sources, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

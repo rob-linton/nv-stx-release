@@ -91,10 +91,16 @@ pub struct ReadMeters {
 }
 
 impl ReadMeters {
-    /// The meters as exporter sources (`pipeline::export`).
+    /// The meters as exporter sources (`pipeline::export`). A stage's `concurrency` is its most work at once: its
+    /// workers plus `max_streams`, because a one-window GET runs the read stage's work, and counts it in these meters,
+    /// on its own thread (nv-stx-object-io `get::ReadInPlace`; SEAM-18 owner's ruling of 8 November 2026), so
+    /// utilisation stays at most 1.
     pub fn sources(&self, cfg: &ReadConfig) -> [StageSource; 4] {
         let workers = |n: usize| {
-            NonZeroU32::new(u32::try_from(n.max(1)).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+            NonZeroU32::new(
+                u32::try_from(n.max(1).saturating_add(cfg.max_streams)).unwrap_or(u32::MAX),
+            )
+            .unwrap_or(NonZeroU32::MIN)
         };
         let src = |stage, n, meter: &Arc<StageMeter>| StageSource {
             stage,

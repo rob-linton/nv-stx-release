@@ -34,20 +34,21 @@ use nv_stx_format::manifest::{
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, TxnOptions, VersionReleaseRowKey,
-    commit_placed,
+    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectTagsKey,
+    ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey,
+    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
-use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
+use nv_stx_metadata::records::object_tags::ObjectTags;
+use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
     PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, ProtectionState, RecordDirectoryEntry,
+    ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -185,8 +186,68 @@ impl Orphans<'_> {
     }
 }
 
+/// The object whose group holds a manifest's pages and directory entries (D37 key layout K2): a version's own object,
+/// or a multipart part's upload object.
+#[derive(Clone, Copy, Debug)]
+struct Obj<'a> {
+    bucket: BucketId,
+    key: &'a ObjectKey,
+}
+
+impl Obj<'_> {
+    fn page(self, manifest: ManifestId, page: u32) -> ManifestPageKey {
+        ManifestPageKey {
+            bucket: self.bucket,
+            key: self.key.clone(),
+            manifest,
+            page,
+        }
+    }
+
+    fn directory(self, record: RecordId) -> RecordDirectoryKey {
+        RecordDirectoryKey {
+            bucket: self.bucket,
+            key: self.key.clone(),
+            record,
+        }
+    }
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// A scanned record's directory entry, found through its RecordOwner `0x2B` intent (D37 key layout K-2): the intent
+/// names the object group the grouped `0x22` entry sits in. No intent: no entry was ever written for the record (every
+/// transaction that writes an entry writes its intent with it, and nothing deletes an intent while an entry exists),
+/// so `None`, the orphan path. With `lock`, both reads are `get_for_update` (SEAM-05 INV-IO-33).
+async fn owned_entry<T: GuardedTxn>(
+    txn: &mut T,
+    record: RecordId,
+    lock: bool,
+) -> Result<Option<Versioned<RecordDirectoryEntry>>, NvStxError> {
+    let owner = RecordOwnerKey { record };
+    let intent = if lock {
+        txn.get_for_update::<RecordOwner>(&owner).await?
+    } else {
+        txn.get::<RecordOwner>(&owner).await?
+    };
+    let Some(intent) = intent else {
+        return Ok(None);
+    };
+    // the body check held both to their forms at decode; a failure here is a broken invariant, never an orphan
+    let bucket = <[u8; 16]>::try_from(intent.record.bucket_id.as_slice())
+        .ok()
+        .and_then(|b| BucketId::from_bytes(b).ok())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let key =
+        ObjectKey::from_wire_bytes(&intent.record.key).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let entry = Obj { bucket, key: &key }.directory(record);
+    Ok(if lock {
+        txn.get_for_update::<RecordDirectoryEntry>(&entry).await?
+    } else {
+        txn.get::<RecordDirectoryEntry>(&entry).await?
+    })
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -280,6 +341,12 @@ async fn drop_inline_in<T: GuardedTxn>(
         key: s.key.clone(),
         generation: s.generation,
     })?;
+    // S4.6: the reclaimed version's ObjectTags 0x15 row goes with it, never left behind
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        generation: s.generation,
+    })?;
     Ok(Some(true))
 }
 
@@ -334,6 +401,9 @@ async fn unreachable_root<T: GuardedTxn>(
         })
         .await?;
     Ok(match (&s.root, version) {
+        // design v2 H1: a Complete's version (linked to its upload, field 23) owns no record: its parts belong to the
+        // upload, which a later acked Complete of it may still publish over them; only the upload-level gate reclaims
+        (None, Some(v)) if v.record.upload_link().is_some() => None,
         // an overwrite: the version row stays, not current, and names its root
         (None, Some(v)) => v.record.manifest_root,
         // a DELETE: the version row is gone, and the root came from the DELETE's own read
@@ -350,6 +420,7 @@ async fn unreachable_root<T: GuardedTxn>(
 /// retired. A page that fails its checks, or a root that disagrees with `page_count`, is `ERR_INTERNAL`.
 async fn manifest_records<T: GuardedTxn>(
     txn: &mut T,
+    obj: Obj<'_>,
     root: &ManifestRootRef,
 ) -> Result<Option<Vec<RecordId>>, NvStxError> {
     if root.page_format_version != 1 {
@@ -359,10 +430,7 @@ async fn manifest_records<T: GuardedTxn>(
     let manifest_bytes: [u8; 16] = root.manifest_id.as_slice().try_into().map_err(|_| bad())?;
     let manifest = ManifestId::from_bytes(manifest_bytes).map_err(|_| bad())?;
     let digest: [u8; 32] = root.root_digest.as_slice().try_into().map_err(|_| bad())?;
-    let Some(page) = txn
-        .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
-        .await?
-    else {
+    let Some(page) = txn.get::<ManifestPageBody>(&obj.page(manifest, 0)).await? else {
         return Ok(None);
     };
     let page = verify_root(
@@ -377,7 +445,7 @@ async fn manifest_records<T: GuardedTxn>(
     let mut out = Vec::new();
     loop {
         if let Some(level0) = walk.take_level0()
-            && !level0_records(txn, &level0, &mut out).await?
+            && !level0_records(txn, obj, &level0, &mut out).await?
         {
             return Ok(None);
         }
@@ -385,10 +453,7 @@ async fn manifest_records<T: GuardedTxn>(
             Next::Done => break,
             Next::Fetch(child) => {
                 let Some(bytes) = txn
-                    .get::<ManifestPageBody>(&ManifestPageKey {
-                        manifest,
-                        page: child,
-                    })
+                    .get::<ManifestPageBody>(&obj.page(manifest, child))
                     .await?
                 else {
                     return Ok(None);
@@ -407,6 +472,7 @@ async fn manifest_records<T: GuardedTxn>(
 /// root checked by `verify_part` against its entry). `false` when a part's root is missing or is not a leaf page.
 async fn level0_records<T: GuardedTxn>(
     txn: &mut T,
+    obj: Obj<'_>,
     page: &ManifestPageV1,
     out: &mut Vec<RecordId>,
 ) -> Result<bool, NvStxError> {
@@ -420,13 +486,7 @@ async fn level0_records<T: GuardedTxn>(
         (Entries::Part(parts), true) => {
             for (index, part) in parts.iter().enumerate() {
                 let pm = ManifestId::from_bytes(part.part_manifest_id).map_err(|_| bad())?;
-                let Some(bytes) = txn
-                    .get::<ManifestPageBody>(&ManifestPageKey {
-                        manifest: pm,
-                        page: 0,
-                    })
-                    .await?
-                else {
+                let Some(bytes) = txn.get::<ManifestPageBody>(&obj.page(pm, 0)).await? else {
                     return Ok(false);
                 };
                 let part_page = verify_part(
@@ -482,7 +542,13 @@ pub async fn retire<M: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let found = match unreachable_root(&mut txn, s).await {
-            Ok(Some(root)) => manifest_records(&mut txn, &root).await,
+            Ok(Some(root)) => {
+                let obj = Obj {
+                    bucket: s.bucket,
+                    key: &s.key,
+                };
+                manifest_records(&mut txn, obj, &root).await
+            }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         };
@@ -515,7 +581,25 @@ enum Recheck<'a> {
     Staged(&'a StagedChunks),
 }
 
-impl Recheck<'_> {
+impl<'a> Recheck<'a> {
+    /// The object whose group holds the batch's directory entries (D37 K2).
+    fn obj(self) -> Obj<'a> {
+        match self {
+            Self::Version(s) => Obj {
+                bucket: s.bucket,
+                key: &s.key,
+            },
+            Self::Upload(u) => Obj {
+                bucket: u.bucket,
+                key: &u.key,
+            },
+            Self::Staged(c) => Obj {
+                bucket: c.bucket,
+                key: &c.key,
+            },
+        }
+    }
+
     async fn holds<T: GuardedTxn>(self, txn: &mut T) -> Result<bool, NvStxError> {
         match self {
             Self::Version(s) => Ok(unreachable_root(txn, s).await?.is_some()),
@@ -583,7 +667,7 @@ async fn flip<M: MetadataAuthority>(
         }
         let mut n = 0usize;
         for r in batch {
-            let key = RecordDirectoryKey { record: *r };
+            let key = check.obj().directory(*r);
             let row = match txn.get_for_update::<RecordDirectoryEntry>(&key).await {
                 Ok(row) => row,
                 Err(e) => {
@@ -730,6 +814,7 @@ async fn aborted<T: GuardedTxn>(txn: &mut T, u: &AbortedUpload) -> Result<bool, 
 async fn part_records<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
+    obj: Obj<'_>,
     part: &MultipartPart,
 ) -> Result<Vec<RecordId>, NvStxError> {
     let bad = || refuse(err::ERR_INTERNAL);
@@ -739,7 +824,7 @@ async fn part_records<T: GuardedTxn>(
         .try_into()
         .map_err(|_| bad())?;
     let manifest = ManifestId::from_bytes(id).map_err(|_| bad())?;
-    staged_page_records(txn, scope, manifest).await
+    staged_page_records(txn, scope, obj, manifest).await
 }
 
 /// The records of a staged manifest's page 0 (a committed part, or a chunk a chunked PUT staged), checked as Complete
@@ -748,14 +833,12 @@ async fn part_records<T: GuardedTxn>(
 async fn staged_page_records<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
+    obj: Obj<'_>,
     manifest: ManifestId,
 ) -> Result<Vec<RecordId>, NvStxError> {
     let bad = || refuse(err::ERR_INTERNAL);
     let id = *manifest.as_bytes();
-    let Some(page) = txn
-        .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
-        .await?
-    else {
+    let Some(page) = txn.get::<ManifestPageBody>(&obj.page(manifest, 0)).await? else {
         return Ok(Vec::new());
     };
     let decoded =
@@ -813,7 +896,9 @@ pub async fn retire_aborted_upload<M: MetadataAuthority>(
                     part,
                 };
                 if let Some(p) = txn.get::<MultipartPart>(&key).await? {
-                    out.extend(part_records(&mut txn, scope, &p.record).await?);
+                    out.extend(
+                        part_records(&mut txn, scope, Recheck::Upload(u).obj(), &p.record).await?,
+                    );
                 }
             }
             Ok::<_, NvStxError>(Some(out))
@@ -877,12 +962,8 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         }
         let mut all_dead = true;
         for r in &seg.records {
-            let row = match txn
-                .get::<RecordDirectoryEntry>(&RecordDirectoryKey {
-                    record: r.record_id,
-                })
-                .await
-            {
+            // D37 K2: the grouped entry is found through the record's intent row
+            let row = match owned_entry(&mut txn, r.record_id, false).await {
                 Ok(row) => row,
                 Err(e) => {
                     let _ = txn.rollback().await;
@@ -943,7 +1024,8 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
 /// Reclaims one proposed segment (module doc). Returns whether it was unlinked. A row no longer `Retiring` past the
 /// delay (it went back to `Protected`, or a newer retirement) keeps the segment, and so does CP-014's refusal (a
 /// record written after the scan): both return `false`, unlinking nothing. No metadata row is written: the rows of an
-/// unlinked segment stay `Retiring` (garbage nothing reads for an object; their removal is a residual).
+/// unlinked segment stay `Retiring`, and their RecordOwner `0x2B` intents stay (D37 K2), garbage nothing reads for an
+/// object (their removal is a residual: a delete here would need a commit identity and marker per segment).
 ///
 /// # Errors
 /// Metadata store errors, before any unlink.
@@ -969,10 +1051,8 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
         // SEAM-05 INV-IO-33: every row is locked and rechecked in the transaction that stays open while the segment
         // goes, so none can return to Protected between the check and the unlink. An orphan's absent row is locked
         // too, and it is rechecked against the live leases and its first sighting (the XO's safety conditions 1-3)
-        let row = match txn
-            .get_for_update::<RecordDirectoryEntry>(&RecordDirectoryKey { record: *r })
-            .await
-        {
+        // D37 K2: the intent row and the grouped entry it names are both locked
+        let row = match owned_entry(&mut txn, *r, true).await {
             Ok(row) => row,
             Err(e) => {
                 let _ = txn.rollback().await;
@@ -1059,7 +1139,9 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
             }
             let mut out = Vec::new();
             for m in &c.chunks {
-                out.extend(staged_page_records(&mut txn, scope, *m).await?);
+                out.extend(
+                    staged_page_records(&mut txn, scope, Recheck::Staged(c).obj(), *m).await?,
+                );
             }
             Ok::<_, NvStxError>(Some(out))
         }
@@ -1102,9 +1184,10 @@ pub struct Consumed {
 }
 
 /// (PR-2) CP-017's durable consumer of `partition` (WP-D0-13 task 6; the XO's ruling of 7 November 2026): reads the
-/// events after its persisted cursor (at most `MAX_OUTBOX_READ`), acts on each `gc.handoff` in order through the
-/// rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), skips every other class,
-/// and stops at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
+/// `gc.handoff` events after its persisted cursor (at most `MAX_OUTBOX_READ` read, SEAM-03 `outbox_class_after`: the
+/// broker answers only that class and how far it read, so every other class is passed unseen), acts on each in order
+/// through the rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), and stops
+/// at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
 /// transaction at the revision it was read at (a concurrent consumer's advance wins and this one's work, idempotent,
 /// is simply repeated by nobody). A crash between a retire and the advance repeats the retire, which finds the rows
 /// already `Retiring`. Every retire rechecks the object's current state, so nothing here depends on the order of one
@@ -1133,7 +1216,10 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         let read = async {
             let cursor = txn.get::<OutboxConsumer>(&ck).await?;
             let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
-            let page = txn.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+            // SEAM-03 INV-MD-31: the broker answers only gc.handoff and how far it read; other classes are passed
+            let page = txn
+                .outbox_class_after(partition, acked, MAX_OUTBOX_READ, EventClass::GcHandoff)
+                .await?;
             Ok::<_, NvStxError>((cursor, page))
         }
         .await;
@@ -1142,99 +1228,101 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     };
     let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
     let mut done = Consumed::default();
-    let mut reached = acked;
-    for (k, ev) in &page {
-        if class_of(&ev.r#type) == Some(EventClass::GcHandoff) {
-            let Some(h) = Handoff::decode(&ev.data) else {
-                // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
-                tracing::warn!(
-                    partition,
-                    order = k.commit_order,
-                    origin = ORIGIN,
-                    "io.reclaim: a gc.handoff payload does not decode; skipped"
-                );
-                reached = k.commit_order;
-                done.events += 1;
-                continue;
-            };
-            let r = match h {
-                Handoff::Superseded {
+    // the orders are gap-free (INV-MD-31): the read covered everything up to `through`, and a stop at a handoff
+    // consumes everything before it, other classes included
+    let mut reached = page.through;
+    for (k, ev) in &page.events {
+        let Some(h) = Handoff::decode(&ev.data) else {
+            // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
+            tracing::warn!(
+                partition,
+                order = k.commit_order,
+                origin = ORIGIN,
+                "io.reclaim: a gc.handoff payload does not decode; skipped"
+            );
+            continue;
+        };
+        let r = match h {
+            Handoff::Superseded {
+                bucket,
+                key,
+                generation,
+            } => {
+                let s = Superseded {
                     bucket,
                     key,
                     generation,
-                } => {
-                    let s = Superseded {
-                        bucket,
-                        key,
-                        generation,
-                        root: None,
-                    };
-                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
-                }
-                Handoff::Deleted {
+                    root: None,
+                };
+                retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+            }
+            Handoff::Deleted {
+                bucket,
+                key,
+                generation,
+                root,
+            } => {
+                let s = Superseded {
                     bucket,
                     key,
                     generation,
-                    root,
-                } => {
-                    let s = Superseded {
-                        bucket,
-                        key,
-                        generation,
-                        root: Some(root),
-                    };
-                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
-                }
-                Handoff::Aborted {
+                    root: Some(root),
+                };
+                retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+            }
+            Handoff::Aborted {
+                bucket,
+                key,
+                upload,
+                generation,
+            } => {
+                let u = AbortedUpload {
                     bucket,
                     key,
                     upload,
                     generation,
-                } => {
-                    let u = AbortedUpload {
-                        bucket,
-                        key,
-                        upload,
-                        generation,
-                    };
-                    retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
-                        .await
-                        .map(Some)
-                }
-                Handoff::StagedChunks {
+                };
+                retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
+                    .await
+                    .map(Some)
+            }
+            // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and only the
+            // upload-level gate (MP2c) reclaims them
+            Handoff::CompletionRemoved { .. } => Ok(Some(0)),
+            Handoff::StagedChunks {
+                bucket,
+                key,
+                generation,
+                lease,
+                chunks,
+            } => {
+                let c = StagedChunks {
                     bucket,
                     key,
                     generation,
                     lease,
                     chunks,
-                } => {
-                    let c = StagedChunks {
-                        bucket,
-                        key,
-                        generation,
-                        lease,
-                        chunks,
-                    };
-                    retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
-                }
-            };
-            match r {
-                Ok(Some(n)) => done.retired_rows += n,
-                Ok(None) => {
-                    done.stopped = true;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(partition, order = k.commit_order, code = %e.code(), origin = ORIGIN,
+                };
+                retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
+            }
+        };
+        match r {
+            Ok(Some(n)) => done.retired_rows += n,
+            Ok(None) => {
+                done.stopped = true;
+                reached = k.commit_order.saturating_sub(1);
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(partition, order = k.commit_order, code = %e.code(), origin = ORIGIN,
                         "io.reclaim: a handoff was not retired; the cursor waits before it");
-                    done.stopped = true;
-                    break;
-                }
+                done.stopped = true;
+                reached = k.commit_order.saturating_sub(1);
+                break;
             }
         }
-        reached = k.commit_order;
-        done.events += 1;
     }
+    done.events = usize::try_from(reached.saturating_sub(acked)).unwrap_or(usize::MAX);
     if reached == acked {
         return Ok(done);
     }

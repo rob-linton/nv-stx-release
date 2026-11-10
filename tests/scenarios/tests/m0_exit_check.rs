@@ -244,3 +244,130 @@ fn a_missing_link_is_no_data_never_absent() {
     assert_eq!(rep, Value::Null);
     assert!(err.contains("NO DATA"), "stderr: {err}");
 }
+
+/// A SEAM-26 §3.13 matrix row instance with only the fields the checker reads (the codec's full check is
+/// `nv-stx-platform`'s `ct_nvp_16_matrix_instances`).
+fn matrix_row(root: &Path, slug: &str, id: char, class: &str, status: Value) -> String {
+    std::fs::create_dir_all(root.join("rows")).unwrap();
+    let rel = format!("rows/{slug}.json");
+    let r = json!({"schema": "nv-stx.platform.matrix-row/1", "row_id": id.to_string().repeat(64), "slug": slug,
+                   "class": class, "status": status});
+    std::fs::write(root.join(&rel), serde_json::to_vec(&r).unwrap()).unwrap();
+    rel
+}
+
+fn rows_half(column: &str, rows: Vec<String>) -> Value {
+    json!({"name": "m", "column": column, "required_level": "document", "forbidden": [], "records": [],
+           "documents": [], "matrix_rows": rows, "missing": "", "not_selected": ""})
+}
+
+/// The committed EX-M0-06 BF3 half reads both instances: row A (measured) counts, row B (superseded by A) does not.
+#[test]
+fn the_committed_bf3_half_reads_the_matrix_row_instances() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let rows = row(&rep, "EX-M0-06")["halves"][0]["matrix_rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let got: Vec<(&str, &str, bool)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["slug"].as_str().unwrap(),
+                r["state"].as_str().unwrap(),
+                r["counted"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("dev-bf3-b3220-doca3.5", "measured", true),
+            ("dev-bf3-b3220-doca3.0", "superseded", false)
+        ]
+    );
+}
+
+/// INV-NVP-10 on the checker: ALLOW a measured development row on a development half and a qualified production row
+/// on a qualification half; DENY a draft row, a development row (even qualified) and a measured production row on a
+/// qualification half.
+#[test]
+fn a_matrix_row_counts_only_in_a_counting_state_and_a_development_row_never_on_a_qualification_half()
+ {
+    let d = scratch("matrix-rows");
+    let st = |s: &str| json!({"state": s});
+    let dev_measured = matrix_row(&d, "dev-m", 'a', "development", st("measured"));
+    let dev_qualified = matrix_row(&d, "dev-q", 'b', "development", st("qualified"));
+    let dev_draft = matrix_row(&d, "dev-d", 'c', "development", st("draft"));
+    let prod_qualified = matrix_row(&d, "prod-q", 'd', "production", st("qualified"));
+    let prod_measured = matrix_row(&d, "prod-m", 'e', "production", st("measured"));
+    for (column, rows, want) in [
+        ("development", vec![dev_measured.clone()], "Pass"),
+        ("qualification", vec![prod_qualified.clone()], "Pass"),
+        ("development", vec![dev_draft.clone()], "Absent"),
+        (
+            "qualification",
+            vec![dev_qualified.clone(), dev_measured.clone()],
+            "Absent",
+        ),
+        ("qualification", vec![prod_measured.clone()], "Absent"),
+    ] {
+        let m = map(&d, json!([rows_half(column, rows.clone())]), "pass");
+        let (rc, rep, err) = check(&[&d, &m]);
+        assert_eq!(rc, 0, "stderr: {err}");
+        assert_eq!(row(&rep, "EX-M0-08")["result"], want, "{column} {rows:?}");
+    }
+    let m = map(
+        &d,
+        json!([rows_half("qualification", vec![dev_qualified])]),
+        "pass",
+    );
+    let why = check(&[&d, &m]).1;
+    assert!(
+        row(&why, "EX-M0-08")["halves"][0]["matrix_rows"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("INV-NVP-10")
+    );
+}
+
+/// A superseded row must name another row the half links, row IDs are unique, and a non-row link is NO DATA.
+#[test]
+fn a_dangling_supersede_a_repeated_row_id_or_a_non_row_link_is_no_data() {
+    let d = scratch("matrix-nodata");
+    let a = matrix_row(&d, "a", 'a', "development", json!({"state": "measured"}));
+    let b_ok = matrix_row(
+        &d,
+        "b-ok",
+        'b',
+        "development",
+        json!({"state": "superseded", "by": "a".repeat(64)}),
+    );
+    let b_dangling = matrix_row(
+        &d,
+        "b-dangling",
+        'c',
+        "development",
+        json!({"state": "superseded", "by": "f".repeat(64)}),
+    );
+    let a_again = matrix_row(&d, "a-again", 'a', "development", json!({"state": "draft"}));
+    let not_row = record(&d, "not-a-row", json!({"schema": "other", "row_id": "x"}));
+    let m = map(
+        &d,
+        json!([rows_half("development", vec![a.clone(), b_ok])]),
+        "pass",
+    );
+    assert_eq!(row(&check(&[&d, &m]).1, "EX-M0-08")["result"], "Pass");
+    for rows in [
+        vec![a.clone(), b_dangling],
+        vec![a.clone(), a_again],
+        vec![a, not_row],
+    ] {
+        let m = map(&d, json!([rows_half("development", rows.clone())]), "pass");
+        let (rc, rep, err) = check(&[&d, &m]);
+        assert_eq!(rc, 3, "{rows:?}");
+        assert_eq!(rep, Value::Null);
+        assert!(err.contains("NO DATA"), "stderr: {err}");
+    }
+}

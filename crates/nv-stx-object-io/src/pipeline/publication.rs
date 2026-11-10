@@ -49,10 +49,12 @@ use nv_stx_format::manifest::{
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
-    MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose,
-    StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
+    ObjectVersionOrderKey, OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey,
+    RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
+    VersionReleaseRowKey, Versioned, commit_placed,
 };
+use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, MetadataEntry, ObjectHead,
@@ -60,12 +62,14 @@ use nv_stx_metadata::records::publication::{
     ReleaseStateCode, Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
-    ReprTag,
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
-use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId};
+use nv_stx_types::id::{
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
@@ -114,6 +118,9 @@ pub struct PublishRequest<'a> {
     pub etag: Vec<u8>,
     /// When the publication commits, for `Last-Modified`; informational, never a decision (SEAM-06 INV-LK-31).
     pub committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is this write's raw PD TSO stamp (option (A)'s order stamp). It becomes the head's
+    /// `HeadSummary.tso_ordered`; `false` for any other time source (a wall clock), never copied from an earlier head.
+    pub tso_ordered: bool,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
     /// A PUT of more than [`MAX_INLINE_RECORDS`] records: one identity pair per chunk of that many records, in object
@@ -124,8 +131,9 @@ pub struct PublishRequest<'a> {
     pub audit_event_id: AuditEventId,
     /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022), kernel-minted by the caller.
     pub outbox_event_id: OutboxEventId,
-    /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event an unversioned overwrite writes with its version
-    /// (SEAM-02 0x0022), kernel-minted by the caller; unused when nothing is superseded.
+    /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event an unversioned overwrite (or a Suspended bucket's PUT
+    /// replacing the previous null version) writes with its version (SEAM-02 0x0022), kernel-minted by the caller;
+    /// unused when nothing is superseded.
     pub handoff_event_id: OutboxEventId,
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` event the first chunk-staging transaction of a chunked PUT writes,
     /// kernel-minted by the caller: required exactly when [`PublishRequest::chunks`] is not empty (`ERR_INTERNAL`
@@ -230,12 +238,18 @@ pub struct PublicationSet {
     pub release_key: VersionReleaseRowKey,
     /// The release row.
     pub release: VersionReleaseRow,
+    /// ObjectTags `0x15` and its body (S4.6), written expected-absent with the version; `None` for an untagged
+    /// version, which has no row.
+    pub tags: Option<(ObjectTagsKey, ObjectTags)>,
     /// ManifestPage `0x20`, the root page.
     pub page_key: ManifestPageKey,
     /// The SEAM-04 page bytes; `None` for an inline version (B4), which has no manifest.
     pub page: Option<ManifestPageBody>,
     /// RecordDirectory `0x22`, one per record (none for an inline version).
     pub directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: RecordOwner `0x2B`, one per directory entry, written in the same transaction (none for an inline
+    /// version).
+    pub owners: Vec<(RecordOwnerKey, RecordOwner)>,
     /// The marker the commit writes.
     pub marker: PublicationMarker,
 }
@@ -472,7 +486,9 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     Ok(bucket)
 }
 
-/// Builds the record set of one publication over `current`, the head read for update (pure).
+/// Builds the record set of one publication over `current`, the head read for update, as an unversioned bucket's
+/// (pure): the new generation becomes the head's null version. `publish` builds over the versioning its transaction
+/// read instead ([`null_version_of`]).
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names no bucket, or the PUT names another bucket.
@@ -487,7 +503,59 @@ pub fn build(
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
     precheck(req)?;
-    build_over(req, current, version_body(req)?)
+    build_over(
+        req,
+        current,
+        version_body(req)?,
+        Some(Versioning::Unversioned),
+    )
+}
+
+/// The bucket's versioning as a publication transaction read it: `None` for an absent record or a value this build
+/// does not know (pure).
+pub(crate) fn versioning_of(bucket: Option<&Versioned<BucketRecord>>) -> Option<Versioning> {
+    let v = bucket?.record.versioning;
+    [
+        Versioning::Unversioned,
+        Versioning::Enabled,
+        Versioning::Suspended,
+    ]
+    .into_iter()
+    .find(|s| *s as i32 == v)
+}
+
+/// The head's `null_version` after a PUT of `generation` over `current`, by the bucket's `versioning` read in the same
+/// transaction (pure). Enabled: the null version `current` had, carried unchanged (empty when there is no head or it
+/// has none), so a new version never becomes the null version. Unversioned and Suspended: the new generation. An absent
+/// bucket record or an unknown state keeps the behaviour the publication had before this rule: the new generation.
+pub(crate) fn null_version_of(
+    versioning: Option<Versioning>,
+    current: Option<&Versioned<ObjectHead>>,
+    generation: InternalGenerationId,
+) -> Vec<u8> {
+    match versioning {
+        Some(Versioning::Enabled) => {
+            current.map_or_else(Vec::new, |h| h.record.null_version.clone())
+        }
+        _ => generation.as_bytes().to_vec(),
+    }
+}
+
+/// The null version a Suspended bucket's PUT supersedes (pure): the null version `current` had, when it names a
+/// generation other than the new one. `None` in every other state, for no head or no null version, and for a replay
+/// at the same generation. The old current version, when it is another generation, is left readable.
+pub(crate) fn superseded_null(
+    versioning: Option<Versioning>,
+    current: Option<&Versioned<ObjectHead>>,
+    generation: InternalGenerationId,
+) -> Option<InternalGenerationId> {
+    if versioning != Some(Versioning::Suspended) {
+        return None;
+    }
+    current
+        .and_then(|h| <[u8; 16]>::try_from(h.record.null_version.as_slice()).ok())
+        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        .filter(|g| *g != generation)
 }
 
 /// What a version publishes its bytes as: the manifest of its records, or (B4) the bytes themselves.
@@ -508,11 +576,13 @@ fn version_body<'a>(req: &PublishRequest<'a>) -> Result<VersionBody<'a>, NvStxEr
 }
 
 /// [`build`] over the version's root manifest: a PUT's one leaf page ([`staged_manifest`]) or a chunked PUT's ASSEMBLY
-/// root, whose chunks were staged before (pure).
+/// root, whose chunks were staged before, with the head's null version set by the bucket's `versioning`
+/// ([`null_version_of`]) (pure).
 fn build_over(
     req: &PublishRequest<'_>,
     current: Option<&Versioned<ObjectHead>>,
     body: VersionBody<'_>,
+    versioning: Option<Versioning>,
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
     let facts = VersionFacts {
@@ -527,14 +597,20 @@ fn build_over(
         len: req.put.len,
         etag: &req.etag,
         committed_at_ns: req.committed_at_ns,
+        tso_ordered: req.tso_ordered,
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
         metadata: &req.put.metadata,
+        upload: None,
     };
-    version_rows(&facts, body, head_sequence(current)?)
+    let mut set = version_rows(&facts, body, head_sequence(current)?)?;
+    // W6 (SEAM-05 §3.14): the null version follows the bucket's versioning as this transaction read it (version_rows
+    // writes the unversioned rule, which multipart Complete, unversioned buckets only, keeps)
+    set.head.null_version = null_version_of(versioning, current, req.put.generation);
+    Ok(set)
 }
 
 /// R8: the version sequence the publication takes, the head revision it read (`None`: absent) and the revision the
@@ -578,6 +654,8 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) etag: &'a [u8],
     /// `committed_at_ns` (informational).
     pub(crate) committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is this commit's raw TSO stamp (`HeadSummary.tso_ordered`).
+    pub(crate) tso_ordered: bool,
     /// The placement generation; never 0.
     pub(crate) placement_generation: u64,
     /// R19 field 21: 32 bytes, or empty for "no whole-object digest".
@@ -585,6 +663,8 @@ pub(crate) struct VersionFacts<'a> {
     /// Fields 10 and 12: the PUT's `Content-Type` and user metadata (empty for none, and for a multipart assembly,
     /// whose upload stores none yet).
     pub(crate) metadata: &'a PutMetadata,
+    /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
+    pub(crate) upload: Option<UploadId>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -599,6 +679,10 @@ pub(crate) struct StagedManifest {
     pub(crate) page: ManifestPageBody,
     /// RecordDirectory `0x22`, one per record.
     pub(crate) directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: each record's RecordOwner `0x2B` intent, which every transaction that writes `directory` writes with
+    /// it, expected absent: no `0x22` entry ever commits without its `0x2B` (the segment sweep finds the entry through
+    /// it). At most [`MAX_INLINE_RECORDS`] each, as `directory` (SEAM-05 INV-IO-04).
+    pub(crate) owners: Vec<(RecordOwnerKey, RecordOwner)>,
 }
 
 /// Builds the [`StagedManifest`] of `req` (pure). The caller has run [`precheck`] on `req`.
@@ -607,6 +691,23 @@ pub(crate) struct StagedManifest {
 /// `ERR_INTERNAL`: an overflowing length, or a page or locator that cannot be encoded.
 pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest, NvStxError> {
     leaf_manifest(req, req.manifest_id, req.receipts)
+}
+
+/// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
+/// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
+fn owner_row(req: &PublishRequest<'_>, r: &DurabilityReceipt) -> (RecordOwnerKey, RecordOwner) {
+    (
+        RecordOwnerKey {
+            record: r.record_id,
+        },
+        RecordOwner {
+            record_id: r.record_id.as_bytes().to_vec(),
+            bucket_id: req.put.bucket.as_bytes().to_vec(),
+            key: req.put.key.as_bytes().to_vec(),
+            generation: req.put.generation.as_bytes().to_vec(),
+            staging_lease: r.staging_lease_id.as_bytes().to_vec(),
+        },
+    )
 }
 
 /// The one root leaf page of `receipts` under `manifest_id`, covering `[0, their total length)`, and their
@@ -664,17 +765,22 @@ fn leaf_manifest(
         .iter()
         .map(|r| {
             Ok((
+                // D37 K2: the entry sits in its object's group; `precheck` held `put.bucket` to the context's
                 RecordDirectoryKey {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
                     record: r.record_id,
                 },
                 directory_entry(r, req.placement_generation)?,
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,
         page,
         directory,
+        owners,
     })
 }
 
@@ -768,6 +874,7 @@ fn assembly_manifest(
         root,
         page,
         directory: Vec::new(),
+        owners: Vec::new(),
     })
 }
 
@@ -833,11 +940,19 @@ async fn stage_chunks<Md: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(req.ctx.deadline()))
             .await?;
         let page_key = ManifestPageKey {
+            bucket,
+            key: req.put.key.clone(),
             manifest: c.ids.manifest_id,
             page: 0,
         };
         let mut wrote = txn.put_if_revision(&page_key, &c.manifest.page, None);
         for (k, v) in &c.manifest.directory {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // D37 K2: the chunk's RecordOwner intents commit with its directory entries
+        for (k, v) in &c.manifest.owners {
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
@@ -873,17 +988,18 @@ pub(crate) fn version_rows(
     let generation = f.generation.as_bytes().to_vec();
     let commit_id = f.commit_id.as_bytes().to_vec();
     // SEAM-03 INV-MD-38: B4, an inline version carries its bytes and its whole-object digest, and no manifest
-    let (manifest_root, page, directory, inline_payload) = match body {
+    let (manifest_root, page, directory, owners, inline_payload) = match body {
         VersionBody::Staged(StagedManifest {
             root,
             page,
             directory,
-        }) => (Some(root), Some(page), directory, Vec::new()),
+            owners,
+        }) => (Some(root), Some(page), directory, owners, Vec::new()),
         VersionBody::Inline(bytes) => {
             if f.payload_sha256.len() != 32 || u64::try_from(bytes.len()).ok() != Some(len) {
                 return Err(refuse(err::ERR_INTERNAL));
             }
-            (None, None, Vec::new(), bytes.to_vec())
+            (None, None, Vec::new(), Vec::new(), bytes.to_vec())
         }
     };
     let payload_inline = !inline_payload.is_empty();
@@ -925,6 +1041,7 @@ pub(crate) fn version_rows(
             })
             .collect(),
         inline_payload,
+        upload_id: f.upload.map(|u| u.as_bytes().to_vec()).unwrap_or_default(),
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
@@ -941,6 +1058,8 @@ pub(crate) fn version_rows(
             etag: f.etag.to_vec(),
             last_modified_ns: f.committed_at_ns,
             storage_class: 1,
+            // S6.23 A2: from this write's own time source only, never carried over from the head it replaces
+            tso_ordered: f.tso_ordered,
         }),
         head_revision,
         last_commit_id: commit_id.clone(),
@@ -978,12 +1097,40 @@ pub(crate) fn version_rows(
             changed_at_ns: f.committed_at_ns,
             ..Default::default()
         },
+        // SEAM-07 INV-S3-11: the PUT's tag set as its own row, under the version's tail; encode_body applies the
+        // tag-set rule again, so a set GetObjectTagging would refuse is never written
+        tags: (!f.metadata.tags.is_empty()).then(|| {
+            (
+                ObjectTagsKey {
+                    bucket: bucket.bucket,
+                    key: key.clone(),
+                    generation: f.generation,
+                },
+                ObjectTags {
+                    bucket: bucket.bucket.as_bytes().to_vec(),
+                    key: key.as_bytes().to_vec(),
+                    generation: f.generation.as_bytes().to_vec(),
+                    tags: f
+                        .metadata
+                        .tags
+                        .iter()
+                        .map(|(k, v)| Tag {
+                            key: k.clone(),
+                            value: v.clone(),
+                        })
+                        .collect(),
+                },
+            )
+        }),
         page_key: ManifestPageKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
             manifest: f.manifest_id,
             page: 0,
         },
         page,
         directory,
+        owners,
         marker: PublicationMarker {
             commit_id,
             outcome: MarkerOutcome::Committed as i32,
@@ -1006,6 +1153,15 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
             !h.record.current.is_empty()
                 && h.record.current_kind == EntryKind::Object as i32
                 && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
+        }),
+        // BENCH ARM (A): a current version of unknown age is never replaced
+        #[cfg(feature = "object-meta")]
+        PutCondition::HeadOlderThan(at) => head.is_none_or(|h| {
+            h.record.current.is_empty()
+                || h.record
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.last_modified_ns < *at)
         }),
     }
 }
@@ -1128,6 +1284,8 @@ async fn attempt<T: GuardedTxn + Send>(
         generation: version_key.generation,
     };
     let page_key = ManifestPageKey {
+        bucket: head_key.bucket,
+        key: head_key.key.clone(),
         manifest: req.manifest_id,
         page: 0,
     };
@@ -1199,18 +1357,28 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    let set = build_over(req, current.as_ref(), body.clone())?;
+    // the bucket record read above, with the fence: the null-version rule and the handoff below use it, no second read
+    let versioning = versioning_of(bucket.as_ref());
+    let set = build_over(req, current.as_ref(), body.clone(), versioning)?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten
     txn.put_if_revision(&set.version_key, &set.version, None)?;
     txn.put_if_revision(&set.order_key, &set.order, None)?;
     txn.put_if_revision(&set.release_key, &set.release, None)?;
+    if let Some((k, v)) = &set.tags {
+        txn.put_if_revision(k, v, None)?;
+    }
     // B4: an inline version writes no page and no directory entry; its bytes commit in the version row above
     if let Some(page) = &set.page {
         txn.put_if_revision(&set.page_key, page, None)?;
     }
     for (k, v) in &set.directory {
+        txn.put_if_revision(k, v, None)?;
+    }
+    // D37 K2: each entry's RecordOwner intent in the same transaction, expected absent (a present one is a reused
+    // record ID: the publication conflicts and nothing commits)
+    for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
@@ -1225,11 +1393,14 @@ async fn attempt<T: GuardedTxn + Send>(
     let mut events = vec![super::published_audit::draft(req, set.version.version_seq)?];
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): an unversioned overwrite's durable handoff commits with it, in the
     // same emit as the audit event (one partition, one head read: one extra key, no extra round trip). A versioned
-    // bucket keeps the old version readable, so it hands nothing over.
-    let unversioned = bucket
-        .as_ref()
-        .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
-    if let (Some(generation), true) = (superseded, unversioned) {
+    // bucket keeps the old version readable, so it hands nothing over, except that a Suspended bucket's PUT replaces the
+    // previous null version (its old current, when another generation, stays readable): that one goes, under the same
+    // single handoff event ID (at most one candidate per publication). An absent bucket record hands nothing over.
+    let handed_off = match versioning {
+        Some(Versioning::Unversioned) => superseded,
+        _ => superseded_null(versioning, current.as_ref(), req.put.generation),
+    };
+    if let Some(generation) = handed_off {
         let h = Handoff::Superseded {
             bucket: req.put.bucket,
             key: req.put.key.clone(),

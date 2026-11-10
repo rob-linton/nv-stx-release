@@ -4,7 +4,11 @@
 //! `GET /local/v1/development`, the read-only development-mode view. All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
-//! ([`super::admin`]).
+//! ([`super::admin`]): any method on `/local/v1/development/enable` or `/disable` here, from any peer (uid 0 or not),
+//! gets the concealed 404 an unknown route gets, then (after the answer) a `dev.mode.refused` record, action 5 or 6 by
+//! path, actor the peer as `agent.admin.local` records it (WP-D1-04 task 6). Its volume is bounded by the refusal fold
+//! keyed by (uid, action): at most one record per key per 60 s window, at most 1,024 keys plus one overflow key. The
+//! kind has no `suppressed` field, so the repeats a window folds are counted in no record.
 //!
 //! - **Socket.** `<runtime_dir>/agent/mgmt.sock` (SEAM-19 §3.9), mode 0660. A live socket at the path is never stolen
 //!   (the start fails); a stale one (nothing accepts) is replaced.
@@ -126,10 +130,17 @@ pub(crate) struct ClaimHost {
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
+    /// The state of the agent's management session with the CP-020 provider process, behind its services-list entry
+    /// and health component only (WP-D3-21 slice 3): `not_installed` until a supervisor is attached. It feeds no
+    /// discovery fact.
+    pub(crate) cp020: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
     pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
+    /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
+    /// attached, and the route answers 503.
+    pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -140,6 +151,8 @@ pub(crate) struct ClaimHost {
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
+    dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
     /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
     mgmt_spki_sha256: Option<[u8; 32]>,
@@ -242,14 +255,17 @@ impl ClaimHost {
                 topology: None,
                 resource_policy: None,
                 provider: super::providers::ProviderStatus::not_installed(),
+                cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
+                broker: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 info_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
+                dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
             },
             created,
@@ -330,6 +346,12 @@ impl ClaimHost {
         self
     }
 
+    /// The host reporting the CP-020 management-session supervisor's state (WP-D3-21 slice 3).
+    pub(crate) fn with_cp020_provider(mut self, cp020: super::providers::ProviderStatus) -> Self {
+        self.cp020 = cp020;
+        self
+    }
+
     /// The node-administration rule of the upload and footprint routes: the claim's restricted host-maintenance
     /// session is refused, and only an active account holding `node.admin` passes (SEAM-14 INV-AUZ-13).
     ///
@@ -344,6 +366,15 @@ impl ClaimHost {
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
+    pub(crate) fn with_broker(
+        mut self,
+        broker: Option<Arc<dyn super::search::BrokerClient>>,
+    ) -> Self {
+        self.broker = broker;
+        self
     }
 
     /// The host with its development-mode state machine (S1.8 task 2).
@@ -383,6 +414,31 @@ impl ClaimHost {
                 error = ?e,
                 "local-only refusal: the J1 audit record was not written; its count moves to the next record"
             );
+        }
+    }
+
+    /// Folds `peer`'s attempt at development route `action` (5 enable, 6 disable) on this socket and, when it opens the
+    /// (uid, action) window, writes its `dev.mode.refused` record through [`crate::devmode::DevMode::refuse_peer`], the
+    /// record `agent.admin.local` writes for a refused peer (WP-D1-04 task 6). Called after the answer was written, so
+    /// the answer and its timing equal an unknown route's. A host without the state machine writes nothing (logged); a
+    /// record that is not written is logged by `refuse_peer`. Blocking: at most one `fdatasync`.
+    pub(crate) fn development_refused(&self, peer: crate::devmode::Peer, action: u32) {
+        let Some(dev) = self.devmode.as_ref() else {
+            tracing::warn!(
+                f.uid = peer.uid,
+                f.action = action,
+                "agent.mgmt.local: a development route was refused without a development state machine; no record"
+            );
+            return;
+        };
+        let now = self.now_ms();
+        // a poisoned fold still writes: an unbounded record beats a missing one
+        let opens = match self.dev_refusals.lock() {
+            Ok(mut f) => f.note((peer.uid, action), now).is_some(),
+            Err(_) => true,
+        };
+        if opens {
+            dev.refuse_peer(peer, action);
         }
     }
 
@@ -945,6 +1001,11 @@ pub(crate) async fn serve(l: UnixListener, host: Arc<ClaimHost>) {
             continue;
         };
         let uid = cred.uid();
+        let peer = crate::devmode::Peer {
+            uid,
+            gid: cred.gid(),
+            pid: cred.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0),
+        };
         let admitted = gate.lock().map(|mut g| g.admit(uid)).unwrap_or(false);
         if !admitted {
             // over the cap: closed at accept, nothing rendered
@@ -958,17 +1019,33 @@ pub(crate) async fn serve(l: UnixListener, host: Arc<ClaimHost>) {
         tokio::spawn(async move {
             let _slot = slot;
             let mut stream = stream;
-            respond(&mut stream, uid, &host).await;
+            respond_peer(&mut stream, peer, &host).await;
         });
     }
 }
 
-/// Answers one request from a peer of `uid` on `s`, then closes it.
+/// [`respond_peer`] for a peer known by its uid alone (gid and pid 0): the tests' door.
+#[cfg(test)]
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     uid: u32,
     host: &Arc<ClaimHost>,
 ) {
+    let peer = crate::devmode::Peer {
+        uid,
+        gid: 0,
+        pid: 0,
+    };
+    respond_peer(s, peer, host).await;
+}
+
+/// Answers one request from `peer` (the kernel's `SO_PEERCRED` at accept) on `s`, then closes it.
+pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    peer: crate::devmode::Peer,
+    host: &Arc<ClaimHost>,
+) {
+    let uid = peer.uid;
     // minted before the handler, so a batch's audit record and the answer's problem carry the one request ID; no ID
     // from the CSPRNG: closed, nothing run or rendered
     let Some(rq) = mint_request_id() else {
@@ -976,28 +1053,33 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     };
     let mut route = None;
-    let outcome =
-        match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut route)).await {
-            Ok(Ok(input)) => {
-                // every handler reads or writes the journal under its lock: off the async workers
-                let host = Arc::clone(host);
-                match tokio::task::spawn_blocking(move || match input {
-                    Input::Claim(req) => host
-                        .consume(&req.admin, &req.password, &rq)
-                        .map(|r| Done::Claimed(Box::new(r))),
-                    Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
-                    Input::DevelopmentStatus => development_status(&host).map(Done::View),
-                })
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
-                }
+    let mut development = None;
+    let outcome = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_request(s, uid, &mut route, &mut development),
+    )
+    .await
+    {
+        Ok(Ok(input)) => {
+            // every handler reads or writes the journal under its lock: off the async workers
+            let host = Arc::clone(host);
+            match tokio::task::spawn_blocking(move || match input {
+                Input::Claim(req) => host
+                    .consume(&req.admin, &req.password, &rq)
+                    .map(|r| Done::Claimed(Box::new(r))),
+                Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
+                Input::DevelopmentStatus => development_status(&host).map(Done::View),
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
             }
-            Ok(Err(refusal)) => Err(refusal),
-            // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
-            Err(_) => Err(Refusal::Close),
-        };
+        }
+        Ok(Err(refusal)) => Err(refusal),
+        // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
+        Err(_) => Err(Refusal::Close),
+    };
     // a local-only refusal on the claim routes is audited (folded per uid and route, SEAM-18 §3.7), after its answer;
     // the status route's refusal is not (`route` stays `None`: no MGT audit_code names it yet; seam note)
     let local_only = route.filter(|_| {
@@ -1028,6 +1110,11 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(route) = local_only {
         let host = Arc::clone(host);
         let _ = tokio::task::spawn_blocking(move || host.refused(uid, route)).await;
+    }
+    // WP-D1-04 task 6: a development route attempted here is audited after its unknown-route answer
+    if let Some(action) = development {
+        let host = Arc::clone(host);
+        let _ = tokio::task::spawn_blocking(move || host.development_refused(peer, action)).await;
     }
 }
 
@@ -1067,11 +1154,13 @@ enum Done {
 }
 
 /// Reads and checks one request, in SEAM-17 §3.10.5's order. `route` is set once the target names an audited claim
-/// route; the development status route leaves it `None`.
+/// route; the development status route leaves it `None`. `development` is set to the audit_code (5, 6) when the path
+/// names a development route of `agent.admin.local`, which is refused as an unknown route.
 async fn read_request<S: AsyncRead + Unpin>(
     s: &mut S,
     uid: u32,
     route: &mut Option<super::claim_audit::LocalRoute>,
+    development: &mut Option<u32>,
 ) -> Result<Input, Refusal> {
     // 1. the head, for every peer
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
@@ -1097,6 +1186,13 @@ async fn read_request<S: AsyncRead + Unpin>(
     let malformed = || Refusal::problem(err::ERR_MALFORMED_MESSAGE);
     let (method, target) = request_line(head).ok_or_else(malformed)?;
     let headers = parse_headers(head).ok_or_else(malformed)?;
+    // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only (SEAM-17 INV-MGT-23); by any
+    // method and from any peer they get the unknown route's concealed answer here, and `respond` audits the attempt
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    if let Some(action) = super::admin::development_action(path) {
+        *development = Some(action);
+        return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
     // the development status route (SEAM-17 §3.10.4: LocalOnly, node-root on this socket; SEAM-12 INV-NET-36)
     if target == DEVELOPMENT_STATUS_PATH {
         // SEAM-17 OD-MGT-13: only uid 0 reads it; a non-root peer is refused before anything else is checked
@@ -1193,6 +1289,10 @@ pub(crate) fn valid_idempotency_key(k: &str) -> bool {
 pub(crate) struct Headers(Vec<(String, String)>);
 
 impl Headers {
+    /// Headers built by the card itself, names lowercase (a console channel request, WP-D1-02 E1).
+    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        Self(pairs)
+    }
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
     }
@@ -1371,6 +1471,18 @@ pub(crate) fn problem_body_reconciled(
                         }
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()
+                        }
+                        // WP-D1-03 T6a: the core-upgrade plan (SEAM-17 §3.15; XO ruling, 9 November 2026)
+                        "expected_config_generation" => {
+                            "required: a canonical decimal string; \"0\" when no config is applied".to_owned()
+                        }
+                        "staged_artifact_digest" => {
+                            "the digest of a verified core artifact staged on this node".to_owned()
+                        }
+                        "artifact_kind" => "\"core\"".to_owned(),
+                        "drain" => {
+                            "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
                         }
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()

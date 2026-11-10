@@ -24,12 +24,14 @@ use nv_stx_format::manifest::{decode_manifest_page, verify_root};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
+use nv_stx_metadata::authority::RecordOwnerKey;
 use nv_stx_metadata::authority::{
     Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, ReadSnapshot, ReadTs, Record,
     RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::publication::decode_object_head;
+use nv_stx_metadata::records::record_directory::RecordOwner;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketEncryptionSummary, EncryptionSummary, EndpointBinding,
@@ -89,6 +91,9 @@ pub(crate) struct Store {
     pub(crate) single_reads: usize,
     /// `get_many` calls: CP-019 answers each in a few TiKV batches (`batch_lens`), not one round trip per key.
     pub(crate) batch_reads: usize,
+    /// D37 K2 (SEAM-05 INV-IO-04 accounting): the rows each applied commit wrote, in commit order, as (key, body);
+    /// removals and the marker row are not listed.
+    pub(crate) applied: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -252,6 +257,9 @@ impl MemTxn {
     fn queue<R: Record>(&mut self, k: &R::Key, v: &R, expect: Expect) -> Result<(), NvStxError> {
         let key = k.encode(&self.scope)?;
         // R9: a body that names its own key is stored only under it
+        if !v.owns_key(&key)? {
+            return Err(refuse(md::MD_VALUE_MALFORMED));
+        }
         if let Some(own) = v.self_key()?
             && own.encode(&self.scope)? != key
         {
@@ -349,13 +357,14 @@ impl GuardedTxn for MemTxn {
                 self.store.lock().unwrap().separate_fence_reads += 1;
                 self.fence_check(expected)
             }
-            // as CP-019: a present writer-lock record refuses (no lock can be honoured yet)
+            // as CP-019: a present writer-lock record is decoded and answered by its state (released admits)
             Guard::NoWriterLock { bucket, key } => {
-                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
-                if self.store.lock().unwrap().rows.contains_key(&k) {
-                    Err(refuse(err::ERR_FEATURE_DISABLED))
-                } else {
-                    Ok(())
+                let lock = self.read::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &WriterLockKey { bucket, key },
+                )?;
+                match lock.and_then(|l| l.record.publish_refusal()) {
+                    Some(code) => Err(refuse(code)),
+                    None => Ok(()),
                 }
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
@@ -443,14 +452,17 @@ impl GuardedTxn for MemTxn {
             m.body().encode_body(&mut body)?;
             marker_row = Some((key, body));
         }
+        let mut wrote = Vec::new();
         for op in self.ops {
             if op.remove {
                 s.rows.remove(&op.key);
                 continue;
             }
             let rev = s.rows.get(&op.key).map_or(1, |(_, r)| r + 1);
+            wrote.push((op.key.clone(), op.body.clone()));
             s.rows.insert(op.key, (op.body, rev));
         }
+        s.applied.push(wrote);
         if let (Some((k, b)), Some(m)) = (marker_row, marker) {
             let commit = m.key().commit();
             s.rows.insert(k, (b, 1));
@@ -706,6 +718,23 @@ impl Case {
             placement_generation: PLACEMENT_GENERATION,
         }
     }
+    /// D37 K2: page `page` of this case's manifest, in its object's group (where `publish` writes it).
+    pub(crate) fn page_key(&self, page: u32) -> ManifestPageKey {
+        ManifestPageKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            manifest: self.manifest,
+            page,
+        }
+    }
+    /// D37 K2: `record`'s directory entry in this case's object group (where `publish` writes it).
+    pub(crate) fn dir_key(&self, record: RecordId) -> RecordDirectoryKey {
+        RecordDirectoryKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            record,
+        }
+    }
     pub(crate) fn with(mut self, cond: PutCondition) -> Self {
         self.put.conditional = cond;
         self
@@ -716,6 +745,7 @@ impl Case {
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
         PublishRequest {
+            tso_ordered: false,
             ctx,
             put: &self.put,
             verdict: &self.verdict,
@@ -825,6 +855,23 @@ pub(crate) fn committed_events(
     out
 }
 
+/// S4.2 slice (d): the stored keys of family IndexEntry `0x50` (the logical family, through SEAM-03's key reader).
+pub(crate) fn index_entry_keys(md: &Mem) -> Vec<Vec<u8>> {
+    md.0.lock()
+        .unwrap()
+        .rows
+        .keys()
+        .filter(|k| {
+            nv_stx_metadata::key::read_header(k)
+                .unwrap()
+                .0
+                .record_family
+                == nv_stx_metadata::authority::FAMILY_INDEX_ENTRY
+        })
+        .cloned()
+        .collect()
+}
+
 /// WP-D1-07 task 5 slice 2 (SEAM-05 §3.28, W6): a publication that names an `object.committed` event ID writes the event
 /// in its own transaction, in the audit event's partition at the next commit order, decoding to this version; one
 /// that names none (every node without a consumer) writes none.
@@ -853,6 +900,10 @@ fn object_committed_commits_with_the_version_only_when_named() {
         committed_events(&md, &ctx),
         vec![(at.partition, at.commit_order + 1, want)]
     );
+    // S4.2 (d) T-a (the XO's async ruling): the publication writes no IndexEntry 0x50, with or without the event;
+    // the content-type index's consumer writes them after the commit
+    assert!(index_entry_keys(&none).is_empty());
+    assert!(index_entry_keys(&md).is_empty());
 }
 
 /// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.
@@ -960,31 +1011,65 @@ fn a_put_is_refused_by_an_absent_stale_or_inactive_fence() {
     }
 }
 
-/// DENY: a writer-lock record for the key refuses the PUT (`ERR_FEATURE_DISABLED`), never read as "no lock"; the
-/// same lock on another key does not.
+/// S4.6 writer locks (SEAM-06 §3.9 rows 9-13; nv-stx5's DENY/PRESERVE pair plus Orphaned). DENY: an active lock on
+/// the key refuses the PUT with `LK_LOCK_HELD`, an orphaned one with `LK_LOCK_ORPHANED`, a recovery-blocked one with
+/// `LK_LOCK_RECOVERY_BLOCKED`, one of an unknown state with `LK_UNSUPPORTED_RECORD`, each with nothing committed.
+/// PRESERVE: a released lock on the key, and an active lock on another key, let the PUT through. Interim until slice
+/// 3: the lock's own owner is refused too (no token rides a PUT yet).
 #[test]
-fn a_writer_lock_record_refuses_the_put_of_its_key_only() {
+fn a_writer_lock_refuses_the_put_of_its_key_by_state_and_a_released_one_admits_it() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
     let ctx = context();
     let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
-    let lock_on = |md: &Mem, key: ObjectKey| {
+    let lock_on = |md: &Mem, key: ObjectKey, state: u32| {
         let k = WriterLockKey {
             bucket: head_key().bucket,
             key,
         }
         .encode(&scope)
         .unwrap();
-        md.0.lock().unwrap().rows.insert(k, (vec![1], 1));
+        let lock = WriterLock {
+            format_version: 1,
+            kind: 1,
+            state,
+            owner_principal: vec![8; 16],
+            owner_session: vec![9; 16],
+            fencing_counter: 1,
+            acquired_epoch: 1,
+            lock_policy_generation: 1,
+            token_key_generation: 1,
+            ..WriterLock::default()
+        };
+        let mut body = Vec::new();
+        lock.encode_body(&mut body).unwrap();
+        md.0.lock().unwrap().rows.insert(k, (body, 1));
     };
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap());
+    let fresh = || {
+        let md = Mem::default();
+        seed_fence(&md, &ctx, &NamespaceFence::active(1));
+        md
+    };
+    // PRESERVE: an active lock on another key
+    let md = fresh();
+    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap(), 1);
     run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, head_key().key);
-    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
-    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
-    assert_eq!(counts(&md).1, 0);
+    // PRESERVE: a released lock (the tombstone) on this key
+    let md = fresh();
+    lock_on(&md, head_key().key, 4);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    // DENY: each holding state, by its own code
+    for (state, code) in [
+        (1, nv_stx_errors::lk::LK_LOCK_HELD),
+        (2, nv_stx_errors::lk::LK_LOCK_ORPHANED),
+        (3, nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED),
+        (9, nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+    ] {
+        let md = fresh();
+        lock_on(&md, head_key().key, state);
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+        assert_eq!(e.code(), code, "state {state}");
+        assert_eq!(counts(&md).1, 0, "state {state}: nothing committed");
+    }
 }
 
 // ---------------------------------------------------------------- PRESERVE
@@ -998,9 +1083,10 @@ fn preserve_first_put_writes_the_record_set() {
     let c = Case::new(0x11, 0x61, &[4096, 100]);
     let out = run(&md, &ctx, &c).unwrap();
     assert_eq!((out.version_seq, out.commit_ts), (1, 42));
-    // head, version, order, release, page, two directory entries, the marker, and (E11, WP-D0-11 (e)) the outbox
-    // event with its partition head
-    assert_eq!(counts(&md), (1, 1, 1, 10));
+    // head, version, order, release, page, two directory entries with their two RecordOwner rows (D37 K2), the
+    // marker, and (E11, WP-D0-11 (e)) the outbox event with its partition head
+    assert_eq!(counts(&md), (1, 1, 1, 12));
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
     // E11: the transaction's audit.required outbox event is the T1 io.object.published record of this version, read
     // back through SEAM-03's outbox codec and SEAM-18's audit codec (independent of the producer's builder)
     let at = out.audit.unwrap();
@@ -1094,16 +1180,9 @@ fn preserve_first_put_writes_the_record_set() {
     let root = v.manifest_root.as_ref().unwrap();
     assert_eq!((root.page_count, root.page_format_version), (1, 1));
     assert_eq!(root.manifest_id, vec![0x71; 16]);
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let digest: [u8; 32] = root.root_digest.as_slice().try_into().unwrap();
     let p = verify_root(page.as_bytes(), &digest, AuthTagPolicy::Absent, &sha).unwrap();
     assert_eq!(sha(page.as_bytes()), digest);
@@ -1123,9 +1202,7 @@ fn preserve_first_put_writes_the_record_set() {
         let e = read::<RecordDirectoryEntry>(
             &md,
             &ctx,
-            &RecordDirectoryKey {
-                record: RecordId::from_bytes(leaf.record_id).unwrap(),
-            },
+            &c.dir_key(RecordId::from_bytes(leaf.record_id).unwrap()),
         )
         .unwrap()
         .record;
@@ -1181,16 +1258,9 @@ fn preserve_empty_object_publishes() {
     assert_eq!(out.version_seq, 1);
     // head, version, order, release, page, the marker, and (E11) the outbox event with its partition head
     assert_eq!(counts(&md), (1, 1, 1, 8));
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
     assert_eq!(p.object_logical_length, 0);
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
@@ -1203,6 +1273,88 @@ fn two_entries() -> PutMetadata {
             (b"camera".to_vec(), b"x100v".to_vec()),
             (b"color".to_vec(), b"blue sky".to_vec()),
         ],
+        tags: Vec::new(),
+    }
+}
+
+fn tags_key(generation: u8) -> ObjectTagsKey {
+    ObjectTagsKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+fn tagged(pairs: &[(&str, &str)]) -> PutMetadata {
+    PutMetadata {
+        tags: pairs
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect(),
+        ..PutMetadata::default()
+    }
+}
+
+/// ALLOW (S4.6): a PUT's tag set (SEAM-08 `PutTarget` 7) commits as the version's ObjectTags `0x15` row, under the
+/// version's own tail, and a read snapshot (what a GET plans from) reads it back. PRESERVE: an untagged PUT writes no
+/// row.
+#[test]
+fn put_tags_are_stored_in_their_own_row() {
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with_metadata(tagged(&[("env", "prod"), ("team", "")])),
+    )
+    .unwrap();
+    let t = read::<ObjectTags>(&md, &ctx, &tags_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(t.bucket, [3; 16]);
+    assert_eq!(t.key, KEY);
+    assert_eq!(t.generation, [0x11; 16]);
+    assert_eq!(
+        t.pairs(),
+        vec![
+            (b"env".to_vec(), b"prod".to_vec()),
+            (b"team".to_vec(), Vec::new())
+        ]
+    );
+    let via_snapshot = block_on(async {
+        let mut snap = md.read_snapshot(&scope(&ctx), None).await.unwrap();
+        snap.get::<ObjectTags>(&tags_key(0x11)).await.unwrap()
+    });
+    assert_eq!(via_snapshot.unwrap().record, t);
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x12, 0x61, &[10])).unwrap();
+    assert!(read::<ObjectTags>(&md, &ctx, &tags_key(0x12)).is_none());
+}
+
+/// DENY (S4.6): a tag set outside S3's bounds (11 tags, a duplicate key, keys out of order, a 129-character key)
+/// publishes nothing, not even the version: the tags body's own rule refuses it inside the commit.
+#[test]
+fn deny_a_tag_set_outside_the_rule_publishes_nothing() {
+    let ctx = context();
+    let eleven: Vec<(String, String)> = (0..11)
+        .map(|i| (format!("k{i:02}"), String::new()))
+        .collect();
+    let eleven: Vec<(&str, &str)> = eleven
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let long = "k".repeat(129);
+    for metadata in [
+        tagged(&eleven),
+        tagged(&[("a", "1"), ("a", "2")]),
+        tagged(&[("b", ""), ("a", "")]),
+        tagged(&[(long.as_str(), "")]),
+    ] {
+        let md = Mem::default();
+        let c = Case::new(0x11, 0x61, &[10]).with_metadata(metadata);
+        assert!(run(&md, &ctx, &c).is_err());
+        let (_, commits, markers, rows) = counts(&md);
+        assert_eq!((commits, markers, rows), (0, 0, 0));
     }
 }
 
@@ -1272,10 +1424,12 @@ fn deny_over_bound_metadata_publishes_nothing() {
         PutMetadata {
             content_type: Vec::new(),
             user_metadata: vec![(b"big".to_vec(), vec![b'v'; 2_046])],
+            tags: Vec::new(),
         },
         PutMetadata {
             content_type: vec![b't'; 1_025],
             user_metadata: Vec::new(),
+            tags: Vec::new(),
         },
     ] {
         let md = Mem::default();
@@ -1351,6 +1505,91 @@ fn ct_io_03_g3_holds() {
     .unwrap();
     assert_eq!(out.version_seq, 2);
     assert_eq!(counts(&md).2, 2);
+}
+
+/// BENCH ARM (A): the head-age guard on the locked head. Every case here is committed at the same time `T`
+/// (`Case::req`): over no head it holds; over a current version committed at `T`, an older answer (`T`) and an equal one
+/// are refused as G3 and write nothing, so the newer version stays current; a later answer (`T + 1`) replaces it.
+#[cfg(feature = "object-meta")]
+#[test]
+fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with(PutCondition::HeadOlderThan(T)),
+    )
+    .unwrap();
+    let commits = counts(&md).1;
+    for older in [T - 1, T] {
+        let e = run(
+            &md,
+            &ctx,
+            &Case::new(0x12, 0x62, &[10]).with(PutCondition::HeadOlderThan(older)),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_PRECONDITION_FAILED, "answered at {older}");
+    }
+    assert_eq!(counts(&md).1, commits, "a refused guard commits nothing");
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1)),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
+}
+
+/// S6.22 slice A2 (XO required test 1, the publication half; storage's
+/// `a2_a_put_over_a_pre_tso_head_takes_two_sync_once_then_one_sync` is the route half). A head written before A2
+/// (`tso_ordered` false, as every request not stamped from a raw TSO writes it) is stamped 2 s ahead of PD. The
+/// two-sync PUT that follows is stamped by PD behind it and publishes unconditionally (no head-age guard): it becomes
+/// current, TSO-ordered, and the head names its version. The next PUT, one-sync under the head-age guard at a later
+/// TSO, also becomes current.
+#[cfg(feature = "object-meta")]
+#[test]
+fn a2_a_two_sync_publication_replaces_a_pre_tso_head_stamped_ahead_of_pd() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    let head = |md: &Mem| read::<ObjectHead>(md, &ctx, &head_key()).unwrap().record;
+    let pre = Case::new(0x11, 0x61, &[10]);
+    let mut r = pre.req(&ctx);
+    r.committed_at_ns = T + 2_000_000_000;
+    block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    let h = head(&md);
+    assert!(
+        !h.summary.as_ref().unwrap().tso_ordered,
+        "a request not stamped from a raw TSO writes a pre-TSO head"
+    );
+    let two_sync = Case::new(0x12, 0x62, &[10]);
+    let mut r = two_sync.req(&ctx);
+    r.tso_ordered = true;
+    assert!(matches!(two_sync.put.conditional, PutCondition::None));
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 2);
+    let h = head(&md);
+    assert_eq!(
+        h.current,
+        two_sync.put.generation.as_bytes().to_vec(),
+        "current"
+    );
+    let s = h.summary.unwrap();
+    assert!(s.tso_ordered);
+    assert_eq!(s.last_modified_ns, T, "behind the replaced head's stamp");
+    let one_sync = Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1));
+    let mut r = one_sync.req(&ctx);
+    r.committed_at_ns = T + 1;
+    r.tso_ordered = true;
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 3);
+    assert_eq!(
+        head(&md).current,
+        one_sync.put.generation.as_bytes().to_vec(),
+        "the one-sync PUT is current too"
+    );
 }
 
 /// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key
@@ -1858,4 +2097,439 @@ fn deny_a_gate_on_a_chunked_put_is_refused_before_any_transaction() {
     assert_eq!(e.code(), err::ERR_INTERNAL);
     assert!(gate.runs().is_empty());
     assert_eq!(counts(&md), (0, 0, 0, 1));
+}
+
+// ---------------------------------------------------------------- D37 K2: each entry's RecordOwner in its transaction
+
+/// The record a stored row names when it is a RecordDirectory `0x22` row: its key ends `0x22 ‖ record_id` (R9's
+/// shape, under any object group) and its body decodes, through SEAM-03's own decoder, as that record's entry.
+fn as_directory(key: &[u8], body: &[u8]) -> Option<RecordId> {
+    let at = key.len().checked_sub(17)?;
+    if key[at] != nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY {
+        return None;
+    }
+    let tail: [u8; 16] = key[at + 1..].try_into().ok()?;
+    let e = <RecordDirectoryEntry as Record>::decode_body(
+        body,
+        <RecordDirectoryEntry as Record>::SCHEMA_VERSION,
+    )
+    .ok()?;
+    (e.record_id == tail).then(|| RecordId::from_bytes(tail).unwrap())
+}
+
+/// The RecordOwner a stored row holds when it is a `0x2B` row: its key is exactly `RecordOwnerKey`'s encoding for the
+/// record its tail names, and its body decodes, through SEAM-03's own decoder, as a RecordOwner.
+fn as_owner(ctx: &RequestContext, key: &[u8], body: &[u8]) -> Option<(RecordId, RecordOwner)> {
+    let at = key.len().checked_sub(16)?;
+    let record = RecordId::from_bytes(key[at..].try_into().ok()?).ok()?;
+    if (RecordOwnerKey { record }).encode(&scope(ctx)).ok()? != key {
+        return None;
+    }
+    let o =
+        <RecordOwner as Record>::decode_body(body, <RecordOwner as Record>::SCHEMA_VERSION).ok()?;
+    Some((record, o))
+}
+
+/// Every RecordDirectory row in `rows`, as (record, key bytes).
+fn directory_in<'a>(
+    rows: impl IntoIterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Vec<(RecordId, Vec<u8>)> {
+    rows.into_iter()
+        .filter_map(|(k, b)| as_directory(k, b).map(|r| (r, k.clone())))
+        .collect()
+}
+
+/// Every RecordOwner row in `rows`, as (record, owner).
+fn owners_in<'a>(
+    ctx: &RequestContext,
+    rows: impl IntoIterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Vec<(RecordId, RecordOwner)> {
+    rows.into_iter()
+        .filter_map(|(k, b)| as_owner(ctx, k, b))
+        .collect()
+}
+
+/// D37 K2: after `put`'s records committed, `md` holds one RecordDirectory row per receipt, in `put`'s object group,
+/// and exactly one RecordOwner row per directory row, naming the same record, `put`'s bucket, key and generation and
+/// the receipt's staging lease; owner rows and directory rows are equal in number.
+pub(crate) fn assert_every_entry_has_its_owner(
+    md: &Mem,
+    ctx: &RequestContext,
+    put: &PutRequest,
+    receipts: &[DurabilityReceipt],
+) {
+    let s = md.0.lock().unwrap();
+    let all = || s.rows.iter().map(|(k, (b, _))| (k, b));
+    let dirs = directory_in(all());
+    let owners = owners_in(ctx, all());
+    assert_eq!(dirs.len(), receipts.len(), "one directory row per record");
+    assert_eq!(owners.len(), dirs.len(), "one owner row per directory row");
+    for (record, key) in &dirs {
+        let want = RecordDirectoryKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            record: *record,
+        };
+        assert_eq!(
+            *key,
+            want.encode(&scope(ctx)).unwrap(),
+            "in the object's group"
+        );
+        let r = receipts
+            .iter()
+            .find(|r| r.record_id == *record)
+            .expect("a directory row of this publication's records");
+        let mine: Vec<_> = owners.iter().filter(|(o, _)| o == record).collect();
+        assert_eq!(mine.len(), 1, "exactly one owner of {record:?}");
+        let o = &mine[0].1;
+        assert_eq!(o.record_id, record.as_bytes().to_vec());
+        assert_eq!(o.bucket_id, put.bucket.as_bytes().to_vec());
+        assert_eq!(o.key, put.key.as_bytes().to_vec());
+        assert_eq!(o.generation, put.generation.as_bytes().to_vec());
+        assert_eq!(o.staging_lease, r.staging_lease_id.as_bytes().to_vec());
+    }
+}
+
+/// D37 K2 (SEAM-05 INV-IO-04): per applied commit of `md`, in order, (owner rows, directory rows) it wrote, asserting
+/// that each commit's owners name exactly the records of its own directory rows (no entry commits without its owner).
+pub(crate) fn owners_per_commit(md: &Mem, ctx: &RequestContext) -> Vec<(usize, usize)> {
+    let s = md.0.lock().unwrap();
+    s.applied
+        .iter()
+        .map(|w| {
+            let it = || w.iter().map(|(k, b)| (k, b));
+            let mut dirs: Vec<_> = directory_in(it()).into_iter().map(|(r, _)| r).collect();
+            let mut owners: Vec<_> = owners_in(ctx, it()).into_iter().map(|(r, _)| r).collect();
+            dirs.sort();
+            owners.sort();
+            assert_eq!(owners, dirs, "a commit's owners are its entries' records");
+            (owners.len(), dirs.len())
+        })
+        .collect()
+}
+
+/// A case of `n` records of 10 bytes, every receipt on staging lease `0x4E` (not the fixture's default), so an owner
+/// row's lease can only have come from the receipt.
+fn owned_case(n: usize) -> Case {
+    let mut c = Case::new(0x11, 0x61, &vec![10; n]);
+    for r in &mut c.receipts {
+        r.staging_lease_id = StagingLeaseId::from_bytes([0x4E; 16]).unwrap();
+    }
+    c
+}
+
+/// Fresh chunk identities for `n` chunks, distinct from every case's commit and manifest.
+fn owned_chunks(n: usize) -> Vec<ChunkIds> {
+    (0..n)
+        .map(|i| {
+            let i = u8::try_from(i).unwrap();
+            ChunkIds {
+                commit_id: CommitId::from_bytes([0xD0 + i; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([0xE0 + i; 16]).unwrap(),
+            }
+        })
+        .collect()
+}
+
+/// D37 K2 ALLOW: a whole PUT of [`MAX_INLINE_RECORDS`] records and a chunked PUT of 40 commit every RecordDirectory
+/// entry with exactly one RecordOwner naming its record, object, generation and the receipt's staging lease.
+#[test]
+fn every_directory_entry_commits_with_its_owner() {
+    let ctx = context();
+    // (i) a whole PUT: one page of 16 records, one transaction
+    let md = Mem::default();
+    let c = owned_case(MAX_INLINE_RECORDS as usize);
+    assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+    assert_eq!(counts(&md).0, 1, "no transaction but the publication's");
+
+    // (ii) a chunked PUT: 40 records in three chunk transactions, then the version's
+    let md = Mem::default();
+    let c = owned_case(40);
+    let chunks = owned_chunks(chunk_count(c.receipts.len()));
+    assert_eq!(chunks.len(), 3);
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    assert_eq!(
+        block_on(publish_paced(&md, &req, &TestPacer::new()))
+            .unwrap()
+            .version_seq,
+        1
+    );
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+    assert_eq!(
+        counts(&md).0,
+        4,
+        "three chunk transactions and the version's"
+    );
+}
+
+/// D37 K2 (SEAM-05 INV-IO-04), through the double's per-commit write log: a 16-record publication writes its 16 owners
+/// in its one transaction, and a chunked PUT of 40 records writes at most [`MAX_INLINE_RECORDS`] owners per chunk
+/// transaction (16, 16, 8) and none in the version transaction (the assembly has no directory entry).
+#[test]
+fn a_publication_txn_writes_at_most_max_inline_records_owners() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = owned_case(MAX_INLINE_RECORDS as usize);
+    run(&md, &ctx, &c).unwrap();
+    assert_eq!(owners_per_commit(&md, &ctx), vec![(16, 16)]);
+
+    let md = Mem::default();
+    let c = owned_case(40);
+    let chunks = owned_chunks(chunk_count(c.receipts.len()));
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let per = owners_per_commit(&md, &ctx);
+    assert_eq!(per, vec![(16, 16), (16, 16), (8, 8), (0, 0)]);
+    assert!(per.iter().all(|(o, _)| *o <= MAX_INLINE_RECORDS as usize));
+}
+
+/// Asserts that `c` left no publication row in `md`: no head, version, page or directory entry.
+fn nothing_of(md: &Mem, ctx: &RequestContext, c: &Case) {
+    assert!(
+        read::<ObjectHead>(md, ctx, &head_key()).is_none(),
+        "no head"
+    );
+    let g = c.put.generation.as_bytes()[0];
+    assert!(
+        read::<ObjectVersion>(md, ctx, &version_key(g)).is_none(),
+        "no version"
+    );
+    assert!(
+        read::<ManifestPageBody>(md, ctx, &c.page_key(0)).is_none(),
+        "no page"
+    );
+    for r in &c.receipts {
+        assert!(
+            read::<RecordDirectoryEntry>(md, ctx, &c.dir_key(r.record_id)).is_none(),
+            "no directory entry"
+        );
+    }
+}
+
+/// D37 K2 DENY: a RecordOwner already present for one of the case's records (a reused record ID) conflicts the
+/// publication's expected-absent write on every attempt: `IO_PUBLISH_CONFLICT` after the bounded retries, and no head,
+/// version, page, directory entry or other owner row is written; the present row is unchanged. ALLOW: the same case
+/// without it publishes.
+#[test]
+fn a_present_owner_refuses_the_publication_and_nothing_commits() {
+    let ctx = context();
+    let c = owned_case(3);
+    let reused = c.receipts[1].record_id;
+    let md = Mem::default();
+    let earlier = RecordOwner {
+        record_id: reused.as_bytes().to_vec(),
+        bucket_id: vec![3; 16],
+        key: b"photos/z.jpg".to_vec(),
+        generation: vec![0x0E; 16],
+        staging_lease: vec![0x40; 16],
+    };
+    let (k, b) = row(&ctx, &RecordOwnerKey { record: reused }, &earlier);
+    md.0.lock().unwrap().rows.insert(k.clone(), (b, 1));
+    let before = md.0.lock().unwrap().rows.get(&k).cloned();
+
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT, "{e:?}");
+    // four attempts conflicted at commit and one read-only check; no marker, and the present row is all there is
+    let attempts = PUBLISH_CONFLICT_RETRIES as usize + 1;
+    assert_eq!(counts(&md), (attempts + 1, attempts, 0, 1));
+    nothing_of(&md, &ctx, &c);
+    {
+        let s = md.0.lock().unwrap();
+        assert_eq!(
+            s.rows.get(&k).cloned(),
+            before,
+            "the present owner is unchanged"
+        );
+        let owners = owners_in(&ctx, s.rows.iter().map(|(k, (b, _))| (k, b)));
+        assert_eq!(owners.len(), 1, "no owner row of this case");
+        assert_eq!(owners[0].1, earlier);
+    }
+
+    let md = Mem::default();
+    assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+}
+
+// ---------------------------------------------------------------- SEAM-05 §3.14 W6: the null version by versioning
+
+/// The bucket's record, as `versioning` (Active): re-seeding it between PUTs is a versioning change.
+fn set_versioning(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    crate::pipeline::multipart::tests::seed_bucket_in(md, ctx, versioning, BucketState::Active);
+}
+
+/// The head's (current, null_version), read back through the metadata crate's decoder.
+fn current_and_null(md: &Mem, ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
+    let h = read::<ObjectHead>(md, ctx, &head_key()).unwrap().record;
+    (h.current, h.null_version)
+}
+
+/// Every `gc.handoff` event's payload, in commit order.
+fn handed_off(md: &Mem, ctx: &RequestContext) -> Vec<Handoff> {
+    handoffs(md, ctx).into_iter().map(|(_, _, h)| h).collect()
+}
+
+fn superseded_of(generation: u8) -> Handoff {
+    Handoff::Superseded {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+/// Unversioned ALLOW: an overwrite makes the new generation the null version. DENY: the replaced generation is no
+/// longer the null version, and its one `Superseded` handoff commits with the overwrite.
+#[test]
+fn unversioned_put_makes_the_new_generation_the_null_version_and_hands_the_old_one_off() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert_eq!(handed_off(&md, &ctx), vec![superseded_of(0x11)]);
+}
+
+/// Enabled DENY: a PUT over a head whose null version is N0 (written while the bucket was unversioned) never makes the
+/// new generation the null version: N0 is carried unchanged, and nothing is handed off (N0 and the old current stay
+/// readable).
+#[test]
+fn enabled_put_carries_the_previous_null_version_and_never_takes_it() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x11; 16])
+    );
+    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x13; 16], vec![0x11; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+}
+
+/// Enabled ALLOW: the first PUT of a key in an Enabled bucket publishes with no null version (empty), and the head
+/// still passes the metadata crate's own checks (`read` decodes it).
+#[test]
+fn enabled_first_put_publishes_with_no_null_version() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    let out = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(current_and_null(&md, &ctx), (vec![0x11; 16], Vec::new()));
+    assert!(handed_off(&md, &ctx).is_empty());
+}
+
+/// Suspended ALLOW: a PUT makes the new generation the null version and hands the previous null version N0 off once,
+/// in its own transaction; the old current (another generation, written while Enabled) is not handed off and stays
+/// readable. A second Suspended PUT hands off the first one's null version (null = current there), again once.
+#[test]
+fn suspended_put_takes_the_null_version_and_hands_off_only_the_previous_null() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert!(handed_off(&md, &ctx).is_empty());
+    set_versioning(&md, &ctx, Versioning::Suspended);
+    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x13; 16], vec![0x13; 16])
+    );
+    assert_eq!(handed_off(&md, &ctx), vec![superseded_of(0x11)]);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x12)).is_some());
+    run(&md, &ctx, &Case::new(0x14, 0x64, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x14; 16], vec![0x14; 16])
+    );
+    assert_eq!(
+        handed_off(&md, &ctx),
+        vec![superseded_of(0x11), superseded_of(0x13)]
+    );
+}
+
+/// Suspended DENY: no previous null version (the key was written only while Enabled) hands nothing off, and the old
+/// current stays readable; a previous null version equal to the new generation (a replay) is never handed off.
+#[test]
+fn suspended_put_without_another_previous_null_hands_nothing_off() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Suspended);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+
+    // the replay: the head's null version is the generation being published
+    let g = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(
+        superseded_null(Some(Versioning::Suspended), Some(&head), g),
+        None
+    );
+    let other = InternalGenerationId::from_bytes([0x13; 16]).unwrap();
+    assert_eq!(
+        superseded_null(Some(Versioning::Suspended), Some(&head), other),
+        Some(g),
+        "the same head hands its null version off to any other generation"
+    );
+}
+
+/// PRESERVE (today's behaviour): with no bucket record the new generation is the null version and nothing is handed
+/// off; an unknown versioning value is treated the same. `build` keeps the unversioned rule.
+#[test]
+fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    let mut unknown = BucketRecord {
+        versioning: 9,
+        ..Default::default()
+    };
+    assert_eq!(
+        versioning_of(Some(&Versioned {
+            record: unknown.clone(),
+            revision: 1
+        })),
+        None
+    );
+    unknown.versioning = Versioning::Enabled as i32;
+    assert_eq!(
+        versioning_of(Some(&Versioned {
+            record: unknown,
+            revision: 1
+        })),
+        Some(Versioning::Enabled)
+    );
+    let c = Case::new(0x13, 0x63, &[10]);
+    let set = build(&c.req(&ctx), Some(&head)).unwrap();
+    assert_eq!(set.head.null_version, vec![0x13; 16]);
 }

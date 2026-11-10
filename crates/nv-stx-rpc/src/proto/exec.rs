@@ -97,6 +97,9 @@ pub struct Dispatch {
     /// (0.14) The decision's `PolicyGuardSet` DM-CBE (SEAM-02 §3.13b), the bytes the token's `guard_digest` hashes.
     #[prost(bytes = "vec", tag = "13")]
     pub policy_guards: Vec<u8>,
+    /// (D36 (c), feature bit 20) The windows (seq 0..k) a single-shot PutObject posts before `Accepted`; 0 = none.
+    #[prost(uint32, tag = "14")]
+    pub early_windows: u32,
 }
 
 /// The original request, byte-exact (§3.10).
@@ -164,7 +167,10 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8, 9, 10")]
+    #[prost(
+        oneof = "target_identity::Kind",
+        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11"
+    )]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -197,8 +203,90 @@ pub mod target_identity {
         /// (S1.14 task 3, pilot) A CreateTenantPrincipal, unary.
         #[prost(message, tag = "10")]
         Principal(super::PrincipalTarget),
+        /// (S4.6 tagging slice 2) A PutObjectTagging or DeleteObjectTagging of one resolved version, unary: SEAM-08
+        /// §3.10's `Metadata` target, at the tag reserved for it.
+        #[prost(message, tag = "7")]
+        Metadata(super::MetadataTarget),
+        /// (S4.6 writer locks, pilot) A WriterLock Acquire, Heartbeat or Release of one exact key, unary.
+        #[prost(message, tag = "11")]
+        WriterLock(super::WriterLockTarget),
     }
 }
+
+/// (S4.6 writer locks, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One SEAM-06 §3.13 lock
+/// operation on one exact key, carrying a SEAM-14 kind 15 `WriterLock` token with exactly `LOCK`. `Dispatch.op` is the
+/// 2-byte big-endian `S3OperationId` of its operation (58, 59 or 60). `Debug` shows the lock token's length only, and
+/// the token is wiped on drop.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct WriterLockTarget {
+    /// [`WRITER_LOCK_OP_ACQUIRE`], [`WRITER_LOCK_OP_HEARTBEAT`] or [`WRITER_LOCK_OP_RELEASE`]; 0 and every other code
+    /// are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: Vec<u8>,
+    /// HEARTBEAT and RELEASE: the client's SEAM-06 §3.8 lock token, exactly 210 bytes; ACQUIRE: empty.
+    #[prost(bytes = "vec", tag = "4")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for WriterLockTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockTarget")
+            .field("op", &self.op)
+            .field("bucket_len", &self.bucket.len())
+            .field("key_len", &self.key.len())
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
+}
+
+impl Drop for WriterLockTarget {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.lock_token.zeroize();
+    }
+}
+
+/// `WriterLockTarget.op`: WriterLockAcquire.
+pub const WRITER_LOCK_OP_ACQUIRE: u32 = 1;
+/// `WriterLockTarget.op`: WriterLockHeartbeat.
+pub const WRITER_LOCK_OP_HEARTBEAT: u32 = 2;
+/// `WriterLockTarget.op`: WriterLockRelease.
+pub const WRITER_LOCK_OP_RELEASE: u32 = 3;
+
+/// (S4.6 tagging slice 2; the SEAM-08 §3.10 row is owed in the docs PR) A write of one resolved version's metadata,
+/// carrying a SEAM-14 kind 14 `ObjectMetadata` token with exactly `TAG` bound to the same version. `Dispatch.op` is the
+/// 2-byte big-endian `S3OperationId` of its operation (27 or 28), as a `Bucket` Dispatch's is.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct MetadataTarget {
+    /// [`METADATA_OP_PUT_TAGGING`] or [`METADATA_OP_DELETE_TAGGING`]; 0 and every other code are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: Vec<u8>,
+    /// 16-byte `InternalGenerationId`: the version the lb resolved as current and the token binds.
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); DELETE_TAGGING: none.
+    #[prost(message, repeated, tag = "5")]
+    pub tags: Vec<Tag>,
+}
+
+/// `MetadataTarget.op`: PutObjectTagging (replace the version's tag set).
+pub const METADATA_OP_PUT_TAGGING: u32 = 1;
+/// `MetadataTarget.op`: DeleteObjectTagging (remove the version's tag set).
+pub const METADATA_OP_DELETE_TAGGING: u32 = 2;
 
 /// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
 /// target, carrying a SEAM-14 kind 13 token whose binding target is `CreatePrincipal`. It names nothing but the
@@ -228,6 +316,12 @@ pub struct BucketTarget {
     /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
+    /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
+    #[prost(bytes = "vec", tag = "5")]
+    pub release_digest: Vec<u8>,
+    /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
+    #[prost(bytes = "vec", tag = "6")]
+    pub grant_id: Vec<u8>,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -238,6 +332,14 @@ pub const BUCKET_OP_DELETE: u32 = 2;
 pub const BUCKET_OP_PUT_POLICY: u32 = 3;
 /// `BucketTarget.op`: DeleteBucketPolicy (WP-D0-17 PR-2): the bucket's document becomes the owner-only one.
 pub const BUCKET_OP_DELETE_POLICY: u32 = 4;
+/// `BucketTarget.op`: PutBucketVersioning (S4.6 slice 1): the bucket and a one-byte `document`, the requested state's
+/// `BucketRecord` code (2 Enabled, 3 Suspended).
+pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
+/// `BucketTarget.op`: CreateDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the release's 32-byte
+/// `release_digest`; storage mints the grant ID.
+pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
+/// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
+pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -446,6 +548,32 @@ pub struct PutTarget {
     /// `x-amz-meta-*` as CP-021 parsed them, strictly ascending by name; empty when none (zero wire bytes).
     #[prost(message, repeated, tag = "6")]
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// S4.6: `x-amz-tagging` as CP-021 parsed it, strictly ascending by key; empty when none (zero wire bytes). At most
+    /// [`crate::exec::MAX_TAGS`] tags.
+    #[prost(message, repeated, tag = "7")]
+    pub tags: Vec<Tag>,
+}
+
+/// One S3 tag (S4.6). `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct Tag {
+    /// The tag key, UTF-8.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// The tag value, UTF-8.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for Tag {
+    // Rule (SEAM-07 INV-S3-39): a tag is customer data, so a log shows its lengths only
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tag")
+            .field("key_len", &self.key.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 /// One `x-amz-meta-*` pair: the name without its prefix, in lower case, and the value. `Debug` shows lengths only.
@@ -621,7 +749,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -648,8 +776,62 @@ pub mod outcome {
         /// (S1.14 task 3, pilot) A committed CreateTenantPrincipal, with its new secret.
         #[prost(message, tag = "6")]
         Principal(super::PrincipalDone),
+        /// (S4.6 writer locks, pilot) A committed lock operation, with the new token on acquire.
+        #[prost(message, tag = "7")]
+        WriterLock(super::WriterLockDone),
     }
 }
+
+/// (S4.6 writer locks, pilot) The lock record a committed `WriterLockTarget` left. The acquire's new token is a bearer
+/// secret carried once from storage to the lb: `Debug` shows its length only, and it is wiped on drop.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct WriterLockDone {
+    /// [`WRITER_LOCK_STATE_ACTIVE`] or [`WRITER_LOCK_STATE_RELEASED`].
+    #[prost(uint32, tag = "1")]
+    pub state: u32,
+    /// The record's fencing counter, >= 1.
+    #[prost(uint64, tag = "2")]
+    pub fencing_counter: u64,
+    /// The namespace epoch the record was written under, >= 1.
+    #[prost(uint64, tag = "3")]
+    pub namespace_epoch: u64,
+    /// The record's `heartbeat_seq` after the operation.
+    #[prost(uint64, tag = "4")]
+    pub heartbeat_seq: u64,
+    /// ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty.
+    #[prost(bytes = "vec", tag = "5")]
+    pub lock_token: Vec<u8>,
+    /// 16-byte storage-minted `CommitId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub commit_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for WriterLockDone {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockDone")
+            .field("state", &self.state)
+            .field("fencing_counter", &self.fencing_counter)
+            .field("namespace_epoch", &self.namespace_epoch)
+            .field("heartbeat_seq", &self.heartbeat_seq)
+            .field("lock_token_len", &self.lock_token.len())
+            .field("commit_id_len", &self.commit_id.len())
+            .finish()
+    }
+}
+
+impl Drop for WriterLockDone {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.lock_token.zeroize();
+    }
+}
+
+/// `WriterLockDone.state`: SEAM-06 §3.6 `active`.
+pub const WRITER_LOCK_STATE_ACTIVE: u32 = 1;
+/// `WriterLockDone.state`: SEAM-06 §3.6 `released`.
+pub const WRITER_LOCK_STATE_RELEASED: u32 = 4;
 
 /// (S1.14 task 3, pilot) A committed CreateTenantPrincipal: the one message that carries a new S3 secret, from storage
 /// to the lb, once. `Debug` shows only lengths, never the access key ID or a secret byte, and the secret is wiped on
@@ -701,6 +883,9 @@ pub struct BucketDone {
     /// 16-byte storage-minted `CommitId`.
     #[prost(bytes = "vec", tag = "2")]
     pub commit_id: Vec<u8>,
+    /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).
@@ -843,6 +1028,10 @@ pub struct Accepted {
     /// [`crate::exec::RELAY_BAND`].
     #[prost(bool, tag = "6")]
     pub served_inline: bool,
+    /// (D36 (c), feature bit 20) A PUT dispatched with `early_windows` k: k, the first sequence `windows` grants (the
+    /// lb held 0..k); 0 on every other `Accepted`.
+    #[prost(uint32, tag = "7")]
+    pub first_granted_seq: u32,
 }
 
 /// The GET head.
@@ -876,6 +1065,10 @@ pub struct HeadConfirm {
     /// bytes in strictly ascending order, names plus values at most 2,048 bytes (`exec::MAX_PUT_USER_METADATA`).
     #[prost(message, repeated, tag = "9")]
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// S4.6: the version's stored tag count (ObjectTags `0x15`), 0..=[`crate::exec::MAX_TAGS`]; rendered as
+    /// `x-amz-tagging-count` when above 0.
+    #[prost(uint32, tag = "10")]
+    pub tag_count: u32,
 }
 
 /// The local payload-channel token.

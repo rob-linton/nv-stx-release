@@ -6,6 +6,8 @@
 //!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - `DELETE /v1/auth/sessions/current` (SEAM-17 §3.10.1; WP-D1-14 task 2, `nv-stxctl logout --authority console`):
+//!   revokes the presented session and answers 204; the token is refused from then on.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
 //! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
@@ -17,8 +19,12 @@
 //!   ([`channel`], S1.9 C1b-1): until a channel stream is admitted it holds one of the connection permits and is
 //!   closed at the deadline or after a refusal; an admitted session returns its permit and outlives the deadline.
 //!
-//! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
-//! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
+//! - Sign-in audit (SEAM-18 path C1, WP-D1-01 C1a; [`audit`]): a session issued is `mgt.session.created` in a store
+//!   batch before the 201; a refused sign-in is `mgt.session.login_failed` or `_login_throttled`, folded per source and
+//!   written off the answer path, the same record for an unknown name and a wrong password.
+//!
+//! Residuals of slice 1 (PR body): refresh and session listing; `must_change` is not enforced; the throttle's source
+//! key is the interim peer-address
 //! encoding the agent uses; the sessions are in memory, so a console restart ends them.
 
 use std::net::{IpAddr, SocketAddr};
@@ -33,12 +39,14 @@ use nv_stx_auth::local::{
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
-    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Sessions, VerifiedSession,
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
+    VerifiedSession,
 };
 use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
-use nv_stx_errors::{ErrorCode, auz, err, registry};
+use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
-    LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
+    CURRENT_SESSION_PATH, LOGIN_CREDENTIALS_PATH, LoginCredentialChange, LoginRequest,
+    LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::DomainError;
@@ -52,11 +60,22 @@ use crate::store::{Accounts, ConsoleStore};
 
 pub(crate) mod actions;
 pub(crate) mod admins;
+pub(crate) mod audit;
+pub(crate) mod cache_evict;
 pub(crate) mod channel;
+pub(crate) mod desired;
 pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
+pub(crate) mod groups;
 pub(crate) mod issuer;
+pub(crate) mod jobs;
+pub(crate) mod local;
+pub(crate) mod packages;
+pub(crate) mod role;
+pub(crate) mod rollout;
+pub(crate) mod sources;
+pub(crate) mod trust;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -66,6 +85,18 @@ pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Connections served at once (SEAM-12 §3.21 `mgmt` row: 128).
 pub(crate) const MAX_CONNECTIONS: usize = 128;
+/// How often lapsed console sessions are expired and recorded.
+pub(crate) const EXPIRY_SWEEP: Duration = Duration::from_secs(60);
+
+/// Aborts its task when dropped (the server's own tasks, the expiry sweep and the deployment executor, end with it).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The password factor bit (SEAM-14 §3.6 `FactorSet` bit 0).
 const FACTOR_PASSWORD: u16 = 1;
 
@@ -97,8 +128,27 @@ pub(crate) struct Console {
     issuer: issuer::Issuer,
     /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
     pub(crate) channels: channel::Channels,
-    /// The password policy new administrators' passwords are hashed under (WP-D1-01 T3; [`admins`]).
+    /// The password policy new passwords are hashed under: new administrators' (WP-D1-01 T3; [`admins`]) and a
+    /// changed one's (C1c).
     policy: PasswordPolicy,
+    /// The package uploads and cache (WP-D1-14 slice 7; [`packages`]).
+    packages: packages::Packages,
+    /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
+    login_failed: std::sync::Mutex<audit::RefusalFold>,
+    login_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
+    change_failed: std::sync::Mutex<audit::RefusalFold>,
+    change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
+    #[cfg(test)]
+    pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
+    /// A test's clock skew, added to the console's monotonic time (moves sessions past their deadlines).
+    #[cfg(test)]
+    pub(crate) skew_ms: std::sync::atomic::AtomicU64,
+    /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
+    pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
+    state_dir: std::path::PathBuf,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -118,10 +168,21 @@ impl std::fmt::Debug for Console {
 }
 
 impl Console {
+    /// The console's role byte (`store::ROLE_PDK` for a PDK console).
+    pub(crate) fn role(&self) -> u8 {
+        self.store.identity().role
+    }
+
     /// The console's store, for tests that read or seed it beside the running API.
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ConsoleStore {
         &self.store
+    }
+
+    /// The cached bytes' path of `artifact`, for tests that seed the package cache beside the running API.
+    #[cfg(test)]
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<std::path::PathBuf> {
+        self.packages.cache_file(artifact)
     }
 
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
@@ -132,6 +193,8 @@ impl Console {
         wall_origin_ms: u64,
         name: PublicName,
         issuer: issuer::Issuer,
+        packages: packages::Packages,
+        state_dir: std::path::PathBuf,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -154,6 +217,17 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            packages,
+            login_failed: std::sync::Mutex::default(),
+            login_throttled: std::sync::Mutex::default(),
+            change_failed: std::sync::Mutex::default(),
+            change_throttled: std::sync::Mutex::default(),
+            #[cfg(test)]
+            crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            skew_ms: std::sync::atomic::AtomicU64::new(0),
+            refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            state_dir,
         })
     }
 
@@ -163,7 +237,10 @@ impl Console {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let t = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let t = t.saturating_add(self.skew_ms.load(std::sync::atomic::Ordering::SeqCst));
+        t
     }
 
     fn audience(&self) -> Audience {
@@ -206,10 +283,52 @@ impl Console {
             .auth
             .login(&self.limiter, &attempt, realm, login, secret, &Instant::now);
         for e in &outcome.audit {
-            // the login-throttled audit record is owed with the console's C1 audit path
+            // the refused attempt itself is recorded by `login_refused` (mgt.session.login_throttled on C1)
             tracing::warn!(event = ?e, "console login throttle entered backoff");
         }
         outcome.result
+    }
+
+    /// Expires every console session whose idle or absolute deadline has passed (SEAM-18 `mgt.session.expired`, C1b):
+    /// one C1 record per session in one store batch, then the in-memory mark, under the session lock, so a session is
+    /// expired once. A session a C1 record already names (a crash between a record and its mark) gets no second record.
+    /// Called by the sweep, by the first refused use and before each sign-in. Blocking: at most one store batch.
+    pub(crate) fn expire_due(&self) -> usize {
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        let record = |events: &[nv_stx_auth::session::SessionEvent]| {
+            let ids: Vec<[u8; 16]> = events
+                .iter()
+                .filter_map(|e| match e {
+                    nv_stx_auth::session::SessionEvent::Expired { session_id, .. } => {
+                        Some(*session_id.as_bytes())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let written = self.store.transact(|e| {
+                let drafts: Vec<audit::Draft> = ids
+                    .iter()
+                    .filter(|s| !e.expired_sessions.contains(*s))
+                    .map(|s| audit::session_expired(*s))
+                    .collect();
+                audit::records(e, console_id, wall, &drafts).map(|recs| (recs, ()))
+            });
+            #[cfg(test)]
+            if self
+                .crash_after_expiry_record
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return false;
+            }
+            if let Err(e) = &written {
+                tracing::warn!(error = ?e, f.sessions = ids.len(), "console session expiry: the C1 audit records were not written; the sessions stay due");
+            }
+            written.is_ok()
+        };
+        self.sessions
+            .expire_due(self.now_ms(), record)
+            .unwrap_or_default()
     }
 
     /// Issues the `ConsoleMgmt` session of a verified login.
@@ -218,6 +337,8 @@ impl Console {
         v: &nv_stx_auth::local::LocalVerified,
         login: &LoginName,
     ) -> Option<LoginResponse> {
+        // a lapsed session is recorded before the issue's table sweep could remove it unrecorded
+        self.expire_due();
         let sid = CredentialId::generate(&mut entropy()).ok()?;
         let now = self.now_ms();
         let issued = self
@@ -235,6 +356,19 @@ impl Console {
                 now,
             )
             .ok()?;
+        // the C1 path: mgt.session.created in its own store batch before the answer; an unwritten record ends the
+        // session and the login answers no 2xx
+        let draft = audit::session_created(*v.principal_id.as_bytes(), *sid.as_bytes());
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        if let Err(e) = self
+            .store
+            .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
+        {
+            let _ = self.sessions.revoke(sid, RevokeReason::Administrative);
+            tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console login: the C1 audit record was not written; the session is ended");
+            return None;
+        }
         let refresh = issued.refresh?;
         let l = NodeLifetimes::DEFAULT;
         Some(LoginResponse {
@@ -251,6 +385,87 @@ impl Console {
                 ),
             )?,
         })
+    }
+
+    fn refusal_fold(
+        &self,
+        r: audit::LoginRefusal,
+        what: audit::Verifying,
+    ) -> &std::sync::Mutex<audit::RefusalFold> {
+        match (what, r) {
+            (audit::Verifying::SignIn, audit::LoginRefusal::Failed) => &self.login_failed,
+            (audit::Verifying::SignIn, audit::LoginRefusal::Throttled) => &self.login_throttled,
+            (audit::Verifying::CredentialChange { .. }, audit::LoginRefusal::Failed) => {
+                &self.change_failed
+            }
+            (audit::Verifying::CredentialChange { .. }, audit::LoginRefusal::Throttled) => {
+                &self.change_throttled
+            }
+        }
+    }
+
+    /// Folds a refused sign-in from `source` and writes its C1 record when it opens the source's window (SEAM-18
+    /// §3.7). Called off the answer path, so a refused sign-in's answer and timing never wait on the journal, and
+    /// nothing in it depends on the login name or whether the account exists. Blocking: at most one store batch.
+    pub(crate) fn login_refused(&self, r: audit::LoginRefusal, source: &[u8]) {
+        self.verification_refused(r, audit::Verifying::SignIn, source);
+    }
+
+    /// Folds a refused password verification `what` (a sign-in, or an own password change's current password) from
+    /// `source` and writes its C1 record when it opens the window: per-window cap, overflow record and the shared
+    /// global ceiling (SEAM-18 §3.7; #1259). Blocking: at most one store batch.
+    pub(crate) fn verification_refused(
+        &self,
+        r: audit::LoginRefusal,
+        what: audit::Verifying,
+        source: &[u8],
+    ) {
+        let fold = self.refusal_fold(r, what);
+        let now = self.now_ms();
+        let ceiling = self
+            .refusal_ceiling
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // past the ceiling every source folds into the overflow key: one record per kind per window
+        let past = self
+            .store
+            .read(|e| e.refused_sign_ins >= ceiling)
+            .unwrap_or(true);
+        let Some((suppressed, overflow)) =
+            fold.lock().ok().and_then(|mut f| f.note(source, now, past))
+        else {
+            return;
+        };
+        let draft = audit::refused(r, what, source, suppressed);
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        // the ceiling is read again under the store lock, in the batch it bounds; the marker is written once
+        match self.store.transact(|e| {
+            let at = e.refused_sign_ins >= ceiling;
+            let mut drafts = Vec::new();
+            if at && !e.refusal_ceiling_reached {
+                drafts.push(audit::refusal_ceiling_reached(ceiling));
+            }
+            if !at || overflow {
+                drafts.push(draft.clone());
+            }
+            let written = !at || overflow;
+            audit::records(e, console_id, wall, &drafts).map(|recs| (recs, written))
+        }) {
+            Ok(true) => {}
+            Ok(false) => {
+                // a per-source window opened just as the ceiling tripped: its count joins the overflow key's
+                if let Ok(mut f) = fold.lock() {
+                    f.unwritten(source, suppressed, true);
+                }
+            }
+            Err(e) => {
+                // its count is carried into the next record, never dropped uncounted
+                if let Ok(mut f) = fold.lock() {
+                    f.unwritten(source, suppressed, overflow);
+                }
+                tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, error = ?e, "refused console login: the C1 audit record was not written; its count is carried forward");
+            }
+        }
     }
 
     /// The SEAM-17 §3.10.2 view of a console session; `times` are (created, access expiry, absolute expiry).
@@ -295,10 +510,16 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 /// What a request is answered with.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// JSON with an `ETag` (the quoted entity tag), the `S/trust` revision ([`trust`]).
+    Tagged(u16, String, Vec<u8>),
+    /// A problem document already rendered (one with `field_errors`, [`trust`]).
+    ProblemBody(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
+    /// `204 No Content`: no body and no `content-type` or `content-length`.
+    NoContent,
     /// Closed, nothing rendered.
     Close,
 }
@@ -325,6 +546,20 @@ impl Head {
 /// Serves `listener` until the task is dropped.
 pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // WP-D1-02: the deployment executor runs beside the listener and ends with it
+    let executor = tokio::spawn(rollout::run(Arc::clone(&console)));
+    let _stop = AbortOnDrop(executor);
+    // the expiry sweep (SEAM-18 mgt.session.expired): a lapsed session is recorded within a minute even if never used
+    let sweeper = Arc::clone(&console);
+    let sweep = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(EXPIRY_SWEEP);
+        loop {
+            tick.tick().await;
+            let c = Arc::clone(&sweeper);
+            let _ = tokio::task::spawn_blocking(move || c.expire_due()).await;
+        }
+    });
+    let _sweep = AbortOnDrop(sweep);
     loop {
         let Ok((tcp, peer)) = listener.accept().await else {
             continue;
@@ -360,8 +595,17 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     peer: SocketAddr,
     console: &Arc<Console>,
 ) {
+    respond_from(s, source_key(peer), console).await;
+}
+
+/// Answers one HTTP/1.1 request on `s` whose throttle source key is `source` (an address's, or `console.pdk.local`'s).
+pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) {
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source_key(peer), console).await,
+        Ok(head) => route(s, head, source, console).await,
         Err(a) => a,
     };
     if let Some(bytes) = render(answer) {
@@ -432,7 +676,9 @@ async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Answer> {
 }
 
 async fn read_body<S: AsyncRead + Unpin>(s: &mut S, head: &Head) -> Result<Vec<u8>, Answer> {
-    if head.declared > MAX_BODY_BYTES {
+    // a package chunk has its own bound (packages::MAX_CHUNK_BYTES); every other body the router's
+    let cap = packages::body_cap(&head.method, &head.target).unwrap_or(MAX_BODY_BYTES);
+    if head.declared > cap {
         return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)));
     }
     let mut body = head.prefix.clone();
@@ -498,19 +744,36 @@ async fn route<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
+    // must_change (SEAM-14, C1c): until the password is changed, a session reaches only the change and its sign-out
+    let exempt = matches!(
+        (head.method.as_str(), head.target.as_str()),
+        ("DELETE", CURRENT_SESSION_PATH) | ("POST", LOGIN_CREDENTIALS_PATH)
+    );
+    if !exempt {
+        match console.store.admin_must_change(session.principal_id) {
+            Ok(Some(false)) => {}
+            Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+    }
     let body = match read_body(s, &head).await {
         Ok(b) => b,
         Err(a) => return a,
     };
     // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
     // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
-    let need = actions::required(&head.method, &head.target);
+    let need = role::required(console, &head.method, &head.target);
     if need != actions::Required::OwnAccount {
         match console.store.admin_role(session.principal_id) {
             Ok(Some(role)) if actions::holds(role, need) => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // D329a-R3: a production console serves no /dev/v1 route; each answers the unknown path's concealed 404
+    // SEAM-23 INV-CON-30 OD-CON-25: production consoles never serve /dev/v1, its only unsigned-artifact ingress
+    if role::conceals_dev(console, &head.target) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
     // concealed 404 before any handler runs (nothing read, nothing written)
@@ -520,6 +783,37 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
+    if let Some(rest) = head
+        .target
+        .strip_prefix(packages::PACKAGE_CACHE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        return cache_evict::route(&head, rest, &session, console).await;
+    }
+    // WP-D1-14 slice 7: the package uploads and cache
+    if head
+        .target
+        .starts_with(nv_stx_mgmt_api::package::UPLOADS_PATH)
+        || head.target == packages::PACKAGE_CACHE_PATH
+    {
+        return packages::route(&head, body, session.principal_id.to_text(), console)
+            .await
+            .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    // WP-D1-02 slice 1: the deployment jobs (SEAM-23 §3.18, §3.22)
+    if let Some(p) = jobs::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
+                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", jobs::JobPath::Collection) => jobs::list(console),
+            ("GET", jobs::JobPath::Item(dj)) => jobs::get(console, dj),
+            ("GET", jobs::JobPath::Devices(dj)) => jobs::devices(console, dj),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
     }
     let device = head
         .target
@@ -543,6 +837,13 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix(dev::STOP_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_start = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::START_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
@@ -557,6 +858,12 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix("/credentials/revoke"))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let device_desired = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(desired::SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let registry_query = head
         .target
@@ -582,6 +889,10 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|r| !r.is_empty());
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
+        ("POST", LOGIN_CREDENTIALS_PATH) => {
+            change_password(&body, &session, source.clone(), console).await
+        }
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
         ("GET", _)
@@ -655,6 +966,72 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 5: the device groups (reads console:devices.read, writes console:devices.admin)
+        ("POST", groups::DEVICE_GROUPS_PATH) => groups::create(&body, &session, console).await,
+        ("GET", groups::DEVICE_GROUPS_PATH) => groups::list(console),
+        ("GET", t) if groups::item(t).is_some() => {
+            groups::get(groups::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if groups::item(t).is_some() => {
+            groups::rename(
+                groups::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if groups::item(t).is_some() => {
+            groups::delete(
+                groups::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // §3.15.2 desired state (console:devices.admin), the PUT with If-Match
+        ("GET", _) if device_desired.is_some() => {
+            desired::get(device_desired.unwrap_or_default(), &session, console)
+        }
+        ("PUT", _) if device_desired.is_some() => {
+            desired::put(
+                device_desired.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
+        ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
+        ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
+        ("GET", t) if sources::item(t).is_some() => {
+            sources::get(sources::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if sources::item(t).is_some() => {
+            sources::update(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if sources::item(t).is_some() => {
+            sources::delete(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // the §3.4.5 unattended enrollment grants (console:devices.approve)
         ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
         ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
@@ -666,6 +1043,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        // WP-D3-29 task 4: S/trust (console:trust.admin)
+        ("GET", trust::TRUST_PATH) => trust::get(console),
+        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -678,6 +1058,15 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", _) if dev_stop.is_some() => {
             dev::stop(dev_stop.unwrap_or_default(), &session, console).await
         }
+        // T6b: D/start pins each card's epoch from its live HELLO
+        ("POST", _) if dev_start.is_some() => {
+            dev::start(dev_start.unwrap_or_default(), &session, console).await
+        }
+        // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
+        ("GET", _) if dev_card_read.is_some() => match dev_card_read {
+            Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
         (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {
             ("POST", Some((ds, None))) => {
@@ -752,7 +1141,14 @@ fn bearer(head: &Head, console: &Console) -> Result<VerifiedSession, ErrorCode> 
     console
         .sessions
         .verify_access(token, &console.audience(), &standing, console.now_ms())
-        .map_err(session_refusal)
+        .map_err(|e| {
+            if e == AuthError::TokenExpired {
+                // the first refused use of a lapsed session records its expiry (a no-op when only its access token
+                // lapsed: the session is still live)
+                console.expire_due();
+            }
+            session_refusal(e)
+        })
 }
 
 async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
@@ -776,6 +1172,7 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     };
     let secret = SecretBytes::submitted(req.password.expose().as_bytes());
     let c = Arc::clone(console);
+    let from = source.clone();
     let verified = tokio::task::spawn_blocking(move || {
         c.login(&name, &secret, &source).map(|v| {
             let r = c.issue(&v, &name);
@@ -784,6 +1181,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     })
     .await
     .unwrap_or(Err(AuthError::DependencyUnavailable));
+    let refusal = match &verified {
+        Err(AuthError::LoginFailed) => Some(audit::LoginRefusal::Failed),
+        Err(AuthError::RateLimited { .. }) => Some(audit::LoginRefusal::Throttled),
+        _ => None,
+    };
+    if let Some(r) = refusal {
+        // written beside the answer, never before it (SEAM-18 §3.7 folding)
+        let c = Arc::clone(console);
+        drop(tokio::task::spawn_blocking(move || {
+            c.login_refused(r, &from)
+        }));
+    }
     match verified {
         Ok((v, Some(r))) => {
             tracing::info!(
@@ -801,6 +1210,131 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
         Err(AuthError::LoginFailed) => Answer::Problem(auz::AUZ_LOGIN_FAILED, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
+/// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
+/// not, the session stays ended and the answer is 503 (as the agent's logout).
+async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
+    let c = Arc::clone(console);
+    let (principal, sid) = (v.principal_id, v.session_id);
+    let done = tokio::task::spawn_blocking(move || {
+        match c.sessions.revoke(sid, RevokeReason::Logout) {
+            Ok(Some(_)) => {}
+            // revoked or expired by another request since this one was verified: nothing to record
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(()),
+        }
+        let console_id = c.store.console_id_bytes();
+        let wall = c.wall_ms();
+        let draft = audit::session_revoked(*principal.as_bytes(), *sid.as_bytes());
+        c.store
+            .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
+            .map_err(|e| {
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+            })
+    })
+    .await;
+    match done {
+        Ok(Ok(())) => {
+            tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
+            Answer::NoContent
+        }
+        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `POST /v1/me/login-credentials` (C1c; SEAM-14 §3.4 "Own change"): the administrator changes its own password.
+///
+/// - The current password is verified through the login throttle (a wrong one counts as a failed login of the account
+///   from this source): wrong is `AUZ_LOGIN_FAILED`, throttled is 429 `AUZ_RATE_LIMITED`, as a sign-in's; either is
+///   recorded through the sign-in's fold and cap with this session as the actor (C1c follow-up).
+/// - The new one must meet SEAM-14 §3.4's length rule and differ from the current one, else 422 `MGT_FIELD_INVALID`.
+/// - The new verifier, the generation advance (every session of the principal ends, this one included), `must_change`
+///   cleared and the C1 `mgt.credential.rotated` record are one durable batch before the 204; a failed batch answers no
+///   2xx and changes nothing. The caller signs in again with the new password.
+async fn change_password(
+    body: &[u8],
+    v: &VerifiedSession,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) -> Answer {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return malformed();
+    };
+    if !value.is_object() {
+        return malformed();
+    }
+    let Ok(req) = serde_json::from_value::<LoginCredentialChange>(value) else {
+        return malformed();
+    };
+    let Ok(Some((login, generation))) = console.store.active_admin(v.principal_id) else {
+        return Answer::Problem(auz::AUZ_DENIED, None);
+    };
+    let c = Arc::clone(console);
+    let (principal, session) = (v.principal_id, v.session_id);
+    let done = tokio::task::spawn_blocking(move || {
+        let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
+        let change = audit::Verifying::CredentialChange {
+            principal: *principal.as_bytes(),
+            session: *session.as_bytes(),
+        };
+        match c.login(&login, &current, &source) {
+            Ok(x) if x.principal_id == principal && x.generation == generation => {}
+            Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            // a refused current password is a credential-guessing signal from a live session: recorded through the
+            // sign-in's fold, cap and ceiling (C1c follow-up), before the answer
+            Err(AuthError::RateLimited { .. }) => {
+                c.verification_refused(audit::LoginRefusal::Throttled, change, &source);
+                return Answer::Problem(auz::AUZ_RATE_LIMITED, None);
+            }
+            // the sign-in's answer exactly (nv-stx7's ruling): one AUZ_LOGIN_FAILED after one hash, no oracle
+            Err(AuthError::LoginFailed) => {
+                c.verification_refused(audit::LoginRefusal::Failed, change, &source);
+                return Answer::Problem(auz::AUZ_LOGIN_FAILED, None);
+            }
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+        // the same password again is no change (compared only after the current one verified)
+        let new = req.new_password.expose().as_bytes();
+        if new == req.current_password.expose().as_bytes() {
+            return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+        }
+        let Ok(new) = SecretBytes::new_password(new) else {
+            return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+        };
+        let Ok(verifier) = c.policy.hash(&new) else {
+            return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+        };
+        let console_id = c.store.console_id_bytes();
+        let wall = c.wall_ms();
+        let changed = c
+            .store
+            .change_admin_password(principal, generation, verifier, |e, credential| {
+                let d = audit::credential_rotated(
+                    *principal.as_bytes(),
+                    *session.as_bytes(),
+                    *credential.as_bytes(),
+                );
+                audit::records(e, console_id, wall, std::slice::from_ref(&d))
+            });
+        match changed {
+            Ok(()) => {
+                tracing::info!(f.principal_id = %principal.to_text(), f.session_id = %session.to_text(), "console password changed; the principal's sessions are ended");
+                Answer::NoContent
+            }
+            Err(crate::store::TxnError::Refused(code)) if code == auz::AUZ_STALE_GENERATION => {
+                Answer::Problem(auz::AUZ_DENIED, None)
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, f.principal_id = %principal.to_text(), "console password change not written");
+                Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None)
+            }
+        }
+    })
+    .await;
+    done.unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
 }
 
 /// `GET /v1/me`: the console administrator and its session.
@@ -899,6 +1433,15 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
 fn render(a: Answer) -> Option<Vec<u8>> {
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
+        Answer::Tagged(status, tag, body) => Some(response(
+            status,
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ProblemBody(status, body) => {
+            Some(response(status, "application/problem+json", "", &body))
+        }
         Answer::Problem(code, status) => {
             problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
         }
@@ -910,6 +1453,10 @@ fn render(a: Answer) -> Option<Vec<u8>> {
                 &b,
             )
         }),
+        Answer::NoContent => Some(
+            b"HTTP/1.1 204 No Content\r\ncache-control: no-store\r\nconnection: close\r\n\r\n"
+                .to_vec(),
+        ),
         Answer::Close => None,
     }
 }
