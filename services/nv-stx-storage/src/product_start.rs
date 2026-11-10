@@ -21,6 +21,11 @@
 //!    held for the pools' registration rows and P5b's product META host. SEAM-03 OD-MD-36 C1: none configured, or one
 //!    refused (logged at error with its rule), is `ProductStandIns::None`, never a start refusal; the pools then refuse
 //!    every mount (`no-registration-source`).
+//! 6. (S1.23 P3b) The product META host's identity half ([`crate::product_meta::identity`]), when `identity.store`
+//!    names a meta-plane credential: step 2's `ServiceIdentity` (the one the acceptor runs on, #1845 review MED-2) and
+//!    the meta-plane CA, chain and key checked against its bundle's meta plane at the same time. A refusal is 78; as
+//!    it comes after step 5, a start refused here may already have raised the catalog floor to the verified catalog's
+//!    generation (the floor only ever names a catalog that verified). No credential configured: no META host (`None`).
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -61,10 +66,10 @@ fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
 
 /// What a product start verified, held for the process's life.
 pub(crate) struct ProductStart {
-    /// Storage's product identity.
-    #[allow(
-        dead_code,
-        reason = "the product acceptor takes it (P3b); the generic build accepts and closes until then"
+    /// Storage's product identity, the one the acceptor runs on.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(dead_code, reason = "a bed build never starts a product acceptor")
     )]
     pub(crate) identity: Identity,
     /// The installed rings, `s3-credential-seal` then `cp019-token-root`.
@@ -85,6 +90,9 @@ pub(crate) struct ProductStart {
         )
     )]
     pub(crate) catalog: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
+    /// Step 6: the product META host's identity half; `None` when `identity.store` names no meta-plane credential.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) meta: Option<crate::product_meta::ProductIdentity>,
 }
 
 /// Why a product start was refused; it reads as its reason.
@@ -92,7 +100,7 @@ pub(crate) struct ProductStart {
 pub(crate) enum Refused {
     /// Step 1: no synchronised time yet. Exit 75: the unit is restarted until the clock syncs.
     Unsynced(String),
-    /// Steps 2-4: exit 78, never restarted.
+    /// Steps 2-6: exit 78, never restarted.
     Config(String),
 }
 
@@ -111,7 +119,7 @@ impl core::fmt::Display for Refused {
     }
 }
 
-/// Runs steps 1-5 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
+/// Runs steps 1-6 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
 pub(crate) fn check(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
@@ -128,7 +136,7 @@ pub(crate) fn check(
     check_at(store, catalog, clock, now_ms).map_err(Refused::Config)
 }
 
-/// Steps 2-5 at a synchronised `now_ms`.
+/// Steps 2-6 at a synchronised `now_ms`.
 fn check_at(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
@@ -189,12 +197,20 @@ fn check_at(
             "metadata catalog configured in a build without CP-019; no stand-in is served"
         );
     }
+    // step 6 (S1.23 P3b): the META host's identity half over step 2's own ServiceIdentity, never a second load
+    #[cfg(feature = "provider-cp-019")]
+    let meta = match &store.meta {
+        None => None,
+        Some(m) => Some(crate::product_meta::identity(si, m, now_ms).map_err(|e| e.to_string())?),
+    };
     Ok(ProductStart {
         identity,
         rings,
         bootstrap,
         #[cfg(feature = "provider-cp-019")]
         catalog,
+        #[cfg(feature = "provider-cp-019")]
+        meta,
     })
 }
 

@@ -28,14 +28,17 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
-// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
-// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+// S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
+// (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
-#[allow(dead_code, reason = "served by the product acceptor at P8")]
 mod product_meta;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
+// shared by the bed's host and the product's
+#[cfg(feature = "provider-cp-019")]
+mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait

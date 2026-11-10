@@ -1,25 +1,32 @@
 //! S1.23 P5b: the product C2 META host. CP-019's LB adapter over the signed metadata catalog (P6, [`ProductStandIns`])
 //! and the meta-plane TiKV client (P5a, `nv_stx_identity::meta_identity`), in every build that links CP-019 (`default`,
-//! `generic`). The bed's host (`meta_host`, `bed-config-source` only) is untouched.
+//! `generic`). The bed's host (`meta_host`, `bed-config-source` only) is untouched; both serve C2 through
+//! `crate::meta_serve::MetaHost` (S1.23 P3b).
 //!
-//! [`identity`] is the identity half, with no network and no system clock (the caller passes SEAM-06 trusted time):
-//! 1. storage's product identity from `identity.store` (SEAM-13 §3.4, `service_identity::load`);
+//! [`identity`] is the identity half, with no network and no system clock (the caller passes the start's synchronised
+//! time, SEAM-06 OD-LK-25 widened to start-up identity checks), step 6 of `crate::product_start::check`:
+//! 1. storage's product identity, the `ServiceIdentity` the start's step 2 already loaded (one identity for the
+//!    acceptor and this host, #1845 review MED-2);
 //! 2. the meta-plane credential from `identity.store.metadata_trust_bundle`, `metadata_cert_chain` and `metadata_key`,
 //!    checked against that bundle's `meta` plane (`meta_identity::load`: the CA file is exactly the meta plane, the leaf
 //!    verifies to it, names this node and `storage/q/cp-019`, and the key is the leaf's, private to storage's uid);
-//! 3. the stand-ins, loaded once by the caller: `[metadata] catalog` verified under the same bundle's root pin at its
-//!    durable floor ([`crate::catalog_source::stand_ins`]); no catalog, or a refused one, is [`ProductStandIns::None`],
-//!    so every `ReadPolicyState` is `MD_VALUE_MALFORMED` before any snapshot (OD-MD-36 C1; no fallback).
+//! 3. the stand-ins, loaded once by the start (its step 5): `[metadata] catalog` verified under the same bundle's root
+//!    pin at its durable floor ([`crate::catalog_source::stand_ins`]); no catalog, or a refused one, is
+//!    [`ProductStandIns::None`]: every port is then empty, so the adapter's acceptance rule refuses each call first with
+//!    its uniform `AUZ_SERVICE_NOT_ASSIGNED`, before any snapshot (OD-MD-36 C1; no fallback).
 //!
-//! Any refusal of 1 or 2 builds no host (78). [`build`] takes the identity and the stand-ins and adds the PD connection
-//! over mutual TLS whose CA is that meta plane, never the service plane (70 on a failure, as the bed's host).
+//! Any refusal of 2 builds no host (78). [`build`] takes the identity and the stand-ins, re-runs step 2 immediately
+//! before the dial (#1845 review MED-3: the CA file CP-019 reads by path cannot have gained a CA since the check; a
+//! refusal there is 78), and adds the PD connection over mutual TLS whose CA is that meta plane, never the service plane
+//! (70 on a failure, as the bed's host). [`serve`] wraps the adapter as the acceptor's META host and starts the MVCC
+//! broker lease keeper beside it (nv-stx6's note on #1845: without it every snapshot stalls once the lease lapses).
 //!
 //! The adapter's other ports are honest absences until their owners deliver them: no `s3-credential-seal` ring
 //! ([`NoCredentialRing`]: `LookupCredential` refuses, ring not held), no SEAM-06 trusted time ([`NoTrustedTime`]), and
-//! no `cp019-token-root` ring (`()`: `ResolveRead` cannot seal). The product start runs no acceptor until P8 (OD-LK-25),
-//! so nothing hands this host a session yet.
+//! no `cp019-token-root` ring (`()`: `ResolveRead` cannot seal).
 // SEAM-03 INV-MD-61 OD-MD-36: the product host's stand-ins are the signed catalog or none, never a bed source
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_auth::s3cred::{AuthError, Clock, SECRET_LEN, SealedSecret, SecretOpener};
@@ -29,19 +36,18 @@ use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter};
 use nv_stx_identity::meta_identity::{self, MetaIdentity, MetaIdentitySource};
-use nv_stx_identity::service_identity::{self, ServiceIdentity, ServiceIdentitySource};
+use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_types::id::{ClusterId, CredentialId};
 use nv_stx_types::{NamespaceScope, ServiceRole};
 use zeroize::Zeroizing;
 
-use crate::config::{IdentityStore, StorageConfig};
+use crate::config::{MetaStore, StorageConfig};
+use crate::meta_serve::MetaHost;
 
 /// The longest the build waits for CP-019's PD connection (the bed host's bound).
 const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// CP-019's per-request TiKV timeout (the bed host's).
 const TIKV_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// The key's name in storage's product key store (`acceptor`'s).
-const KEY_NAME: &str = "storage-service";
 
 /// Why no product META host was built, with the exit class the start maps it to.
 #[derive(Debug, PartialEq, Eq)]
@@ -123,74 +129,61 @@ pub(crate) fn adapter<P>(
 }
 
 /// The identity half's result: storage's product identity, its checked meta-plane credential and the bundle's cluster.
-/// The start loads the catalog once from `service.bundle()` (step 3, [`crate::catalog_source::stand_ins`]) and hands
-/// the one [`ProductStandIns`] value to [`build`] and to the pool registration (P7b, lane nv-stx7): never a second load.
+/// The start loads the catalog once from `service.bundle()` (step 5, [`crate::catalog_source::stand_ins`]) and hands
+/// the one [`ProductStandIns`] value to [`build`] and to the pool registration (P7b): never a second load.
 #[derive(Debug)]
 pub(crate) struct ProductIdentity {
     pub(crate) service: ServiceIdentity,
     pub(crate) meta: MetaIdentity,
     pub(crate) cluster: ClusterId,
+    /// The meta-plane credential's paths, for [`build`]'s re-check before the dial (MED-3).
+    source: MetaIdentitySource,
+    /// The synchronised time step 2 was checked at, which the re-check reads again (no second clock read).
+    checked_at_ms: u64,
 }
 
-/// The identity half (module docs, steps 1-2) at SEAM-06 trusted time `now_ms`.
+/// The identity half (module docs, steps 1-2) over the start's already-verified `service` identity, at the start's
+/// synchronised time `now_ms`.
 ///
 /// # Errors
 /// [`ProductRefused::Config`] naming the `identity.store` key that refuses.
 pub(crate) fn identity(
-    store: &IdentityStore,
+    service: ServiceIdentity,
+    meta: &MetaStore,
     now_ms: u64,
 ) -> Result<ProductIdentity, ProductRefused> {
-    let Some(meta) = store.meta.as_ref() else {
-        return Err(ProductRefused::Config(
-            "identity.store.metadata_trust_bundle: no meta-plane credential, so no META host"
-                .to_owned(),
-        ));
+    let source = MetaIdentitySource {
+        ca: meta.ca.clone(),
+        cert_chain: meta.cert_chain.clone(),
+        key: meta.key.clone(),
     };
-    let src = ServiceIdentitySource {
-        root_spki_sha256: store.root_spki_sha256,
-        trust_bundle: store.trust_bundle.clone(),
-        service_cert_chain: store.service_cert_chain.clone(),
-        key_store: store.key_store.clone(),
-        key_name: KEY_NAME.to_owned(),
-        admission_result: store.admission_result.clone(),
-        // the residual P3a names: the held bundle generation is not persisted yet
-        min_bundle_generation: 0,
-    };
-    // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
-    let si = service_identity::load(&src, ServiceRole::Storage, now_ms).map_err(|e| {
-        ProductRefused::Config(format!(
-            "identity.store.{}: {} ({})",
-            e.input,
-            e.reason,
-            e.code.as_str()
-        ))
+    let m = load_meta(&source, &service, now_ms)?;
+    let cluster = ClusterId::from_bytes(service.bundle().cluster_id()).map_err(|_| {
+        ProductRefused::Config("identity.store.trust_bundle: the cluster ID is all zero".to_owned())
     })?;
+    Ok(ProductIdentity {
+        service,
+        meta: m,
+        cluster,
+        source,
+        checked_at_ms: now_ms,
+    })
+}
+
+/// Step 2: the meta-plane credential against `service`'s bundle at `now_ms`.
+fn load_meta(
+    source: &MetaIdentitySource,
+    service: &ServiceIdentity,
+    now_ms: u64,
+) -> Result<MetaIdentity, ProductRefused> {
     // SEAM-13 INV-ID-25: the meta-plane credential is checked against the same bundle's meta plane, never the svc plane
-    let m = meta_identity::load(
-        &MetaIdentitySource {
-            ca: meta.ca.clone(),
-            cert_chain: meta.cert_chain.clone(),
-            key: meta.key.clone(),
-        },
-        &si,
-        ServiceRole::Storage,
-        now_ms,
-    )
-    .map_err(|e| {
+    meta_identity::load(source, service, ServiceRole::Storage, now_ms).map_err(|e| {
         ProductRefused::Config(format!(
             "identity.store.metadata ({}): {} ({})",
             e.input,
             e.reason,
             e.code.as_str()
         ))
-    })?;
-    let cluster = ClusterId::from_bytes(si.bundle().cluster_id()).map_err(|_| {
-        ProductRefused::Config("identity.store.trust_bundle: the cluster ID is all zero".to_owned())
-    })?;
-    Ok(ProductIdentity {
-        service: si,
-        meta: m,
-        cluster,
     })
 }
 
@@ -204,16 +197,20 @@ pub(crate) async fn build(
     id: &ProductIdentity,
     stand_ins: ProductStandIns,
 ) -> Result<ProductAdapter<TikvAuthority>, ProductRefused> {
-    let s = id;
+    // #1845 review MED-3 (option: re-run the check): CP-019 reads the CA, chain and key by path when it dials, so the
+    // meta-plane credential is checked again immediately before, at the start's time; a CA file that gained a CA (or
+    // any other change step 2 would refuse) since the check refuses the start (78), never a dial
+    load_meta(&id.source, &id.service, id.checked_at_ms)?;
+    let s = &id.meta;
     // F (operator ruling q40): plaintext only when every PD endpoint is loopback (checked at parse and by CP-019)
     let link = if cfg.tikv_loopback_plaintext {
         MetaLink::LoopbackPlaintext
     } else {
         // SEAM-13 INV-ID-25: the PD/TiKV CA is the meta-plane file meta_identity checked, never the service plane
         MetaLink::Mtls(MetaTls {
-            ca: MetaCaBundle::from_meta_plane_pem(s.meta.ca().to_path_buf()),
-            cert: s.meta.cert_chain().to_path_buf(),
-            key: s.meta.key().to_path_buf(),
+            ca: MetaCaBundle::from_meta_plane_pem(s.ca().to_path_buf()),
+            cert: s.cert_chain().to_path_buf(),
+            key: s.key().to_path_buf(),
         })
     };
     let endpoints = cfg.pd_endpoints.iter().map(ToString::to_string).collect();
@@ -254,7 +251,7 @@ pub(crate) async fn build(
         }
     }
     // SEAM-03 INV-MD-21: this broker's MVCC lease is registered before any snapshot, as on the bed; while it is not
-    // current no snapshot starts (fail closed). Its keeper runs with the product exec host (P8)
+    // current no snapshot starts (fail closed). Its keeper runs beside the host ([`serve`])
     let lease = BrokerLease::new(GcConfig::default()).map_err(|e| {
         ProductRefused::Internal(format!("MVCC lease: no instance id ({})", e.code()))
     })?;
@@ -273,7 +270,58 @@ pub(crate) async fn build(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
         "product C2 META host built over the signed metadata catalog"
     );
-    Ok(adapter(stand_ins, authority, s.cluster))
+    Ok(adapter(stand_ins, authority, id.cluster))
+}
+
+/// The product META host the acceptor serves C2 through.
+pub(crate) type ProductMetaHost = MetaHost<
+    ProductStandIns,
+    ProductStandIns,
+    TikvAuthority,
+    ProductStandIns,
+    NoCredentialRing,
+    NoTrustedTime,
+    (),
+    ProductStandIns,
+>;
+
+/// The acceptor's META host over `adapter` on `rt` (the process runtime), with the MVCC broker lease keeper started
+/// beside it: one renewal every `GcConfig::broker_renew_every` for the life of the process. A renewal that fails leaves
+/// the lease to lapse at its own bound, after which the authority refuses new snapshots (fail closed, SEAM-03 INV-MD-21).
+pub(crate) fn serve(
+    adapter: ProductAdapter<TikvAuthority>,
+    rt: tokio::runtime::Handle,
+) -> Arc<ProductMetaHost> {
+    let host = Arc::new(MetaHost::from_adapter(adapter, rt));
+    spawn_lease_keeper(Arc::clone(&host));
+    host
+}
+
+/// SEAM-03 §3.14: the broker lease keeper of the product host (the bed's is `exec::serve`'s `spawn_gc` keeper; the GC
+/// coordinator, which advances the safe point, does not run in a product build yet).
+fn spawn_lease_keeper(host: Arc<ProductMetaHost>) {
+    let every = GcConfig::default().broker_renew_every;
+    if host.adapter.ports().store.gc_lease().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-mvcc-lease".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(every);
+                let renewed = host
+                    .rt
+                    .block_on(host.adapter.ports().store.renew_gc_lease());
+                if let Some(Err(e)) = renewed {
+                    tracing::warn!(code = %e.code(), "storage: MVCC broker lease renewal failed");
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "storage: the MVCC lease thread did not start; metadata requests stop when the lease lapses"
+        );
+    }
 }
 
 #[cfg(test)]
