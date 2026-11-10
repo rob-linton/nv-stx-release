@@ -3430,7 +3430,7 @@ mod policy_state {
                 ..Default::default()
             };
             let order = |m: &Mem| {
-                let (got, _, order) = run(read_put_facts_at(
+                let (got, _, order, _) = run(read_put_facts_at(
                     &m,
                     &&Stand { tenant: true },
                     &ns(NS_A),
@@ -3467,6 +3467,95 @@ mod policy_state {
             );
             m.map.insert(head_key.clone(), vec![0xFF; 9]);
             assert_eq!(order(&m), HeadOrder::PreTso, "a row that does not decode");
+        }
+
+        /// S6.25 slice 1 item 1 (SEAM-06 §3.9 rows 9-13, INV-LK-47): a PUT's writer-lock row, read in the facts' own
+        /// snapshot. PRESERVE: no row and a `released` row are `Free`, the facts equal `read_exec_facts`'s, and the
+        /// lock row costs no round trip of its own (the store's trip count equals a facts-only read's, an oracle
+        /// independent of the code under test). DENY (fail-closed, never `Free`): `active`, `orphaned`,
+        /// `recovery-blocked` and an unknown state each refuse with `publish_refusal`'s code; a row owned by another
+        /// namespace (the §3.5 owner check) and a row that does not decode refuse too.
+        #[test]
+        fn s625_a_puts_writer_lock_row_is_free_only_when_absent_or_released() {
+            use crate::lb_adapter::exec_reads::{KeyLock, read_exec_facts_at, read_put_facts_at};
+            use nv_stx_errors::lk;
+            use nv_stx_metadata::authority::WriterLockKey;
+            use nv_stx_metadata::records::writer_lock::WriterLock;
+            use nv_stx_types::name::ObjectKey;
+            let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+            let lock_key = |s| {
+                WriterLockKey {
+                    bucket: bucket(PHOTOS),
+                    key: key.clone(),
+                }
+                .encode_in(&ns(s))
+                .unwrap()
+            };
+            let record = |state: u32| WriterLock {
+                format_version: 1,
+                kind: 1,
+                state,
+                owner_principal: vec![8; 16],
+                owner_session: vec![9; 16],
+                fencing_counter: 1,
+                acquired_epoch: 1,
+                lock_policy_generation: 1,
+                token_key_generation: 1,
+                heartbeat_interval_ms: 10_000,
+                orphan_after_ms: 60_000,
+                ..Default::default()
+            };
+            let lock = |m: &Mem| {
+                let before = m.trips.load(Ordering::SeqCst);
+                let (got, _, _, lock) = run(read_put_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    bucket(PHOTOS),
+                    &key,
+                ))
+                .unwrap();
+                let put_trips = m.trips.load(Ordering::SeqCst) - before;
+                let before = m.trips.load(Ordering::SeqCst);
+                run(read_exec_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    Some(bucket(PHOTOS)),
+                ))
+                .unwrap();
+                let facts_trips = m.trips.load(Ordering::SeqCst) - before;
+                assert_eq!(put_trips, facts_trips, "the lock row costs no round trip");
+                let want = facts(m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+                assert_eq!(got, want, "the facts are read_exec_facts' (PRESERVE)");
+                lock
+            };
+            let mut m = seeded();
+            assert_eq!(lock(&m), KeyLock::Free, "no lock row");
+            m.put(ns(NS_A), lock_key(NS_A), &record(4));
+            assert_eq!(lock(&m), KeyLock::Free, "a released lock");
+            for (state, code) in [
+                (1, lk::LK_LOCK_HELD),
+                (2, lk::LK_LOCK_ORPHANED),
+                (3, lk::LK_LOCK_RECOVERY_BLOCKED),
+                (9, lk::LK_UNSUPPORTED_RECORD),
+            ] {
+                m.put(ns(NS_A), lock_key(NS_A), &record(state));
+                assert_eq!(lock(&m), KeyLock::Refuses(code), "state {state}");
+            }
+            // B's own released lock (the encoder builds it only at B's key), planted at A's key
+            m.put(ns(NS_B), lock_key(NS_B), &record(4));
+            let b_value = m.map[&lock_key(NS_B)].clone();
+            m.map.insert(lock_key(NS_A), b_value);
+            assert!(
+                matches!(lock(&m), KeyLock::Refuses(_)),
+                "a row owned by B under A's key"
+            );
+            m.map.insert(lock_key(NS_A), vec![0xFF; 9]);
+            assert!(
+                matches!(lock(&m), KeyLock::Refuses(_)),
+                "a row that does not decode"
+            );
         }
 
         /// The PUT guard fold (XO GO, 7 November 2026): the view's round also fetches the carried guards' records, so

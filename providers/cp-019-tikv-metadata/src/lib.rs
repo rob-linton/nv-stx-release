@@ -30,6 +30,8 @@ pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
 pub mod client;
+/// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
+pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
@@ -149,8 +151,11 @@ mod bed_source_feature_is_bed_only {
         for (table, name) in [
             ("[[example]]", "bed-seed-credential"),
             ("[[example]]", "bed-seed-bucket"),
+            ("[[example]]", "bed-seed-binding"),
             ("[[test]]", "bed_seed"),
             ("[[test]]", "bed_seed_bucket"),
+            ("[[test]]", "bed_seed_binding"),
+            ("[[test]]", "bed_seed_binding_tool"),
         ] {
             let found: Vec<_> = t
                 .iter()

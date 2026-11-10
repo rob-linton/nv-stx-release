@@ -2536,6 +2536,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-kernel-clock"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nv-stx-kms"
 version = "0.1.0"
 dependencies = [
@@ -2629,6 +2636,7 @@ dependencies = [
  "nv-stx-fabric-transport",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2931,6 +2939,7 @@ dependencies = [
  "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",
@@ -2945,6 +2954,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "prost 0.14.4",
+ "rcgen",
  "rustix",
  "rustls",
  "serde",
