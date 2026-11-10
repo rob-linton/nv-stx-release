@@ -268,6 +268,98 @@ pub(crate) const ACTION_STORE_RECOVER: u32 = 70;
 pub(crate) const ACTION_DEV_RUNS_CREATE: u32 = 71;
 /// SEAM-17 audit code 72, `dev.sessions.runs.cancel`: a PDK run cancel (nv-stx3's ruling, 10 November 2026).
 pub(crate) const ACTION_DEV_RUNS_CANCEL: u32 = 72;
+
+/// Every console audit code with the operation it names (SEAM-17 §3.2: a code names one operation, so a code the
+/// card's route registry also holds must name the same operation there). Names from §3.2's register or the owner's
+/// rulings; 25, 28, 29, 34 and 36 carry the console's own names until §3.2 lists them (owed docs rows).
+#[cfg(test)]
+pub(crate) fn action_operations() -> [(u32, &'static str); 34] {
+    use super::{cache_evict, groups, sources, trust};
+    [
+        (ACTION_SESSION_CREATE, "auth.sessions.create"),
+        (
+            ACTION_SESSION_DELETE_CURRENT,
+            "auth.sessions.delete_current",
+        ),
+        (ACTION_SESSION_EXPIRE, "auth.sessions.expire"),
+        (
+            ACTION_LOGIN_CREDENTIALS_CHANGE,
+            "me.login_credentials.change",
+        ),
+        (
+            ACTION_DESIRED_STATE_UPDATE,
+            "system.registered_devices.desired_state.update",
+        ),
+        (ACTION_DEV_SESSIONS_START, "dev.sessions.start"),
+        (ACTION_DEV_SESSIONS_INVALIDATE, "dev.sessions.invalidate"),
+        (
+            ACTION_ADMINISTRATORS_ROLE_CHANGE,
+            "console.administrators.role_change",
+        ),
+        (ACTION_BINDINGS_REVOKE, "system.console_bindings.revoke"),
+        (ACTION_BINDINGS_DELETE, "system.console_bindings.delete"),
+        (ACTION_GRANTS_CREATE, "console.enrollment_grants.create"),
+        (ACTION_GRANTS_REVOKE, "console.enrollment_grants.revoke"),
+        (ACTION_GRANTS_REDEEM, "console.enrollment_grants.redeem"),
+        (
+            ACTION_DEVICE_AUTHORIZATIONS_CREATE,
+            "system.device_authorizations.create",
+        ),
+        (
+            ACTION_DEVICE_AUTHORIZATIONS_APPROVE,
+            "system.device_authorizations.approve",
+        ),
+        (
+            ACTION_DEVICE_AUTHORIZATIONS_DENY,
+            "system.device_authorizations.deny",
+        ),
+        (
+            ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
+            "system.device_authorizations.redeem",
+        ),
+        (
+            ACTION_REGISTERED_DEVICES_UPDATE,
+            "system.registered_devices.update",
+        ),
+        (
+            ACTION_DEPLOYMENT_JOBS_CREATE,
+            "system.deployment_jobs.create",
+        ),
+        (ACTION_DEV_SESSIONS_CREATE, "dev.sessions.create"),
+        (ACTION_DEV_SESSIONS_STOP, "dev.sessions.stop"),
+        (
+            ACTION_DEV_OS_ACTIONS_CREATE,
+            "dev.sessions.os_actions.create",
+        ),
+        (ACTION_DEV_BUILDS_CREATE, "dev.sessions.builds.create"),
+        (ACTION_DEV_BUILDS_CANCEL, "dev.sessions.builds.cancel"),
+        (ACTION_DEV_ARTIFACTS_CREATE, "dev.sessions.artifacts.create"),
+        (ACTION_DEV_BUNDLES_CREATE, "dev.sessions.bundles.create"),
+        (
+            ACTION_DEV_CORE_BOOTSTRAPS_CREATE,
+            "dev.sessions.core_bootstraps.create",
+        ),
+        (ACTION_STORE_RECOVER, "console.store.recover"),
+        (ACTION_DEV_RUNS_CREATE, "dev.sessions.runs.create"),
+        (ACTION_DEV_RUNS_CANCEL, "dev.sessions.runs.cancel"),
+        (
+            trust::AUDIT_TRUST_CHANGED_ACTION.into(),
+            "console.trust.update",
+        ),
+        (
+            groups::AUDIT_DEVICE_GROUP_CHANGED_ACTION,
+            "console.device_groups.change",
+        ),
+        (
+            sources::AUDIT_SOURCE_CHANGED_ACTION,
+            "console.package_sources.change",
+        ),
+        (
+            cache_evict::AUDIT_PACKAGE_EVICTED_ACTION.into(),
+            "console.package_cache.evict",
+        ),
+    ]
+}
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
 /// ... and at most this many source keys with records of their own, then one overflow key: per kind at most

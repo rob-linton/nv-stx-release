@@ -1669,3 +1669,32 @@ fn the_consoles_audit_codes_are_distinct() {
         ("ACTION_DEV_RUNS_CREATE", "ACTION_DEV_RUNS_CANCEL")
     );
 }
+
+/// SEAM-17 §3.2: a code names one operation, so a code the console shares with the card's route registry names the
+/// same operation in both. This is the check the old clash fails: the plugin-installation row held 25 while the
+/// console's 25 is `console.administrators.role_change` (the row moved to 73, owner ruling, 10 November 2026).
+#[test]
+fn a_code_shared_with_the_card_registry_names_the_same_operation() {
+    let table = crate::api::audit::action_operations();
+    let mut shared = Vec::new();
+    for (code, op) in table {
+        for r in nv_stx_mgmt_api::ROUTES
+            .iter()
+            .filter(|r| r.audit_code.map(u32::from) == Some(code))
+        {
+            assert_eq!(
+                r.operation.0, op,
+                "audit code {code} is the console's {op} but the card registry's {}",
+                r.operation.0
+            );
+            shared.push(code);
+        }
+    }
+    shared.dedup();
+    // the shared codes are the operations both serve; a new one is a deliberate change to this list
+    assert_eq!(
+        shared,
+        [8, 9, 14],
+        "the codes the console shares with the card"
+    );
+}
