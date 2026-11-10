@@ -22,15 +22,33 @@ use nv_stx_metadata::lb_adapter::wire::ETAG_MAX;
 use nv_stx_metadata::lb_adapter::wire::{decode_lb_read_plan, encode_lb_read_plan};
 use nv_stx_metadata::lb_adapter::{
     CANDIDATES_MAX, CONTENT_TYPE_MAX, CandidateHolder, LAYOUT_TAG_MAX, LayoutTag, LbReadPlan,
-    PageSummary, READ_PLAN_TOKEN_MAX, ReadPlanToken, USER_METADATA_MAX, UserMetadataEntry,
+    PageSummary, READ_PLAN_TOKEN_MAX, ReadPlanToken, TagEntry, USER_METADATA_MAX,
+    UserMetadataEntry,
 };
 use nv_stx_types::generation::InstanceGeneration;
 use nv_stx_types::id::{InstanceId, InternalGenerationId};
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::{InstanceRef, PublicVersionId, VersionKind, VersionSeq, VersionToken};
 
-/// The META-1 response carriage bound (SEAM-08 §3.20, doc L1502).
-const META_1_RESPONSE_BOUND: usize = 16_384;
+/// The META-1 response carriage bound: 32,768 since S4.6 (pilot), which adds field 16's tag set (up to 15,460 wire
+/// bytes) to the 13,872 bytes the 16,384 bound of SEAM-08 §3.20 (doc L1745) was sized for; the §3.20 row is owed in
+/// the daily docs PR.
+const META_1_RESPONSE_BOUND: usize = 32_768;
+
+/// S4.6: ten tags, each key 128 and each value 256 four-byte characters (S3 bounds Unicode characters, not bytes),
+/// keys strictly ascending.
+fn worst_tags() -> Vec<TagEntry> {
+    (0..10u32)
+        .map(|i| TagEntry {
+            key: char::from_u32(0x1_0000 + i)
+                .unwrap()
+                .to_string()
+                .repeat(128)
+                .into_bytes(),
+            value: '\u{10FFFF}'.to_string().repeat(256).into_bytes(),
+        })
+        .collect()
+}
 
 fn worst_case(entries: usize) -> LbReadPlan {
     let generation = InternalGenerationId::from_bytes([0xFF; 16]).unwrap();
@@ -71,6 +89,7 @@ fn worst_case(entries: usize) -> LbReadPlan {
                 value: vec![],
             })
             .collect(),
+        tags: worst_tags(),
     }
 }
 
@@ -100,8 +119,27 @@ fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
     //   1+1+(worker 1+1+29, bytes 11) = 44 each, layout 1+1+64 = 66) | placement_generation 11 | ttl_ms 6
     //   confidence 2 | public_version 1+1+18 = 20 | last_modified_ms 11 | content_type 1+2+1,024 = 1,027
     //   user_metadata 2,048 x (1+1+(1+1+1)) = 10,240
-    // = 13,872. A drift here means a field, a tag width or a bound moved; recount before changing the number.
-    assert_eq!(bytes.len(), 13_872);
+    //   tags (S4.6, field 16: a 2-byte tag) 10 x (2+2+(key 1+2+512, value 1+2+1,024)) = 10 x 1,546 = 15,460
+    // = 29,332. A drift here means a field, a tag width or a bound moved; recount before changing the number.
+    assert_eq!(bytes.len(), 29_332);
+}
+
+#[test]
+fn ct_md_65_lb_read_plan_tags_beyond_the_rule_are_refused() {
+    // DENY: an eleventh tag, a key of 129 characters, a duplicate key; PRESERVE: the worst case itself encodes
+    let mut p = worst_case(0);
+    assert!(encode_lb_read_plan(&p, 1).is_ok());
+    p.tags.push(TagEntry {
+        key: vec![0xF4, 0x8F, 0xBF, 0xBF],
+        value: vec![],
+    });
+    assert!(encode_lb_read_plan(&p, 1).is_err());
+    let mut p = worst_case(0);
+    p.tags[9].key.extend_from_slice("\u{10009}".as_bytes());
+    assert!(encode_lb_read_plan(&p, 1).is_err());
+    let mut p = worst_case(0);
+    p.tags[1].key = p.tags[0].key.clone();
+    assert!(encode_lb_read_plan(&p, 1).is_err());
 }
 
 #[test]

@@ -229,6 +229,74 @@ impl core::fmt::Debug for CreatedPrincipalCredential {
     }
 }
 
+/// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
+/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire only, the token's 280-character
+/// text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
+pub struct WriterLockGranted {
+    state: &'static str,
+    fencing_counter: u64,
+    namespace_epoch: u64,
+    heartbeat_seq: u64,
+    token: Option<zeroize::Zeroizing<String>>,
+}
+
+impl WriterLockGranted {
+    /// The values as storage returned them; `state` is `"active"` or `"released"`.
+    pub fn new(
+        state: &'static str,
+        fencing_counter: u64,
+        namespace_epoch: u64,
+        heartbeat_seq: u64,
+        token: Option<zeroize::Zeroizing<String>>,
+    ) -> Self {
+        Self {
+            state,
+            fencing_counter,
+            namespace_epoch,
+            heartbeat_seq,
+            token,
+        }
+    }
+
+    /// `"active"` or `"released"`.
+    pub fn state(&self) -> &'static str {
+        self.state
+    }
+
+    /// The lock's fencing counter.
+    pub fn fencing_counter(&self) -> u64 {
+        self.fencing_counter
+    }
+
+    /// The namespace epoch the lock was acquired under.
+    pub fn namespace_epoch(&self) -> u64 {
+        self.namespace_epoch
+    }
+
+    /// The accepted heartbeats so far.
+    pub fn heartbeat_seq(&self) -> u64 {
+        self.heartbeat_seq
+    }
+
+    /// The token's text form (acquire only); rendered only into the one 2xx body.
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref().map(String::as_str)
+    }
+}
+
+impl core::fmt::Debug for WriterLockGranted {
+    // SEAM-06 INV-LK-40: a lock token never reaches Debug output, so never a log
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockGranted")
+            .field("state", &self.state)
+            .field("fencing_counter", &self.fencing_counter)
+            .field("namespace_epoch", &self.namespace_epoch)
+            .field("heartbeat_seq", &self.heartbeat_seq)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
 /// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
 /// fallback.
@@ -254,8 +322,27 @@ pub enum SuccessOutcome<'a> {
         /// The new principal and its first credential.
         created: &'a CreatedPrincipalCredential,
     },
+    /// The three S4.6 writer-lock operations (58-60; pilot, SEAM-07 text owed in the docs PR): `200` with the
+    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's carries the lock token.
+    WriterLock {
+        /// The lock's state after the operation.
+        result: &'a WriterLockGranted,
+    },
     /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
     PutBucketPolicy,
+    /// `PutBucketVersioning` (S4.6 slice 1): `200` with no body, as S3 answers. Only after the version-lifecycle
+    /// provider admitted the change and storage committed it.
+    PutBucketVersioning,
+    /// `CreateDestinationGrant` (WP-D2-05 task 2 PR-2, operation 56; pilot, SEAM-07 text owed in nv-stx's docs PR):
+    /// `200` with the `CreateDestinationGrantResult` document naming the storage-minted grant. Only after storage
+    /// committed the grant.
+    CreateDestinationGrant {
+        /// The grant's canonical SEAM-02 text (`gt_` and 26 base32 characters).
+        grant_id: &'a str,
+    },
+    /// `RevokeDestinationGrant` (WP-D2-05 task 2 PR-2, operation 57): `204` with no body, also for a grant already
+    /// revoked.
+    RevokeDestinationGrant,
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.
@@ -292,6 +379,8 @@ pub enum SuccessOutcome<'a> {
         range: Option<ContentRange>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The object's bytes, or the range's.
         body: Vec<u8>,
     },
@@ -307,14 +396,29 @@ pub enum SuccessOutcome<'a> {
         version_id: Option<&'a [u8]>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The object's logical length in bytes.
         content_length: u64,
     },
-    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document whose `TagSet` is empty. No version holds tags
-    /// yet: a PUT or COPY that would store any (`x-amz-tagging`, a `REPLACE` tagging directive) is refused 501, and
-    /// PutObjectTagging is not served, so every version's tag set is empty.
+    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document holding the resolved version's stored tag set
+    /// (empty for an untagged version). A PutObject stores its `x-amz-tagging`; a COPY carries the source's set.
     GetObjectTagging {
         /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+        /// The stored tags, `(key, value)`, in stored (ascending key) order.
+        tags: &'a [(&'a [u8], &'a [u8])],
+    },
+    /// `PutObjectTagging` (S4.6 tagging slice 2): `200` with no body, once the current version's new tag set is
+    /// committed.
+    PutObjectTagging {
+        /// The public version ID of the version tagged; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
+    /// `DeleteObjectTagging` (S4.6 tagging slice 2): `204` with no body, once the current version's tag set is removed
+    /// (also when it had none).
+    DeleteObjectTagging {
+        /// The public version ID of the version untagged; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
     },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
@@ -371,6 +475,8 @@ pub enum SuccessOutcome<'a> {
         range: Option<ContentRange>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The bytes the body will carry: the object's length, or the range's.
         content_length: u64,
     },
@@ -706,7 +812,12 @@ impl ErrorTarget {
             | S3OperationId::GetBucketLifecycleConfiguration
             | S3OperationId::DeleteBucketLifecycle
             | S3OperationId::PutBucketNotificationConfiguration
-            | S3OperationId::GetBucketNotificationConfiguration => S3Resource::Bucket,
+            | S3OperationId::GetBucketNotificationConfiguration
+            // WP-D2-05 task 2 PR-2: a grant is created on its bucket
+            | S3OperationId::CreateDestinationGrant => S3Resource::Bucket,
+            // WP-D2-05 task 2 PR-2: a revoke names a grant, so an absent one (or another bucket's, concealed alike) is
+            // `NoSuchKey`, never a hint that the bucket exists
+            S3OperationId::RevokeDestinationGrant => S3Resource::Object,
             S3OperationId::GetObject | S3OperationId::HeadObject if self.version_selected => {
                 S3Resource::Version
             }
@@ -718,7 +829,11 @@ impl ErrorTarget {
             | S3OperationId::GetObjectTagging
             | S3OperationId::PutObjectTagging
             | S3OperationId::DeleteObjectTagging
-            | S3OperationId::CreateMultipartUpload => S3Resource::Object,
+            | S3OperationId::CreateMultipartUpload
+            // S4.6 writer locks: a lock is on the object key, including a key not yet created (SEAM-06 §3.5)
+            | S3OperationId::WriterLockAcquire
+            | S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease => S3Resource::Object,
             S3OperationId::UploadPart
             | S3OperationId::UploadPartCopy
             | S3OperationId::CompleteMultipartUpload

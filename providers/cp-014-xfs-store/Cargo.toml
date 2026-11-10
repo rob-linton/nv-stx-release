@@ -50,6 +50,9 @@ bed-plain-dir = []
 # D36 WP-D0-15 task 6: the torn-tail and fdatasync fault points (src/failpoints.rs). A `failpoint*` feature makes the
 # build development_only (nv-stx-package::assemble::is_development_only).
 failpoints = []
+# Option (A) (small-put-parity.md): the segment scan keeps each record's OBJECT_META TLV, so the committed objects
+# can be listed from the blocks (`XfsStore::scan_object_meta_blocking`). Enabled by nv-stx-storage's data path.
+object-meta = ["nv-stx-format/object-meta"]
 
 [[example]]
 name = "xfs-durability-probe"

@@ -504,7 +504,7 @@ fn session_with(
     let files: crate::config::IdentityFiles =
         serde_json::from_value(identity["files"].clone()).unwrap();
     let topology: crate::config::TopologyValues = serde_json::from_value(topology).unwrap();
-    let ident = match crate::acceptor::BedIdentity::load(&files) {
+    let ident = match crate::acceptor::Identity::load(&files) {
         Ok(i) => i,
         Err(e) => {
             assert!(
@@ -746,4 +746,153 @@ fn deny_a_hello_instance_naming_the_assigned_node_never_stands_in_for_the_decisi
     assert_eq!(r.status, RpcStatus::Failed.to_wire());
     assert_eq!(code(&r), Some(auz::AUZ_SERVICE_NOT_ASSIGNED.get()));
     assert!(r.body.is_none());
+}
+
+/// BENCH CEILING ONLY: the META host's read barrier, through `MetaServe::serve_meta` over the real adapter.
+#[cfg(feature = "bed-config-source")]
+mod bench {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use crate::acceptor::MetaFailure;
+    use crate::exec::bench_ack::{BenchAck, meta_bucket};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method;
+
+    fn lb() -> ServiceInstanceRef {
+        ServiceInstanceRef {
+            node: NodeId::from_bytes(ASSIGNED).unwrap(),
+            role: ServiceRole::Lb,
+        }
+    }
+
+    /// DENY: a ResolveRead (a GET or HEAD) of a bucket with a background publication is not served until it finishes,
+    /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
+    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile, and the ResolveRead is
+    /// served (by the adapter, whatever it answers) once the publication finished.
+    #[test]
+    fn a_resolve_read_waits_for_the_buckets_background_publication() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let ack = Arc::new(BenchAck::default());
+        h.set_bench(Arc::clone(&ack));
+        let body = resolve_absent();
+        let b = meta_bucket(method::RESOLVE_READ, &body).expect("a ResolveRead names its bucket");
+        assert_eq!(b, BucketId::from_bytes([0x42; 16]).unwrap());
+        let t = ack.admit(b, b"no/such/key").unwrap();
+        // DENY: the budget runs out behind the barrier
+        match h.serve_meta(
+            &lb(),
+            method::RESOLVE_READ,
+            &body,
+            Duration::from_millis(50),
+        ) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served behind the barrier (ok: {})", other.is_ok()),
+        }
+        // PRESERVE: another method is not held
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let call = s.spawn(|| {
+                let r = h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                r
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "the ResolveRead went ahead of the publication"
+            );
+            ack.finish(&t);
+            // served by the adapter now: an absent key is its authoritative absence (as in the refusal-class test)
+            match call.join().unwrap() {
+                Err(MetaFailure::Failed(e)) => {
+                    assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+                }
+                other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+            }
+        });
+    }
+
+    /// T6, the read gate (small-put-parity-replay.md R4). DENY: with the arm (A) on, a ResolveRead (GET, HEAD) is
+    /// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` until the crash replay finished, though no publication is
+    /// pending (after a restart there never is one), and a method that reads no object (LookupCredential) is served.
+    /// PRESERVE: once the replay is marked finished, the same ResolveRead reaches the adapter.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn t6_no_meta_read_is_served_before_the_crash_replay_finished() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+        h.set_bench(Arc::clone(&ack));
+        let body = resolve_absent();
+        assert!(ack.replay_pending());
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served before the replay (ok: {})", other.is_ok()),
+        }
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        ack.mark_replayed();
+        assert!(!ack.replay_pending());
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+    }
+
+    /// Review M1 raised to HIGH (XO): the read gate holds with `object_meta_one_sync` OFF (no bench state at all), since
+    /// a crash with it on may have left answered PUTs only the start's replay publishes. DENY: before the replay
+    /// finished a ResolveRead is refused (retryable `MD_AUTHORITY_UNAVAILABLE`); a method that reads no object is
+    /// served. PRESERVE: once the exec host's replay sets the gate, the ResolveRead reaches the adapter.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn with_the_switch_off_no_object_read_is_served_before_the_start_replay_finished() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let replayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        h.set_replay_gate(Arc::clone(&replayed));
+        let body = resolve_absent();
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served before the replay (ok: {})", other.is_ok()),
+        }
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        replayed.store(true, std::sync::atomic::Ordering::Release);
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+    }
 }

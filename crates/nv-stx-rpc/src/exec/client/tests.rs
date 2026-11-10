@@ -66,6 +66,7 @@ fn accepted_put() -> Accepted {
         head: None,
         payload_bind: token(),
         served_inline: false,
+        first_granted_seq: 0,
     }
 }
 
@@ -83,6 +84,7 @@ fn accepted_read(h: &ResolvedHead) -> Accepted {
         }),
         payload_bind: token(),
         served_inline: false,
+        first_granted_seq: 0,
     }
 }
 
@@ -848,4 +850,82 @@ fn terminal_states_refuse_everything() {
     assert!(op.reserve().is_err());
     assert!(op.client_abort().is_err());
     assert!(op.on_accepted(&accepted_put()).is_err());
+}
+
+/// D36 (c), feature bit 20. PRESERVE: a PUT that declared k = 2 posts windows 0 and 1 before `Accepted`, and an
+/// `Accepted` naming `first_granted_seq` 2 with grants from 2 streams the rest from offset 10 on; with k = 0 (bitless)
+/// nothing posts before `Accepted` and an `Accepted` naming 0 is unchanged. DENY: a third early window; an `Accepted`
+/// naming another k, or granting a sequence below k; early windows on a part; a rejection or a dispatch timeout after
+/// an early window takes no alternate (the windows are never resent).
+#[test]
+fn early_windows_post_before_accepted_and_accepted_names_k() {
+    let early_accepted = |k: u32, first: u32| Accepted {
+        first_granted_seq: k,
+        windows: vec![WindowGrantEntry {
+            window_seq: first,
+            remote_window: vec![],
+        }],
+        ..accepted_put()
+    };
+    let mut op = dispatched_put();
+    op.early_windows(2).expect("k = 2");
+    op.window_posted(0, 4).expect("early w0");
+    op.window_posted(4, 6).expect("early w1");
+    assert!(
+        op.window_posted(10, 1).is_err(),
+        "a third window before Accepted"
+    );
+    let mut other_k = op.clone();
+    assert!(
+        other_k.on_accepted(&early_accepted(1, 2)).is_err(),
+        "k mismatch"
+    );
+    let mut low_grant = op.clone();
+    assert!(
+        low_grant.on_accepted(&early_accepted(2, 1)).is_err(),
+        "a grant below k"
+    );
+    assert_eq!(op.on_accepted(&early_accepted(2, 2)), Ok(Step::Continue));
+    op.window_posted(10, 5).expect("after Accepted");
+    assert_eq!(op.bytes(), 15);
+
+    // bitless: unchanged
+    let mut plain = dispatched_put();
+    assert!(
+        plain.window_posted(0, 4).is_err(),
+        "no window before Accepted"
+    );
+    let mut named = plain.clone();
+    assert!(named.on_accepted(&early_accepted(2, 2)).is_err(), "k = 0");
+    assert_eq!(plain.on_accepted(&accepted_put()), Ok(Step::Continue));
+
+    // a part never posts early
+    let mut part = Operation::part(scope(), vec![0x99; 16], 1);
+    assert!(part.early_windows(1).is_err());
+    assert!(
+        dispatched_put()
+            .early_windows(crate::hello::MAX_EARLY_WINDOWS + 1)
+            .is_err()
+    );
+
+    // no alternate after an early window
+    let mut refused = dispatched_put();
+    refused.early_windows(1).expect("k");
+    refused.window_posted(0, 4).expect("w0");
+    assert_eq!(
+        refused.rejected_before_accepted(RpcStatus::StaleGeneration),
+        Ok(Step::Fail(Failure::Status(RpcStatus::StaleGeneration)))
+    );
+    let mut timed_out = dispatched_put();
+    timed_out.early_windows(1).expect("k");
+    timed_out.window_posted(0, 4).expect("w0");
+    let (_, step) = timed_out.dispatch_timeout().expect("timeout");
+    assert_eq!(step, Step::Fail(Failure::Deadline));
+    // ...but a declared k with nothing posted yet keeps the single alternate
+    let mut unposted = dispatched_put();
+    unposted.early_windows(1).expect("k");
+    assert_eq!(
+        unposted.rejected_before_accepted(RpcStatus::StaleGeneration),
+        Ok(Step::Reselect)
+    );
 }

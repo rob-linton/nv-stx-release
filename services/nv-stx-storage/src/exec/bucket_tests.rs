@@ -54,6 +54,8 @@ fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> 
                 raw(BUCKET).to_vec()
             },
             document: vec![],
+            release_digest: vec![],
+            grant_id: vec![],
         })),
     });
     wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)

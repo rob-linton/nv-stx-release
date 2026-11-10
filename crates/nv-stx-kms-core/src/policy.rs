@@ -390,6 +390,10 @@ pub trait StateView {
     fn is_restore_target(&self, scope: &NamespaceScope, recipient: &Recipient) -> bool;
     /// A bucket encryption profile, looked up **only within `scope`** (row 5 for pool batches).
     fn bep(&self, scope: &NamespaceScope, bep: BucketEncryptionProfileId) -> Option<BepView>;
+    /// Whether any read of this view failed (storage I/O, a value that does not open or decode). Sticky: once a read
+    /// faults the view stays faulted. [`decide_lease`] reads it after every other read and refuses the whole entry
+    /// when it is set, whatever the other answers were; there is no default, so every view must say.
+    fn read_fault(&self) -> bool;
 }
 
 /// The step that refused (SEAM-22 §3.10 row numbers in the variant docs).
@@ -421,6 +425,8 @@ pub enum DenyRow {
     AuditReserve,
     /// Pool batch count outside `1..=min(256, pool.max_batch)`.
     PoolBatch,
+    /// A state read failed while deciding (`KMS_STATE_CORRUPT`): the entry is refused whatever the rows said.
+    StateFault,
 }
 
 /// Why a proposal was refused.
@@ -575,10 +581,31 @@ const WRITE_CLASS: KeyOps = KeyOps::WRAP
     .union(KeyOps::MAC)
     .union(KeyOps::FINGERPRINT);
 
+/// The refusal of an entry decided over a view whose reads faulted: `UNAVAILABLE` with `KMS_STATE_CORRUPT`
+/// (SEAM-22 §6: integrity failure in the store, member quarantined, `reselect`).
+pub const STATE_FAULT_DENIAL: (KeyStatus, DenyDetail) = (
+    KeyStatus::Unavailable,
+    DenyDetail {
+        row: DenyRow::StateFault,
+        code: Some("KMS_STATE_CORRUPT"),
+    },
+);
+
 /// Decides an `IssueLease` entry at apply time (SEAM-22 §3.10). Pure: the same view and proposal give the same
 /// decision on every member.
+///
+/// A view whose reads faulted ([`StateView::read_fault`]) always yields [`STATE_FAULT_DENIAL`], so a caller never
+/// has to check the view itself before committing a grant.
 pub fn decide_lease<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> LeaseDecision {
-    match decide(view, p) {
+    let decided = decide(view, p);
+    // SEAM-22 INV-KMS-05: a decision over state that could not be read passed no check. The fault is read after
+    // every other read of this decision, and it overrides a grant, an unwrap or a rewrap as well as a refusal, so a
+    // read that faulted (a lease that looked absent, a revocation sequence that could not be read) never grants.
+    if view.read_fault() {
+        let (status, detail) = STATE_FAULT_DENIAL;
+        return LeaseDecision::Denied(status, detail);
+    }
+    match decided {
         Ok(granted) => granted,
         Err((status, detail)) => LeaseDecision::Denied(status, detail),
     }

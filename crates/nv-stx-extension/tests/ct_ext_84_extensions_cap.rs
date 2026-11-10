@@ -436,6 +436,9 @@ fn same_as_prost_result(name: &str, b: &[u8]) {
                 (Some(Some(R::Decision(d))), Some(Some(recv::ResultView::Decision(x)))) => {
                     assert_eq!((d.kind, d.reason.as_str()), (x.kind, x.reason), "{name}");
                 }
+                (Some(Some(R::Prepublish(p))), Some(Some(recv::ResultView::PrePublish(x)))) => {
+                    assert_eq!(p.metadata.len(), x.entries, "{name}");
+                }
                 (Some(Some(R::Error(e))), Some(Some(recv::ResultView::Error(x)))) => {
                     assert_eq!(
                         (e.code.as_str(), e.detail.as_str()),
@@ -633,7 +636,51 @@ fn ct_ext_84_the_reader_reads_as_prost_does() {
     let outcome = |inner: Vec<u8>| [vec![0x0A, u8::try_from(inner.len()).unwrap()], inner].concat();
     let decision = |body: Vec<u8>| [vec![0x0A, u8::try_from(body.len()).unwrap()], body].concat();
     let error = |body: Vec<u8>| [vec![0x7A, u8::try_from(body.len()).unwrap()], body].concat();
+    // HookResult field 3 (WP-D2-02 slice 1) and one MetadataProposal entry inside it
+    let prepublish = |body: Vec<u8>| [vec![0x1A, u8::try_from(body.len()).unwrap()], body].concat();
+    let entry = |name: &[u8], value: &[u8]| {
+        let body = [
+            vec![0x0A, u8::try_from(name.len()).unwrap()],
+            name.to_vec(),
+            vec![0x12, u8::try_from(value.len()).unwrap()],
+            value.to_vec(),
+        ]
+        .concat();
+        [vec![0x0A, u8::try_from(body.len()).unwrap()], body].concat()
+    };
     let results: Vec<(&str, Vec<u8>)> = vec![
+        ("prepublish", outcome(prepublish(entry(b"k", b"v")))),
+        ("empty prepublish", outcome(prepublish(vec![]))),
+        (
+            "prepublish merged within one outcome",
+            outcome(
+                [
+                    prepublish(entry(b"a", b"1")),
+                    prepublish([entry(b"b", b"2"), entry(b"b", b"3")].concat()),
+                ]
+                .concat(),
+            ),
+        ),
+        (
+            "decision replaced by a prepublish",
+            outcome([decision(d(2, b"r")), prepublish(entry(b"k", b"v"))].concat()),
+        ),
+        (
+            "prepublish replaced by a decision",
+            outcome([prepublish(entry(b"k", b"v")), decision(d(2, b"r"))].concat()),
+        ),
+        (
+            "unknown field in a proposal",
+            outcome(prepublish([entry(b"k", b"v"), vec![0x10, 0x01]].concat())),
+        ),
+        (
+            "proposal value not UTF-8",
+            outcome(prepublish(entry(b"k", &[0xFF]))),
+        ),
+        (
+            "proposal, wrong wire type",
+            outcome(prepublish(vec![0x08, 0x01])),
+        ),
         ("deny", outcome(decision(d(2, b"r")))),
         ("empty", vec![]),
         ("outcome without a result", outcome(vec![])),

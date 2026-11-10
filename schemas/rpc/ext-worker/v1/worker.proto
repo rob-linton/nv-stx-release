@@ -82,10 +82,24 @@ message CommittedInput {
   map<string, string> user_metadata = 5;
 }
 
+// What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before
+// the commit transaction): its identity in its bucket, its length and its request metadata. No body handle (the hook's
+// byte access is none, INV-EXT-32). The candidate's validation receipts (§3.9 "Candidate + validation receipts")
+// arrive with WP-D2-03 as a later field. The answer is `PrePublish`, a `Decision` (DENY or INDETERMINATE) or a
+// `WorkerError`.
+message CandidateInput {
+  string bucket = 1;
+  string key = 2;
+  uint64 size = 3;
+  string content_type = 4;
+  map<string, string> user_metadata = 5;
+}
+
 message HookInput {
   oneof input {
     MetadataInput metadata = 1;
     CommittedInput committed = 2;
+    CandidateInput candidate = 3;
   }
 }
 

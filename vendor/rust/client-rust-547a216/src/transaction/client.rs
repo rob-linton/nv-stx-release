@@ -289,6 +289,12 @@ impl Client {
         Ok(res)
     }
 
+    /// Resolves every lock in `range` whose transaction started at or before `safepoint`.
+    ///
+    /// nv-stx patch 0007: this forces resolution whatever a lock's TTL (`CheckTxnStatus` with `current_ts` = max and
+    /// `rollback_if_not_exist`, `PessimisticRollback` for every pessimistic lock, as client-go's `BatchResolveLocks`):
+    /// it rolls back running transactions. That is GC semantics, safe only below a GC safepoint, or for locks whose
+    /// owner is provably dead (nv-stx's bench-only feature). `resolved_locks` counts the locks removed.
     pub async fn cleanup_locks(
         &self,
         range: impl Into<BoundRange>,

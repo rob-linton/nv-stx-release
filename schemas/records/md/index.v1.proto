@@ -1,0 +1,47 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6.5 / §3.11 (S4.2 slice (d)): the value bodies v1 of the typed-index families, IndexDefinition `0x51`
+// (`schema_id` 0x031C, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32`, and IndexEntry `0x50`
+// (`schema_id` 0x031D, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32, typed_value, key:esc,
+// generation:id128`. (0x0318/0x0319 are PluginBinding's, 0x031A is DeploymentDescriptor's, 0x031B RecordOwner's.) Decode rules R1, R2 and
+// R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header, never in a body
+// (INV-MD-05). Field numbers are never reused.
+//
+// The built-in index (XO ruling of 8 November 2026): SystemField content_type (system_field 1), field_id 1, value_type
+// 0x06 (utf8), required = false. Its entries are written by an outbox consumer, not by the publication transaction, so
+// its answers carry the watermark below (INV-MD-28: a non-required index exposes its state and watermark, never a
+// false-complete result).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x031C, family 0x51.
+message IndexDefinition {
+  bytes bucket_id = 1;               // BucketId, 16 B, never all-zero; equal to the key's bucket_id
+  uint32 field_id = 2;               // >= 1; equal to the key's field_id
+  uint32 source_kind = 3;            // 1 SystemField, 2 UserMetadata, 3 RichPath
+  uint32 system_field = 4;           // SystemField: 1 content_type; present exactly with source_kind 1
+  string user_metadata_name = 5;     // UserMetadata: 1..=128 B; present exactly with source_kind 2
+  bytes rich_path = 6;               // RichPath: 1..=1024 B; present exactly with source_kind 3
+  uint32 value_type = 7;             // the §3.4.2 typed-value tag, 0x01..=0x07
+  bool required = 8;                 // true: entries written in the publication transaction (no v1 writer)
+  uint32 state = 9;                  // 1 Building, 2 Ready, 3 Failed, 4 Dropping
+  uint64 definition_generation = 10; // >= 1
+  IndexWatermark watermark = 11;     // required when state is Ready; absent or present otherwise
+  string failure_reason = 12;        // 1..=256 B exactly when state is Failed
+  bytes backfill_after = 13;         // the backfill's resume, the last object key indexed: 1..=1024 B, only when
+                                     // state is Building (absent = start at the bucket's first key); Ready clears it
+}
+
+// Where an index's entries are complete up to (§3.11 `IndexWatermark`): every outbox event of the namespace at or
+// below `frontier` (§3.12 Frontier v1, partition 0 first) is reflected, as of TiKV timestamp `snapshot_ts`.
+message IndexWatermark {
+  uint64 snapshot_ts = 1;            // >= 1
+  repeated uint64 frontier = 2;      // the last outbox commit_order applied per partition; 1..=256 entries (P)
+}
+
+// 0x031D, family 0x50: header only in v1 (the key is the whole entry); the projection of up to 8 small fields
+// (§3.6.5) arrives as an append-only addition.
+message IndexEntry {
+}
