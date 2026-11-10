@@ -394,6 +394,10 @@ requested by SEAM-18 0.10 §13).
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
   when their operation names are written. Until then they are not compiled rows, and S4c-2 serves none of them.
 
+  [PROPOSED] (#1321, lane nv-stx3) The finding above is closed: code 22 `core.enable` is the `action` of the
+  `dep.core.enabled` event as built (it was 1, which is `unrouted`; `ACTION_CORE_ENABLE`,
+  `services/nv-stx-agent/src/mgmt/core_audit.rs`, with a test that pins it). The next free code is 25.
+
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
 `/v1/system/upgrades`, `/v1/system/enrollment-claims`, `/v1/system/console-bindings`, `/local/v1/` are
@@ -609,6 +613,12 @@ SEAM-20 §3.21 document model (§3.8), defined in `nv-stx-errors` and re-exporte
 
 Response types tolerate unknown members on read, so an older client reads a newer server's additive members (§5
 "Response schemas"). Servers never emit a member outside the resource's schema. [PROPOSED]
+
+[PROPOSED] (#1321, lane nv-stx3) As built, the response views of `nv-stx-mgmt-api`'s `trust`, `ownership` and
+`topology` modules ignore unknown members at every nesting level, and each view pins the members it emits
+(`MEMBERS` consts). Request types keep `deny_unknown_fields`, and the trust `PUT` body is still parsed strictly by
+`TrustPolicy::from_json`. The `FeatureStatus` (§3.11) and `NodeConfigView` (§3.22) decoders still refuse unknown
+members.
 
 Rules:
 
@@ -1311,8 +1321,8 @@ agent unit's service state, read over its existing operator session, and on a co
     {"role": "kms", "assigned": false, "ready": false}
   ],
   "features": [
-    {"feature_id": "API-B24", "state": "implemented-unqualified"},
-    {"feature_id": "API-B04", "state": "unavailable", "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]}
+    {"feature_id": "API-B24", "state": "implemented-unqualified", "stage": "M0"},
+    {"feature_id": "API-B04", "state": "unavailable", "stage": "M1", "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]}
   ],
   "installed_count": 0,
   "admission": {"production_eligible": false, "reason": "not_admitted", "source": "nv-stx-verifier"},
@@ -1358,6 +1368,29 @@ pub struct FeatureStatus {
     pub source: Option<String>, pub observed_at: Option<Rfc3339Millis>, // freshness for live state (ADMIN §9.7 L360)
 }
 ```
+
+[PROPOSED] (#1345, lane nv-stx3; rulings S4-R1..R7) **`FeatureStatus` as built** (`nv_stx_mgmt_api::discovery`):
+- **Members.** `feature_id`, `state`, `stage` (the manifest's), `code` (`Option<UnavailableCode>`) and `missing`.
+  `observed_versions`, `source` and `observed_at` are not built yet.
+- **`code`.** One of `feature_not_installed`, `provider_unavailable`, `dependency_unavailable` and
+  `authority_unavailable`. The last is cluster authority only and is never produced at node authority.
+- **`missing`.** Each entry is a `MissingDependency`: `{"provider_role": ProviderRole}` (§3.2's roles, snake_case)
+  or `{"dependency": HostDependency}`. The only `HostDependency` is `packages_store`, behind the five
+  `system.plugin_packages.uploads.*` operations and `system.trust.update`.
+- **Consistency (R1).** `state` is `unavailable` exactly when `code` is present, and exactly when `missing` is
+  non-empty. The decoder and the producer's `check()` both enforce it.
+- **Precedence (R5).** `code` is the first cause in the order `feature_not_installed`, `provider_unavailable`,
+  `dependency_unavailable`. `missing` lists every cause, roles first. `unavailable` overrides `planned` and
+  `implemented-unqualified`.
+- **Served document (R6).** An `unavailable` feature's operations stay in the served OpenAPI document. Only
+  `planned` features and `Reserved` rows are dropped.
+
+[PROPOSED] (#1356, lane nv-stx3) **`VerificationPolicyView` JSON** in `GET /v1/system/config` (§3.22) is an object
+tagged by `mode`: `{"mode":"production_signed"}` or `{"mode":"development_unsigned_allowed","development_epoch":"<decimal>"}`.
+`development_epoch` is a canonical decimal string of at least 1 and appears only with `development_unsigned_allowed`.
+Unknown members are refused. The agent's development-mode status (`DevelopmentModeView`, §3.18.3) still carries
+`verification_policy` as a bare string (`"production_signed"` | `"development_unsigned_allowed"`), as the example
+above does; the two forms are not reconciled yet.
 
 #### 3.11.1 Footprint fields
 
@@ -1461,6 +1494,21 @@ unsupported; installed services with missing dependencies report unavailable (PC
 [PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.12, Node group:** `/roles` is served as `system.nodes.roles.list` and `/services` as `system.nodes.services.list`. Both are self only and need node.admin (S6-R11). (#1591, WP-D3-21 slice 3) The empty host's `/services` list has six entries: `nv-stx-agent`, `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-provider@cp-023` and, sixth, `nv-stx-provider@cp-020` (unit `nv-stx-provider@cp-020.service`). Each provider entry takes its state from its own supervisor only (CP-023's session, CP-020's management session), `not_installed` when node.toml does not host it, so one provider down fails only its own entry (INV-MGT-06; SEAM-19 §3.10).
 
 [PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.12, Trust:** `GET /v1/system/trust` at node authority is served as `system.trust.get`, with node.admin and the trimmed v1 `TrustView`: it shows the verifier's own policy; KeyView carries fingerprints, never key bytes; `source` is operator, builtin or none; `ETag` is the generation. The record `0x8011` and the `PUT` follow in the next slice (S6-R20).
+
+[PROPOSED] (#1328, lane nv-stx3) **SEAM-17 §3.12, Evidence: the audit read window.** `GET /v1/system/audit` reads
+only its page window: it asks the store for `page_size` + 1 records above the cursor's position
+(`JournalBootstrapStore::audit_records`), never the whole history.
+- **Locks.** The store's locks are held only briefly: to check that the journal is settled, to list the `audit-`
+  files that can hold a record above the position (with the list's generation), and to copy at most that many live
+  records. The files are read outside the locks, so a writer never waits for the history.
+- **Recheck.** The locks are then taken again: the journal must still be settled and the list's generation
+  unchanged.
+- **Retry.** A listed file that vanished, was renamed or is unreadable, or a list that changed, means one retry from
+  the start. A second miss is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never a short or empty page.
+- **Unchanged.** The page, `next_cursor` and unreadable items are as before.
+- **OpenAPI.** A row with `RouteSpec.page_bounds` declares the `page_size` (integer, minimum, maximum and default
+  from its bounds) and `cursor` query parameters in the generated document (§3.5); `system.audit.list` declares
+  1..=500, default 100.
 
 ### 3.13 Host installation journal
 
@@ -3097,6 +3145,29 @@ pub struct NodeDesiredConfig {
 | `POST /v1/system/config/validate` | Body: candidate; returns field errors and a redacted diff against the current desired document; no side effects |
 | `POST /v1/system/config/apply` | `If-Match` on the current generation, `Idempotency-Key`; persists (`NodeDesiredConfig`, SEAM-19 journal type `0x8081`, §3.13.1), then converges sections through the supervisor channel (`ApplyConfig`); returns `Convergence` or an operation |
 
+[PROPOSED] (#1356, lane nv-stx3; rulings S5c-R1..R7) **`GET /v1/system/config` as built** (`system.config.get`,
+`Builtin`, node authority only, not channel-delegable, feature API-B24; view `NodeConfigView` v1 in
+`nv_stx_mgmt_api::config`).
+- **Access.** An unrestricted `node.admin` session. No session gets 401 `AUZ_TOKEN_INVALID`, and the restricted
+  claim session gets 403 `AUZ_DENIED`, as for footprint.
+- **Body.** Exactly these members: `node_id`, `authority_scope` (`node`), `generation`, `desired`, `development`,
+  `verification_policy` and `footprint`. `sections[]` and `provider_view[]` are not sent yet.
+  - `development` is the same projection `/v1/readiness` carries (`mode`, `development_epoch`).
+  - `verification_policy` is §3.11's object form, from the package verifier's own admission mode.
+  - `footprint` is exactly the `GET /v1/system/footprint` body. A footprint failure answers the same 503
+    `ERR_DEPENDENCY_UNAVAILABLE`.
+- **`generation` and `desired` while nothing is applied.** `generation` is `"0"` and `desired` is JSON `null`, never
+  `{}`. Until apply persists `NodeDesiredConfig` (`0x8081`), these are the only values the route sends.
+  - The wire type is not SEAM-02's `ConfigGeneration`, which is `NonZeroU64` and cannot hold 0. It is
+    `nv_stx_mgmt_api::config::DesiredGeneration`, a `u64` that admits 0 (`NO_DESIRED_GENERATION`), carried as a
+    canonical decimal string (`"05"`, `"-1"` and a JSON number are refused).
+  - `desired` decodes from `null` only.
+  - Once apply exists, an unreadable journal must answer 503 `ERR_DEPENDENCY_UNAVAILABLE`, never `"0"`
+    (INV-MGT-04).
+  - Whether `ConfigGeneration` gains a 0 for "none" or the member becomes nullable is still to be decided.
+- **Decoding** is strict: an unknown member is refused.
+- **CLI.** `nv-stxctl config show` prints a key/value table, and the body unchanged with `--output json` (§3.24.2).
+
 A section the node cannot apply (e.g. a role whose provider is absent) is reported in `Convergence.failure`;
 the committed desired generation is never silently reverted [ARCH] (PCFG §4 L95).
 
@@ -3215,6 +3286,39 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 
 [PROPOSED] (#1492 ebd125aed, lane nv-stx) **SEAM-17 §3.24.1:** the verb `me show` (`GET /v1/me`, operation `me.get`; S0.7 WP-M0-07 task 7). The table is the caller's own row of the role matrix, as key/value rows `PRINCIPAL`, `LOGIN`, `AUDIENCE`, `ROLES`, `RESTRICTED`, `SESSION` and `EXPIRES` (`tools/nv-stxctl/src/remote.rs` `me_table`). `CLI_CALLS` carries `me show` → `me.get`.
 
+[PROPOSED] (#1337, lane nv-stx3; rulings S7-R1..R7; OD-MGT-31 (a)) **SEAM-17 §3.24.1, profiles as built**
+(`tools/nv-stxctl/src/profile.rs`).
+- **The file.** `$XDG_CONFIG_HOME/nv-stxctl/config.toml`, else `$HOME/.config/nv-stxctl/config.toml` (an unset or
+  relative XDG variable is ignored). It holds `version = 1`, an optional `default_profile`, and `[profiles.<name>]`
+  tables, `<name>` matching `[a-z0-9][a-z0-9_-]{0,31}`.
+  - **Members.** `authority` (`node`, `console` or `cluster`, required), `endpoint` (an https URL, required),
+    `ca_file` (an absolute path, required for `node`) and `output` (`table` or `json`, optional).
+  - **Strict parsing (R1).** An unknown key, member or version, a bad name, a non-https endpoint, a relative
+    `ca_file` or a key named like a token, secret or password is a usage error. The error names the key, never its
+    value. The file never holds a token.
+- **Selection (R2).** `--profile <name>`, else `default_profile`, else none, which is the flags-only behaviour of
+  before. `--endpoint`, `--ca-file` and `--output` override the profile's values one by one.
+- **The token (R3).** With a profile and no `--token-file`, the token is `$XDG_STATE_HOME/nv-stxctl/<name>.token`,
+  else `$HOME/.local/state/nv-stxctl/<name>.token`. The CLI never writes it.
+  - **File checks.** It must be a regular file (lstat, then open and a same dev/inode check; never a symlink or a
+    FIFO), with no group or other access (0600 or stricter), and owned by the caller. The existing `--token-file`
+    gets the same checks.
+  - **Where it goes.** The profile's token is sent only to the profile's own endpoint under its own CA. An explicit
+    `--endpoint` or `--ca-file` retargets the command, and then no profile token is sent unless `--token-file`
+    names one.
+- **`--authority` (R4).** It defaults to the profile's authority, else `node`. A flag that differs from the
+  profile's is a usage error, because the endpoint fixes the authority on the wire. As merged in #1337, only `node`
+  is served, and `console` and `cluster` are refused before any connection. main has since served `console` (the
+  WP-D1-14 slice stacked on #1337: a `pin` member, required for `console`, in place of `ca_file`), and `cluster` is
+  still refused before any connection.
+- **Local verbs (R5).** `core`, `development`, `trust reprovision` and `node claim|claim-info` refuse `--profile`.
+- **The verbs (R6).** `profile list` (NAME, AUTHORITY, ENDPOINT, DEFAULT) and `profile show [<name>]` (the resolved
+  values and the token path with whether it exists, never the token), with `--output json`.
+- **Exit codes (R7).** Every refusal here is a usage error, exit 2 (SEAM-20 §3.26). No secret is on argv or printed.
+
+[PROPOSED] (#1356, lane nv-stx3) **SEAM-17 §3.24.1:** the verb `config show` (`GET /v1/system/config`, §3.22).
+§3.24.2's `config get` is this verb.
+
 #### 3.24.2 Command groups
 
 | Group | Verbs (examples) | API family |
@@ -3227,7 +3331,7 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
 | `providers` | `list`, `show`, `select`, `replace` | system installations, `N/provider-selections` |
 | `upgrade` | `plan`, `start`, `cancel`, `status` | §3.15, `S/upgrades` |
-| `config` | `get`, `export`, `validate`, `apply` | §3.22 |
+| `config` | `show` (#1356; written `get` before it was built), `export`, `validate`, `apply` | §3.22 |
 | `operations` | `list`, `show`, `cancel`, `wait` | §3.7 |
 | `capabilities`, `health`, `readiness` | `show` | §3.11 |
 | `recovery` | `status`, `login`, `evidence`, `import`, `reinstall-provider`, `resume`, `policy set` | §3.19 |
@@ -3332,6 +3436,12 @@ SDK delivery does not wait for later worker integrations (MKT §9 L304; MKT §16
 codegen excludes them from `nv-stx-management.v1.openapi.json`. Until that codegen change lands (owed, lane nv-stx3),
 they appear there marked LocalOnly; an open residual, #1193 LOW-4.
 
+[PROPOSED] (#1321, lane nv-stx3) The codegen change has landed, closing #1193 LOW-4. `xtask` codegen puts no
+`local_only` row in `nv-stx-management.v1.openapi.json`; on main the only such row is `local.node.claim`
+(`POST /local/v1/node/claim`). The route registry and the coverage manifest keep the row. §3.26 rule 1 still covers
+LocalOnly rows, through a document of their own, and rule 3 requires every LocalOnly row to be absent from the
+network document. The `localRoot` security scheme stays in the document with no operation.
+
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
 
 ### 3.26 API coverage manifest and drift check
@@ -3388,6 +3498,16 @@ Drift check `cargo xtask coverage-check` [PROPOSED] fails when:
 [PROPOSED] (#1193, lane nv-stx3) **§3.26 rule 2:** CLI call sites come from nv-stxctl's CLI_CALLS table. Console call sites are not covered yet.
 
 [PROPOSED] (#1201, lane nv-stx3) **SEAM-17 coverage:** API-B01 carries `system.nodes.get`.
+
+[PROPOSED] (#1345, lane nv-stx3; ruling S4-R2) **§3.26 `owner.provider`.**
+- **The value.** `owner.provider` is `null` or a §3.2 `ProviderRole` in snake_case (API-B04 names `product_admin`).
+- **What it drives.** Discovery lists a feature that names a role even when none of its operations is a registry
+  row. When the role is not installed, its §3.11 member is `unavailable` with `feature_not_installed`; when the role
+  is installed but down, `provider_unavailable`.
+- **An unknown role.** It is a discovery error (`features_of` returns `DiscoveryError`), so
+  `GET /v1/capabilities` answers 500 `ERR_INTERNAL` rather than an incomplete list. A unit test runs discovery over
+  the compiled manifest (API-B04 is `feature_not_installed` on the zero-plugin host). `coverage-manifest.v1.schema.json` (`"provider": string | null`) and `cargo xtask
+  coverage-check` do not check the role yet.
 
 ### 3.27 Defaults and limits
 

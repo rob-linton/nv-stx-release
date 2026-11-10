@@ -1573,12 +1573,27 @@ nv-stx-agent management host, CP-023 routes, the `/dev/v1` PDK namespace and the
 | `request_id` | string | yes | `rq_` text form of `RequestId` (SEAM-02) | [ARCH] (ADMIN §3 L102) |
 | `retry` | object `{class, after_ms?}` | yes | `RetryClass` snake case | [PROPOSED] |
 | `effect` | string | yes | `none` \| `unknown` \| `partial` \| `committed` | [PROPOSED] |
-| `reconcile` | object `{kind, id}` | when `effect = unknown` | Own-scope references only (`operation`, `idempotency`, `upload`, `job`); `commit` is operator-only | [PROPOSED] |
+| `reconcile` | object `{kind, id}` | when `effect = unknown` | Own-scope references only (`operation`, `idempotency`, `upload`, `job`, `request`); `commit` is operator-only | [PROPOSED] |
 | `operation_id` | string | when an async operation is involved | Never grants access to another scope | [ARCH] (MKT §9 L294) |
 | `field_errors` | array ≤ 64 | `validation_failed` | Below | [ARCH] fields (PCFG §4 L93) |
 | `partial` | object | `effect = partial` | `PartialOutcome` summary + cursor | [ARCH] (CPD §3 L111) |
 | `params` | object | optional | Registered params rendered for the audience | [PROPOSED] |
 | `guard`, `origin`, `vendor` | strings | operator audience only | Never for tenant callers | [PROPOSED] |
+
+[PROPOSED] (#1321, lane nv-stx3; SEAM-20 owner ruling, 8 November 2026) **`reconcile.kind` `request`.** The kind
+vocabulary is `operation`, `idempotency`, `upload`, `job`, `commit`, `request`, append-only
+(`ProblemReconcileKind`, `nv_stx_errors::map::problem`; `problem.v1.schema.json`).
+- **What it names:** `id` is the document's own `request_id` (`rq_` text). The reconcile path is the audit trail:
+  the record holding that request ID is present exactly when the batch is durable.
+- **Where it is allowed:** only on a route whose journal batch carries an audit record holding that `request_id`
+  in the same batch. As built: the claim consume, the claim-info renewal and `PUT /v1/system/trust`. Routes whose
+  batch has no such record render no `request` reference. `idempotency` is used only where the batch persisted an
+  idempotency record under the caller's key.
+- **The check:** `Problem::check` refuses a `request` reference whose `id` is not the document's `request_id`, an
+  empty one included (`RequestReconcileNotThisRequest`).
+- **The audit read:** after an unknown outcome the node audit read (`GET /v1/system/audit`) answers 503
+  `ERR_DEPENDENCY_UNAVAILABLE` (retry `backoff`) until the journal settles at restart, never "absent" or a short
+  page.
 
 Field error (one per offending field) [ARCH] identifies stable code, field ID, JSON Pointer, schema digest,
 violated constraint and safe correction information, never echoing credentials, foreign IDs or sensitive
