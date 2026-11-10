@@ -940,6 +940,70 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     assert!(boot_start(&p, CP023.instance));
 }
 
+/// The XO's ruling: revoking a replaced installation that is still `active` is allowed. A (generation 1) on cp-023 is
+/// replaced by B at generation 2, and B becomes current while A's latest record stays `active`. ALLOW: A's revoke is
+/// 202. DENY: A's re-enable is 403 `DEP_ARTIFACT_REVOKED`, with nothing journalled. ALLOW: after a restart, cp-023 (B
+/// current) is in the boot start set, and `instance_revoked` is false.
+#[test]
+fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
+    let d = tmp("install-revoke-replaced");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let b = stage_provider(&d.0, &manifest("b", 6), "nv-stx-fixture", "0.6.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let b_id = install(&h, &admin, "ik_install_replace_0001", &b, "cp-023", "1");
+    drop(helper);
+    let latest = |h: &Arc<ClaimHost>, id: &str| {
+        installs(h)
+            .into_iter()
+            .rev()
+            .find(|r| r.installation_id.to_text() == id)
+            .unwrap()
+    };
+    // A is replaced but still active; B is current at generation 2
+    assert_eq!(latest(&h, &a_id).state, InstallationState::Active);
+    let current = |h: &Arc<ClaimHost>| {
+        crate::mgmt::installations::current_installation(&installs(h), CP023.instance)
+            .map(|(id, g)| (id.to_text(), g))
+    };
+    assert_eq!(current(&h), Some((b_id.clone(), 2)));
+    // ALLOW: the revoke of A
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(latest(&h, &a_id).state, InstallationState::Revoked);
+    // DENY: A's re-enable, nothing journalled
+    let revision = installs(&h)
+        .iter()
+        .filter(|r| r.installation_id.to_text() == a_id)
+        .count();
+    let if_match = format!("\"r{revision}\"");
+    let before = journal_frames(&h).len();
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_enable_0001"),
+        &a_id,
+        Some(if_match.as_str()),
+        &desired("enabled"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (403, "DEP_ARTIFACT_REVOKED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled: {r}");
+    // ALLOW: after a restart B is current, cp-023 is not revoked, and it starts
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    assert_eq!(current(&h), Some((b_id, 2)));
+    assert!(!p.instance_revoked(CP023.instance));
+    assert!(!p.instance_removed(CP023.instance));
+    assert!(boot_start(&p, CP023.instance));
+}
+
 /// [`instance_revoked`] over hand-built records, a pure function with no journal. It reads the current installation's
 /// own latest record, never the instance's newest. DENY: A's latest record is a version-1-shaped `revoked` (no reason),
 /// with a newer installation's `failed` record after it; an instance whose only installation was never active but
