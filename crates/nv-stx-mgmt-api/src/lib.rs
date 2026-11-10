@@ -50,6 +50,8 @@ pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
 pub mod trust;
 pub mod upgrade;
+/// The structured plugin-change warning (SEAM-17 §3.9, INV-MGT-21): the fixed MVP §20 L1456 text.
+pub mod warning;
 
 pub use route::{REGISTRY_VERSION, ROUTES};
 
