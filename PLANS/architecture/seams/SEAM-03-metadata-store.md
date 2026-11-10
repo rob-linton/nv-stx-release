@@ -1415,6 +1415,9 @@ pub trait ReadSnapshot: Send {
     #[doc(hidden)] fn snapshot_version(&self) -> NonZeroU64;                     // implementors only
     fn read_ts(&self) -> ReadTs;                                                 // provided; the only mint
     async fn get<R: SnapshotRecord>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError>;
+    async fn get_many<R: SnapshotRecord>(&mut self, ks: &[R::Key]) -> Result<Vec<Option<Versioned<R>>>, MdError>;
+        // provided: one answer per key in ks order, each what get answers with the same checks; CP-019 answers it in
+        // one batch read (the GET plan's RecordDirectory entries)
     async fn resolve(&mut self, sel: &ObjectSelector) -> Result<VersionRecordView, MdError>;            // provided
     async fn resolve_generation(&mut self, bucket: BucketId, key: &ObjectKey, generation: InternalGenerationId)
         -> Result<VersionRecordView, MdError>;                                                          // provided

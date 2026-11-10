@@ -212,9 +212,18 @@ targeting CompleteMultipartUpload may reach the agreed `max_frame_body`, up to t
 `WINDOW_BODY_MAX`) may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a GET window follows the
 plan's `window_size`; the stream's own check against that `window_size` bounds it further. Every other frame, PUT
 windows and META stay at 65 536. Storage raises `SO_SNDBUF` on every connection, as nv-stx-lb does, and sends GET
-windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64); nv-stx-lb plans `window_size` = 262 144
-(16 event credits per stream × 256 KiB × 32 streams = the SEAM-19 128 MiB relay budget; the plan's
-`initial_window_credits` is 4 and a GET does not use it). Any other frame over 65 536 bytes is
+windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64). nv-stx-lb plans `window_size` = 262 144
+(`PLAN_WINDOW`) for an inline plan, and the session's bound relay slot size (`NVSTX_RELAY_SLOT_KIB`: 1 048 576, the
+default since 9829f9e77, or 262 144) for a relay plan (`plan_window`, the one source of both the plan's `window_size`
+and the stream's own bound). Storage serves a relay GET outside `RELAY_BAND` (1 MiB..=64 MiB) inline, announced in
+`Accepted.served_inline`, in windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64), and nv-stx-lb
+bounds those inline windows by the plan's `window_size`, never by `PLAN_WINDOW` (#1605: bounding them by 262 144
+refused every GET between 256 KiB and 1 MiB or over 64 MiB from 8 November 05:21Z). Per exec session (one stream at a
+time) the lb holds at most 16 event credits × the plan's window of queued GET windows plus its relay pool
+(`POOL_BYTES`, 4 MiB): **20 MiB per session at 1 MiB slots** (8 MiB at 256 KiB), so 640 MiB at the default 32 exec
+sessions (`MAX_EXEC_SESSIONS`) in the worst case of slow clients. The SEAM-19 128 MiB relay budget assumed 256 KiB
+windows without the pool: card memory sizing uses the per-session ceiling. The plan's `initial_window_credits` is 4
+and a GET does not use it. Any other frame over 65 536 bytes is
 `PROTOCOL_VIOLATION`. Both sides check it: the receiver in the session machine
 (`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
 - **Offers:** nv-stx-storage offers the hard cap. nv-stx-lb offers it on exec sessions and 65 536 on META-only sessions.
