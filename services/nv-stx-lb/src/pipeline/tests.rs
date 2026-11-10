@@ -7620,7 +7620,7 @@ fn delete_script(
 /// resolves to a released version, and storage answers each key's `Dispatch` after 3 ms, so the batch takes at least
 /// 3 s against a 1 s request deadline.
 /// ALLOW: `200`, a `DeleteResult` of 1,000 `<Deleted>` entries in document order and no `<Error>`, and storage
-/// received exactly one delete `Dispatch` per key, each key once.
+/// received exactly one delete `Dispatch` per key, each key once, on 1,001 `ReadPolicyState` calls (the bucket hint).
 #[test]
 fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     const KEYS: usize = 1000;
@@ -7734,6 +7734,13 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             .map(|k| k.as_bytes().to_vec())
             .collect::<Vec<_>>(),
         "each key dispatched once"
+    );
+    // nv-stx2's card profile (10 November 2026: two serial policy reads per key): the first entry's reads #1 and #2,
+    // then one read per later entry on the bucket hint
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        KEYS + 1,
+        "ReadPolicyState calls for {KEYS} keys"
     );
     // checked last, so a run of the shared-deadline defect reports its failed keys first
     assert!(
