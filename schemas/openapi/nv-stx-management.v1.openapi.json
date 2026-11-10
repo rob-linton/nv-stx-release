@@ -383,6 +383,32 @@
         },
         "type": "object"
       },
+      "InstallationRemoved": {
+        "additionalProperties": false,
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "prior_state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["removed"], "type": "string" },
+          "state_reason": { "enum": ["release_kept_reclaim_pending"], "type": "string" },
+          "teardown": { "enum": ["drain", "cancel"], "type": "string" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": [
+          "installation_id",
+          "state",
+          "prior_state",
+          "teardown",
+          "state_reason",
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "InstallationView": {
         "additionalProperties": false,
         "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
@@ -392,7 +418,11 @@
             "description": "failed only: the registered SEAM-20 code name that failed it",
             "type": "string"
           },
-          "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
+          "desired_state": {
+            "description": "removed once the installation is removed (S2.2 task 5d-a)",
+            "enum": ["enabled", "disabled", "removed"],
+            "type": "string"
+          },
           "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -400,7 +430,11 @@
             "enum": ["activating", "active", "failed", "removed", "revoked"],
             "type": "string"
           },
-          "state_reason": { "enum": ["pending_unit_edge"], "type": "string" },
+          "state_reason": {
+            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)",
+            "enum": ["pending_unit_edge", "release_kept_reclaim_pending"],
+            "type": "string"
+          },
           "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
         },
         "required": [
@@ -2593,6 +2627,45 @@
       }
     },
     "/v1/system/plugin-installations/{installation_id}": {
+      "delete": {
+        "operationId": "system.plugin_installations.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationRemoved" } }
+            },
+            "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
       "get": {
         "operationId": "system.plugin_installations.get",
         "responses": {

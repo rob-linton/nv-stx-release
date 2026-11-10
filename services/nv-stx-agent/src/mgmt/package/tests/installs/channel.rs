@@ -876,4 +876,5 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
     );
 }
 
+mod removal;
 mod staged;

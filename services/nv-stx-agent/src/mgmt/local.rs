@@ -1642,6 +1642,11 @@ pub(crate) fn problem_body_reconciled(
                             "the digest of a verified core artifact staged on this node".to_owned()
                         }
                         "artifact_kind" => "\"core\"".to_owned(),
+                        // S2.2 task 5d-a: the installation removal's query
+                        "teardown" => {
+                            "at most one teardown=drain or teardown=cancel, nothing else in the query"
+                                .to_owned()
+                        }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()

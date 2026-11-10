@@ -743,3 +743,96 @@ fn a_delegate_refusal_names_only_its_own_installations() {
     assert!(removed_audits(&h).is_empty());
     assert!(tree(&d.0, &provider()).is_dir());
 }
+
+const CORE_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx"}"#;
+
+/// Journals a production-verified `core` artifact staged by `owner`, with its tree and kept manifest.
+fn stage_core(d: &Path, owner: PrincipalId) -> ArtifactDigest {
+    let digest = ArtifactDigest(sha256(CORE_MANIFEST));
+    let h = host(d, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let rec = StagedArtifactRecord {
+        artifact: digest.0,
+        kind: ArtifactKind::Core,
+        name: "nv-stx".to_owned(),
+        version: "0.3.0".to_owned(),
+        mode: Mode::Production,
+        development_epoch: None,
+        signature_status: SignatureCode::Verified,
+        provenance_status: ProvenanceCode::Verified,
+        signers: Vec::new(),
+        builder: None,
+        trust_generation: 1,
+        trust_timestamp_sequence: None,
+        platform_match: vec![PlatformFact::Triple],
+        verified_at_journal_seq: 1,
+        verifier_version: VERIFIER_VERSION.to_owned(),
+        staged_state: StagedState::Staged,
+        upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+        owner,
+        release_id: "core-0.3.0".to_owned(),
+        removal: None,
+    };
+    p.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            staged_rec::RECORD_TYPE,
+            staged_rec::PAYLOAD_VERSION,
+            staged_rec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    let staged_dir = d.join("packages/staged");
+    let bin = staged_dir.join(digest.to_string()).join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("x"), vec![7u8; TREE_FILE_BYTES]).unwrap();
+    staged_manifest::write(&staged_dir, &digest, CORE_MANIFEST, "t").unwrap();
+    digest
+}
+
+/// S2.2 task 5c fix 1 (nv-stx6's ruling 5c-2: the staged removal's group follows the artifact kind, as its upload's
+/// did). DENY: the binding's own `core` artifact under `installations` (even delegated) is `CON_ACTION_NOT_DELEGATED`,
+/// and so is its own plugin under `core_upgrade`; each journals nothing and keeps the tree. ALLOW: the core artifact
+/// under `core_upgrade` is the 204, and the plugin under `installations` too.
+#[test]
+fn a_core_artifact_is_removed_under_core_upgrade_and_any_other_under_installations() {
+    let d = tmp("chan-staged-remove-core");
+    stage_as(&d.0, delegate(BINDING));
+    let core = stage_core(&d.0, delegate(BINDING));
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let before = journal_frames(&h).len();
+    let groups = [ActionGroup::Installations, ActionGroup::CoreUpgrade];
+    let (c_text, plug) = (core.to_string(), plugin().to_string());
+    let out = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let mut out = vec![
+            c.remove_staged(&c_text, Some(DEL_KEY), ActionGroup::Installations)
+                .await,
+            c.remove_staged(&plug, Some(DEL_KEY), ActionGroup::CoreUpgrade)
+                .await,
+        ];
+        out.push(
+            c.remove_staged(&c_text, Some(DEL_KEY), ActionGroup::CoreUpgrade)
+                .await,
+        );
+        out.push(
+            c.remove_staged(
+                &plug,
+                Some("ik_chan_staged_remove_2"),
+                ActionGroup::Installations,
+            )
+            .await,
+        );
+        (c, out)
+    });
+    refused(&out[0], con::CON_ACTION_NOT_DELEGATED);
+    refused(&out[1], con::CON_ACTION_NOT_DELEGATED);
+    for r in &out[2..] {
+        assert_eq!((r.http_status, code(r)), (204, None), "{r:?}");
+    }
+    assert!(!tree(&d.0, &core).exists());
+    assert!(!tree(&d.0, &plugin()).exists());
+    assert!(tree(&d.0, &provider()).is_dir());
+    let removed: Vec<_> = removals(&h).iter().map(|r| r.artifact).collect();
+    assert_eq!(removed, [core.0, plugin().0]);
+    assert_eq!(journal_frames(&h).len(), before + 4);
+}

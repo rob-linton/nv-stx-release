@@ -304,6 +304,7 @@ message AuditDetails {
     ExtInstallationDesired ext_installation_disabled = 524295;        // 0x00080007, SEAM-16 (S2.2 task 5b)
     ExtInstallationDesired ext_installation_enabled = 524296;         // 0x00080008, SEAM-16 (S2.2 task 5b)
     ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
+    ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -627,6 +628,34 @@ message ExtPackageStagedRemoved {
   string package_name = 5;                      // the manifest name, ^[a-z0-9-]{1,64}$
   string package_version = 6;                   // the manifest version, 5..128 chars
   string publisher_key_id = 7;                  // the first admitted signer's key_id, ^[a-z0-9][a-z0-9._-]{0,63}$; empty when unsigned
+}
+
+// An installation's state, the codes of SEAM-19's 0x8032 key 5 table (S2.2 task 5d-a, nv-stx6's details): closed and
+// append-only, 0 refused.
+enum InstallStateCode {
+  INSTALL_STATE_CODE_UNSPECIFIED = 0;
+  INSTALL_STATE_CODE_ACTIVATING = 1;
+  INSTALL_STATE_CODE_ACTIVE = 2;
+  INSTALL_STATE_CODE_FAILED = 3;
+  INSTALL_STATE_CODE_REMOVED = 4;
+  INSTALL_STATE_CODE_REVOKED = 5;
+}
+
+// The ?teardown= an installation removal was asked for (S2.2 task 5d-a): closed and append-only, 0 refused.
+enum ExtTeardownMode {
+  EXT_TEARDOWN_MODE_UNSPECIFIED = 0;
+  EXT_TEARDOWN_MODE_DRAIN = 1;                  // the default
+  EXT_TEARDOWN_MODE_CANCEL = 2;
+}
+
+// ext.installation.removed (S2.2 task 5d-a; nv-stx6's SEAM-16 details): DELETE
+// /v1/system/plugin-installations/{installation_id} removed an installation that was not running, in the batch of its
+// 0x8032 version-3 record. The installation is the envelope's target. Nothing else: no instance, path or tenant data.
+message ExtInstallationRemoved {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId removed, never all-zero
+  bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
+  InstallStateCode prior_state = 3;             // the effective state read in the removing transaction
+  ExtTeardownMode teardown = 4;                 // DRAIN or CANCEL, as asked for
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

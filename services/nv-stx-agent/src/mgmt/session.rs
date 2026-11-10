@@ -522,6 +522,8 @@ async fn route<S: AsyncRead + Unpin>(
     // 5b: so does its update, with its If-Match
     if super::installations::is_route(&head.method, &head.target)
         || super::installations::is_item_route(&head.method, &head.target)
+        // S2.2 task 5d-a: and its removal
+        || super::installations::is_delete_route(&head.method, &head.target)
     {
         return super::installations::route(s, head, &session, host).await;
     }

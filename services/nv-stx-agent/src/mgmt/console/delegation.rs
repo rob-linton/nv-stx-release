@@ -126,7 +126,8 @@ const fn proto_group(g: ChannelGroup) -> ActionGroup {
 }
 
 /// Check 6 for a node route `row` requested under `group`. The row must be channel-delegable, not `dev_only`, and
-/// under exactly that group. An upload (`uploads`) may also go under `core_upgrade`. A `dev`-group row additionally
+/// under exactly that group. An upload or a staged-artifact removal (`uploads`: a route whose group follows the
+/// artifact kind) may also go under `core_upgrade`. A `dev`-group row additionally
 /// needs `dev`, meaning `channel.dev` negotiated on a `pdk` binding: the gate a `dev.*` named op passes, applied fail
 /// closed.
 pub(crate) fn node_route_delegable(
@@ -287,8 +288,12 @@ impl SessionAuth {
                 return Err(con::CON_AUTHORITY_MISMATCH);
             }
             // the uploads' group follows the artifact kind (SEAM-17 §3.14 ByArtifactKind): `core` → core_upgrade and
-            // every other kind → the registry's packages; dispatch checks the kind against the request's group
-            let uploads = path == UPLOADS_PATH || path.starts_with(&format!("{UPLOADS_PATH}/"));
+            // every other kind → the registry's packages; dispatch checks the kind against the request's group. S2.2
+            // task 5c (nv-stx6's ruling 5c-2): so does the staged-artifact removal's (`core` → core_upgrade, every
+            // other kind → the registry's installations)
+            let uploads = path == UPLOADS_PATH
+                || path.starts_with(&format!("{UPLOADS_PATH}/"))
+                || crate::mgmt::package::staged_remove::is_route(method.name(), path);
             if !node_route_delegable(row, req.action_group, uploads, self.dev) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }

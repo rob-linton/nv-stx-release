@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent reference for the SEAM-19 §3.17 / §3.20 `0x8032 InstallationRecord` host-journal payload
-(payload_versions 1 and 2; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
+(payload_versions 1, 2 and 3; SEAM-19 owner ruling Q4, SEAM-16 owner ruling on key 6): golden vectors for crates/nv-stx-config
 (`installation_record`). Written from the payload rules with dcbor_ref.py's hand-encoder (RFC 8949 §4.2.1), never from
 the Rust codec.
 
@@ -19,6 +19,15 @@ every field rule.
 Key 8 with any other value but 2 is Rule. A version-1-only reader refuses every version-2 body as
 UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
+payload_version 3 (S2.2 task 5d-a, the installation DELETE; the shape is for the SEAM-19 owner's sign-off) is the
+removal record: version 2's key table (key 8 optional, exactly 2 when present) plus key 20 removed_by (bstr 16, a
+public PrincipalId, never all-zero), 21 removal_key (tstr, the Idempotency-Key as received: 16..128 bytes of
+[A-Za-z0-9._~-]), 22 release_files (uint, exactly 1: the release files are kept, their reclaim pending) and 23 teardown
+(uint, 1 drain or 2 cancel), all four required, with key 5 = 4 (removed). Version 2's discipline: keys 20..23 in a
+version-1 or version-2 body are UnknownKey; a version-3 body without one of them, or whose key 5 is anything but 4, is
+RemovalShape, checked before every field rule; a value rule of keys 20..23 is Rule. Versions 1 and 2 are unchanged (their
+state 4 still decodes). A reader of versions 1..2 refuses every version-3 body as UnknownPayloadVersion(3).
+
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
 
@@ -28,6 +37,8 @@ Lines:
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion (SEAM-19 §5)
   accept-v2 <label> <state-code> <bytes>    decoded as payload_version 2
   refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: DesiredShape, UnknownKey, Rule)
+  accept-v3 <label> <state-code> <bytes>    decoded as payload_version 3
+  refuse-v3 <label> <class> <bytes>         refused as payload_version 3 (class: RemovalShape, UnknownKey, Rule)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -72,6 +83,12 @@ MAX_GEN = (1 << 53) - 1
 
 ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED = 1, 2, 3, 4, 5
 ENABLED, DISABLED = 1, 2  # key 8, payload_version 2 only, and there only 2 (enabled is version 1, key 8 absent)
+KEPT = 1  # key 22, payload_version 3 only: the release files are kept, their reclaim pending
+DRAIN, CANCEL = 1, 2  # key 23, payload_version 3 only
+BY = bytes(range(0x51, 0x61))  # key 20: a public PrincipalId
+KEY = "ik_remove-install.0001~"  # key 21: an Idempotency-Key as received (23 bytes)
+KEY_MIN = "ik_AZaz09._~-ik_"  # 16 bytes, every byte class of the alphabet
+KEY_MAX = ("ik_AZaz09._~-" * 10)[:128]
 
 
 def rec(state, upd=None):
@@ -151,6 +168,73 @@ REFUSE_V2 = [
 ]
 
 
+def removal(upd=None, state=REMOVED):
+    """A version-3 removal record: state 4 with keys 20..23 (teardown drain), then `upd` (None removes a key)."""
+    return rec(state, {20: BY, 21: KEY, 22: KEPT, 23: DRAIN, **(upd or {})})
+
+
+# payload_version 3: the removal record
+ACCEPT_V3 = [
+    ("removed-drain", REMOVED, removal()),
+    ("removed-cancel", REMOVED, removal({23: CANCEL})),
+    ("removed-desired-disabled", REMOVED, removal({8: DISABLED})),
+    ("removed-key-16-bytes", REMOVED, removal({21: KEY_MIN})),
+    ("removed-key-128-bytes", REMOVED, removal({21: KEY_MAX})),
+    ("removed-cp-023-generation-max", REMOVED, removal({2: "cp-023", 4: MAX_GEN})),
+]
+
+REFUSE_V3 = [
+    # the exact shape: version 3 holds only a removal record, refused before any field rule (the last three lines also
+    # break a field rule, which must not win)
+    ("v1-active-body-in-v3", "RemovalShape", rec(ACTIVE)),
+    ("v1-removed-body-in-v3", "RemovalShape", rec(REMOVED)),
+    ("no-removed-by", "RemovalShape", removal({20: None})),
+    ("no-removal-key", "RemovalShape", removal({21: None})),
+    ("no-release-files", "RemovalShape", removal({22: None})),
+    ("no-teardown", "RemovalShape", removal({23: None})),
+    ("state-active-with-removal", "RemovalShape", removal(state=ACTIVE)),
+    ("state-failed-with-removal", "RemovalShape", removal({6: "DEP_HELPER_REFUSED"}, state=FAILED)),
+    ("state-revoked-with-removal", "RemovalShape", removal({7: 2}, state=REVOKED)),
+    ("no-state-with-removal", "RemovalShape", removal({5: None})),
+    ("state-text-with-removal", "RemovalShape", removal({5: "removed"})),
+    ("no-teardown-removed-by-zero", "RemovalShape", removal({20: bytes(16), 23: None})),
+    ("state-active-removal-key-short", "RemovalShape", removal({21: "short"}, state=ACTIVE)),
+    ("no-release-files-dep-code", "RemovalShape", removal({6: "DEP_HELPER_REFUSED", 22: None})),
+    # value rules of keys 20..23 and the other keys' rules
+    ("removed-by-15-bytes", "Rule", removal({20: BY[:15]})),
+    ("removed-by-zero", "Rule", removal({20: bytes(16)})),
+    ("removed-by-as-text", "Rule", removal({20: "principal"})),
+    ("removal-key-15-bytes", "Rule", removal({21: KEY_MIN[:15]})),
+    ("removal-key-129-bytes", "Rule", removal({21: KEY_MAX + "x"})),
+    ("removal-key-space", "Rule", removal({21: "ik_remove install.01"})),
+    ("removal-key-as-bstr", "Rule", removal({21: KEY.encode()})),
+    ("release-files-0", "Rule", removal({22: 0})),
+    ("release-files-2", "Rule", removal({22: 2})),
+    ("release-files-as-text", "Rule", removal({22: "kept"})),
+    ("teardown-0", "Rule", removal({23: 0})),
+    ("teardown-3", "Rule", removal({23: 3})),
+    ("teardown-as-text", "Rule", removal({23: "drain"})),
+    ("desired-1-in-v3", "Rule", removal({8: ENABLED})),
+    ("desired-3-in-v3", "Rule", removal({8: 3})),
+    ("dep-code-on-removed-v3", "Rule", removal({6: "DEP_HELPER_REFUSED"})),
+    ("floor-on-removed-v3", "Rule", removal({7: 2})),
+    ("generation-0-v3", "Rule", removal({4: 0})),
+    ("unknown-key-9-in-v3", "UnknownKey", {**removal(), 9: 0}),
+    ("unknown-key-19-in-v3", "UnknownKey", {**removal(), 19: 0}),
+    ("unknown-key-24-in-v3", "UnknownKey", {**removal(), 24: 0}),
+]
+
+# keys 20..23 are version 3's only: an older version refuses each as an unknown key
+REFUSE_REMOVAL_KEYS_V1 = [
+    ("removed-by-in-v1", "UnknownKey", rec(REMOVED, {20: BY})),
+    ("removal-in-v1", "UnknownKey", removal()),
+]
+REFUSE_REMOVAL_KEYS_V2 = [
+    ("teardown-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 23: DRAIN})),
+    ("removal-in-v2", "UnknownKey", removal({8: DISABLED})),
+]
+
+
 def noncanonical():
     good = enc(rec(ACTIVE))
     out = []
@@ -196,22 +280,26 @@ def packed(raw: bytes) -> str:
 
 def render() -> str:
     lines = [
-        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1 and v2: generated by "
+        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2 and v3: generated by "
         "tools/fixture-ref/installation_record_ref.py"
     ]
     for label, code, value in ACCEPT:
         lines.append(f"accept {label} {code} {packed(enc(value))}")
-    for label, cls, value in REFUSE_VALUES:
+    for label, cls, value in REFUSE_VALUES + REFUSE_REMOVAL_KEYS_V1:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any payload_version but 1 and 2 is refused by type, before its bytes are read (§5).
-    for version in (0, 3):
+    # A valid v1 body under any payload_version but 1, 2 and 3 is refused by type, before its bytes are read (§5).
+    for version in (0, 4):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec(ACTIVE)))}")
     for label, code, value in ACCEPT_V2:
         lines.append(f"accept-v2 {label} {code} {packed(enc(value))}")
-    for label, cls, value in REFUSE_V2:
+    for label, cls, value in REFUSE_V2 + REFUSE_REMOVAL_KEYS_V2:
         lines.append(f"refuse-v2 {label} {cls} {packed(enc(value))}")
+    for label, code, value in ACCEPT_V3:
+        lines.append(f"accept-v3 {label} {code} {packed(enc(value))}")
+    for label, cls, value in REFUSE_V3:
+        lines.append(f"refuse-v3 {label} {cls} {packed(enc(value))}")
     return "\n".join(lines) + "\n"
 
 

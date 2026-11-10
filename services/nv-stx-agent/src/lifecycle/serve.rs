@@ -563,8 +563,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
+    // S2.2 task 5d-a (condition 2): an instance whose latest installation record is removed is not supervised, even
+    // when [providers] hosts it: its kept release link would otherwise be dialled
+    let start = mgmt::providers::start_set(
+        |instance| providers.hosts(instance),
+        |instance| {
+            packages
+                .as_ref()
+                .is_some_and(|p| p.instance_removed(instance))
+        },
+    );
     let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+        mgmt::providers::start_hosted(start, provider_cfg);
+    // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
+    if let Some(p) = &packages {
+        p.set_providers(vec![
+            (mgmt::providers::CP023.instance, cp023_status.clone()),
+            (mgmt::providers::CP020.instance, cp020_status.clone()),
+        ]);
+    }
     let claim_host = claim_host
         .with_provider(cp023_status)
         .with_cp020_provider(cp020_status);

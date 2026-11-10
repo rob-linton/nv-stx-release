@@ -139,7 +139,7 @@ fn states(h: &Arc<ClaimHost>) -> Vec<(InstallationState, DesiredState)> {
 }
 
 /// Appends `r` to the host journal as its own batch (a state no route writes yet: revoked).
-fn append_record(h: &Arc<ClaimHost>, r: &InstallationRecord) {
+pub(super) fn append_record(h: &Arc<ClaimHost>, r: &InstallationRecord) {
     h.packages
         .as_ref()
         .unwrap()
@@ -160,7 +160,7 @@ pub(super) fn installed(h: &Arc<ClaimHost>, token: &str) -> String {
 }
 
 /// [`installed`], with the create's operation ID text.
-fn installed_with_op(h: &Arc<ClaimHost>, token: &str) -> (String, String) {
+pub(super) fn installed_with_op(h: &Arc<ClaimHost>, token: &str) -> (String, String) {
     let (s, _, r) = create(h, token, KEY, &body(&provider(), "cp-023", "0"));
     assert_eq!(s, 202, "{r}");
     let v = json(&r);

@@ -132,7 +132,8 @@ pub const MAX_EXPECTED_GENERATION_EXCLUSIVE: u64 = (1 << 53) - 1;
 pub const DESIRED_ENABLED: &str = "enabled";
 /// [`InstallationPatch::desired_state`] that disables an installation (`DesiredState::Disabled`).
 pub const DESIRED_DISABLED: &str = "disabled";
-/// SEAM-16's `DesiredInstallState::Removed`: the DELETE's, never this PATCH's (`unsupported_feature`).
+/// SEAM-16's `DesiredInstallState::Removed`: the DELETE's, never this PATCH's (`unsupported_feature`); a removed
+/// installation's view shows it (S2.2 task 5d-a).
 pub const DESIRED_REMOVED: &str = "removed";
 
 /// The path of installation `id` (`PATCH` target, and the `plugin_installation` operation's `target`).
@@ -214,6 +215,41 @@ pub struct InstallationAccepted {
 /// it: the provider unit edge is not served yet (S2.2 task 5b records the desired state only; SEAM-16 owner ruling).
 pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
 
+/// [`InstallationView::state_reason`] and [`InstallationRemoved::state_reason`] of a removed installation (S2.2 task
+/// 5d-a): its release directory and active link are kept, their reclaim pending (a later slice reclaims them); the
+/// `0x8032` removal record says the same (key 22).
+pub const STATE_REASON_RELEASE_KEPT: &str = "release_kept_reclaim_pending";
+
+/// The `?teardown=` query word of `DELETE …/{installation_id}` (SEAM-17 §3.14.3).
+pub const TEARDOWN_PARAM: &str = "teardown";
+/// `?teardown=drain`, the default.
+pub const TEARDOWN_DRAIN: &str = "drain";
+/// `?teardown=cancel`.
+pub const TEARDOWN_CANCEL: &str = "cancel";
+
+/// The 200 of `DELETE /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.delete`,
+/// SEAM-17 §3.14.3; S2.2 task 5d-a, code first): an installation that was not running, removed. No operation: nothing
+/// in the runtime changed (the release files are kept, [`STATE_REASON_RELEASE_KEPT`]).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRemoved {
+    /// The installation removed.
+    pub installation_id: InstallationId,
+    /// `removed`.
+    pub state: String,
+    /// The effective state read in the removing transaction (`failed`, or `active` for a disabled installation with
+    /// no provider running from its release).
+    pub prior_state: String,
+    /// [`TEARDOWN_DRAIN`] or [`TEARDOWN_CANCEL`], as asked for (default drain).
+    pub teardown: String,
+    /// [`STATE_REASON_RELEASE_KEPT`].
+    pub state_reason: String,
+    /// The installation's revision after the removal (the number of its journal records).
+    pub revision: Revision,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
 /// `GET /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.get`; S2.2 task 5b, code
 /// first): one installation. `ETag` is its revision ([`Revision::etag`]), the `If-Match` of its `PATCH`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -230,14 +266,16 @@ pub struct InstallationView {
     /// The effective state: `activating`, `active`, `failed`, `removed` or `revoked` (SEAM-19 §3.17's record state;
     /// it follows the provider unit, never the desired state alone).
     pub state: String,
-    /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`].
+    /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] once
+    /// the installation is removed (S2.2 task 5d-a).
     pub desired_state: String,
     /// The revision: the number of the installation's journal records, at least 1.
     pub revision: Revision,
     /// `failed` only: the registered SEAM-20 code name that failed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_code: Option<String>,
-    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]); absent when it does.
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), or, for a removed
+    /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
 }

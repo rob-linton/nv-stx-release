@@ -41,6 +41,21 @@
 //!   `origin` is then `console_channel`. Request key 10 reaches the update as its `If-Match`. The delegate reads and
 //!   updates only an installation its own binding created ([`created_by`], checked before the installation is read):
 //!   any other is the concealed 404 (SEAM-17 INV-MGT-09).
+//! - **The removal** (S2.2 task 5d-a; nv-stx6's SEAM-16 rulings 5d-a-1..4, nv-stx3's SEAM-17/18 rulings):
+//!   `DELETE …/{installation_id}[?teardown=drain|cancel]` ([`remove`]) removes an installation that is not running,
+//!   in group `installations` over the channel (where no query is delegable, so always `drain`). Order: the
+//!   `Idempotency-Key` from the head, the body (none: read and ignored), the query (`teardown` at most once, `drain`
+//!   or `cancel`, default `drain`; anything else is `MGT_FIELD_INVALID` on `teardown`), the ID (malformed is the
+//!   concealed 404); then under one hold of the store and the journal: a replay of the key (journal-backed: the
+//!   removal record holds the principal and the key), ownership before the lookup, an unknown or already removed
+//!   installation the concealed 404; then the removable check: a `failed` installation, or one whose desired state is
+//!   `disabled` (its effective state `active`: the unit edge is not served, so `active` + desired `disabled` is the
+//!   node's "disabled"), with no provider session up from its release on its instance. Anything else (active and
+//!   enabled, `activating` or an install pending, `revoked`, a live provider) is `409` `EXT_INSTALLATION_ACTIVE`, with
+//!   nothing journalled. One batch: the `0x8032` version-3 `removed` record (the removal: principal, key, teardown,
+//!   release files kept) and `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The release
+//!   directory and active link stay (a later slice reclaims them; `state_reason` `release_kept_reclaim_pending` in the
+//!   answer and the view), the artifact stays staged (the staged removal then succeeds), and earlier records are kept.
 
 use std::num::NonZeroU64;
 use std::str::FromStr;
@@ -51,15 +66,16 @@ use nv_stx_config::helper::{
     self, ActivationTarget, HelperAction, HelperRequest, HostedInstance, Outcome,
 };
 use nv_stx_config::installation_record::{
-    self as irec, DesiredState, InstallationRecord, InstallationState,
+    self as irec, DesiredState, InstallationRecord, InstallationState, Removal, Teardown,
 };
-use nv_stx_errors::{ErrorCode, dep, err, mgt, registry};
+use nv_stx_errors::{ErrorCode, dep, err, ext, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
-    CreateRefusal, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate,
-    InstallationPatch, InstallationView, STATE_REASON_PENDING_UNIT_EDGE, installation_path,
-    plugin_change_warning,
+    CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
+    InstallationCreate, InstallationPatch, InstallationRemoved, InstallationView,
+    STATE_REASON_PENDING_UNIT_EDGE, STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN,
+    TEARDOWN_PARAM, installation_path, plugin_change_warning,
 };
 use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
@@ -86,6 +102,8 @@ use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.update` (S2.2 task 5b; the registry row's `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION_UPDATE: u32 = 74;
+/// SEAM-17's MGT audit_code of `system.plugin_installations.delete` (S2.2 task 5d-a; the registry row's `audit_code`).
+pub(crate) const ACTION_PLUGIN_INSTALLATION_DELETE: u32 = 76;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
 
@@ -97,6 +115,20 @@ pub(crate) fn is_route(method: &str, target: &str) -> bool {
 /// Whether `method` and `target` are the update (`PATCH` on one installation; S2.2 task 5b).
 pub(crate) fn is_item_route(method: &str, target: &str) -> bool {
     method == "PATCH" && item_id(target).is_some()
+}
+
+/// Whether `method` and `target` are the removal (`DELETE` on one installation, with or without a query; S2.2 task
+/// 5d-a).
+pub(crate) fn is_delete_route(method: &str, target: &str) -> bool {
+    method == "DELETE" && item_id(split_query(target).0).is_some()
+}
+
+/// `target` split at its first `?`: the path and the query, if any.
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    }
 }
 
 /// The `{installation_id}` segment of the view (`GET` on one installation; S2.2 task 5b), when `method` and `target`
@@ -147,6 +179,10 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
     admin: bool,
     p: &Arc<PackageHost>,
 ) -> Answer {
+    // S2.2 task 5d-a: the removal
+    if is_delete_route(&head.method, &head.target) {
+        return remove_route(s, head, owner, admin, p).await;
+    }
     let update = is_item_route(&head.method, &head.target);
     if !update && !is_route(&head.method, &head.target) {
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -409,6 +445,7 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
         dep_code: None,
         floor: None,
         desired: DesiredState::Enabled,
+        removal: None,
     };
     let op = OperationRecord {
         operation_id,
@@ -725,6 +762,10 @@ fn accept_update(
     {
         return Err(dep::DEP_GENERATION_CONFLICT);
     }
+    // S2.2 task 5d-a: a removed installation takes no desired-state change (its record is the removal's)
+    if latest.state == InstallationState::Removed {
+        return Err(err::ERR_FAILED_PREREQUISITE);
+    }
     // 6. SEAM-16 owner ruling: only an enable is gated by the effective state; a disable never is
     if change == DesiredChange::Enable {
         match latest.state {
@@ -891,16 +932,27 @@ pub(crate) fn view(
         // ADMIN §3 L103: the effective state never claims the desired one before the unit has followed it
         let pending =
             latest.desired == DesiredState::Disabled && latest.state == InstallationState::Active;
+        // S2.2 task 5d-a (condition 1): a removed installation's release files are kept, their reclaim pending
+        let removed = latest.removal.is_some();
+        let state_reason = if removed {
+            Some(STATE_REASON_RELEASE_KEPT.to_owned())
+        } else {
+            pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
+        };
         let view = InstallationView {
             installation_id: id,
             target_instance: latest.instance.as_str().to_owned(),
             artifact_digest: ArtifactDigest(latest.artifact),
             generation: DesiredGeneration::new(latest.generation),
             state: latest.state.name().to_owned(),
-            desired_state: latest.desired.name().to_owned(),
+            desired_state: if removed {
+                DESIRED_REMOVED.to_owned()
+            } else {
+                latest.desired.name().to_owned()
+            },
             revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
             dep_code: latest.dep_code.clone(),
-            state_reason: pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned()),
+            state_reason,
         };
         let body = serde_json::to_vec(&view).map_err(|_| err::ERR_INTERNAL)?;
         Ok((body, tag))
@@ -909,6 +961,248 @@ pub(crate) fn view(
         Ok((body, tag)) => Answer::Tagged(200, body, tag),
         Err(code) => Answer::Refused(Refusal::problem(code)),
     }
+}
+
+/// The audit details' code of an installation state (the `0x8032` key 5 table, one for one).
+const fn state_code(s: InstallationState) -> proto::InstallStateCode {
+    match s {
+        InstallationState::Activating => proto::InstallStateCode::Activating,
+        InstallationState::Active => proto::InstallStateCode::Active,
+        InstallationState::Failed => proto::InstallStateCode::Failed,
+        InstallationState::Removed => proto::InstallStateCode::Removed,
+        InstallationState::Revoked => proto::InstallStateCode::Revoked,
+    }
+}
+
+/// The `?teardown=` of the removal (module doc, "The removal"): absent or empty is `drain`; otherwise exactly one
+/// `teardown=drain` or `teardown=cancel`. Any other word, a repeat or another value is refused, never ignored.
+fn teardown_of(query: Option<&str>) -> Result<Teardown, Refusal> {
+    let bad = || Refusal::field(TEARDOWN_PARAM);
+    let mut mode = None;
+    for seg in query
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let t = match seg.split_once('=') {
+            Some((TEARDOWN_PARAM, TEARDOWN_DRAIN)) => Teardown::Drain,
+            Some((TEARDOWN_PARAM, TEARDOWN_CANCEL)) => Teardown::Cancel,
+            _ => return Err(bad()),
+        };
+        if mode.replace(t).is_some() {
+            return Err(bad());
+        }
+    }
+    Ok(mode.unwrap_or_default())
+}
+
+/// The checked request of a removal.
+struct RemoveAsk<'a> {
+    owner: PrincipalId,
+    /// A node administrator removes any installation; a console delegate only one its own binding created.
+    admin: bool,
+    key: &'a str,
+    id: InstallationId,
+    teardown: Teardown,
+}
+
+/// `DELETE …/{installation_id}` once the caller is authorized: the head's key, the body (read and ignored), the
+/// query, the ID, then [`remove`].
+async fn remove_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    owner: PrincipalId,
+    admin: bool,
+    p: &Arc<PackageHost>,
+) -> Answer {
+    // SEAM-17 INV-MGT-10: the key is read from the head, before the body
+    let key = match idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    // the row's body is none: one sent is read (so the connection stays framed) and ignored
+    if let Err(r) = read_body(s, &head, MAX_BODY_BYTES).await {
+        return Answer::Refused(r);
+    }
+    let (path, query) = split_query(&head.target);
+    // nv-stx6's 5d-a-3: drain or cancel, recorded as given, default drain
+    let teardown = match teardown_of(query) {
+        Ok(t) => t,
+        Err(r) => return Answer::Refused(r),
+    };
+    // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
+    let Some(id) = item_id(path).and_then(|t| InstallationId::parse_text(t).ok()) else {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    let ask = RemoveAsk {
+        owner,
+        admin,
+        key: &key,
+        id,
+        teardown,
+    };
+    match p.install_txn(|t| remove(p, t, &ask)) {
+        Ok((true, body)) => Answer::Replayed(200, body),
+        Ok((false, body)) => Answer::Json(200, body),
+        Err(code) => Answer::Refused(Refusal::problem(code)),
+    }
+}
+
+/// The 200 body of a removal: the record at frame `at` of `records` (the removal record), the state it removed
+/// from (the installation's record before it) and the revision it made.
+fn removed_body(
+    records: &[(usize, InstallationRecord)],
+    at: usize,
+    rec: &InstallationRecord,
+    teardown: Teardown,
+) -> Result<Vec<u8>, ErrorCode> {
+    let prior = records
+        .iter()
+        .rev()
+        .find(|(i, r)| *i < at && r.installation_id == rec.installation_id)
+        .map(|(_, r)| r.state)
+        .ok_or(err::ERR_INTERNAL)?;
+    let revision = revision_before(records, &rec.installation_id, at.saturating_add(1));
+    serde_json::to_vec(&InstallationRemoved {
+        installation_id: rec.installation_id,
+        state: InstallationState::Removed.name().to_owned(),
+        prior_state: prior.name().to_owned(),
+        teardown: teardown.name().to_owned(),
+        state_reason: STATE_REASON_RELEASE_KEPT.to_owned(),
+        revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
+        warnings: vec![plugin_change_warning()],
+    })
+    .map_err(|_| err::ERR_INTERNAL)
+}
+
+/// The store step of a removal (module doc, "The removal"), under the store's and the journal's hold: `(replayed,
+/// body)`.
+/// 1. a key this principal already used on this route: the same installation and teardown replays the first answer
+///    (recomputed from the journal, so after a restart too), anything else is `ERR_IDEMPOTENCY_KEY_REUSED`;
+/// 2. SEAM-17 INV-MGT-09: a delegate's ownership before the lookup; an unknown or already removed installation is the
+///    concealed 404;
+/// 3. nv-stx6's 5d-a-2: removable only when `failed`, or desired `disabled` (effective `active`), with nothing pending
+///    and no provider session up from its release on its instance; else `EXT_INSTALLATION_ACTIVE`;
+/// 4. one batch: the `0x8032` version-3 record and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
+///    after its `fdatasync`; SEAM-18 INV-TEL-02).
+fn remove(
+    p: &PackageHost,
+    t: InstallTxn<'_>,
+    a: &RemoveAsk<'_>,
+) -> Result<(bool, Vec<u8>), ErrorCode> {
+    // S6-R18b: an unreadable store is never appended to
+    if t.ops.unreadable() {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    let records = indexed_records(t.journal.frames())?;
+    // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never removes again
+    if let Some((at, first)) = records.iter().find(|(_, r)| {
+        r.removal
+            .as_ref()
+            .is_some_and(|m| m.by == a.owner && m.key == a.key)
+    }) {
+        let teardown = first.removal.as_ref().map(|m| m.teardown);
+        if first.installation_id != a.id || teardown != Some(a.teardown) {
+            return Err(err::ERR_IDEMPOTENCY_KEY_REUSED);
+        }
+        return removed_body(&records, *at, first, a.teardown).map(|b| (true, b));
+    }
+    let frames = t.journal.frames();
+    // 2. SEAM-17 INV-MGT-09: the delegate's ownership is checked before the installation is read
+    if !a.admin && !created_by(frames, a.owner, &a.id) {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    let Some((_, latest)) = records
+        .iter()
+        .rev()
+        .find(|(_, r)| r.installation_id == a.id)
+    else {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    if latest.state == InstallationState::Removed {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    // 3. nv-stx6's 5d-a-2: nothing pending, and only failed or disabled; WaitingForDependencies (desired enabled) never
+    let pending = latest.state == InstallationState::Activating
+        || latest_op(frames, &installation_path(&a.id)).is_some_and(|o| !o.state.is_terminal());
+    let removable = match latest.state {
+        InstallationState::Failed => true,
+        InstallationState::Active => latest.desired == DesiredState::Disabled,
+        InstallationState::Activating | InstallationState::Removed | InstallationState::Revoked => {
+            false
+        }
+    };
+    // ... with no unit running: a provider session up from its release on its instance (the supervisor's state)
+    let running = p.running_release(latest.instance.as_str()) == Some(latest.artifact);
+    if pending || !removable || running {
+        tracing::info!(
+            f.installation_id = %a.id.to_text(),
+            f.state = latest.state.name(),
+            f.desired = latest.desired.name(),
+            pending,
+            running,
+            "installations: removal refused, the installation is not removable"
+        );
+        return Err(ext::EXT_INSTALLATION_ACTIVE);
+    }
+    let node = t
+        .journal
+        .node_id()
+        .and_then(|n| NodeId::from_bytes(n).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    let record = InstallationRecord {
+        state: InstallationState::Removed,
+        dep_code: None,
+        floor: None,
+        removal: Some(Removal {
+            by: a.owner,
+            key: a.key.to_owned(),
+            teardown: a.teardown,
+        }),
+        ..latest.clone()
+    };
+    let audited = Started {
+        installation_id: a.id,
+        // no operation: the removal changed no runtime state (the audit event carries none)
+        operation_id: OperationId::generate(&mut OsEntropy(SystemRandom::new()))
+            .map_err(|_| err::ERR_INTERNAL)?,
+        owner: a.owner,
+        node,
+        instance: latest.instance,
+        artifact: ArtifactDigest(latest.artifact),
+        from: latest.generation.saturating_sub(1),
+        epoch: t.mode.epoch,
+        seq: 0,
+        action: ACTION_PLUGIN_INSTALLATION_DELETE,
+    };
+    let batch = vec![
+        record_entry(&record)?,
+        audit_entry(
+            &audited,
+            t.now_unix_ms,
+            Change::Removed {
+                prior: latest.state,
+                teardown: a.teardown,
+            },
+        )?,
+    ];
+    // SEAM-17 INV-MGT-07: the 200 is answered only after this batch's fdatasync
+    // SEAM-19 INV-DEP-09: the record and its audit record land together
+    t.journal.append_batch(&batch).map_err(|e| {
+        tracing::warn!(error = %e, "installations: the removal batch was not journalled");
+        e.code(PersistPhase::Append)
+    })?;
+    tracing::info!(
+        f.installation_id = %a.id.to_text(),
+        f.instance = latest.instance.as_str(),
+        f.generation = latest.generation,
+        f.prior_state = latest.state.name(),
+        f.teardown = a.teardown.name(),
+        "plugin installation removed; its release files are kept, reclaim pending"
+    );
+    let records = indexed_records(t.journal.frames())?;
+    let (at, rec) = records.last().ok_or(err::ERR_INTERNAL)?;
+    removed_body(&records, *at, rec, a.teardown).map(|b| (false, b))
 }
 
 fn record_entry(r: &InstallationRecord) -> Result<Entry, ErrorCode> {
@@ -939,6 +1233,11 @@ enum Change<'a> {
     Desired {
         desired: DesiredState,
         old_revision: u64,
+    },
+    /// S2.2 task 5d-a: removed from `prior` with `teardown` (`ext.installation.removed`).
+    Removed {
+        prior: InstallationState,
+        teardown: Teardown,
     },
 }
 
@@ -1009,6 +1308,20 @@ fn audit_event(
                 ),
             }
         }
+        // nv-stx6's 5d-a-1: the installation, its artifact, the prior effective state and the teardown; nothing else
+        Change::Removed { prior, teardown } => (
+            kinds::EXT_INSTALLATION_REMOVED,
+            AuditOutcome::Succeeded(proto::Succeeded {}),
+            Details::ExtInstallationRemoved(proto::ExtInstallationRemoved {
+                installation_id: s.installation_id.as_bytes().to_vec(),
+                artifact_digest: s.artifact.0.to_vec(),
+                prior_state: state_code(prior) as i32,
+                teardown: match teardown {
+                    Teardown::Drain => proto::ExtTeardownMode::Drain,
+                    Teardown::Cancel => proto::ExtTeardownMode::Cancel,
+                } as i32,
+            }),
+        ),
     };
     AuditEvent {
         schema_version: SCHEMA_VERSION,
@@ -1202,6 +1515,7 @@ fn finish(p: &PackageHost, s: &Started, step: Step) {
             floor: None,
             // a create is never in flight beside a desired-state change (the PATCH waits for it: 409)
             desired: DesiredState::Enabled,
+            removal: None,
         };
         let (op, batch) = match &step {
             Step::Executed => {

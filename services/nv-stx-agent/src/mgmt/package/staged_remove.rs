@@ -3,8 +3,9 @@
 //! artifact no installation references and reclaims its staged tree (SEAM-16 §3.7.1 `Staged -> [*]`; DIST §4 L119).
 //!
 //! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` ([`route`]; any staged artifact), or the console
-//!   channel's delegate of a binding that delegates `installations` (`console::dispatch`; only an artifact its own
-//!   delegate uploaded: the `0x8030` record's `owner`).
+//!   channel's delegate of a binding that delegates the group the artifact's upload chose by kind (`console::dispatch`;
+//!   `core_upgrade` for a `core` artifact, `installations` for every other kind; nv-stx6's 5c-2 ruling), and only an
+//!   artifact its own delegate uploaded: the `0x8030` record's `owner`.
 //! - **Order.** `Idempotency-Key` from the head; the body, if any, is read and ignored (the row's body is none); the
 //!   digest (`sha256:` and 64 lowercase hex; anything else is the concealed 404). Then, under one hold of the store and
 //!   the host journal, in the store's lock order (the installation create holds the same two, so no install lands
@@ -16,7 +17,9 @@
 //!      own, is the concealed 404. Unknown, malformed and foreign digests answer byte for byte alike;
 //!   3. the references (SEAM-16 owner ruling): an installation whose latest `0x8032` record is in any state but
 //!      `removed` that pins the digest (`revoked` and `failed` count), an upload of the digest still `open` or
-//!      `completing`, or, for a `core` artifact, the running core or a core upgrade not settled that names it, is
+//!      `completing`, a provider process running from its release (5c-1 "mapped": a hosted provider's supervisor
+//!      session up whose admitted release is the digest, even after its installation is gone), or, for a `core`
+//!      artifact, the running core or a core upgrade not settled that names it, is
 //!      `409` `EXT_PACKAGE_REFERENCED` with nothing journalled and the tree kept. The problem's `installations` param
 //!      lists at most [`MAX_NAMED`] referencing installation IDs, and for the delegate only those its own binding
 //!      created (no other binding's data);
@@ -200,7 +203,11 @@ impl PackageHost {
                 matches!(u.state, UploadState::Open | UploadState::Completing)
                     && u.reservation.expected_digest == *digest
             });
-            if uploading || (rec.kind == ArtifactKind::Core && self.core_in_use(frames, &digest.0))
+            // nv-stx6's SEAM-16 ruling 5c-1: a provider running from the release maps it, installation row or not
+            let mapped = self.release_running(&digest.0);
+            if uploading
+                || mapped
+                || (rec.kind == ArtifactKind::Core && self.core_in_use(frames, &digest.0))
             {
                 return Ok((Removed::Referenced(Vec::new()), None));
             }

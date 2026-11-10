@@ -23,12 +23,15 @@
 //!   visible to that binding's requests only, never to a node administrator or to a later binding, and the reverse.
 //! - **Installations** (S2.2 task 5b): `POST /v1/system/plugin-installations` and `PATCH …/{installation_id}` (group
 //!   `installations`) are served by `installations::serve`, the local routes' own handler, as the delegate, with
-//!   origin `console_channel`; the update's `If-Match` is request key 10 ([`super::delegation`]).
+//!   origin `console_channel`; the update's `If-Match` is request key 10 ([`super::delegation`]). S2.2 task 5d-a:
+//!   so is `DELETE …/{installation_id}` (group `installations`; check 6 refuses any query, so its teardown is the
+//!   default `drain`).
 //!   `GET …/{installation_id}` (group `observe`) answers `installations::view`'s body and ETag. The delegate reads
 //!   and updates only an installation its own binding created, checked before the installation is read: another
 //!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09).
 //! - **Staged removal** (S2.2 task 5c): `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` (group
-//!   `installations`) is served by `package::staged_remove::serve`, the local route's own handler, as the delegate
+//!   `installations`, or `core_upgrade` for a `core` artifact: the group its upload chose by kind, nv-stx6's ruling
+//!   5c-2) is served by `package::staged_remove::serve`, the local route's own handler, as the delegate
 //!   (origin `console_channel`, initiator the binding ID): only an artifact its own delegate uploaded, checked before
 //!   the artifact is looked up; any other is the concealed 404. A refusal carries its code only, so the
 //!   `EXT_PACKAGE_REFERENCED` problem's `installations` param does not cross the channel.
@@ -48,7 +51,7 @@ use nv_stx_console_proto::envelope::{
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::config::CONFIG_PATH;
 use nv_stx_mgmt_api::operation::Origin;
-use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
+use nv_stx_mgmt_api::package::{STAGED_PATH, UPLOADS_PATH, UploadReservation};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_telemetry::audit::proto::ExtRemovalOrigin;
 use nv_stx_types::ArtifactKind;
@@ -91,7 +94,9 @@ pub(crate) async fn http(
     let config = call.method == "GET" && call.path == CONFIG_PATH;
     // S2.2 task 5b: the installation create and update (group installations) and one operation's view (observe)
     let installs = installations::is_route(call.method, &call.path)
-        || installations::is_item_route(call.method, &call.path);
+        || installations::is_item_route(call.method, &call.path)
+        // S2.2 task 5d-a: the removal (group installations; check 6 refused any query, so always drain)
+        || installations::is_delete_route(call.method, &call.path);
     let operation = (call.method == "GET")
         .then(|| call.path.strip_prefix(&format!("{OPERATIONS_PATH}/")))
         .flatten()
@@ -164,7 +169,23 @@ pub(crate) async fn http(
     // installations only. Never admin: the delegate removes only an artifact its own delegate uploaded, and its
     // initiator is the binding
     if staged {
-        if call.group != ActionGroup::Installations {
+        // nv-stx6's ruling 5c-2: the group follows the kind of the delegate's own artifact (core → core_upgrade, any
+        // other → installations); another binding's, an unknown or a malformed digest is left to the route, whose
+        // answer is the same concealed 404 under either group
+        let digest = call
+            .path
+            .strip_prefix(STAGED_PATH)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or_default();
+        let group_ok = match p.staged_kind(owner, digest) {
+            Some(ArtifactKind::Core) => call.group == ActionGroup::CoreUpgrade,
+            Some(_) => call.group == ActionGroup::Installations,
+            None => matches!(
+                call.group,
+                ActionGroup::Installations | ActionGroup::CoreUpgrade
+            ),
+        };
+        if !group_ok {
             return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
         }
         let caller = staged_remove::Caller {

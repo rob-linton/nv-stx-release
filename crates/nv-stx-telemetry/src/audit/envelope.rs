@@ -308,6 +308,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_DISABLED, &LEAF),
         (kinds::EXT_INSTALLATION_ENABLED, &LEAF),
         (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
+        (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -389,6 +390,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationDisabled(_) => kinds::EXT_INSTALLATION_DISABLED,
         Details::ExtInstallationEnabled(_) => kinds::EXT_INSTALLATION_ENABLED,
         Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
+        Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -816,6 +818,32 @@ fn staged_removed_ok(r: &proto::ExtPackageStagedRemoved) -> Result<(), AuditCode
     )
 }
 
+/// `ExtInstallationRemoved` (S2.2 task 5d-a, nv-stx6's details): a 16-byte installation ID that is not all-zero, a
+/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified) and a teardown mode (drain or cancel).
+/// Nothing else is in the member.
+fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), AuditCodecError> {
+    ensure(id16(&r.installation_id), "details.installation_id")?;
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::InstallStateCode::try_from(r.prior_state),
+            Ok(proto::InstallStateCode::Activating
+                | proto::InstallStateCode::Active
+                | proto::InstallStateCode::Failed
+                | proto::InstallStateCode::Removed
+                | proto::InstallStateCode::Revoked)
+        ),
+        "details.prior_state",
+    )?;
+    ensure(
+        matches!(
+            proto::ExtTeardownMode::try_from(r.teardown),
+            Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
+        ),
+        "details.teardown",
+    )
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -1082,6 +1110,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             installation_desired_ok(d, proto::ExtDesiredState::Enabled)
         }
         Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
+        Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
