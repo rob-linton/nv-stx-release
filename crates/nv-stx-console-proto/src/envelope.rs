@@ -1322,11 +1322,119 @@ impl RenewResponse {
     }
 }
 
+/// §3.13: the card's notice before it closes the channel of a binding it no longer holds (§3.6.2, §3.7.1, §3.7.3).
+pub const BINDING_RELEASED_OP: &str = "con.binding.released";
+/// [`BindingReleased`]'s highest key.
+const BINDING_RELEASED_LAST: u64 = 1;
+
+/// §3.13 (0.5): why the card released its binding, `con.binding.released` key 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseReason {
+    /// 1: a completed transfer (§3.7.1).
+    Transferred,
+    /// 2: a local revocation (§3.6.2).
+    Revoked,
+    /// 3: a local unregister (§3.7.3).
+    Removed,
+}
+
+impl ReleaseReason {
+    /// The reason's code.
+    pub const fn code(self) -> u64 {
+        match self {
+            ReleaseReason::Transferred => 1,
+            ReleaseReason::Revoked => 2,
+            ReleaseReason::Removed => 3,
+        }
+    }
+
+    /// The reason of `code`; `None` outside 1-3 (§3.6.2: the console changes nothing and audits it).
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(ReleaseReason::Transferred),
+            2 => Some(ReleaseReason::Revoked),
+            3 => Some(ReleaseReason::Removed),
+            _ => None,
+        }
+    }
+}
+
+/// The `con.binding.released` body `{1: reason}` (§3.13, 0.5 [PROPOSED]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingReleased {
+    /// Key 1.
+    pub reason: ReleaseReason,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl BindingReleased {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![(u(1), u(self.reason.code()))],
+            &self.critical_keys,
+            BINDING_RELEASED_LAST,
+        )
+    }
+
+    /// Decode a `con.binding.released` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (no key 1, or a reason outside 1-3).
+    pub fn decode(bytes_in: &[u8]) -> Result<BindingReleased, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, BINDING_RELEASED_LAST, "the release notice is not a map")?;
+        let code = uint(
+            b.need(1, "key 1 reason is missing")?,
+            "key 1 reason is not a uint",
+        )?;
+        Ok(BindingReleased {
+            reason: ReleaseReason::from_code(code)
+                .ok_or(BodyError::Rule("key 1 reason is not 1, 2 or 3"))?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// §3.13's `{1: reason}`: the deterministic bytes are a one-entry map (0xA1) of uint 1 to uint 1-3, written out
+    /// by hand from RFC 8949 §3.1 (major 5, 0, then two small uints); every reason round-trips, and a reason outside
+    /// 1-3, a missing key 1 and an unknown key are refused.
+    #[test]
+    fn binding_released_body_is_one_small_map_and_refuses_other_reasons() {
+        for (reason, byte) in [
+            (ReleaseReason::Transferred, 1u8),
+            (ReleaseReason::Revoked, 2),
+            (ReleaseReason::Removed, 3),
+        ] {
+            let b = BindingReleased {
+                reason,
+                critical_keys: Vec::new(),
+            };
+            let bytes = b.encode().unwrap();
+            assert_eq!(bytes, vec![0xA1, 0x01, byte]);
+            assert_eq!(BindingReleased::decode(&bytes).unwrap(), b);
+        }
+        // reason 0 and 4, no key 1, an unknown key 2
+        for bad in [
+            vec![0xA1, 0x01, 0x00],
+            vec![0xA1, 0x01, 0x04],
+            vec![0xA0],
+            vec![0xA2, 0x01, 0x03, 0x02, 0x01],
+        ] {
+            assert!(BindingReleased::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        assert_eq!(BINDING_RELEASED_OP, "con.binding.released");
+    }
 
     #[test]
     fn renew_operation_key_shape() {

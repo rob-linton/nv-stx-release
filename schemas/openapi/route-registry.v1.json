@@ -656,8 +656,33 @@
       "response_schema": "ConsoleBindingView",
       "openapi": {
         "summary": "One console binding and its enrollment claim, folded from the host journal (SEAM-17 §3.17.2 ConsoleBindingView, flat interim form; slice 3b). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
-        "success": { "status": 200, "description": "The binding" },
+        "success": { "status": 200, "description": "The binding, with ETag \"r<revision>\"" },
         "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.console_bindings.delete",
+      "method": "DELETE",
+      "path_template": "/v1/system/console-bindings/{binding_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.console_bindings.delete" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 14,
+      "response_schema": "ConsoleBindingView",
+      "openapi": {
+        "summary": "Unregister (SEAM-17 §3.17.2, SEAM-23 §3.7.3): an active or revoked binding moves to removed in one fdatasynced batch with its con.binding.removed record; the card then sends con.binding.released (reason removed) on a connected channel and closes it. Floors, generations, local management and data are kept. A removed binding answers its view unchanged (one con.binding.removed record with unchanged=true). If-Match \"r<revision>\" is required (428 missing, 412 stale); a pending binding is 409 (ERR_FAILED_PREREQUISITE: its claim ends it), a transferring one 501 (not built). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
+        "success": { "status": 200, "description": "The binding as removed (or as it is, unchanged), with ETag \"r<revision>\"" },
+        "problems": [401, 403, 404, 409, 412, 428, 500, 501, 503]
       }
     },
     {

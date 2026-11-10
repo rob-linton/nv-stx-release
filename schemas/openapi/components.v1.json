@@ -868,12 +868,13 @@
       "ConsoleBindingView": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["binding_id", "state", "binding_generation", "console_identity", "delegated_actions", "card_ceiling", "channel"],
+        "required": ["binding_id", "state", "binding_generation", "revision", "console_identity", "delegated_actions", "card_ceiling", "channel"],
         "description": "One binding's latest 0x8021 record and its claim; never a certificate, key, trust digest, device code or nonce. The console_id, console_role, credential_generation, delegation_revision and credential_not_after members are present exactly when the binding has been established",
         "properties": {
           "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["pending", "active", "transferring", "revoked", "removed"] },
           "binding_generation": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]*$", "description": "The host-journal seq of the binding's latest 0x8021 record; the item's ETag is \"r<revision>\" and DELETE needs it as If-Match" },
           "console_identity": { "type": "string", "maxLength": 253 },
           "console_id": { "type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$" },
           "console_role": { "type": "string", "enum": ["production", "pdk"] },

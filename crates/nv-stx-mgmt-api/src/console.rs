@@ -228,6 +228,9 @@ pub struct ConsoleBindingView {
     pub state: String,
     /// Decimal string (SEAM-17 §3.4).
     pub binding_generation: String,
+    /// Decimal string: the host-journal seq of the binding's latest `0x8021` record. The item's ETag is `"r<revision>"`
+    /// (SEAM-17 §3.6), and `DELETE` needs it as `If-Match`.
+    pub revision: String,
     pub console_identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_id: Option<ConsoleId>,
@@ -446,6 +449,7 @@ mod tests {
             binding_id: ConsoleBindingId::from_bytes([0x40; 16]).unwrap(),
             state: "pending".to_owned(),
             binding_generation: "2".to_owned(),
+            revision: "7".to_owned(),
             console_identity: "c.test".to_owned(),
             console_id: None,
             console_role: None,
