@@ -80,6 +80,11 @@ use crate::{TLS_CERT_FILE, init, prepare};
 
 /// The injected heartbeat of the session tests: milliseconds, so R-C7 runs in well under a second.
 const HB_MS: u64 = 60;
+
+/// The heartbeat of session tests that read the views while the card is silent: the console closes a card silent for
+/// 3 heartbeats, and at `HB_MS` (180 ms) a slow view request on a loaded builder saw the session already closed
+/// ("channel never connected" with the view `disconnected`). R-C7 itself is tested at `HB_MS`.
+const VIEW_HB_MS: u64 = 2_000;
 pub(super) const BINDING: [u8; 16] = [0x33; 16];
 const OTHER_BINDING: [u8; 16] = [0x34; 16];
 
@@ -393,7 +398,9 @@ async fn views(
     (serde_json::from_str(&item).unwrap(), entry)
 }
 
-/// Waits up to 3 s for the item view's channel state to be `state`.
+/// Polls (every 20 ms) for the item view's channel state to be `state`, for at most 30 s. The deadline only bounds a
+/// real failure: the condition returns as soon as it holds. A session test that waits here while its card is silent
+/// sets `VIEW_HB_MS`, or the console may close the card before the first view answers.
 async fn await_state(
     http: &tokio_rustls::TlsConnector,
     addr: SocketAddr,
@@ -401,7 +408,7 @@ async fn await_state(
     node: &NodeId,
     state: &str,
 ) -> serde_json::Value {
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         let (item, entry) = views(http, addr, token, node).await;
         if item["channel"]["state"] == state && entry["channel"] == item["channel"] {
@@ -517,6 +524,7 @@ fn channel_dev_is_enabled_only_when_the_card_offers_it_and_only_by_a_pdk_console
 fn channel_allow_and_paired_authn_denies() {
     rt().block_on(async {
         let b = bed("chan-allow").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let g = 3;
         let card = Card::new(&b.console, 0x41, g);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
@@ -532,7 +540,7 @@ fn channel_allow_and_paired_authn_denies() {
         assert_eq!(ack.console_role, ConsoleRole::Pdk);
         assert_eq!(ack.binding_generation.get(), g);
         assert_eq!(ack.credential_status, CredentialStatus::Ok);
-        assert_eq!(ack.heartbeat_ms.get(), HB_MS);
+        assert_eq!(ack.heartbeat_ms.get(), VIEW_HB_MS);
         assert!(ack.features_required.is_empty());
         // T6a: key 12, the card's offer (channel.core) ∩ the console's
         assert_eq!(
@@ -548,7 +556,8 @@ fn channel_allow_and_paired_authn_denies() {
             (FrameType::Pong, &b"card-png"[..])
         );
         // and the console pings within a heartbeat or two
-        let (fh, body) = tokio::time::timeout(Duration::from_secs(2), s.next())
+        let ping_within = Duration::from_millis(2 * VIEW_HB_MS + 1_000);
+        let (fh, body) = tokio::time::timeout(ping_within, s.next())
             .await
             .unwrap()
             .unwrap();
@@ -657,6 +666,7 @@ fn channel_allow_and_paired_authn_denies() {
 fn channel_a_second_session_supersedes_the_first_with_goaway() {
     rt().block_on(async {
         let b = bed("chan-supersede").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let card = Card::new(&b.console, 0x51, 1);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
         let (_, s1, _) = open(&c, b.addr, &card.node, 1).await.unwrap();
@@ -2431,6 +2441,65 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
             assert!(Instant::now() < until, "never completed: {out}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    });
+}
+
+/// WP-D1-02 task 6 (SEAM-23 §3.10.1, §3.19): the live session's view carries what the card's HELLO said about its
+/// core, keys 14-16 and 21 (process, loaded core, core generation, pending operations), which a core-upgrade job reads
+/// after the card's restart. DENY: no session, no view. ALLOW: a new HELLO (a restarted process) replaces the view.
+#[test]
+fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
+    use nv_stx_console_proto::hello::PendingOperation;
+    use nv_stx_types::id::OperationId;
+
+    rt().block_on(async {
+        let b = bed("chan-core-hello").await;
+        let a = Card::new(&b.console, 0x7C, 1);
+        let node = a.node.to_text();
+        assert!(b.console.channels.observed(&node).is_none());
+        let op = OperationId::from_bytes([0x31; 16]).unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.loaded_core = ArtifactDigest([0x5c; 32]);
+        h.core_generation = 7;
+        h.process = ProcessInstance {
+            boot_id: [3; 16],
+            start_counter: 4,
+        };
+        h.pending_operations = vec![PendingOperation {
+            op_id: op,
+            idempotency_key: "ik_core_hello_000000001".to_owned(),
+            state: 9,
+        }];
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &h).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (
+                o.loaded_core,
+                o.core_generation,
+                o.process,
+                o.pending_operations
+            ),
+            (h.loaded_core, 7, h.process, vec![op])
+        );
+
+        // the restarted process dials again: its HELLO is the view now
+        let mut h2 = hello(&a, b.console_id, 1, BINDING);
+        h2.loaded_core = ArtifactDigest([0x6d; 32]);
+        h2.core_generation = 8;
+        h2.process.start_counter = 5;
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h2).await;
+        let o = b.console.channels.observed(&node).expect("a live session");
+        assert_eq!(
+            (o.loaded_core, o.core_generation, o.process.start_counter),
+            (ArtifactDigest([0x6d; 32]), 8, 5)
+        );
+        assert!(o.pending_operations.is_empty());
+        drop((s, s2));
     });
 }
 
