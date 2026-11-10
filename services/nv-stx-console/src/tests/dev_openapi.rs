@@ -171,7 +171,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 }
                 "builds" => serde_json::json!({"package": "nv-stx-plugin-hello", "profile": "dev"}),
                 "runs" => serde_json::json!({
-                    "scenario": "ct-con/smoke", "seed": 7, "heartbeat": {"source": "driver"},
+                    "scenario": "ct-con/smoke", "seed": "7", "heartbeat": {"source": "driver"},
                 }),
                 "artifacts" => serde_json::json!({
                     "artifact_digest": digest, "package": "nv-stx-plugin-hello",

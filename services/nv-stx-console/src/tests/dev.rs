@@ -1124,10 +1124,12 @@ fn a_scenario_is_one_code_and_one_name_of_the_allowed_bytes() {
 /// the console only records.
 /// - DENY: no credential or a node token is 401; another principal's session is the concealed 404 on all four routes;
 ///   a session without `runs` is `CON_ACTION_NOT_DELEGATED`; a card the session did not pin is `CON_TARGET_MISMATCH`;
-///   a heartbeat timeout or run cap outside 1-1800 s, a bad scenario, a bad seed, a missing heartbeat, an unknown
-///   member and bad cards are malformed. None writes anything (the journal's length is unchanged).
+///   a heartbeat timeout or run cap outside 1-1800 s, a bad scenario, a missing seed or heartbeat, an unknown member
+///   and bad cards are malformed; a seed in any form but the decimal string (a JSON number, `null`, a sign, a leading
+///   zero, above `u64::MAX`) is 422 `MGT_FIELD_INVALID` on `seed` (nv-stx3's SEAM-17 ruling). None writes anything
+///   (the journal's length is unchanged).
 /// - ALLOW: the creator submits (201, `requested`, defaults 15 s and 600 s, all the session's cards, no outcome), at
-///   both ends of the bounds; shows and lists; cancels (200 `cancelled`) and a repeat answers the same record with
+///   both ends of the bounds, the seed's decimal string coming back unchanged from create and detail; shows and lists; cancels (200 `cancelled`) and a repeat answers the same record with
 ///   nothing written; a finished run is `ERR_OPERATION_NOT_CANCELLABLE`; a session stop ends its pending runs in the
 ///   same batch and leaves the finished and cancelled ones; all of it survives a store reopen.
 #[test]
@@ -1234,7 +1236,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         let runs = |ds: &str| format!("/dev/v1/sessions/{ds}/runs");
         let run = serde_json::json!({
             "scenario": "s3/put-get",
-            "seed": 42,
+            "seed": "42",
             "heartbeat": {"source": "driver"},
         });
         let empty = serde_json::json!({});
@@ -1278,32 +1280,57 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
             .collect();
         let mut bad = Vec::new();
         for t in [0, 1801] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver", "timeout_s": t}}));
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "run_cap_s": t}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "timeout_s": t}}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "run_cap_s": t}));
         }
         for s in ["", "s3", "s3/a/b", "/s3/a", "-s3/a", ".s3/a", "s3/..", "S3/put", "s3/put get"] {
-            bad.push(serde_json::json!({"scenario": s, "seed": 1, "heartbeat": {"source": "driver"}}));
+            bad.push(serde_json::json!({"scenario": s, "seed": "1", "heartbeat": {"source": "driver"}}));
         }
-        bad.push(serde_json::json!({"scenario": format!("s3/{}", "a".repeat(126)), "seed": 1, "heartbeat": {"source": "driver"}}));
-        for seed in [serde_json::json!(-1), serde_json::json!("1"), serde_json::json!(1.5), serde_json::Value::Null] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": seed, "heartbeat": {"source": "driver"}}));
-        }
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "ssh"}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"timeout_s": 15}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver", "x": 1}}));
-        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "outcome": "Pass"}));
+        bad.push(serde_json::json!({"scenario": format!("s3/{}", "a".repeat(126)), "seed": "1", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1"}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "ssh"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"timeout_s": 15}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "x": 1}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "outcome": "Pass"}));
         for cards in [
             serde_json::json!([]),
             serde_json::json!([card_a, card_a]),
             serde_json::json!(["not-a-node"]),
             serde_json::json!(seventeen),
         ] {
-            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": 1, "heartbeat": {"source": "driver"}, "cards": cards}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "cards": cards}));
         }
         for b in &bad {
             let (st, body) = ask(post(&runs(&mine), Some(&admin), b)).await.unwrap();
             assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{b}: {body}");
+        }
+        // DENY: a seed in any form but its decimal string is the field problem seed (nv-stx3's SEAM-17 ruling): a JSON
+        // number (in range or not), null, a sign, a leading zero, a fraction or exponent, a space, above u64::MAX
+        for seed in [
+            serde_json::json!(42),
+            serde_json::json!(0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("01"),
+            serde_json::json!("00"),
+            serde_json::json!("-1"),
+            serde_json::json!("+1"),
+            serde_json::json!("1.5"),
+            serde_json::json!("1e3"),
+            serde_json::json!(" 1"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!("99999999999999999999"),
+            serde_json::json!("100000000000000000000"),
+        ] {
+            let b = serde_json::json!({"scenario": "s3/put-get", "seed": seed, "heartbeat": {"source": "driver"}});
+            let (st, body) = ask(post(&runs(&mine), Some(&admin), &b)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (422, "MGT_FIELD_INVALID"), "{b}: {body}");
+            assert_eq!(super::trust::field(&body), "seed", "{b}: {body}");
+            assert_eq!(val(&body)["field_errors"][0]["pointer"], "/seed", "{body}");
         }
         assert_eq!(journal(), before, "a refused D/runs request writes nothing");
         assert_eq!(
@@ -1323,7 +1350,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         assert_eq!(first["seq"], 1);
         assert_eq!(first["state"], "requested");
         assert_eq!(first["scenario"], "s3/put-get");
-        assert_eq!(first["seed"], 42);
+        assert_eq!(first["seed"], "42");
         assert_eq!(first["cards"], serde_json::json!([card_a, card_b]));
         assert_eq!(first["heartbeat"], serde_json::json!({"source": "driver", "timeout_s": 15}));
         assert_eq!(first["run_cap_s"], 600);
@@ -1340,7 +1367,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
             Some(&admin),
             &serde_json::json!({
                 "scenario": longest,
-                "seed": u64::MAX,
+                "seed": "18446744073709551615",
                 "cards": [card_b],
                 "heartbeat": {"source": "session", "timeout_s": 1800},
                 "run_cap_s": 1800,
@@ -1351,16 +1378,19 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         assert_eq!(st, 201, "{body}");
         let second = val(&body);
         assert_eq!(second["seq"], 2);
-        assert_eq!(second["seed"], u64::MAX);
+        assert_eq!(second["seed"], "18446744073709551615");
         assert_eq!(second["cards"], serde_json::json!([card_b]));
         assert_eq!(second["heartbeat"], serde_json::json!({"source": "session", "timeout_s": 1800}));
         assert_eq!(second["run_cap_s"], 1800);
+        // the seed's decimal string round-trips through the store: detail answers the create's record
+        let (st, body) = ask(get(&format!("{}/2", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, second.clone()));
         let (st, body) = ask(post(
             &runs(&mine),
             Some(&admin),
             &serde_json::json!({
                 "scenario": "cp-021/multipart.copy_v2",
-                "seed": 0,
+                "seed": "0",
                 "heartbeat": {"source": "driver", "timeout_s": 1},
                 "run_cap_s": 1,
             }),
@@ -1369,6 +1399,9 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
         .unwrap();
         assert_eq!(st, 201, "{body}");
         assert_eq!(val(&body)["seq"], 3);
+        assert_eq!(val(&body)["seed"], "0");
+        let (_, detail) = ask(get(&format!("{}/3", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!(val(&detail)["seed"], "0");
         let (st, _) = ask(get(&format!("{}/99", runs(&mine)), Some(&admin))).await.unwrap();
         assert_eq!(st, 404);
 

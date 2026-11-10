@@ -36,7 +36,8 @@
 //!   readiness projection's "core installed" state is a later slice.
 //! - `POST /dev/v1/sessions/{ds}/runs`, `GET …/runs`, `GET …/runs/{seq}`, `POST …/runs/{seq}/cancel` (console
 //!   session): SEAM-17 §3.18.5's `D/runs` submit/list/detail/cancel (WP-D1-09). A run is keyed by (`ds`, `seq`) as a
-//!   build is. The submit records a `requested` run of one `<code>/<scenario>` with its seed, its cards (a subset of
+//!   build is. The submit records a `requested` run of one `<code>/<scenario>` with its seed (a u64 as a decimal string,
+//!   in and out; any other form, a JSON number included, is 422 `MGT_FIELD_INVALID` on `seed`), its cards (a subset of
 //!   the session's, default all; another card is `CON_TARGET_MISMATCH`), its heartbeat source and timeout (WP-D1-09
 //!   task 8; default 15 s, at most 1800 s) and its run cap (default 600 s, at most 1800 s: D2, no run over 30 minutes
 //!   on fsp01), durable before the 201 and with no outcome. Nothing runs here: the runner (`nv-stx-scenarios`) is a
@@ -1205,7 +1206,8 @@ struct HeartbeatRequest {
 #[serde(deny_unknown_fields)]
 struct RunRequest {
     scenario: String,
-    seed: u64,
+    /// Read raw, so that any other form is the field problem `seed` ([`seed_of`]).
+    seed: serde_json::Value,
     #[serde(default)]
     cards: Option<Vec<String>>,
     heartbeat: HeartbeatRequest,
@@ -1218,7 +1220,8 @@ struct RunView {
     session_id: String,
     seq: u32,
     scenario: String,
-    seed: u64,
+    /// The u64 as a decimal string ([`seed_of`]'s form).
+    seed: String,
     cards: Vec<String>,
     heartbeat: RunHeartbeat,
     run_cap_s: u32,
@@ -1235,7 +1238,7 @@ fn run_view(x: &DevRun) -> RunView {
         session_id: x.session.clone(),
         seq: x.seq,
         scenario: x.scenario.clone(),
-        seed: x.seed,
+        seed: x.seed.to_string(),
         cards: x.cards.clone(),
         heartbeat: x.heartbeat,
         run_cap_s: x.run_cap_s,
@@ -1258,6 +1261,19 @@ pub(crate) fn valid_scenario(s: &str) -> bool {
     (1..=MAX_SCENARIO_LEN).contains(&s.len())
         && s.split_once('/')
             .is_some_and(|(code, name)| part(code) && part(name))
+}
+
+/// A run seed's one wire form (nv-stx3's SEAM-17 ruling, 10 November 2026; §3.4's rule for revisions and
+/// generations): a JSON string of decimal digits, `0` or without a leading zero, no sign, at most `u64::MAX`. A JSON
+/// number, `null` or any other string is `None`.
+pub(crate) fn seed_of(v: &serde_json::Value) -> Option<u64> {
+    let s = v.as_str()?;
+    let canonical = s == "0"
+        || ((1..=20).contains(&s.len())
+            && !s.starts_with('0')
+            && s.bytes().all(|b| b.is_ascii_digit()));
+    // above u64::MAX the parse fails
+    canonical.then(|| s.parse().ok()).flatten()
 }
 
 impl RunRequest {
@@ -1319,6 +1335,13 @@ pub(crate) async fn submit_run(
     let Some((heartbeat, run_cap_s, cards)) = req.definition() else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
+    let Some(seed) = seed_of(&req.seed) else {
+        return super::field_invalid(
+            "seed",
+            "/seed".to_owned(),
+            "a decimal string: 0, or digits without a leading zero, no sign, at most 18446744073709551615",
+        );
+    };
     let (c, ds, by, now) = (
         Arc::clone(console),
         ds.to_owned(),
@@ -1346,7 +1369,7 @@ pub(crate) async fn submit_run(
                 session: ds.clone(),
                 seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
                 scenario: req.scenario,
-                seed: req.seed,
+                seed,
                 cards,
                 heartbeat,
                 run_cap_s,

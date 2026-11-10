@@ -280,6 +280,22 @@
         "properties": {
           "code": {"description": "SEAM-20 ErrorKind", "type": "string"},
           "detail_code": {"description": "Registered code (for example CON_CHANNEL_DISCONNECTED), absent when concealed", "type": "string"},
+          "field_errors": {
+            "description": "With MGT_FIELD_INVALID only: the refused field (SEAM-20 §3.21 FieldError); the value is never echoed",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["code", "field_id", "pointer", "schema_digest", "constraint", "correction"],
+              "properties": {
+                "code": {"type": "string"},
+                "constraint": {"type": "string"},
+                "correction": {"type": "string"},
+                "field_id": {"type": "string"},
+                "pointer": {"description": "JSON Pointer into the request body", "type": "string"},
+                "schema_digest": {"type": "string"}
+              }
+            }
+          },
           "request_id": {"type": "string"},
           "status": {"type": "integer"},
           "title": {"type": "string"},
@@ -317,8 +333,13 @@
             "maxLength": 128,
             "pattern": "^[a-z0-9_][a-z0-9._-]*/[a-z0-9_][a-z0-9._-]*$"
           },
-          "seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+          "seed": {"$ref": "#/components/schemas/RunSeed"}
         }
+      },
+      "RunSeed": {
+        "description": "A run seed: a u64 as a decimal string, no sign and no leading zero (SEAM-17 §3.4's rule for revisions and generations), at most 18446744073709551615. Any other form, a JSON number included, is 422 MGT_FIELD_INVALID on seed",
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$"
       },
       "RunView": {
         "description": "A workload or test run. Nothing runs on this slice: no served route moves a run past requested except cancel (and D/stop, which cancels the session's requested and running runs), and none sets an outcome, so the view has no outcome member; that member is frozen with the runner slice",
@@ -337,7 +358,7 @@
           },
           "run_cap_s": {"type": "integer", "minimum": 1, "maximum": 1800},
           "scenario": {"type": "string"},
-          "seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+          "seed": {"$ref": "#/components/schemas/RunSeed"},
           "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
           "session_id": {"type": "string"},
           "state": {"type": "string", "enum": ["requested", "running", "finished", "cancelled"]},
@@ -865,7 +886,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.runs.create",
-        "summary": "Submit a workload or test run (SEAM-17 §3.18.5 D/runs submit): records a requested run of one scenario with its seed, cards, heartbeat and run cap, durable before the 201 and with no outcome; nothing runs here. Needs the session's runs operation (else CON_ACTION_NOT_DELEGATED); at most 256 runs per session (ERR_LIMIT_EXCEEDED)",
+        "summary": "Submit a workload or test run (SEAM-17 §3.18.5 D/runs submit): records a requested run of one scenario with its seed, cards, heartbeat and run cap, durable before the 201 and with no outcome; nothing runs here. Needs the session's runs operation (else CON_ACTION_NOT_DELEGATED); at most 256 runs per session (ERR_LIMIT_EXCEEDED); a seed not in RunSeed's form is 422 MGT_FIELD_INVALID with field_errors naming seed (pointer /seed)",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunRequest"}}}},
         "responses": {
           "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunView"}}}, "description": "The run, state requested"},
@@ -874,6 +895,7 @@
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
           "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],

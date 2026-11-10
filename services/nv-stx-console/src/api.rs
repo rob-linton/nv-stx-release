@@ -43,7 +43,8 @@ use nv_stx_auth::session::{
     VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
-    CONCEALED_CODES, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry, http_status_for,
+    CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    http_status_for,
 };
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
@@ -1450,6 +1451,34 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     let request_id = RequestId::generate(&mut entropy()).ok()?;
     problem_of(code, status, &request_id, None)
+}
+
+/// The 422 `MGT_FIELD_INVALID` problem of one field: its `field_errors` names `field` at `pointer` with `constraint`,
+/// and never echoes the value.
+pub(crate) fn field_invalid(field: &str, pointer: String, constraint: &str) -> Answer {
+    let code = mgt::MGT_FIELD_INVALID;
+    let Some((status, body)) = problem(code, None) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let fe = FieldError {
+        code: "MGT_FIELD_INVALID".to_owned(),
+        field_id: field.to_owned(),
+        pointer,
+        schema_digest: String::new(),
+        constraint: constraint.to_owned(),
+        correction: String::new(),
+    };
+    let (Some(obj), Ok(fe)) = (doc.as_object_mut(), serde_json::to_value(vec![fe])) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    obj.insert("field_errors".to_owned(), fe);
+    serde_json::to_vec(&doc).map_or_else(
+        |_| Answer::Problem(err::ERR_INTERNAL, None),
+        |b| Answer::ProblemBody(status, b),
+    )
 }
 
 /// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or
