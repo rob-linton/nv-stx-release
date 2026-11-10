@@ -1,9 +1,11 @@
 //! CT-DEP-40 (schema half, S1.18 slice 2a): `schemas/config/helper-request.v1.schema.json` against the parser
 //! `nv_stx_config::helper::HelperRequest::parse`, with a small structural validator over the schema's own keywords
 //! (`type`, `const`, `enum`, `required`, `properties`, `additionalProperties: false`, `oneOf`, `$ref`, `minimum`,
-//! `minLength`, `maxLength`). `pattern` is not evaluated here: the parser's canonical-text rules are its oracle.
-//! ALLOW: the allow fixture validates and parses. DENY: an unknown member (top level and in `action`), another schema
-//! string and an unknown verb are refused by both.
+//! `minLength`, `maxLength`, `maximum`). Of `pattern`, only the digest's is evaluated (by hand); for the others the
+//! parser's canonical-text rules are the oracle. ALLOW: the allow fixtures (`unit_control`, and since S1.7
+//! `install_release` and `activate_generation`) validate and parse. DENY: an unknown member (top level and in
+//! `action`), another schema string, an unknown verb, a `staged_dir`, an uppercase digest, a negative or oversize
+//! generation and a target other than a hostable installation are refused by both.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,8 +13,12 @@
     clippy::panic
 )] // test crate; SEAM-01 §3.11
 
-use nv_stx_config::helper::{HelperRequest, REQUEST_SCHEMA};
+use nv_stx_config::bootstrap::HOSTABLE_PROVIDERS;
+use nv_stx_config::helper::{HelperRequest, MAX_GENERATION, REQUEST_SCHEMA};
 use serde_json::{Value, json};
+
+/// The schema's digest pattern, the only `pattern` this validator evaluates.
+const DIGEST_PATTERN: &str = "^sha256:[0-9a-f]{64}$";
 
 fn schema() -> Value {
     let p = format!(
@@ -92,6 +98,17 @@ fn validate(root: &Value, s: &Value, v: &Value, path: &str) -> Result<(), String
             {
                 return Err(format!("{path}: maxLength"));
             }
+            // the one pattern evaluated here, by hand: the digest's (every other pattern's oracle is the parser)
+            if s.get("pattern").and_then(Value::as_str) == Some(DIGEST_PATTERN) {
+                let ok = t.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+                if !ok {
+                    return Err(format!("{path}: pattern"));
+                }
+            }
         }
         Some("integer") => {
             let n = v.as_u64().ok_or(format!("{path}: not an integer"))?;
@@ -99,6 +116,11 @@ fn validate(root: &Value, s: &Value, v: &Value, path: &str) -> Result<(), String
                 && n < m
             {
                 return Err(format!("{path}: minimum"));
+            }
+            if let Some(m) = s.get("maximum").and_then(Value::as_u64)
+                && n > m
+            {
+                return Err(format!("{path}: maximum"));
             }
         }
         Some(t) => panic!("harness: the validator does not know type {t}"),
@@ -142,7 +164,7 @@ fn ct_dep_40_the_schema_refuses_an_unknown_member_like_the_parser() {
     let mut schema_tag = allow_fixture();
     schema_tag["schema"] = json!("nv-stx.helper-request.v2");
     let mut verb = allow_fixture();
-    verb["action"]["verb"] = json!("install_release");
+    verb["action"]["verb"] = json!("remove_release");
     let mut epoch = allow_fixture();
     epoch["expected_development_epoch"] = json!(0);
     for (name, v) in [
@@ -181,4 +203,97 @@ fn ct_dep_40_the_schema_declares_exactly_the_parsers_members() {
         keys(&s["$defs"]["unit_control"]["properties"]),
         ["expected_release", "instance_token", "op", "unit", "verb"]
     );
+    assert_eq!(
+        keys(&s["$defs"]["install_release"]["properties"]),
+        ["artifact", "verb"]
+    );
+    assert_eq!(
+        keys(&s["$defs"]["activate_generation"]["properties"]),
+        ["artifact", "generation", "target", "verb"]
+    );
+    assert_eq!(
+        keys(&s["$defs"]["activation_target"]["properties"]),
+        ["installation"]
+    );
+    // the target enum is the parser's closed list, in order; the generation bound is the parser's
+    let inst: Vec<&str> = s["$defs"]["activation_target"]["properties"]["installation"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(inst, HOSTABLE_PROVIDERS);
+    assert_eq!(
+        s["$defs"]["activate_generation"]["properties"]["generation"]["maximum"].as_u64(),
+        Some(MAX_GENERATION)
+    );
+    assert_eq!(s["$defs"]["digest"]["pattern"], DIGEST_PATTERN);
+}
+
+fn with_action(a: Value) -> Value {
+    let mut v = allow_fixture();
+    v["action"] = a;
+    v
+}
+
+fn install_fixture() -> Value {
+    with_action(
+        json!({"verb": "install_release", "artifact": format!("sha256:{}", "ab".repeat(32))}),
+    )
+}
+
+fn activate_fixture() -> Value {
+    with_action(
+        json!({"verb": "activate_generation", "target": {"installation": "cp-023"},
+                       "artifact": format!("sha256:{}", "ab".repeat(32)), "generation": 0}),
+    )
+}
+
+#[test]
+fn ct_dep_40_both_new_verbs_validate_and_parse() {
+    assert_eq!(both(&install_fixture()), (Ok(()), true));
+    assert_eq!(both(&activate_fixture()), (Ok(()), true));
+    for inst in HOSTABLE_PROVIDERS {
+        let mut v = activate_fixture();
+        v["action"]["target"]["installation"] = json!(inst);
+        v["action"]["generation"] = json!(MAX_GENERATION);
+        assert_eq!(both(&v), (Ok(()), true), "{inst}");
+    }
+}
+
+#[test]
+fn ct_dep_40_both_new_verbs_refuse_the_same_shapes_as_the_parser() {
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut v = install_fixture();
+    v["action"]["staged_dir"] = json!("/var/lib/nv-stx/packages/staged/x");
+    cases.push(("install staged_dir", v));
+    let mut v = activate_fixture();
+    v["action"]["staged_dir"] = json!("x");
+    cases.push(("activate staged_dir", v));
+    let mut v = install_fixture();
+    v["action"]["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+    cases.push(("install uppercase digest", v));
+    let mut v = activate_fixture();
+    v["action"]["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+    cases.push(("activate uppercase digest", v));
+    let mut v = activate_fixture();
+    v["action"]["generation"] = json!(-1);
+    cases.push(("negative generation", v));
+    let mut v = activate_fixture();
+    v["action"]["generation"] = json!(MAX_GENERATION + 1);
+    cases.push(("oversize generation", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"role": "nv-stx-lb"});
+    cases.push(("role target", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"installation": "cp-099"});
+    cases.push(("off-list installation", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"installation": "../x"});
+    cases.push(("path-like installation", v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
 }

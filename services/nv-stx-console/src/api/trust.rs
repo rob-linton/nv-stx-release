@@ -6,7 +6,8 @@
 //! - `PUT` takes the `trust-policy.v1` JSON, parsed only by [`TrustPolicy::from_json`]. `If-Match` is required (428
 //!   `ERR_PRECONDITION_REQUIRED`); a value that is not the current `"<generation>"` is 412 `ERR_REVISION_CONFLICT`
 //!   (there is no Idempotency-Key, so a replay after success is 412 too and the client re-reads). A body that does not
-//!   parse is the field problem `policy`; a production console refuses `policy_class = fixture`, and once a policy
+//!   parse is the field problem `policy`, and so is one that lists one of the console's own keys as a signing key
+//!   (task 7b, SEAM-23 INV-CON-48, [`crate::release_keys`]); a production console refuses `policy_class = fixture`, and once a policy
 //!   exists its class never changes (field `policy_class`); a generation not above the current one is
 //!   `DEP_ROLLBACK_REFUSED`. The checks and the append are one step under the store lock, and the record and its
 //!   interim `con.trust.changed` audit record are one durable batch before the 200 (the card's `update_trust`
@@ -25,6 +26,7 @@ use serde::Serialize;
 use super::enroll::store_answer;
 use super::grants::admit;
 use super::{Answer, Console};
+use crate::release_keys::first_release_collision;
 use crate::store::trust::{StoredTrust, class_name, freshness, hex};
 use crate::store::{AuditRecord, ROLE_PRODUCTION};
 
@@ -111,7 +113,7 @@ fn field_problem(field: &'static str) -> Answer {
                 "production or pre-release on a production console; unchanged once a policy exists"
                     .to_owned()
             }
-            _ => "a trust-policy.v1 document".to_owned(),
+            _ => "a trust-policy.v1 document that lists no key of this console's own".to_owned(),
         },
         correction: String::new(),
     };
@@ -182,6 +184,17 @@ pub(crate) fn put(
         let Ok(next) = TrustPolicy::from_json(body) else {
             return Err(Refusal::Field("policy"));
         };
+        // SEAM-23 INV-CON-48: a policy that lists one of this console's own keys as a signing key is refused, nothing
+        // written (K8)
+        if let Some((name, key_id)) = first_release_collision(&console.release_points, &next) {
+            tracing::warn!(
+                f.principal_id = %actor.to_text(),
+                f.key = name,
+                f.key_id = %key_id,
+                "console trust policy refused: it lists a console key as a release-signing key"
+            );
+            return Err(Refusal::Field("policy"));
+        }
         // D329t-R2: a production console never takes the fixture class, the one that admits fixture keys
         if production && next.policy_class == PolicyClass::Fixture {
             return Err(Refusal::Field("policy_class"));
