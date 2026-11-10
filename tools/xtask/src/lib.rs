@@ -26,6 +26,7 @@ pub mod identifiers;
 pub mod layers;
 pub mod metrics_registry;
 pub mod net_registry;
+pub mod package_console;
 pub mod package_core;
 pub mod provider_nvx;
 pub mod route_registry;
@@ -96,6 +97,9 @@ const USAGE: &str = "usage: cargo xtask <command>
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
+  package-console --console DIR --out DIR --source-date-epoch N [--version V]
+                                    the console management-service .deb from one generic-host x86_64 dist output,
+                                    installed-bytes budget; no .nvx (SEAM-19; WP-D3-29)
   ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--skip STEP]... [--full] [--parallel]
      [--nextest]
                                     the pilot gates (static checks first, then builds and tests); --all every
@@ -316,6 +320,30 @@ pub fn run(args: &[String]) -> Result<bool> {
                     .map_err(|_| anyhow::anyhow!("--now {now:?} is not a whole number"))?,
                 expected_digest: flag(args, "--expected-digest"),
             })
+        }
+        Some("package-console") => {
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(dist), Some(out)) = (dir("--console"), dir("--out")) else {
+                bail!("package-console needs --console and --out\n{USAGE}")
+            };
+            // SOURCE_DATE_EPOCH: the flag, else the environment; never the clock (a reproducible package)
+            let Some(epoch) = flag(args, "--source-date-epoch")
+                .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok())
+            else {
+                bail!("package-console needs --source-date-epoch N (or SOURCE_DATE_EPOCH)")
+            };
+            let source_date_epoch = epoch.parse().map_err(|_| {
+                anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
+            })?;
+            package_console::run(
+                &root,
+                &package_console::Opts {
+                    dist,
+                    out,
+                    version: flag(args, "--version"),
+                    source_date_epoch,
+                },
+            )
         }
         Some("dist-compare") => match (args.get(1), args.get(2)) {
             (Some(a), Some(b)) => {

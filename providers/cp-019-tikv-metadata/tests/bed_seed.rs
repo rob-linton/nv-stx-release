@@ -669,16 +669,25 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     let mirror = nv_stx_metadata::authority::PrincipalMirrorKey { principal: p }
         .encode_in(&scope)
         .unwrap();
+    // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) the namespace is created with its BackupCoverage row
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
     let mut want: Vec<&Vec<u8>> = stripes
         .iter()
-        .chain([&k08, &k45, &fence, &mirror])
+        .chain([&k08, &k45, &fence, &mirror, &coverage])
         .collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
     assert_eq!(
         got, want,
-        "exactly the credential pair, the 16 stripes, the fence and the mirror row"
+        "exactly the credential pair, the 16 stripes, the fence, the mirror row and the coverage row"
     );
+    let c: nv_stx_metadata::records::backup::BackupCoverage =
+        support::decode(&coverage, &store[&coverage]);
+    assert_eq!(c.first_accepted_seq, None, "created as never accepted");
     let m: nv_stx_metadata::records::principal_mirror::PrincipalMirror =
         support::decode(&mirror, &store[&mirror]);
     assert_eq!((m.generation, m.membership_active().unwrap()), (1, true));
@@ -742,6 +751,17 @@ fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
         .encode_in(&scope)
         .unwrap();
     assert!(inserts.contains(&mirror));
+    // XO ruling (ii) amendment: a namespace that existed before the rule gets no coverage row (no backfill: it reads
+    // Unknown until an operator-decided one), and its re-seed still commits
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
+    assert!(
+        !store.contains_key(&coverage),
+        "a coverage row was backfilled"
+    );
     // a further seed in the same namespace keeps the fence and the principal's mirror row as stored: no second
     // insert of either
     let rec2 = support::credential(scope, p, [0x68; 16], 'E');
@@ -827,6 +847,62 @@ fn deny_a_namespace_holding_only_stripes_0_to_4_is_refused_at_s_16() {
     assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
     assert!(inserts.is_empty());
     assert_eq!(store, before);
+}
+
+/// S1.23 (XO, 10 November 2026): `--tenant`/`--namespace` put the credential in the latched first tenant's pair.
+/// DENY: one without the other, or a non-canonical ID, is usage (exit 2) and nothing is written. ALLOW: both given, the
+/// record, the report and the fragment name exactly that pair.
+#[test]
+fn the_named_pair_is_the_credentials_scope_and_half_a_pair_is_usage() {
+    let (pd, _) = pd_stub();
+    let want = test_scope(0x77);
+    let (t, n) = (want.tenant.to_text(), want.namespace.to_text());
+    let i = inputs("pair-deny", "dev-t1", &pd);
+    for (what, extra) in [
+        ("tenant alone", vec![("--tenant", t.as_str())]),
+        ("namespace alone", vec![("--namespace", n.as_str())]),
+        (
+            "tenant not a tn_ ID",
+            vec![("--tenant", n.as_str()), ("--namespace", n.as_str())],
+        ),
+        (
+            "namespace not an ns_ ID",
+            vec![("--tenant", t.as_str()), ("--namespace", "ns_x")],
+        ),
+    ] {
+        let rec = Recording::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = seed::run_with(argv(&i, &extra), &mut out, &mut err, &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "{what}");
+        assert!(rec.0.lock().unwrap().is_empty(), "{what}: written");
+        assert!(!i.emit.exists(), "{what}: a fragment was left");
+    }
+    let i = inputs("pair-allow", "dev-t1", &pd);
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(
+        argv(&i, &[("--tenant", &t), ("--namespace", &n)]),
+        &mut out,
+        &mut err,
+        &rec,
+    );
+    assert_eq!(
+        code,
+        seed::EXIT_WRITTEN,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let written = rec.0.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].scope, want);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+    assert_eq!(
+        (report["tenant"].as_str(), report["namespace"].as_str()),
+        (Some(t.as_str()), Some(n.as_str()))
+    );
+    let frag = std::fs::read_to_string(&i.emit).unwrap();
+    assert!(frag.contains(&t) && frag.contains(&n), "{frag}");
 }
 
 #[test]

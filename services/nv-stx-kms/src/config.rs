@@ -8,9 +8,14 @@
 //!   "state_dir": "/var/lib/nv-stx/kms", "ausk_public": "/…/ausk.pub", "separation": "dpu" | "host",
 //!   "client_uids": [u32, …], "client_group": "nvstx-kmsclient"?, "kms_local_socket": "/run/nv-stx/kms/local.sock"?,
 //!   "tls": { "cert_chain": "/…", "key_file": "/…", "client_ca": "/…" },
-//!   "supervisor": { "agent_uid": u32, "agent_group": "nvstx-agent"?, "socket": "/run/nv-stx/supervisor/kms/supervisor.sock"? }
+//!   "supervisor": { "agent_uid": u32, "agent_group": "nvstx-agent"?, "socket": "/run/nv-stx/supervisor/kms/supervisor.sock"? },
+//!   "admin": { "svc_ca": "/…"?, "trust_domain": "…"?, "cluster_id": "<32 hex>"?, "node_id": "<32 hex>"?,
+//!              "feed_file": "/…"?, "verifier_members": "/…"? }?
 //! }
 //! ```
+//!
+//! `admin` (WP-D3-14 task 6 slice 3b) holds the `KmsAdmin` signer-check inputs ([`crate::admin`]); any key absent
+//! refuses every `KmsAdmin`, never the start. The verifier members' keys are a file, never a value here.
 //!
 //! Every level refuses unknown keys (SEAM-19 INV-DEP-41). Paths are absolute. A configuration never carries a share
 //! or any other secret (SEAM-22 §3.14, INV-KMS-13): before the envelope is checked, every key of `values` naming a
@@ -26,6 +31,7 @@ use nv_stx_kms_proto::lease_types::Separation;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::admin::AdminArgs;
 use crate::serve::{CLIENT_GROUP_DEFAULT, KMS_LOCAL_DEFAULT, ServeArgs, check_uids};
 use crate::supervisor::{AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT};
 
@@ -45,6 +51,26 @@ struct Values {
     kms_local_socket: Option<String>,
     tls: TlsValues,
     supervisor: SupervisorValues,
+    #[serde(default)]
+    admin: Option<AdminValues>,
+}
+
+/// `values.admin` (WP-D3-14 task 6 slice 3b; [`crate::admin`] "Signer-check inputs"): every key optional.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminValues {
+    #[serde(default)]
+    svc_ca: Option<String>,
+    #[serde(default)]
+    trust_domain: Option<String>,
+    #[serde(default)]
+    cluster_id: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    feed_file: Option<String>,
+    #[serde(default)]
+    verifier_members: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +185,16 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
         client_uids.push(uid);
     }
     check_uids(&client_uids, Some(v.supervisor.agent_uid))?;
+    let a = v.admin.unwrap_or_default();
+    let path = |key: &str, s: Option<String>| s.map(|s| abs_path(key, &s)).transpose();
+    let admin = AdminArgs {
+        svc_ca: path("values.admin.svc_ca", a.svc_ca)?,
+        trust_domain: a.trust_domain,
+        cluster_id: a.cluster_id,
+        node_id: a.node_id,
+        feed_file: path("values.admin.feed_file", a.feed_file)?,
+        verifier_members: path("values.admin.verifier_members", a.verifier_members)?,
+    };
     let args = ServeArgs {
         state_dir: abs_path("values.state_dir", &v.state_dir)?,
         ausk_public: abs_path("values.ausk_public", &v.ausk_public)?,
@@ -184,6 +220,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
             .supervisor
             .agent_group
             .unwrap_or_else(|| AGENT_GROUP_DEFAULT.to_owned()),
+        admin,
     };
     Ok(args)
 }

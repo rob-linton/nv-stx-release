@@ -84,7 +84,7 @@ fn scope(ns: u8, purpose: ScopePurpose) -> Result<MetadataScope, MdError> {
         ScopeParts {
             tenant: id(1),
             namespace: id(ns),
-            principal: principal(),
+            principal: Some(principal()),
             policy_generation: PolicyGeneration::new(4).unwrap(),
             namespace_epoch: NamespaceEpoch::new(2).unwrap(),
             deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
@@ -569,6 +569,8 @@ struct MemTxn<'a> {
     start: u64,
     reads: Vec<(Vec<u8>, Option<u64>)>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// S6.25 (F) D3: the purpose's family gate, asked before every typed operation, as CP-019's is.
+    gate: crate::scope_gate::ScopeGate,
 }
 
 impl MetadataAuthority for Mem {
@@ -579,28 +581,30 @@ impl MetadataAuthority for Mem {
         scope: &MetadataScope,
         at: Option<ReadTs>,
     ) -> impl Future<Output = Result<MemSnap<'_>, MdError>> + Send {
-        let r = snapshot_scope(scope, at, Instant::now()).map(|kept| {
-            self.snapshots.fetch_add(1, Ordering::SeqCst);
-            // one timestamp per snapshot: the given one (store version - 1), or the current one taken once here
-            let ts = at.map_or_else(
-                || *self.ts.lock().unwrap(),
-                |t| t.store_version().saturating_sub(1),
-            );
-            let rows = self
-                .history
-                .lock()
-                .unwrap()
-                .range(..=ts)
-                .next_back()
-                .map(|(_, r)| r.clone())
-                .unwrap_or_default();
-            MemSnap {
-                mem: self,
-                scope: kept,
-                ts,
-                rows,
-            }
-        });
+        let r = crate::scope_gate::refuse_grant_scope(scope)
+            .and_then(|()| snapshot_scope(scope, at, Instant::now()))
+            .map(|kept| {
+                self.snapshots.fetch_add(1, Ordering::SeqCst);
+                // one timestamp per snapshot: the given one (store version - 1), or the current one taken once here
+                let ts = at.map_or_else(
+                    || *self.ts.lock().unwrap(),
+                    |t| t.store_version().saturating_sub(1),
+                );
+                let rows = self
+                    .history
+                    .lock()
+                    .unwrap()
+                    .range(..=ts)
+                    .next_back()
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_default();
+                MemSnap {
+                    mem: self,
+                    scope: kept,
+                    ts,
+                    rows,
+                }
+            });
         async move { r }
     }
     fn begin(
@@ -608,15 +612,16 @@ impl MetadataAuthority for Mem {
         scope: &MetadataScope,
         opts: TxnOptions,
     ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
-        let r = opts.check().map(|()| {
+        let r = opts.check().and_then(|()| {
             let start = *self.ts.lock().unwrap();
-            MemTxn {
+            Ok(MemTxn {
                 mem: self,
                 scope: scope.clone(),
                 start,
                 reads: vec![],
                 writes: vec![],
-            }
+                gate: crate::scope_gate::ScopeGate::new(scope)?,
+            })
         });
         async move { r }
     }
@@ -626,6 +631,7 @@ impl MetadataAuthority for Mem {
         sel: &ObjectSelector,
     ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send {
         let r = (|| {
+            crate::scope_gate::refuse_grant_scope(scope)?;
             assert_eq!(
                 sel.version,
                 PublicVersionSelector::Current,
@@ -675,17 +681,28 @@ impl MetadataAuthority for Mem {
 impl MemTxn<'_> {
     fn read<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         let key = k.encode(&self.scope)?;
-        let rows = self.mem.rows.lock().unwrap();
-        let found = rows.get(&key).cloned();
-        self.reads.push((key, found.as_ref().map(|(r, _)| *r)));
-        found
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
+        self.gate.get::<R>(&key)?;
+        let found = self.mem.rows.lock().unwrap().get(&key).cloned();
+        self.reads
+            .push((key.clone(), found.as_ref().map(|(r, _)| *r)));
+        let got = found
             .map(|(revision, body)| {
-                Ok(Versioned {
+                Ok::<_, MdError>(Versioned {
                     record: R::decode_body(&body, R::SCHEMA_VERSION)?,
                     revision,
                 })
             })
-            .transpose()
+            .transpose()?;
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
+    }
+
+    fn write<R: Record>(&mut self, key: Vec<u8>, v: &R) -> Result<(), MdError> {
+        let mut body = Vec::new();
+        v.encode_body(&mut body)?;
+        self.writes.push((key, Some(body)));
+        Ok(())
     }
 }
 
@@ -717,6 +734,8 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
+            // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
+            self.gate.scan_of::<R>()?;
             let b = r.bounds(&self.scope)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
@@ -735,10 +754,9 @@ impl GuardedTxn for MemTxn<'_> {
         async move { got }
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
-        let mut body = Vec::new();
-        v.encode_body(&mut body)?;
-        self.writes.push((k.encode(&self.scope)?, Some(body)));
-        Ok(())
+        let key = k.encode(&self.scope)?;
+        self.gate.put(&key, v, None)?;
+        self.write(key, v)
     }
     fn put_if_revision<R: Record>(
         &mut self,
@@ -747,15 +765,19 @@ impl GuardedTxn for MemTxn<'_> {
         expected: Option<u64>,
     ) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
-        self.reads.push((key, expected));
-        self.put(k, v)
+        self.gate.put(&key, v, Some(expected))?;
+        self.reads.push((key.clone(), expected));
+        self.write(key, v)
     }
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
-        self.writes.push((k.encode(&self.scope)?, None));
+        let key = k.encode(&self.scope)?;
+        self.gate.delete::<R>(&key)?;
+        self.writes.push((key, None));
         Ok(())
     }
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send {
         let r = match g {
+            _ if self.gate.restricted() => self.gate.unchecked(),
             Guard::NamespaceEpoch { expected } if expected == self.scope.namespace_epoch() => {
                 Ok(())
             }
@@ -770,7 +792,9 @@ impl GuardedTxn for MemTxn<'_> {
         expected: NamespaceEpoch,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
         // as `guard`'s NamespaceEpoch arm, then `get`
-        let r = if expected == self.scope.namespace_epoch() {
+        let r = if let Err(e) = self.gate.unchecked() {
+            Err(e)
+        } else if expected == self.scope.namespace_epoch() {
             self.read(k)
         } else {
             Err(conflict())
@@ -782,6 +806,9 @@ impl GuardedTxn for MemTxn<'_> {
         marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
+            if let Some(m) = &marker {
+                self.gate.marker(m)?;
+            }
             let mut rows = self.mem.rows.lock().unwrap();
             // every read (and expected revision) must still hold: otherwise another writer won (MD_CONFLICT)
             for (k, rev) in &self.reads {
@@ -1255,7 +1282,8 @@ struct RogueKey {
 
 impl RecordKey for RogueKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = KeyBuf::namespace(scope.tenant.as_bytes(), &[self.namespace; 16], self.family)?;
+        let (t, _) = scope.ns_header()?;
+        let mut k = KeyBuf::namespace(t.as_bytes(), &[self.namespace; 16], self.family)?;
         k.id(&[0x30; 16])?.esc(b"k");
         Ok(k.finish()?)
     }
@@ -2110,6 +2138,59 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
     prefix.id(&[0x30; 16]).unwrap();
     assert_eq!(r.start, prefix.as_bytes());
     assert_eq!(r.end, crate::key::strinc(prefix.as_bytes()).unwrap());
+    // DENY (S6.25 (F) D3, SEAM-03 INV-MD-02): under either outbox-grant purpose of A's own namespace the same range read
+    // is refused by the family gate with A's rows present (ObjectHead 0x10 is in neither ruled set); the ALLOW above,
+    // A's ObjectIo scope, is the PRESERVE half
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        let g = s625f_grant_scope(0x2A, purpose);
+        assert_eq!(
+            code(&scan(&g, ScopedRange::family(), 10).unwrap_err()),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?}"
+        );
+    }
+}
+
+/// q90 Q1 (TEST-ONLY double; CP-019's owner and R9 checks are its `node_window_rows_*` test): a node writes its own
+/// NodeWindow `0x1B` row and reads it back by key, and one family scan answers every node's row of the transaction's
+/// namespace in node order (ALLOW). DENY (tenancy): another namespace's row never appears.
+#[test]
+fn q90_node_window_rows_round_trip_and_scan_only_the_scope() {
+    use crate::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let mem = Mem::default();
+    let (a, b) = (
+        scope(0x2A, ScopePurpose::ObjectIo).unwrap(),
+        scope(0x2B, ScopePurpose::ObjectIo).unwrap(),
+    );
+    let key = |n: u8| NodeWindowKey {
+        node: NodeId::from_bytes([n; 16]).unwrap(),
+    };
+    let window = |n: u8, mark: u64| NodeWindow {
+        node: vec![n; 16],
+        s: 500,
+        mark,
+        buckets: vec![vec![0x30; 16]],
+        epoch: 1,
+        seen: 0,
+    };
+    let write = |s: &MetadataScope, n: u8, mark: u64| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        t.put(&key(n), &window(n, mark)).unwrap();
+        block_on(t.commit(None)).unwrap();
+    };
+    write(&a, 0x20, 400);
+    write(&a, 0x10, 300);
+    write(&b, 0x30, 100);
+    let mut t = block_on(mem.begin(&a, TxnOptions::publication(a.deadline()))).unwrap();
+    let own = block_on(t.get::<NodeWindow>(&key(0x10))).unwrap().unwrap();
+    assert_eq!(own.record, window(0x10, 300));
+    assert_eq!(own.record.key().unwrap(), key(0x10));
+    let rows = block_on(t.scan(&ScopedRange::<NodeWindow>::family(), MAX_SCAN_READ)).unwrap();
+    block_on(t.rollback()).unwrap();
+    let seen: Vec<(NodeWindowKey, u64)> =
+        rows.into_iter().map(|(k, v)| (k, v.record.mark)).collect();
+    assert_eq!(seen, vec![(key(0x10), 300), (key(0x20), 400)]);
 }
 
 /// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)
@@ -2244,6 +2325,101 @@ fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain
     assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
 }
 
+/// SEAM-24 §3.12.1 (XO ruling (ii) condition 2): the one typed `0x0B` writer puts the dependency and the namespace's
+/// coverage as accepted in the same transaction. ALLOW: over no coverage row it writes `Some(accepted_seq)`; over a
+/// never-accepted row likewise. PRESERVE: over an accepted row it keeps the first seq (never lowered, never raised past
+/// the first). Both keys are the namespace's own (BackupRecord `0xB0`, kinds `0x0C` and `0x0B` with the sub suffix).
+#[test]
+fn upsert_key_dependency_writes_the_row_and_accepted_coverage_together() {
+    use crate::records::backup::{
+        BackupCoverage, BackupKeyDependency, RepositoryDependency, RepositoryState,
+    };
+    let s = scope(0x22, ScopePurpose::ObjectIo).unwrap();
+    let ns_id = s.namespace_id().unwrap();
+    let ck = BackupCoverageKey { namespace: ns_id };
+    let dk = BackupKeyDependencyKey {
+        key_id: [0x4B; 16],
+        key_version: 3,
+    };
+    let dep = BackupKeyDependency {
+        security_domain: vec![0x0F; 16],
+        purpose: 1,
+        provider: b"kms-1".to_vec(),
+        repositories: vec![RepositoryDependency {
+            repository_id: vec![0x22; 16],
+            first_seq: 5,
+            last_seq: 5,
+            state: RepositoryState::Live as i32,
+        }],
+    };
+    let seq = |n| core::num::NonZeroU64::new(n).unwrap();
+    let coverage_written = |stored: Option<BackupCoverage>, accepted| {
+        let mem = Mem::default();
+        if let Some(c) = stored {
+            let mut body = Vec::new();
+            c.encode_body(&mut body).unwrap();
+            mem.rows
+                .lock()
+                .unwrap()
+                .insert(ck.encode(&s).unwrap(), (1, body));
+        }
+        let mut t = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+        block_on(upsert_key_dependency(
+            &mut t,
+            ns_id,
+            &dk,
+            &dep,
+            seq(accepted),
+        ))
+        .unwrap();
+        let find = |k: &[u8]| {
+            t.writes
+                .iter()
+                .find(|(w, _)| w.as_slice() == k)
+                .and_then(|(_, b)| b.clone())
+        };
+        let dep_body = find(&dk.encode(&s).unwrap()).expect("the dependency row is written");
+        assert_eq!(BackupKeyDependency::decode_body(&dep_body, 1).unwrap(), dep);
+        let c = find(&ck.encode(&s).unwrap()).expect("the coverage row is written");
+        BackupCoverage::decode_body(&c, 1)
+            .unwrap()
+            .first_accepted_seq
+    };
+    assert_eq!(coverage_written(None, 5), Some(5), "no coverage row");
+    assert_eq!(
+        coverage_written(
+            Some(BackupCoverage {
+                first_accepted_seq: None
+            }),
+            5
+        ),
+        Some(5),
+        "never accepted"
+    );
+    assert_eq!(
+        coverage_written(
+            Some(BackupCoverage {
+                first_accepted_seq: Some(2)
+            }),
+            5
+        ),
+        Some(2),
+        "the first stays the first"
+    );
+    // the keys: family 0xB0, kind 0x0C with the namespace's id; kind 0x0B with key_id and the u64 sub suffix
+    let mut tail = vec![0xB0, 0x0C];
+    tail.extend_from_slice(ns_id.as_bytes());
+    assert!(ck.encode(&s).unwrap().ends_with(&tail));
+    let mut tail = vec![0xB0, 0x0B];
+    tail.extend_from_slice(&[0x4B; 16]);
+    tail.extend_from_slice(&3u64.to_be_bytes());
+    assert!(dk.encode(&s).unwrap().ends_with(&tail));
+    assert_eq!(
+        validate_key(&dk.encode(&s).unwrap()).unwrap().1.name,
+        "BackupRecord"
+    );
+}
+
 /// WP-D2-04 slice 5 review H1: every job family key validates against the generated registry (the one CP-019's
 /// commit checks every put against), so a job record family missing from `key-layout.v1.toml` fails here, not on the
 /// bed.
@@ -2271,4 +2447,332 @@ fn job_family_keys_validate_against_the_registry() {
     for (k, name) in keys {
         assert_eq!(validate_key(&k).unwrap().1.name, name);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S6.25 (F) D3: the grant purposes through the TEST-ONLY double's transaction (its gate is the one CP-019 asks)
+// ---------------------------------------------------------------------------------------------------------------------
+
+const S625F_OWN: &str = "dev-gate/object.committed";
+
+/// A forged OutboxEvent row whose key names any namespace (the shape of [`RogueHead`]).
+#[derive(Debug)]
+struct RogueOutbox(outbox::OutboxEvent);
+
+impl Record for RogueOutbox {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OUTBOX_EVENT;
+    const SCHEMA_ID: u16 = <outbox::OutboxEvent as Record>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = <outbox::OutboxEvent as Record>::SCHEMA_VERSION;
+    type Key = RogueKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        self.0.encode_body(out)
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        outbox::OutboxEvent::decode_body(body, schema_version).map(RogueOutbox)
+    }
+}
+
+fn s625f_cursor(acked: u64) -> outbox::OutboxConsumer {
+    outbox::OutboxConsumer {
+        consumer_id: S625F_OWN.into(),
+        mandatory: false,
+        class_filter: vec!["object.committed".into()],
+        max_evidence_version: 0,
+        acked_order: acked,
+        consumer_fence: 1,
+        updated_ns: 1,
+    }
+}
+
+fn s625f_cursor_key(consumer: &str) -> OutboxConsumerKey {
+    OutboxConsumerKey {
+        consumer_id: consumer.into(),
+        partition: 3,
+    }
+}
+
+fn s625f_grant_scope(ns: u8, purpose: ScopePurpose) -> MetadataScope {
+    let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(S625F_OWN);
+    MetadataScope::for_grant_test(
+        id(1),
+        id(ns),
+        purpose,
+        consumer,
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    )
+}
+
+fn s625f_marker() -> MarkerPut {
+    MarkerPut::standalone(PublicationMarker {
+        commit_id: vec![0x44; 16],
+        outcome: 1,
+        bucket_id: vec![0x14; 16],
+        key: b"feed".to_vec(),
+        generation: vec![0x45; 16],
+        expires_after_ns: 0,
+    })
+    .unwrap()
+}
+
+/// Namespace 0x2A: one event at partition 3 order 1 (id 0x61) with its partition head, the own cursor at acked 0; 0x2B:
+/// its own event at the same position (id 0x71). All written under ObjectIo scopes, as publications write them.
+fn s625f_seed(mem: &Mem) {
+    for (ns, ev) in [(0x2A, 0x61), (0x2B, 0x71)] {
+        let s = scope(ns, ScopePurpose::ObjectIo).unwrap();
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            t.emit(draft(ev, 3)).await.unwrap();
+            if ns == 0x2A {
+                t.put_if_revision(&s625f_cursor_key(S625F_OWN), &s625f_cursor(0), None)
+                    .unwrap();
+            }
+            t.commit(None).await.unwrap();
+        });
+    }
+}
+
+fn s625f_event_key(event: u8) -> OutboxEventKey {
+    OutboxEventKey {
+        partition: 3,
+        commit_order: 1,
+        event: id(event),
+    }
+}
+
+/// ALLOW: a grant's OutboxScan scope reads its own namespace's outbox event and its cursor row through the double.
+#[test]
+fn s625f_allow_outbox_scan_reads_its_own_outbox_and_cursor() {
+    let mem = Mem::default();
+    s625f_seed(&mem);
+    let s = s625f_grant_scope(0x2A, ScopePurpose::OutboxScan);
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let ev = t
+            .get::<outbox::OutboxEvent>(&s625f_event_key(0x61))
+            .await
+            .unwrap()
+            .expect("the namespace's own event");
+        assert_eq!(ev.record.commit_order, 1);
+        let c = t
+            .get::<outbox::OutboxConsumer>(&s625f_cursor_key(S625F_OWN))
+            .await
+            .unwrap()
+            .expect("the namespace's cursor");
+        assert_eq!(c.record.acked_order, 0);
+        // a read-only transaction commits with no marker
+        t.commit(None).await.unwrap();
+    });
+}
+
+/// DENY (a) through the double: an OutboxScan scope reading a non-outbox family (an ObjectHead, refused before the store
+/// is asked; the outbox partition head, which exists) is `MD_SCOPE_VIOLATION`, and so are `resolve` and a read snapshot.
+#[test]
+fn s625f_a_double_outbox_scan_refuses_every_other_family() {
+    let mem = Mem::default();
+    s625f_seed(&mem);
+    let s = s625f_grant_scope(0x2A, ScopePurpose::OutboxScan);
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let e = t
+            .get::<ObjectHead>(&ObjectHeadKey {
+                bucket: id(0x14),
+                key: okey(b"k"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "ObjectHead");
+        let e = t
+            .get_for_update::<outbox::OutboxPartitionHead>(&OutboxPartitionHeadKey { partition: 3 })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "OutboxPartitionHead");
+        t.rollback().await.unwrap();
+        let e = mem.resolve(&s, &current(0x14, b"k")).await.unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "resolve");
+        let e = mem.read_snapshot(&s, None).await.err().unwrap();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "read snapshot");
+    });
+}
+
+/// DENY (b) through the double: under OutboxScan every write is `MD_SCOPE_VIOLATION`, the cursor included (a CAS
+/// forward of the value just read), an outbox emit, a delete and the commit's marker; nothing changes in the store.
+#[test]
+fn s625f_b_double_outbox_scan_writes_nothing() {
+    let mem = Mem::default();
+    s625f_seed(&mem);
+    let before = mem.rows.lock().unwrap().clone();
+    let s = s625f_grant_scope(0x2A, ScopePurpose::OutboxScan);
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let c = t
+            .get::<outbox::OutboxConsumer>(&s625f_cursor_key(S625F_OWN))
+            .await
+            .unwrap()
+            .unwrap();
+        let e = t
+            .put_if_revision(
+                &s625f_cursor_key(S625F_OWN),
+                &s625f_cursor(1),
+                Some(c.revision),
+            )
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "cursor CAS");
+        let e = t.emit(draft(0x62, 3)).await.unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "emit");
+        let e = t
+            .delete::<outbox::OutboxEvent>(&s625f_event_key(0x61))
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "outbox delete");
+        let e = t.commit(Some(s625f_marker())).await.unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "marker");
+    });
+    assert_eq!(*mem.rows.lock().unwrap(), before, "nothing was written");
+}
+
+/// DENY (c) through the double: another namespace's outbox is never reached under the grant's scope. A typed key is
+/// built under the grant's namespace, so namespace 0x2B's event answers exactly as a row that never existed (`None`
+/// both); a forged key naming 0x2B is `MD_SCOPE_VIOLATION`, the same answer whether that row exists or not.
+#[test]
+fn s625f_c_double_another_namespaces_outbox_is_concealed_as_absent() {
+    let mem = Mem::default();
+    s625f_seed(&mem);
+    // the other namespace's event exists, under its own scope
+    let theirs = scope(0x2B, ScopePurpose::ObjectIo).unwrap();
+    block_on(async {
+        let mut t = mem
+            .begin(&theirs, TxnOptions::publication(theirs.deadline()))
+            .await
+            .unwrap();
+        assert!(
+            t.get::<outbox::OutboxEvent>(&s625f_event_key(0x71))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        t.rollback().await.unwrap();
+    });
+    let s = s625f_grant_scope(0x2A, ScopePurpose::OutboxScan);
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let other = t
+            .get::<outbox::OutboxEvent>(&s625f_event_key(0x71))
+            .await
+            .unwrap();
+        let missing = t
+            .get::<outbox::OutboxEvent>(&s625f_event_key(0x99))
+            .await
+            .unwrap();
+        assert!(other.is_none() && missing.is_none(), "concealed as absent");
+        let exists = t
+            .get::<RogueOutbox>(&RogueKey {
+                namespace: 0x2B,
+                family: FAMILY_OUTBOX_EVENT,
+            })
+            .await
+            .unwrap_err();
+        let absent = t
+            .get::<RogueOutbox>(&RogueKey {
+                namespace: 0x2C,
+                family: FAMILY_OUTBOX_EVENT,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&exists), md::MD_SCOPE_VIOLATION);
+        assert_eq!(code(&exists), code(&absent), "the same answer, row or not");
+        // PRESERVE: its own event
+        assert!(
+            t.get::<outbox::OutboxEvent>(&s625f_event_key(0x61))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    });
+}
+
+/// DENY (g) and PRESERVE through the double: under FeedDelivery another consumer's cursor write and a backwards cursor
+/// write are refused and nothing is written; the own cursor's forward CAS commits with the marker.
+#[test]
+fn s625f_g_double_feed_delivery_moves_only_its_own_cursor_forward() {
+    let mem = Mem::default();
+    s625f_seed(&mem);
+    let s = s625f_grant_scope(0x2A, ScopePurpose::FeedDelivery);
+    let before = mem.rows.lock().unwrap().clone();
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let mut other = s625f_cursor(5);
+        other.consumer_id = "audit-sealer".into();
+        let e = t
+            .put_if_revision(&s625f_cursor_key("audit-sealer"), &other, None)
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "another consumer");
+        t.rollback().await.unwrap();
+        // backwards: the cursor first moves to 4 (PRESERVE), then a write to 2 is refused
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let c = t
+            .get_for_update::<outbox::OutboxConsumer>(&s625f_cursor_key(S625F_OWN))
+            .await
+            .unwrap()
+            .unwrap();
+        t.put_if_revision(
+            &s625f_cursor_key(S625F_OWN),
+            &s625f_cursor(4),
+            Some(c.revision),
+        )
+        .unwrap();
+        t.commit(Some(s625f_marker())).await.unwrap();
+    });
+    assert_ne!(
+        *mem.rows.lock().unwrap(),
+        before,
+        "the forward move committed"
+    );
+    let moved = mem.rows.lock().unwrap().clone();
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let c = t
+            .get_for_update::<outbox::OutboxConsumer>(&s625f_cursor_key(S625F_OWN))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.record.acked_order, 4);
+        let e = t
+            .put_if_revision(
+                &s625f_cursor_key(S625F_OWN),
+                &s625f_cursor(2),
+                Some(c.revision),
+            )
+            .unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "backwards");
+        t.rollback().await.unwrap();
+    });
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        moved,
+        "nothing written by the refusals"
+    );
 }
