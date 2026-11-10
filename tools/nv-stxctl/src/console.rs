@@ -46,6 +46,7 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
+//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -55,9 +56,10 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage] [--idempotency-key <key>]` and
-//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1; SEAM-23 §3.18, §3.23): a deployment job that
-//!   stages one cached package on one card over its channel, and its per-card rollout states ([`jobs`]).
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]` and
+//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23 §3.18, §3.19, §3.23): a
+//!   deployment job that stages one cached package on one card over its channel, or upgrades its core, and its
+//!   per-card rollout states ([`jobs`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -187,6 +189,8 @@ pub(crate) enum ConsoleCommand {
     GrantsList,
     /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
     GrantsShow(String),
+    /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
+    DevSessions(dev_sessions::DevSessionsCommand),
     /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2): `POST /v1/auth/sessions`; the access
     /// token goes to the token file.
     Login {
@@ -362,6 +366,7 @@ pub(crate) fn parse_argv_with(
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
     let mut set_flags = Vec::new();
+    let mut dev_flags = Vec::new();
     // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
     // that verb's alone. The password itself never comes from argv
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
@@ -425,6 +430,12 @@ pub(crate) fn parse_argv_with(
                         .to_owned(),
                 );
             }
+            // `console dev sessions create`'s options; `--card` and `--endpoint-allow` repeat
+            _ if dev_sessions::FLAGS.contains(&a) => {
+                let v = it.next().filter(|v| !v.is_empty());
+                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
+                continue;
+            }
             _ if a.starts_with("--") => {
                 return Err(format!("{a} does not apply at console authority"));
             }
@@ -478,6 +489,13 @@ pub(crate) fn parse_argv_with(
         )?),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
+        }
+        ["console", "dev", "sessions", rest @ ..] => {
+            // `--ttl` is also `grants create`'s flag and the scan above filed it there; `create` takes it here
+            if let Some(t) = ttl.take() {
+                dev_flags.push(("--ttl", t));
+            }
+            ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
         ["console", "devices", "revoke", id] => {
@@ -579,10 +597,11 @@ pub(crate) fn parse_argv_with(
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
-                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action stage] \
-                 [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, `console trust \
-                 show|set --file <policy.json> --if-match <generation>`, `login --username <name> \
-                 [--password-file <path>]` and `logout`; node verbs need node authority"
+                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
+                 stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
+                 `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
+                 create|list|show|stop`, `login --username <name> [--password-file <path>]` and `logout`; node verbs \
+                 need node authority"
                     .to_owned(),
             );
         }
@@ -594,6 +613,12 @@ pub(crate) fn parse_argv_with(
         );
     }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if let (Some((f, _)), false) = (
+        dev_flags.first(),
+        matches!(command, ConsoleCommand::DevSessions(_)),
+    ) {
+        return Err(format!("{f} belongs to `console dev sessions create` only"));
+    }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
     }
@@ -1010,6 +1035,9 @@ pub(crate) fn run(
         ConsoleCommand::DevicesSet(s) => {
             return devices_set::run(c, s, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevSessions(d) => {
+            return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
+        }
         // run above, before the token was read
         ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
         ConsoleCommand::Administrators(a) => {
@@ -1109,6 +1137,7 @@ pub(crate) fn run(
 
 mod admins;
 mod cache;
+mod dev_sessions;
 mod devices_set;
 mod grant_writes;
 mod groups;

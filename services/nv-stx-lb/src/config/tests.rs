@@ -104,7 +104,9 @@ fn with_identity(mut v: Value, tag: &str, key_mode: u32) -> Value {
 }
 
 #[cfg(not(feature = "bed-file-identity"))]
-fn with_identity(v: Value, _tag: &str, _key_mode: u32) -> Value {
+fn with_identity(mut v: Value, _tag: &str, _key_mode: u32) -> Value {
+    // S1.23: a product start dials storage too, so its HELLO topology is required in every build
+    v["topology"] = json!({ "site": "site-a", "rack": "rack-1", "server": "lb-1" });
     v
 }
 
@@ -136,6 +138,9 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
         PathBuf::from("/run/nvstx-bed/storage/payload.sock")
     );
     assert_eq!(c.generation, 3);
+    // the registry serves only storage's Unix rows: lb.s3 (0x0010) and an unregistered ID are no storage socket
+    assert_eq!(storage_socket(LB_S3), None);
+    assert_eq!(storage_socket(ListenerId(0xFFFF)), None);
     // Defaults: port 443 and /run/nv-stx.
     let mut v = values("defaults");
     v["net"].as_object_mut().expect("net").remove("listeners");
@@ -143,6 +148,43 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     let c = parse_mapped(&file(v, ROLE)).expect("defaults");
     assert_eq!(c.lb_s3.port, Some(443));
     assert_eq!(c.runtime_dir, PathBuf::from("/run/nv-stx"));
+}
+
+#[test]
+fn quiet_placement_is_off_unless_configured_and_its_rules_refuse() {
+    // PRESERVE: no `placement` table is off; a quiet list with its tunables is carried
+    let c = parse_mapped(&file(values("qp-off"), ROLE)).expect("valid");
+    assert_eq!(c.placement, None);
+    let mut v = values("qp-on");
+    v["placement"] =
+        json!({"quiet_cpus": "0-1,32-33", "quiet_threshold_count": 2, "quiet_settle_ms": 300});
+    let p = parse_mapped(&file(v, ROLE))
+        .expect("valid")
+        .placement
+        .expect("on");
+    assert_eq!(
+        (p.cpus, p.threshold, p.settle_ms),
+        (vec![0, 1, 32, 33], 2, 300)
+    );
+    // DENY: a tunable without quiet_cpus, a bad list, an unknown key in the table
+    for (bad, key) in [
+        (json!({"quiet_settle_ms": 300}), "placement"),
+        (json!({"quiet_cpus": "3,1"}), "placement.quiet_cpus"),
+        (
+            json!({"quiet_cpus": "0", "quiet_threshold_count": 0}),
+            "placement.quiet_threshold_count",
+        ),
+    ] {
+        let mut v = values("qp-bad");
+        v["placement"] = bad;
+        assert!(
+            matches!(refused(v), LbConfigError::Field { key: k, .. } if k == key),
+            "{key}"
+        );
+    }
+    let mut v = values("qp-unknown");
+    v["placement"] = json!({"quiet_cpus": "0", "quiet": 1});
+    assert!(matches!(refused(v), LbConfigError::Effective(_)));
 }
 
 #[test]
@@ -203,11 +245,13 @@ fn unknown_keys_are_refused_at_every_level() {
     ));
 }
 
-#[cfg(feature = "bed-file-identity")]
+/// Every build (S1.23: a product start dials storage too, so the table is required in a product build as in the bed,
+/// where a product build used to refuse it as an unknown key).
 #[test]
-fn the_bed_build_carries_the_topology_labels() {
+fn every_build_carries_the_topology_labels() {
     // PRESERVE: the three labels reach the HELLO inputs, 1 and 63 bytes included
     let mut v = values("topo");
+    v["topology"]["site"] = json!("bed");
     v["topology"]["server"] = json!("s".repeat(63));
     v["topology"]["rack"] = json!("r");
     let c = parse_mapped(&file(v, ROLE)).expect("labels");
@@ -243,22 +287,59 @@ fn the_bed_build_carries_the_topology_labels() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-#[cfg(not(feature = "bed-file-identity"))]
-#[test]
-fn a_production_build_refuses_the_topology_table() {
-    // a production build starts no storage client (XO D-R3), so its config carries no HELLO topology: unknown key
-    let mut v = values("prod-topo");
-    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "lb-1" });
-    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
-}
-
+/// Plan §5 M8, as S1.23 changed it: a product build starts the storage client on `[identity.store]` only. PRESERVE: the
+/// configuration without the table is valid. DENY: the start refuses, exit 78 naming `identity.store` (never 75, a
+/// restart loop, and never 0 before READY), before the storage account, the clock, any HELLO or any bind: the bed's
+/// `identity.files`, resolver and clock are never its fallback (they are not in this build).
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn m8_a_production_build_refuses_to_start_the_storage_client() {
-    // plan §5 M8 (XO D-R3): PRESERVE, the configuration is valid; DENY, the client is not started: exit 78, never 75
-    // (a restart loop) and never 0 before READY
     let c = parse_mapped(&file(values("m8"), ROLE)).expect("a valid configuration");
-    assert_eq!(crate::start_client(&c, &crate::Start::default()), 78);
+    assert!(c.identity_store.is_none());
+    assert_eq!(crate::start_client(&c, &never_past_the_store()), 78);
+}
+
+/// A product start whose account lookup and clocks fail the test if read: a refusal it gives is earlier than both.
+#[cfg(not(feature = "bed-file-identity"))]
+fn never_past_the_store() -> crate::Start {
+    product_start(
+        || panic!("the storage account was read after the identity.store refusal"),
+        || panic!("the kernel clock was read after the identity.store refusal"),
+        || panic!("the identity clock was read after the identity.store refusal"),
+    )
+}
+
+/// A view in which this process runs as another uid than the one the kernel reports for it (and for the in-process
+/// storage acceptor): the lb's account, distinct from storage's.
+#[cfg(not(feature = "bed-file-identity"))]
+fn lb_view(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me.wrapping_add(1),
+        overflow: u32::MAX,
+    })
+}
+
+/// A product start on these sources, the lb's view [`lb_view`], a 10 s session budget.
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_start(
+    storage_uid: fn() -> Result<u32, proc_ids::AccountRefusal>,
+    read: crate::kernel_time::KernelRead,
+    identity_clock: crate::admission::Clock,
+) -> crate::Start {
+    crate::Start {
+        session: crate::session::StartParams {
+            budget: std::time::Duration::from_secs(10),
+            session: nv_stx_rpc::machine::SessionConfig::default(),
+            uids: lb_view,
+        },
+        product: crate::ProductSources {
+            read,
+            identity_clock,
+            storage_uid,
+        },
+        ..Default::default()
+    }
 }
 
 fn store_values() -> Value {
@@ -271,9 +352,9 @@ fn store_values() -> Value {
     })
 }
 
-/// P3a, `[identity.store]` in a product build. ALLOW: the five keys parse, and the start still refuses with 78
-/// (OD-LK-25: no trusted time before P8). DENY: a pin that is not 64 lowercase hex digits, a relative or `..` path,
-/// an unknown key.
+/// P3a, `[identity.store]` in a product build. ALLOW: the five keys parse. DENY (S1.23): without the five
+/// `endpoint_*` keys the start refuses with 78 (no `lb.s3` certificate), before the storage account, the clock, any
+/// HELLO or any bind. DENY: a pin that is not 64 lowercase hex digits, a relative or `..` path, an unknown key.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_takes_the_identity_store_and_still_refuses_to_start() {
@@ -286,7 +367,8 @@ fn a_production_build_takes_the_identity_store_and_still_refuses_to_start() {
         st.key_store,
         std::path::PathBuf::from("/var/lib/nv-stx/lb/keys")
     );
-    assert_eq!(crate::start_client(&c, &crate::Start::default()), 78);
+    assert!(st.endpoint.is_none());
+    assert_eq!(crate::start_client(&c, &never_past_the_store()), 78);
 
     for (key, bad) in [
         ("root_spki_sha256", json!("AB".repeat(32))),
@@ -305,6 +387,58 @@ fn a_production_build_takes_the_identity_store_and_still_refuses_to_start() {
     let mut v = values("store-unknown");
     v["identity"] = json!({ "store": st });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// P4b, the `identity.store.endpoint_*` keys in a product build. ALLOW: all five parse into the endpoint (the key store is
+/// the store's). DENY: any four of the five, a pin that is not 64 lowercase hex digits, a relative CA path.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_takes_the_endpoint_keys_all_or_none() {
+    let endpoint = |st: &mut Value| {
+        st["endpoint_ca_spki_sha256"] = json!("cd".repeat(32));
+        st["endpoint_ca"] = json!("/etc/nv-stx/endpoint/ca.pem");
+        st["endpoint_cert_chain"] = json!("/etc/nv-stx/endpoint/chain.pem");
+        st["endpoint_key_name"] = json!("endpoint");
+        st["endpoint_alias"] = json!("ns-a.s3.example.test");
+    };
+    let mut st = store_values();
+    endpoint(&mut st);
+    let mut v = values("endpoint");
+    v["identity"] = json!({ "store": st });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    let ep = c
+        .identity_store
+        .and_then(|s| s.endpoint)
+        .expect("an endpoint");
+    assert_eq!(ep.ca_spki_sha256, [0xCD; 32]);
+    assert_eq!(ep.alias, "ns-a.s3.example.test");
+    assert_eq!(ep.key_name, "endpoint");
+
+    for key in [
+        "endpoint_ca_spki_sha256",
+        "endpoint_ca",
+        "endpoint_cert_chain",
+        "endpoint_key_name",
+        "endpoint_alias",
+    ] {
+        let mut st = store_values();
+        endpoint(&mut st);
+        st.as_object_mut().expect("an object").remove(key);
+        let mut v = values("endpoint-partial");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "without {key}");
+    }
+    for (key, bad) in [
+        ("endpoint_ca_spki_sha256", json!("CD".repeat(32))),
+        ("endpoint_ca", json!("etc/ca.pem")),
+    ] {
+        let mut st = store_values();
+        endpoint(&mut st);
+        st[key] = bad;
+        let mut v = values("endpoint-bad");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key}");
+    }
 }
 
 /// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
@@ -539,8 +673,9 @@ fn the_cli_takes_exactly_one_config() {
         crate::EXIT_CONFIG
     );
     // A valid file. P5-3c-2: after validation a bed build dials storage, and none listens at the config's runtime
-    // directory, so it exits 75 when its start budget (shortened here) runs out (plan §0); a production build refuses
-    // to start the client (78, M8). `run` reads the file through the real uid view, so a bed build in an unmapped user
+    // directory, so it exits 75 when its start budget (shortened here) runs out (plan §0); a production build without
+    // `[identity.store]` refuses to start the client (78, M8). `run` reads the file through the real uid view, so a bed
+    // build in an unmapped user
     // namespace refuses its own keys there (78, fail closed).
     let good = d.join("lb.json");
     // P5-3c-1: `run` also verifies the bed's admission files at load, on the system clock, so the bed build is given a
@@ -617,21 +752,21 @@ fn the_release_digest_and_the_endpoints_path_are_carried() {
 
 /// A test-only subscriber recording every event as `LEVEL message field=value;...` (the message is the `message`
 /// field). It sees the events of the thread it is the default on: the start path's load checks and its `block_on`.
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(any(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
 #[derive(Clone, Default)]
 struct StartLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(any(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
 struct Fields(String);
 
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(any(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
 impl tracing::field::Visit for Fields {
     fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
         self.0.push_str(&format!("{}={v:?};", f.name()));
     }
 }
 
-#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[cfg(any(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
 impl tracing::Subscriber for StartLog {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
@@ -648,6 +783,21 @@ impl tracing::Subscriber for StartLog {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// `start_client(cfg, start)` with its events captured: the exit and the lines.
+#[cfg(not(feature = "bed-file-identity"))]
+fn captured_start(cfg: &LbConfig, start: &crate::Start) -> (u8, Vec<String>) {
+    let log = StartLog::default();
+    crate::log::hold_a_second_dispatcher();
+    let code = tracing::subscriber::with_default(log.clone(), || {
+        // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached "never"
+        // interest; recompute every callsite's interest with this scoped subscriber in place
+        tracing::callsite::rebuild_interest_cache();
+        crate::start_client(cfg, start)
+    });
+    let lines = log.0.lock().expect("log").clone();
+    (code, lines)
 }
 
 /// SEAM-06 OD-LK-25 through the lb's real start path (`start_client`, what `main` runs once the configuration is
@@ -676,6 +826,7 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
             ..Default::default()
         };
         let log = StartLog::default();
+        crate::log::hold_a_second_dispatcher();
         let code = tracing::subscriber::with_default(log.clone(), || {
             // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached
             // "never" interest (seen: the producer's INFO missing in one run, the admission INFO in another);
@@ -768,4 +919,546 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
         !lines.iter().any(refusal),
         "PRESERVE: no refusal; {lines:#?}"
     );
+}
+
+// ---- S1.23: the product start (identity.store, the endpoint certificate, the synced clock, the storage account) ----
+
+/// A kernel reading at the product world's `NOW_MS`, synchronised within 20 ms.
+#[cfg(not(feature = "bed-file-identity"))]
+fn synced_at_now() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+    kernel_at_now(0, 0, 20_000)
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+fn kernel_at_now(
+    state: i32,
+    status: i32,
+    max_error_us: i64,
+) -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+    Ok(nv_stx_kernel_clock::KernelClockReading {
+        realtime_ns: i128::from(crate::admission::product_tests::NOW_MS) * 1_000_000,
+        state,
+        status,
+        max_error_us,
+        est_error_us: max_error_us / 2,
+    })
+}
+
+/// The storage account's uid as this process's real uid: what `SO_PEERCRED` reports for the in-process acceptor.
+#[cfg(not(feature = "bed-file-identity"))]
+fn own_uid() -> Result<u32, proc_ids::AccountRefusal> {
+    Ok(rustix::process::geteuid().as_raw())
+}
+
+/// A product configuration for one start: the world's `[identity.store]` with its endpoint keys, `lb.s3` on loopback
+/// at a port the returned listener holds (so the start's bind is refused, 78, after everything before it), the runtime
+/// directory a scratch one (the acceptor's socket goes there).
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_config(
+    tag: &str,
+) -> (
+    LbConfig,
+    std::net::TcpListener,
+    crate::admission::product_tests::World,
+) {
+    use crate::admission::product_tests::World;
+    let w = World::new(&format!("start-{tag}"));
+    let (store, _) =
+        w.with_endpoint(w.lb_store(&w.content(), nv_stx_types::topology::ServiceRole::Lb));
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("harness: a loopback port");
+    let port = held.local_addr().expect("harness: its address").port();
+    let d = scratch(&format!("product-{tag}"));
+    let mut v = values(&format!("product-{tag}"));
+    v["net"]["frontend"] = json!({ "interface": "lo", "address": "127.0.0.1" });
+    v["net"]["listeners"]["lb_s3"]["port"] = json!(port);
+    v["runtime_dir"] = json!(d.to_str().expect("utf-8"));
+    let mut cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid product configuration");
+    // the store's parse is `a_production_build_takes_the_endpoint_keys_all_or_none`'s; here its files are the world's
+    cfg.identity_store = Some(store);
+    // harness: the acceptor serves one connection; a product build's own pool is MAX_EXEC_SESSIONS
+    assert_eq!(cfg.exec_sessions, MAX_EXEC_SESSIONS);
+    cfg.exec_sessions = 1;
+    (cfg, held, w)
+}
+
+/// The body of the item that starts at `marker` in `src`, up to the first line that is `end` (its closing brace).
+#[cfg(not(feature = "bed-file-identity"))]
+fn item<'a>(src: &'a str, marker: &str, end: &str) -> &'a str {
+    let at = src
+        .find(marker)
+        .unwrap_or_else(|| panic!("harness: no `{marker}`"));
+    let rest = &src[at..];
+    &rest[..rest
+        .find(end)
+        .unwrap_or_else(|| panic!("harness: `{marker}` has no end"))]
+}
+
+/// S1.23 ALLOW, a product start end to end through `start_client` (what `main` runs once the configuration is valid):
+/// it loads the lb's identity from `[identity.store]` and its `lb.s3` endpoint certificate, both on the injected
+/// synchronised kernel clock (`kernel-synced`), builds the S3 front end on the same clock (`SyncedClock`) with an
+/// empty endpoint directory (one WARN, S1.23 P11), forms the storage session with the in-process acceptor running as
+/// the storage account (a uid distinct from the lb's view of its own, SEAM-09 OD-TR-05) and reaches its `lb.s3` bind,
+/// which the held port refuses: exit 78 there, never READY.
+///
+/// DENY, a product build never constructs the bed clock or the bed resolver: nothing the start logs names the bed's
+/// clock (`system-bed`) or its file identity, and the product loader's source names neither (the types are not in
+/// this build at all: they are `bed-file-identity` only).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_lb_s3_bind() {
+    use crate::admission::product_tests::at_now;
+    use crate::session::product_tests::{acceptor, product_storage};
+    let (cfg, _held, w) = product_config("allow");
+    let storage = product_storage(&w);
+    let mut script = acceptor::Script::conformant(&storage);
+    // the world's bundle generation, which both sides send and sign with
+    script.trust_bundle_generation = 3;
+    let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
+    let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+    let r = h.join().expect("harness: the acceptor thread");
+    let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    assert!(
+        has("configuration") || has("product identity"),
+        "harness: NO DATA, the capture missed the start path; {lines:#?}"
+    );
+    assert_eq!(
+        code, 78,
+        "ALLOW: the start reached the held lb.s3 port; {lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("INFO ")
+            && l.contains("product identity and lb.s3 endpoint certificate verified at load")
+            && l.contains("clock=\"kernel-synced\"")),
+        "ALLOW: identity and endpoint verified on the synced clock; {lines:#?}"
+    );
+    assert!(
+        r.accepted && r.hello_seen && r.finish_verified == Some(true),
+        "ALLOW: storage's side saw the whole handshake and verified the lb's proof: {r:?}"
+    );
+    assert!(
+        has("storage session ready"),
+        "ALLOW: the session formed; {lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("ERROR ")
+            && l.contains("lb.s3 cannot be bound")
+            && l.contains("NET_BIND_PORT_IN_USE")),
+        "ALLOW: the start reached its lb.s3 bind; {lines:#?}"
+    );
+    assert!(!has("READY=1"), "never READY without lb.s3; {lines:#?}");
+    #[cfg(feature = "provider-cp-021")]
+    {
+        assert!(
+            lines.iter().any(|l| l.starts_with("INFO ")
+                && l.contains("QualifiedNow producer")
+                && l.contains("clock=\"kernel-synced\"")),
+            "ALLOW: the S3 front end's producer is the synced clock; {lines:#?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("WARN ")
+                    && l.contains(
+                        "no product endpoint source is configured ([metadata] catalog, S1.23 P11)"
+                    ))
+                .count(),
+            1,
+            "S1.23 P11: one WARN, never a 78; {lines:#?}"
+        );
+    }
+    // DENY: no bed clock, no bed file identity, at run time
+    assert!(!has("system-bed"), "DENY: the bed clock; {lines:#?}");
+    assert!(
+        !has("bed file identity") && !has("identity.files"),
+        "DENY: the bed's file identity; {lines:#?}"
+    );
+    // DENY: and in the product loader's source
+    let main = include_str!("../main.rs");
+    let serve = include_str!("../serve.rs");
+    for (what, body) in [
+        (
+            "load",
+            item(
+                main,
+                "#[cfg(not(feature = \"bed-file-identity\"))]\nfn load(",
+                "\n}\n",
+            ),
+        ),
+        ("product_front", item(main, "fn product_front(", "\n}\n")),
+        (
+            "Inputs::endpoint",
+            item(serve, "pub(crate) fn endpoint(", "\n    }\n"),
+        ),
+    ] {
+        for bed in [
+            "BedClock",
+            "HeadClock::Bed",
+            "BedFileResolver",
+            "bed_clock",
+            "system_now_ms",
+            "cfg.identity.",
+            "loaded(",
+        ] {
+            assert!(
+                !body.contains(bed),
+                "DENY: the product `{what}` names {bed}"
+            );
+        }
+    }
+}
+
+/// S1.23 DENY, the storage account (SEAM-09 OD-TR-05, SEAM-19 accounts): a lookup that fails closed (here `Absent`)
+/// or names the lb's own uid refuses the start, exit 78, before the kernel clock is read and before any HELLO or
+/// bind. ALLOW is the product start test's own uid.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_a_product_start_refuses_a_missing_or_shared_storage_account() {
+    let (cfg, _held, _w) = product_config("account");
+    let never_read: crate::kernel_time::KernelRead =
+        || panic!("the kernel clock was read after the account refusal");
+    let never_id: crate::admission::Clock =
+        || panic!("the identity clock was read after the account refusal");
+    let absent: fn() -> Result<u32, proc_ids::AccountRefusal> =
+        || Err(proc_ids::AccountRefusal::Absent);
+    let lbs_own: fn() -> Result<u32, proc_ids::AccountRefusal> =
+        || Ok(rustix::process::geteuid().as_raw().wrapping_add(1));
+    for (what, lookup) in [("absent", absent), ("the lb's own uid", lbs_own)] {
+        let (code, lines) = captured_start(&cfg, &product_start(lookup, never_read, never_id));
+        assert_eq!(code, 78, "DENY {what}; {lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("configuration refused")
+                    && l.contains("/etc/passwd nvstx-storage")),
+            "DENY {what}: the refusal names the account; {lines:#?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("storage session") || l.contains("lb.s3")),
+            "DENY {what}: no HELLO, no bind; {lines:#?}"
+        );
+    }
+}
+
+/// S1.23 DENY, the kernel clock at start (SEAM-06 OD-LK-25 widened, XO ruling): unsynchronised (`STA_UNSYNC`,
+/// `TIME_ERROR`), a maximum error over 5 s, or an unreadable clock: exit 75 (restarted), one ERROR naming OD-LK-25,
+/// before the identity is judged (its clock is never read), before any HELLO or bind, never READY. ALLOW, the same
+/// configuration on a synchronised clock: the product start test above.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_an_unsynchronised_clock_at_start_exits_75_before_any_bind() {
+    use nv_stx_kernel_clock::{STA_UNSYNC, TIME_ERROR};
+    let (cfg, _held, _w) = product_config("unsynced");
+    let never_id: crate::admission::Clock =
+        || panic!("the identity clock was read after the clock refusal");
+    let reads: [(&str, crate::kernel_time::KernelRead); 4] = [
+        ("STA_UNSYNC", || kernel_at_now(0, STA_UNSYNC, 20_000)),
+        ("TIME_ERROR", || kernel_at_now(TIME_ERROR, 0, 20_000)),
+        ("maxerror over 5 s", || kernel_at_now(0, 0, 5_000_001)),
+        ("unreadable", || Err(std::io::Error::from_raw_os_error(1))),
+    ];
+    for (what, read) in reads {
+        let (code, lines) = captured_start(&cfg, &product_start(own_uid, read, never_id));
+        assert_eq!(code, 75, "DENY {what}: restartable; {lines:#?}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("ERROR ")
+                    && l.contains("od=\"OD-LK-25\"")
+                    && l.contains("the kernel clock is not synchronised"))
+                .count(),
+            1,
+            "DENY {what}: one ERROR naming OD-LK-25; {lines:#?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("storage session") || l.contains("lb.s3 bound")),
+            "DENY {what}: no HELLO, no bind; {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("READY=1")),
+            "DENY {what}: never READY; {lines:#?}"
+        );
+    }
+}
+
+/// S1.23 (XO ruling, 10 November 2026: a product lb that logs its refusals nowhere is a defect), the clock refusal
+/// reaches the log. The unsynchronised-clock start above, run under the subscriber `main` installs (`log::subscriber`
+/// over a buffer, at the default `info` filter): exit 75 and one `nvstx.log.v1` ERROR line naming OD-LK-25 and the
+/// rule, with no file path of the configuration in any line. NEGATIVE: the same start with no subscriber still exits
+/// 75 and the buffer takes nothing, so the line comes from the layer (tests/bed_log.rs proves `main` installs it).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_the_clock_refusal_is_an_nvstx_log_v1_error_line_at_the_default_filter() {
+    use crate::log::capture::{logged, one_record, unlogged};
+    let (cfg, _held, _w) = product_config("unsynced-log");
+    let never_id: crate::admission::Clock =
+        || panic!("the identity clock was read after the clock refusal");
+    let unsynced: crate::kernel_time::KernelRead =
+        || kernel_at_now(0, nv_stx_kernel_clock::STA_UNSYNC, 20_000);
+    let start = product_start(own_uid, unsynced, never_id);
+    let (code, lines) = logged(|| crate::start_client(&cfg, &start));
+    assert_eq!(code, 75, "{lines:#?}");
+    let r = one_record(&lines, "the kernel clock is not synchronised");
+    assert_eq!(r["sev"], "ERROR", "{r}");
+    assert_eq!(r["f"]["od"], "OD-LK-25", "{r}");
+    assert!(
+        r["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("READY is withheld") && m.contains("exit 75")),
+        "the rule text; {r}"
+    );
+    // no file value: every path of this configuration (the world's store, the runtime directory) is under temp_dir
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().expect("utf-8");
+    assert!(
+        !lines.iter().any(|l| l.contains(tmp)),
+        "no file value; {lines:#?}"
+    );
+    // NEGATIVE: no subscriber, the same refusal, nothing captured
+    let (code, lines) = unlogged(|| crate::start_client(&cfg, &start));
+    assert_eq!(code, 75, "the same refusal; {lines:#?}");
+    assert!(lines.is_empty(), "NEGATIVE: {lines:#?}");
+}
+
+// ---- S1.23 P11: `[metadata] catalog`, the product endpoint directory's source ---------------------------------
+
+/// S1.23 P11, storage's three catalog keys in a product build. ALLOW: all three parse, normalized; none is no
+/// catalog; an empty `[metadata]` table too. DENY, each storage's refusal: two of the three, a relative path, a `.` or
+/// `..` segment, a minimum of 0, a floor that is the catalog file (also after normalization), an unknown key.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn s1_23_p11_the_catalog_keys_are_all_three_or_none() {
+    let with = |tag: &str, m: Value| {
+        let mut v = values(tag);
+        v["metadata"] = m;
+        v
+    };
+    let c = parse_mapped(&file(
+        with(
+            "cat-ok",
+            json!({
+                "catalog": "/var/lib/nv-stx/lb//catalog.cbor",
+                "catalog_min_generation": 3,
+                "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor/"
+            }),
+        ),
+        ROLE,
+    ))
+    .expect("ALLOW: the three keys");
+    assert_eq!(
+        c.catalog,
+        Some(CatalogConfig {
+            path: PathBuf::from("/var/lib/nv-stx/lb/catalog.cbor"),
+            min_generation: core::num::NonZeroU64::new(3).expect("3"),
+            floor: PathBuf::from("/var/lib/nv-stx/lb/catalog.floor"),
+        })
+    );
+    let none = parse_mapped(&file(values("cat-none"), ROLE)).expect("ALLOW: no [metadata]");
+    assert_eq!(none.catalog, None);
+    let empty =
+        parse_mapped(&file(with("cat-empty", json!({})), ROLE)).expect("ALLOW: an empty table");
+    assert_eq!(empty.catalog, None);
+    let good = || {
+        json!({
+            "catalog": "/var/lib/nv-stx/lb/catalog.cbor",
+            "catalog_min_generation": 1,
+            "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor"
+        })
+    };
+    let mut cases: Vec<(&str, Value, &str, &str)> = Vec::new();
+    for k in ["catalog", "catalog_min_generation", "catalog_floor"] {
+        let mut m = good();
+        m.as_object_mut().expect("table").remove(k);
+        cases.push((
+            "two of three",
+            m,
+            "metadata.catalog",
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        ));
+    }
+    for (key, bad, rule) in [
+        (
+            "catalog",
+            "var/lib/catalog.cbor",
+            "must be an absolute path",
+        ),
+        ("catalog_floor", "catalog.floor", "must be an absolute path"),
+        (
+            "catalog",
+            "/var/lib/../catalog.cbor",
+            "must not contain `.` or `..`",
+        ),
+        (
+            "catalog_floor",
+            "/var/./lib/catalog.floor",
+            "must not contain `.` or `..`",
+        ),
+    ] {
+        let mut m = good();
+        m[key] = json!(bad);
+        let k = if key == "catalog" {
+            "metadata.catalog"
+        } else {
+            "metadata.catalog_floor"
+        };
+        cases.push(("a path rule", m, k, rule));
+    }
+    let mut m = good();
+    m["catalog_min_generation"] = json!(0);
+    cases.push((
+        "a minimum of 0",
+        m,
+        "metadata.catalog_min_generation",
+        "must be at least 1",
+    ));
+    let mut m = good();
+    m["catalog_floor"] = json!("/var/lib/nv-stx/lb//catalog.cbor");
+    cases.push((
+        "the floor is the catalog",
+        m,
+        "metadata.catalog_floor",
+        "must not be the catalog file",
+    ));
+    for (i, (what, m, key, rule)) in cases.into_iter().enumerate() {
+        let e = refused(with(&format!("cat-deny-{i}"), m));
+        assert_eq!(e, LbConfigError::Field { key, rule }, "DENY {what}");
+    }
+    let mut m = good();
+    m["catalog_source"] = json!("/x");
+    assert_eq!(
+        refused(with("cat-unknown", m)).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY"
+    );
+}
+
+/// S1.23 P11: a bed build keeps its `identity.files.endpoints` directory and refuses `[metadata]` as an unknown key, as
+/// before (its endpoint source is the bed file only).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn s1_23_p11_a_bed_build_refuses_the_metadata_table() {
+    let mut v = values("bed-metadata");
+    v["metadata"] = json!({
+        "catalog": "/var/lib/nv-stx/lb/catalog.cbor",
+        "catalog_min_generation": 1,
+        "catalog_floor": "/var/lib/nv-stx/lb/catalog.floor"
+    });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S1.23 P11 through the real product start (`start_client`), the door between the `[identity.store]` load and the
+/// `lb.s3` bind. ALLOW: a root-signed catalog with the certificate's row and another lb's row: one INFO with the counts
+/// (one bound, one not, never an alias), the floor file becomes the generation, no refusal, and the start reaches its
+/// `lb.s3` bind. DENY (F4, OD-MD-36 C1): the same catalog under another root: exactly one ERROR with the rule and the
+/// key and no alias, no floor file, never a 78 of its own: the start still reaches the `lb.s3` bind.
+#[cfg(all(feature = "provider-cp-021", not(feature = "bed-file-identity")))]
+#[test]
+fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
+    use crate::admission::product_tests::{ALIAS, NOW_S, at_now, pki};
+    use crate::pipeline::catalog_door::tests::{Row, bundle, document, signed};
+    use crate::session::product_tests::{acceptor, product_storage};
+    let rows = [
+        Row {
+            alias: ALIAS,
+            endpoint: [0x45; 16],
+            namespace: [0x22; 16],
+            state: "active",
+        },
+        Row {
+            alias: "ns-b.s3.example.test",
+            endpoint: [0x46; 16],
+            namespace: [0x23; 16],
+            state: "active",
+        },
+    ];
+    for accepted in [true, false] {
+        let tag = if accepted { "cat-allow" } else { "cat-deny" };
+        let (mut cfg, _held, w) = product_config(tag);
+        let b = bundle(&w);
+        let doc = document(b.trust_domain(), b.cluster_id(), &rows);
+        let signer = if accepted {
+            None
+        } else {
+            Some(pki::new_root(NOW_S - 3600, NOW_S + 86_400).expect("another root"))
+        };
+        let d = scratch(&format!("{tag}-catalog"));
+        let path = d.join("catalog.cbor");
+        let floor = d.join("catalog.floor");
+        let _ = std::fs::remove_file(&floor);
+        std::fs::write(&path, signed(signer.as_ref().unwrap_or(&w.root), 4, &doc)).expect("write");
+        cfg.catalog = Some(CatalogConfig {
+            path,
+            min_generation: core::num::NonZeroU64::MIN,
+            floor: floor.clone(),
+        });
+        let storage = product_storage(&w);
+        let mut script = acceptor::Script::conformant(&storage);
+        script.trust_bundle_generation = 3;
+        let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
+        let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+        let _ = h.join().expect("harness: the acceptor thread");
+        let has = |what: &str| lines.iter().any(|l| l.contains(what));
+        assert!(
+            has("product identity"),
+            "harness: NO DATA, the capture missed the start; {lines:#?}"
+        );
+        // both: the start goes on to its lb.s3 bind (the held port refuses it: 78 there, never at the door)
+        assert_eq!(code, 78, "{tag}; {lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("ERROR ")
+                && l.contains("lb.s3 cannot be bound")
+                && l.contains("NET_BIND_PORT_IN_USE")),
+            "{tag}: the start reached its lb.s3 bind; {lines:#?}"
+        );
+        assert!(
+            !has("configuration refused"),
+            "{tag}: the door never refuses the start; {lines:#?}"
+        );
+        assert!(
+            !has("no product endpoint source"),
+            "{tag}: a catalog is configured; {lines:#?}"
+        );
+        let loaded: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("endpoint directory loaded from the signed metadata catalog"))
+            .collect();
+        let refusals: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("ERROR ") && l.contains("metadata catalog is refused"))
+            .collect();
+        // SEAM-07 INV-S3-39: no alias in any line
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains(ALIAS) || l.contains("ns-b.s3")),
+            "{tag}: no alias; {lines:#?}"
+        );
+        if accepted {
+            assert_eq!(loaded.len(), 1, "ALLOW: one INFO; {lines:#?}");
+            assert!(
+                loaded[0].starts_with("INFO ")
+                    && loaded[0].contains("generation=4")
+                    && loaded[0].contains("bound=1")
+                    && loaded[0].contains("not_bound=1"),
+                "ALLOW: the counts; {lines:#?}"
+            );
+            assert!(refusals.is_empty(), "ALLOW: no refusal; {lines:#?}");
+            assert_eq!(
+                std::fs::read(&floor).expect("ALLOW: the floor file"),
+                b"4\n"
+            );
+        } else {
+            assert!(loaded.is_empty(), "DENY: nothing loaded; {lines:#?}");
+            assert_eq!(refusals.len(), 1, "DENY: exactly one ERROR; {lines:#?}");
+            assert!(
+                refusals[0].contains("rule=\"ID_CERT_CHAIN_INVALID\"")
+                    && refusals[0].contains("setting=\"metadata.catalog\""),
+                "DENY: the rule and the key; {lines:#?}"
+            );
+            assert!(!floor.exists(), "DENY: no floor file");
+        }
+    }
 }

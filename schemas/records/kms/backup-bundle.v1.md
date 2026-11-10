@@ -4,9 +4,11 @@ x-nv-stx-seam-version: 1.0
 -->
 # KmsBackupBundle v1
 
-Byte layout of the SEAM-22 §3.21 `KmsBackupBundle v1` [PROPOSED] at M1. The first writer and reader is the WP-M0-16
+Byte layout of the SEAM-22 §3.21 `KmsBackupBundle v1` [PROPOSED] at M1. The product writer and reader is
+`nv-stx-kms-core::backup` (`assemble_bundle`, `verify_bundle(bytes, ausk_public)`; S4.14 slice 1, #1619), with the
+local CLI `nv-stx-kms backup verify --in BUNDLE --ausk-public PUBKEY`. The first writer and reader was the WP-M0-16
 feasibility tool (`crates/nv-stx-kms-core/examples/kms-feasibility.rs`, subcommands `export` and `verify-bundle`;
-test tooling, never packaged). Rows marked **(decision)** fill a point SEAM-22 §3.21 leaves open; each is listed for
+test tooling, never packaged), which now uses that module. Rows marked **(decision)** fill a point SEAM-22 §3.21 leaves open; each is listed for
 the seam's daily docs PR and is not a contract until the seam document carries it. No golden fixtures yet: the bundle
 holds random IDs, keys and an ECDSA signature, so fixtures wait for an independent reference
 (`tools/fixture-ref/`) with injected randomness.

@@ -293,13 +293,21 @@ message AuditDetails {
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
     MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
+    MgtRecoveryPolicySet mgt_recovery_policy_set = 458764;            // 0x0007000C, SEAM-17
+    MgtAccountChanged mgt_account_created = 458765;                   // 0x0007000D, SEAM-17
+    MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
+    IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
+    ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
+    ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
+    ExtInstallationChange ext_installation_failed = 524294;           // 0x00080006, SEAM-16
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
+    ConAdminRoleChanged con_admin_role_changed = 720910;              // 0x000B000E, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
     ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
@@ -351,6 +359,23 @@ message MgtTrustReprovisioned {
   string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
   string policy_class = 5;                      // "production", "pre-release" or "fixture"
   uint32 unreadable_skipped = 6;                // 0x8011 records whose generation could not be read
+}
+
+// mgt.recovery.policy_set (WP-D1-18 slice 1a, D118a-R5): node-root set the recovery public keys (0x8012); never key
+// bytes. The key IDs are packed (no `repeated` field, §3.5 "Singular"): each is the 32-byte SHA-256 of a public key,
+// whose text form is "sha256:" and its hex, in the policy's order.
+message MgtRecoveryPolicySet {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // the replaced policy's generation; 0 when there was none
+  uint64 to_generation = 3;                     // from_generation + 1
+  bytes key_ids = 4;                            // 1..8 SHA-256 digests of 32 bytes each, in policy order
+}
+
+// mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
+message MgtAccountChanged {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 bytes: the account's PrincipalId
+  uint32 role_set = 3;                          // 1-3: bit 0 node.operator, bit 1 node.read-only (no repeated field)
 }
 
 enum LocalOnlyTransport {
@@ -418,13 +443,22 @@ message ConBindingActivated {
   string alg_desired_state = 14;                // 1-64 ASCII graphic, the success body's alg.desired_state_sig
 }
 
-// con.binding.removed: the card ended a pending binding whose console_pairing claim failed, in one batch with the
-// failed 0x8023 claim (SEAM-23 §3.5.1).
+// con.binding.removed, in one of two forms (the codec refuses any mix):
+// - claim failure: the card ended a pending binding whose console_pairing claim failed, in one batch with the failed
+//   0x8023 claim (SEAM-23 §3.5.1): claim_id and cause 1-8 set, fields 5-8 at their defaults;
+// - local unregister (SEAM-23 §3.7.3, §3.25; DELETE /v1/system/console-bindings/{id}): no claim (claim_id empty,
+//   cause 0), initiator 1 (local), from_state the binding's state before the request: 1 active or 3 revoked for a
+//   removal (unchanged false, in the batch of the removed 0x8021), 4 removed for a no-op (unchanged true, the store's
+//   AuditOnly event, SEAM-13 §3.3 item 8). Never key material, a certificate or the console's URL.
 message ConBindingRemoved {
   bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
-  bytes claim_id = 2;                           // 16 B, the failed 0x8023 claim_id (nc)
+  bytes claim_id = 2;                           // claim failure: 16 B, the failed 0x8023 claim_id (nc); unregister: empty
   uint64 binding_generation = 3;                // >= 1 (0x8021 key 6)
-  uint32 cause = 4;                             // 1-8, the 0x8023 key 11 claim-cause code
+  uint32 cause = 4;                             // claim failure: 1-8, the 0x8023 key 11 claim-cause code; unregister: 0
+  uint32 from_state = 5;                        // unregister: 1 active, 3 revoked, 4 removed (0x8021 key 14); else 0
+  uint64 credential_generation = 6;             // unregister: 0x8021 key 7, 0 when never established; else 0
+  bool unchanged = 7;                           // unregister: true exactly when from_state = 4 (the no-op)
+  uint32 initiator = 8;                         // unregister: 1 local (SEAM-23 §3.25 initiator side); else 0
 }
 
 // con.desired_state.updated: an administrator replaced a registered card's desired state (SEAM-23 §3.15.2; nv-stx3's
@@ -467,6 +501,17 @@ message ConDeviceGroupChanged {
 message ConSourceChanged {
   bytes source_id = 1;                          // 16 B, the PackageSourceId (`po`)
   uint32 change = 2;                            // 1-3: 1 created, 2 updated, 3 deleted
+}
+
+// con.admin.role_changed: an administrator created a console administrator with a role or changed one's role (SEAM-23
+// §11 presets; WP-D1-01 T3; nv-stx3's shape, 9 November 2026). Role codes are the console store's 0xC002 role byte
+// (1 console.admin, 2 console.read-only). IDs and codes only: never a login, password, verifier, session or credential.
+message ConAdminRoleChanged {
+  bytes actor = 1;                              // 16 B, the acting administrator's PrincipalId
+  bytes target = 2;                             // 16 B, the administrator changed (PrincipalId)
+  optional uint32 from_role = 3;                // 1-255, the stored role code before; absent on a create
+  optional uint32 to_role = 4;                  // 1-2, the role set, never from_role; absent only on a remove (none
+                                                // yet), so never both absent
 }
 
 // --- SEAM-18 members ---
@@ -512,6 +557,31 @@ message IoObjectPublished {
   bytes internal_generation = 2;                // 16 B, InternalGenerationId; required
   string public_version_id = 3;                 // 1-27 B, the PublicVersionId text form (SEAM-08 §3.28)
   uint64 version_seq = 4;                       // >= 1, SEAM-03 VersionSeq
+}
+
+// io.replay.record_quarantined (SEAM-05, option (A) start replay): an acknowledged record the replay quarantined. No
+// object key or payload: the bucket is target.resource_id when the record's OBJECT_META decodes, else the target is
+// the namespace and commit_id and internal_generation are empty.
+message IoReplayRecordQuarantined {
+  bytes segment_id = 1;                         // 16 B, SEAM-04 SegmentId; required
+  uint64 offset = 2;                            // the record's offset in its segment
+  uint64 len = 3;                               // the quarantined span's length; 0 = to the segment's end
+  uint32 reason_code = 4;                       // the SEAM-20 ErrorCode that refused it; never 0
+  bytes commit_id = 5;                          // empty, or 16 B SEAM-02 CommitId
+  bytes internal_generation = 6;                // empty, or 16 B InternalGenerationId
+}
+
+// --- SEAM-16 members ---
+
+// ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17
+// installation activation): one shape for the three states of POST /v1/system/plugin-installations, written by
+// nv-stx-agent in the host-journal batch of the 0x8032 InstallationRecord of that state. The installation is
+// target.resource_id. No paths, no principal-supplied text.
+message ExtInstallationChange {
+  string instance = 1;                          // 1-64 B: the hosted provider instance (a SEAM-19 HOSTABLE_PROVIDERS entry, e.g. "cp-023"); [a-z][a-z0-9-]*
+  bytes artifact = 2;                           // 32 B: the SEAM-19 ArtifactDigest (sha256 of the canonical manifest)
+  uint64 generation = 3;                        // >= 1: the installation generation being activated (n+1)
+  string code = 4;                              // failed only: the registered SEAM-20 code name that failed it; empty otherwise
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

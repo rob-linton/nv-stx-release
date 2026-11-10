@@ -1611,6 +1611,71 @@ impl Record for AdmissionFeedRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x2241 AdminNonceRecord and 0x2242 AdminReplayMark (family 0x41): chosen here (WP-D3-14 task 6 slice 3b)
+
+/// One `KmsAdminAssertion` nonce that passed verification (struct 0x2241, key `41 ‖ expires_ms ‖ nonce`; SEAM-14 owner
+/// decision, 9 Nov 2026): the KMS refuses it again until `expires_ms`, across a restart. It names no principal, key or
+/// namespace, so the record is the same whatever the admitted op was or how its handler answered.
+///
+/// DM-CBE/1: `nonce` (16 bytes), then `expires_ms` u64; both must equal the key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminNonceRecord {
+    /// The assertion's `nonce` (key 12).
+    pub nonce: [u8; 16],
+    /// The assertion's `issued_at_ms + ttl_ms`, Unix milliseconds.
+    pub expires_ms: u64,
+}
+
+impl Record for AdminNonceRecord {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2241;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.raw(&self.nonce);
+        w.u64(self.expires_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let nonce = prim(r.array::<16>())?;
+        let expires_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminNonceRecord { nonce, expires_ms })
+    }
+}
+
+/// The admin replay set's monotonic high-water time (struct 0x2242, key `41`; chosen here): the latest trusted time a
+/// `KmsAdmin` verification was judged at. It never decreases, so a clock that is behind after a restart cannot reopen
+/// the window of a nonce already pruned as expired.
+///
+/// DM-CBE/1: `high_water_ms` u64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminReplayMark {
+    /// Unix milliseconds.
+    pub high_water_ms: u64,
+}
+
+impl Record for AdminReplayMark {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2242;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.u64(self.high_water_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let high_water_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminReplayMark { high_water_ms })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x227E RevocationFloorRecord (family 0x7F, sealed; S4.14 slice 3, a SEAM-22 additive record)
 
 /// The revocation floor of a restored authority (struct 0x227E, key `7F ‖ "revocation_floor"`; chosen here): every
