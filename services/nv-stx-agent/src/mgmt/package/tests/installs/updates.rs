@@ -5,8 +5,9 @@
 //!   claim session 403, no key 400; a key reused with another body is `ERR_IDEMPOTENCY_KEY_REUSED`; `removed`,
 //!   `release`, a bad state, an unknown or malformed ID and a failed installation are refused. Each journals nothing.
 //! - ALLOW: `disabled` at the current revision moves `active` to `staged` (payload version 2) at the same generation,
-//!   with the operation already succeeded and `ext.installation.disabled` (action 41); the same key and body replay;
-//!   `enabled` returns it to `active`; a restarted host reads the version-2 record and serves the next revision.
+//!   with the operation already succeeded and `ext.installation.disabled` (the update row's audit_code); the same
+//!   key and body replay; `enabled` returns it to `active`; a restarted host reads the version-2 record and serves
+//!   the next revision.
 
 use nv_stx_mgmt_api::operation::Origin;
 use nv_stx_types::id::InstallationId;
@@ -45,6 +46,19 @@ pub(super) fn patch(
 
 pub(super) fn desired(state: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "desired_state": state })).unwrap()
+}
+
+/// The SEAM-17 route-registry row's `audit_code` for `operation`, read from the generated registry rather than written
+/// as a number, so these tests follow a renumbered row (the create's duplicate 25 moves to 73).
+pub(super) fn registry_action(operation: &str) -> u32 {
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == operation)
+        .unwrap_or_else(|| panic!("{operation} has no registry row"));
+    u32::from(
+        row.audit_code
+            .unwrap_or_else(|| panic!("{operation} has no audit_code")),
+    )
 }
 
 /// The `ext.installation.*` audit records' (kind, action), in order.
@@ -158,7 +172,10 @@ fn an_update_needs_if_match_and_moves_active_and_staged() {
     assert_eq!(install_versions(&h), [1, 1, 2]);
     assert_eq!(
         install_actions(&h).last(),
-        Some(&(kinds::EXT_INSTALLATION_DISABLED, 41))
+        Some(&(
+            kinds::EXT_INSTALLATION_DISABLED,
+            registry_action("system.plugin_installations.update")
+        ))
     );
     let rec = settled_op(&h, &op);
     assert_eq!(
@@ -212,7 +229,10 @@ fn an_update_needs_if_match_and_moves_active_and_staged() {
     assert_eq!(install_versions(&h), [1, 1, 2, 1]);
     assert_eq!(
         install_actions(&h).last(),
-        Some(&(kinds::EXT_INSTALLATION_ACTIVATED, 41))
+        Some(&(
+            kinds::EXT_INSTALLATION_ACTIVATED,
+            registry_action("system.plugin_installations.update")
+        ))
     );
 
     // a restarted host reads the version-2 frame and serves the next revision
