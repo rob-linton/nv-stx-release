@@ -437,6 +437,34 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
+/// The product start's first-tenant step (S1.23 P6): `crate::first_tenant::start` on the product META host's store.
+/// The host's identity or meta-plane refusal is 78, PD unreached and a refused claim 70 (a latch of another statement,
+/// or an expired statement no latch records, is never claimed over).
+#[cfg(feature = "first-tenant")]
+async fn first_tenant_step(
+    cfg: &StorageConfig,
+    store: &crate::config::IdentityStore,
+    checked: &crate::product_start::Checked,
+) -> Result<(), StartError> {
+    let (host, admission) = crate::first_tenant::product_host(cfg, store)
+        .await
+        .map_err(|e| match e {
+            crate::product_meta::ProductRefused::Config(s) => {
+                StartError::Config(format!("first tenant: META host refused: {s}"))
+            }
+            crate::product_meta::ProductRefused::Internal(s) => {
+                StartError::Internal(format!("first tenant: META host: {s}"))
+            }
+        })?;
+    crate::first_tenant::start(&host.ports().store, admission, checked)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            tracing::error!(reason = %e, "storage: the first-tenant step refused the start");
+            StartError::Internal(e)
+        })
+}
+
 async fn start_and_serve(
     cfg: &StorageConfig,
     read: Option<tokio::runtime::Handle>,
@@ -514,6 +542,12 @@ async fn start_and_serve(
                 clock = "kernel-synced",
                 "storage: product identity, secret rings and bootstrap statement verified at start (P9)"
             );
+            // S1.23 P6: a configured statement claims or resumes the first tenant on the product META host's store
+            // before anything else is written and before READY; a refusal never reports READY
+            #[cfg(feature = "first-tenant")]
+            if let Some(checked) = &p.bootstrap {
+                first_tenant_step(cfg, store, checked).await?;
+            }
             Some(p)
         }
     };

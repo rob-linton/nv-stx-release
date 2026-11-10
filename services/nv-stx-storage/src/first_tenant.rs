@@ -1,8 +1,8 @@
 //! P9 9b-2: storage's first-tenant driver, the one listed product caller of the kernel's bootstrap funnel (check-layers
 //! `BOOTSTRAP_CALLERS`). It turns a configured statement into CP-019's start decision:
-//! 1. [`check_statement`]: a statement in its window is held verified; an expired one whose signature, signer and
-//!    binding still verify is held by its payload digest only (`verify_bootstrap_digest`, XO ruling of 10 November
-//!    2026); any other refusal ends the start.
+//! 1. `crate::product_start::check_statement` (the start's step 4): a statement in its window is held verified; an
+//!    expired one whose signature, signer and binding still verify is held by its payload digest only
+//!    (`verify_bootstrap_digest`, XO ruling of 10 November 2026); any other refusal ends the start.
 //! 2. [`run`]: the kernel mints the system-scope [`ClusterBootstrapGrant`](nv_stx_types::context::ClusterBootstrapGrant)
 //!    for this admitted storage instance and that digest, which becomes the `ClusterBootstrap` scope; a current
 //!    statement draws the first tenant's pair (the funnel) and claims the latch, and an expired one is a no-op only
@@ -10,63 +10,195 @@
 //!    latched` with the latched `tenant` and `namespace`: the catalog's `endpoints[].front` row is armed from that
 //!    pair after bootstrap, never before (XO ruling of 10 November 2026, option (a); CP-019 `check_front`).
 //!
-//! The generic storage start has no metadata authority yet (the product MetaHost is P6), so the start does not call
-//! [`run`] until then; a configured expired statement is still refused there (fail closed: no latch can be read).
-#![allow(
-    dead_code,
-    reason = "the product start calls it with the product MetaHost (P6); CP-019 and the kernel test the halves"
-)]
+//! S1.23 P6 wiring: the product start ([`start`]) and the `check-front` subcommand ([`front`]) run on the product META
+//! host's store (`crate::product_meta`), as this admitted storage instance: its own admission, from the decision the
+//! start verified at the synchronised kernel clock ([`StartAdmission`]), is the only live answer the kernel's mint
+//! asks for.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
-    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, first_tenant_start,
+    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front_against_latch,
+    first_tenant_start,
 };
 use nv_stx_errors::Deadline;
-use nv_stx_identity::bootstrap::{
-    BootstrapError, VerifiedBootstrap, verify_bootstrap, verify_bootstrap_digest,
-};
-use nv_stx_identity::trust::VerifiedTrustBundle;
-use nv_stx_kernel::authority::{LiveAuthority, LocalService};
+use nv_stx_identity::service_identity::ServiceIdentity;
+use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
 use nv_stx_kernel::bootstrap::{draw_first_tenant_ids, mint_cluster_bootstrap_grant};
+use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
-use nv_stx_types::id::{CommitId, IdEntropy, NamespaceId, TenantId};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::context::{AdmissionRef, BucketContext};
+use nv_stx_types::generation::{AdmissionGeneration, EndpointGeneration};
+use nv_stx_types::id::{
+    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, TenantId,
+};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
-/// A configured statement after its check.
-pub(crate) enum Checked {
-    /// Verified in its window.
-    Current(VerifiedBootstrap),
-    /// Expired, every other check passed: its payload digest only.
-    Expired([u8; 32]),
-}
+use crate::config::{IdentityStore, StorageConfig};
+use crate::exec::entropy::OsEntropy;
+use crate::product_meta::{ProductAdapter, ProductRefused};
+use crate::product_start::Checked;
 
-impl Checked {
-    fn digest(&self) -> [u8; 32] {
-        match self {
-            Checked::Current(v) => v.payload_digest(),
-            Checked::Expired(d) => *d,
-        }
+/// The budget of one first-tenant step: the start's claim or resume, or one `check-front` latch read.
+const STEP_BUDGET: Duration = Duration::from_secs(10);
+
+/// A product start's live view (no admission feed exists yet): only this instance's own admission, from the decision
+/// `crate::product_start` verified at the synchronised kernel clock; it answers no other instance, namespace, endpoint
+/// or bucket.
+pub(crate) struct StartAdmission(AdmissionRef);
+
+impl LiveAuthority for StartAdmission {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        // SEAM-13 INV-ID-09: only the instance the verified decision names; every other is unadmitted
+        (*service == self.0.service).then_some(self.0)
+    }
+    fn namespace(&self, _: &NamespaceScope) -> Option<LiveNamespace> {
+        None
+    }
+    fn endpoint(&self, _: &NamespaceScope, _: EndpointId) -> Option<EndpointGeneration> {
+        None
+    }
+    fn bucket(&self, _: &NamespaceScope, _: BucketId) -> Option<BucketContext> {
+        None
     }
 }
 
-/// Step 1 at the caller's synchronised time `now_ms`.
+/// This storage instance and its live view, from `admission` (the verified decision's).
+pub(crate) fn as_admitted(admission: AdmissionRef) -> (LocalService, StartAdmission) {
+    (
+        LocalService {
+            issuer: admission.service,
+            admission,
+        },
+        StartAdmission(admission),
+    )
+}
+
+/// The storage admission `si`'s verified decision names.
 ///
 /// # Errors
-/// Every [`BootstrapError`] of [`verify_bootstrap`] but `Expired`, and for an expired statement every error of
-/// [`verify_bootstrap_digest`].
-pub(crate) fn check_statement(
-    bytes: &[u8],
-    bundle: &VerifiedTrustBundle,
-    now_ms: u64,
-) -> Result<Checked, BootstrapError> {
-    match verify_bootstrap(bytes, bundle, now_ms) {
-        Ok(v) => Ok(Checked::Current(v)),
-        // an expired statement is never acted on (XO ruling, 10 November 2026): its digest may only match a latch
-        Err(BootstrapError::Expired) => {
-            Ok(Checked::Expired(verify_bootstrap_digest(bytes, bundle)?))
-        }
-        Err(e) => Err(e),
+/// An all-zero admission ID or a zero generation (a decision the identity load would not have verified).
+pub(crate) fn own_admission(si: &ServiceIdentity) -> Result<AdmissionRef, String> {
+    Ok(AdmissionRef {
+        admission: AdmissionId::from_bytes(si.admission_id())
+            .map_err(|_| "the verified decision's admission ID is all zero".to_owned())?,
+        generation: AdmissionGeneration::new(si.admission_generation())
+            .ok_or("the verified decision's generation is 0")?,
+        service: ServiceInstanceRef {
+            node: si.node_id(),
+            role: ServiceRole::Storage,
+        },
+    })
+}
+
+/// The product META host (`crate::product_meta`, P5b) for the first-tenant step and `check-front`, and the storage
+/// admission its identity names, at the synchronised kernel clock. The latch is read and written through the host's
+/// store alone and no adapter port is asked, so no catalog is loaded (`ProductStandIns::None`).
+///
+/// # Errors
+/// [`ProductRefused`]: the identity or meta-plane credential refused (78), PD not reached (70).
+pub(crate) async fn product_host(
+    cfg: &StorageConfig,
+    store: &IdentityStore,
+) -> Result<(ProductAdapter<TikvAuthority>, AdmissionRef), ProductRefused> {
+    let (now_ms, _) = crate::product_start::synced_clock();
+    let id = crate::product_meta::identity(store, now_ms)?;
+    let admission = own_admission(&id.service).map_err(ProductRefused::Config)?;
+    let host = crate::product_meta::build(cfg, &id, ProductStandIns::None).await?;
+    Ok((host, admission))
+}
+
+/// The `check-front` run (S1.23 P6) for the storage config `cfg`, as the product start reads it: the synchronised
+/// kernel clock, storage's product identity and meta-plane credential, the configured statement (current or expired:
+/// only its digest names the grant), then [`front`] on the product META host's store. It installs no ring and writes
+/// nothing, so it can run beside the service.
+///
+/// # Errors
+/// Any step that could not run: [`front_report`] makes it `front: unchecked <reason>`.
+pub(crate) async fn check_front_run(
+    cfg: &StorageConfig,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<Result<(), FrontRefusal>, String> {
+    let store = cfg
+        .identity_store
+        .as_ref()
+        .ok_or("no [identity.store]: not a product storage configuration")?;
+    let statement = store
+        .bootstrap_statement
+        .as_ref()
+        .ok_or("no identity.store.bootstrap_statement: nothing names the latch")?;
+    let (now_ms, _) = crate::product_start::synced_clock();
+    if now_ms == 0 {
+        return Err("the kernel clock is unsynchronised (SEAM-06 OD-LK-25 widened)".to_owned());
     }
+    let id = crate::product_meta::identity(store, now_ms).map_err(|e| e.to_string())?;
+    let checked = crate::product_start::read_statement(statement, id.service.bundle(), now_ms)?;
+    let admission = own_admission(&id.service)?;
+    let host = crate::product_meta::build(cfg, &id, ProductStandIns::None)
+        .await
+        .map_err(|e| e.to_string())?;
+    front(&host.ports().store, admission, &checked, tenant, namespace).await
+}
+
+fn step_deadline() -> Deadline {
+    Deadline::after(Instant::now(), STEP_BUDGET)
+}
+
+fn fresh_commit() -> Result<CommitId, String> {
+    ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
+        .map_err(|e| format!("first-tenant CommitId not drawn: {e:?}"))
+}
+
+/// The product start's first-tenant step (P6): [`run`] on `authority` (the product META host's store) as the storage
+/// instance `admission` names, with the OS CSPRNG and a fresh CommitId.
+///
+/// # Errors
+/// [`run`]'s, and a CommitId the CSPRNG could not draw.
+pub(crate) async fn start<A: MetadataAuthority>(
+    authority: &A,
+    admission: AdmissionRef,
+    checked: &Checked,
+) -> Result<StartOutcome, String> {
+    let (local, live) = as_admitted(admission);
+    run(
+        authority,
+        &live,
+        &local,
+        checked,
+        &mut OsEntropy::new(),
+        fresh_commit()?,
+        step_deadline(),
+    )
+    .await
+}
+
+/// `check-front`'s check (P6): the front row's pair against the latch on `authority`, read under the
+/// `ClusterBootstrap` scope the kernel mints for the storage instance `admission` names and the configured statement's
+/// digest (the read writes nothing, so its CommitId is never recorded).
+///
+/// # Errors
+/// The grant refused or the latch not read: [`front_report`] makes it `front: unchecked`, never a verdict code.
+pub(crate) async fn front<A: MetadataAuthority>(
+    authority: &A,
+    admission: AdmissionRef,
+    checked: &Checked,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<Result<(), FrontRefusal>, String> {
+    let (local, live) = as_admitted(admission);
+    let deadline = step_deadline();
+    let grant =
+        mint_cluster_bootstrap_grant(&live, &local, checked.digest(), fresh_commit()?, deadline)
+            .map_err(|e| format!("bootstrap grant refused: {e:?}"))?;
+    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
+    check_front_against_latch(authority, &scope, tenant, namespace)
+        .await
+        .map_err(|e| format!("latch not read: {}", e.code()))
 }
 
 /// Step 2 (module docs). `commit` is the CommitId this attempt's latch would record; `entropy` the OS CSPRNG.
@@ -131,8 +263,8 @@ pub(crate) async fn run<A: MetadataAuthority>(
 /// a launcher signs the catalog generation whose `endpoints[].front` row names the first tenant, storage checks that
 /// pair against its own latch (CP-019 `check_front_against_latch`). It is a storage subcommand, never a standalone
 /// tool: only the kernel mints the `ClusterBootstrap` scope the read needs, for this admitted instance (the funnel).
-/// This is its pure half: name, flags, argument parsing, the output line and the exit codes. The run needs the product
-/// MetaHost and is wired with P6. The name, the three flags, the line and the codes are a contract with #1834.
+/// This is its pure half: name, flags, argument parsing, the output line and the exit codes; [`front`] is the check and
+/// `main`'s `check_front` the run (P6). The name, the three flags, the line and the codes are a contract with #1834.
 pub(crate) const CHECK_FRONT: &str = "check-front";
 
 /// Exit code of `check-front` when the row names the latched pair.
