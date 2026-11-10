@@ -30,6 +30,7 @@ use nv_stx_metadata::lb_adapter::{
     BUCKET_POLICY_DOCUMENT_MAX, BucketPolicyState, GuardRead, NamespaceAuthorityView,
     PolicyStateAnswer, ReadAudit, ReadPolicyState,
 };
+use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
     BucketGeneration, CredentialGeneration, EndpointGeneration, NamespaceEpoch, PipelineGeneration,
@@ -193,6 +194,7 @@ fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
         bucket_policy: None,
         bucket_owner: None,
         namespace_owner: None,
+        bucket_versioning: None,
     }
 }
 
@@ -244,6 +246,7 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
         guards: guards.clone(),
         bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
         bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
+        bucket_versioning: bucket.as_ref().map(|_| Versioning::Unversioned),
         bucket,
         namespace_owner: Some(owner(0x52)),
         namespace_authority: view(3),
@@ -281,6 +284,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         PolicyStateAnswer {
             guards: guards(bucket_gen),
             bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
+            bucket_versioning: bucket.as_ref().map(|_| Versioning::Unversioned),
             bucket,
             bucket_policy: p,
             namespace_owner: None,
@@ -358,6 +362,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         bucket_owner: Some(owner(0x51)),
         namespace_owner: None,
         namespace_authority: view(1),
+        bucket_versioning: Some(Versioning::Unversioned),
     };
     assert!(a.check_against(&other).is_ok());
     // the document is never rendered
@@ -466,6 +471,7 @@ fn ct_md_65_policy_state_owners() {
         PolicyStateAnswer {
             guards: guards.clone(),
             bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
+            bucket_versioning: bucket.as_ref().map(|_| Versioning::Unversioned),
             bucket,
             bucket_owner: bo,
             namespace_owner: no,
@@ -494,6 +500,47 @@ fn ct_md_65_policy_state_owners() {
         .check_against(&named)
         .unwrap_err();
     assert!(format!("{e:?}").contains("bucket_owner"), "{e:?}");
+}
+
+/// S4.6 slice 2 (field 7, nv-stx5's approval): the versioning state travels exactly with an answered bucket and is a
+/// state a record may hold. PRESERVE: each of Unversioned, Enabled and Suspended with the bucket, none without. DENY:
+/// one without the bucket (it would confirm a concealed name), the bucket without one, and Unspecified.
+#[test]
+fn ct_md_65_policy_state_bucket_versioning() {
+    let ctx = bucket_context();
+    let named = req(readable_kinds(), Some(b"photos".to_vec()));
+    let guards: Vec<_> = readable_kinds()
+        .into_iter()
+        .map(|k| (k, present(3)))
+        .collect();
+    let a = |bucket: Option<BucketContext>, v: Option<Versioning>| PolicyStateAnswer {
+        guards: guards.clone(),
+        bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
+        bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
+        bucket,
+        namespace_owner: None,
+        namespace_authority: view(3),
+        bucket_versioning: v,
+    };
+    for v in [
+        Versioning::Unversioned,
+        Versioning::Enabled,
+        Versioning::Suspended,
+    ] {
+        assert!(
+            a(Some(ctx.clone()), Some(v)).check_against(&named).is_ok(),
+            "{v:?}"
+        );
+    }
+    assert!(a(None, None).check_against(&named).is_ok());
+    for (bucket, v) in [
+        (None, Some(Versioning::Enabled)),
+        (Some(ctx.clone()), None),
+        (Some(ctx), Some(Versioning::Unspecified)),
+    ] {
+        let e = a(bucket, v).check_against(&named).unwrap_err();
+        assert!(format!("{e:?}").contains("bucket_versioning"), "{e:?}");
+    }
 }
 
 /// SEAM-03 0.25 (OD-MD-36; owner ruling of lane nv-stx, 4 November 2026): the view's `policy_generation` equals every

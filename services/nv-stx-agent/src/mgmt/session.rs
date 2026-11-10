@@ -550,9 +550,18 @@ async fn route<S: AsyncRead + Unpin>(
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
     }
-    // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body
-    if super::installations::is_route(&head.method, &head.target) {
+    // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body; S2.2 task
+    // 5b: so does its update, with its If-Match
+    if super::installations::is_route(&head.method, &head.target)
+        || super::installations::is_item_route(&head.method, &head.target)
+        // S2.2 task 5d-a: and its removal
+        || super::installations::is_delete_route(&head.method, &head.target)
+    {
         return super::installations::route(s, head, &session, host).await;
+    }
+    // S2.2 task 5c: the staged-artifact removal reads its Idempotency-Key from the head
+    if package::staged_remove::is_route(&head.method, &head.target) {
+        return package::staged_remove::route(s, head, &session, host).await;
     }
     // G1-R8: an event stream verifies the request's bearer again before every write, so it keeps the headers
     let mut head = head;
@@ -611,6 +620,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
         "system.trust.get" => package::trust_route(&session, host),
+        // S2.2 task 5b: one plugin installation and its revision (the PATCH's If-Match), for node.admin only
+        "system.plugin_installations.get" => {
+            super::installations::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
@@ -1336,8 +1349,11 @@ fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
 /// `GET /v1/operations/{operation_id}` (S1.6 S6-R15): another principal's, an unknown or a malformed ID is the
 /// concealed 404 (SEAM-17 INV-MGT-09; SEAM-20 INV-ERR-06).
 fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
-    // S6-R18b: an unreadable operations store is a 500 for every ID, to any session (it reveals no ID)
+    let id = match params {
+        [("operation_id", t)] => Some(*t),
+        _ => None,
+    };
+    // S6-R18b: an unreadable store is a 500 before the caller is classified, as before this split
     if host
         .packages
         .as_ref()
@@ -1345,21 +1361,35 @@ fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost
     {
         return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     }
-    let Some(id) = (match params {
-        [("operation_id", t)] => OperationId::parse_text(t).ok(),
-        _ => None,
-    }) else {
-        return concealed();
-    };
+    if id.and_then(|t| OperationId::parse_text(t).ok()).is_none() {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
     let admin = match is_node_admin(v, host) {
         Ok(a) => a,
         Err(a) => return a,
     };
-    match host
-        .packages
-        .as_ref()
-        .and_then(|p| p.operation(v.principal_id, admin, &id))
-    {
+    operation_answer(host.packages.as_deref(), v.principal_id, admin, id)
+}
+
+/// The answer of `GET /v1/operations/{id}` for `principal` (`admin`: node.admin sees every operation), the one body
+/// of the local route and of the console channel's (S2.2 task 5b: a binding's console delegate, never `admin`, sees
+/// only the operations it initiated). An unreadable store is a 500 for every ID; another principal's, an unknown or a
+/// malformed ID is the concealed 404 (SEAM-17 INV-MGT-09; SEAM-20 INV-ERR-06).
+pub(crate) fn operation_answer(
+    packages: Option<&super::package::PackageHost>,
+    principal: nv_stx_types::id::PrincipalId,
+    admin: bool,
+    id: Option<&str>,
+) -> Answer {
+    let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    // S6-R18b: an unreadable operations store is a 500 for every ID, to any session (it reveals no ID)
+    if packages.is_some_and(super::package::PackageHost::operations_unreadable) {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    }
+    let Some(id) = id.and_then(|t| OperationId::parse_text(t).ok()) else {
+        return concealed();
+    };
+    match packages.and_then(|p| p.operation(principal, admin, &id)) {
         // S6-R18 (amended): a corrupt operation the caller may see is a 500, never an older rev
         Some(Err(())) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
         Some(Ok(rec)) => operation_view(&rec).map_or_else(

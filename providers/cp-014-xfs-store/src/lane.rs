@@ -39,19 +39,20 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
-#[cfg(feature = "object-meta")]
 use nv_stx_format::crc32c::crc32c_append;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::RECORD_MAGIC;
+#[cfg(feature = "object-meta")]
+use nv_stx_format::record::verify_payload;
 use nv_stx_format::record::{
     DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
     decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
     verify_blocks, verify_trailer,
 };
-#[cfg(feature = "object-meta")]
-use nv_stx_format::record::{RECORD_MAGIC, verify_payload};
 use nv_stx_format::segment::{
-    SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
+    SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header, encode_segment_header,
+    first_record_offset,
 };
 use rustix::fs::{
     AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fstat, fsync, mkdirat, openat2, unlinkat,
@@ -151,7 +152,7 @@ pub(crate) fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Nv
 }
 
 /// Opens `name` under `parent`, creating it (0700) if absent. Returns whether this call created it.
-fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxError> {
+pub(crate) fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxError> {
     let created = match mkdirat(parent, name, Mode::RWXU) {
         Ok(()) => true,
         Err(Errno::EXIST) => false,
@@ -471,6 +472,45 @@ impl Lane {
         if s_created {
             fsync(&alloc).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
         }
+        Self::open_written(seg, &ss, &name, header, first)
+    }
+
+    /// Opens a lane on a segment taken from its allocation's free list ([`crate::recycle`]): a reclaimed file of the
+    /// same pool, tenant, namespace, allocation, allocation generation and security domain, checked from its own
+    /// header (nv-stx7 C1). `header` gets the `RECYCLED` bit; it is written over the old header and made durable, the
+    /// file is renamed into `s/` and the directories synced, all before any record (INV-PF-11, INV-PF-43). Zero-ahead
+    /// starts past the file's old length: the extents below it are already written.
+    ///
+    /// `Ok(None)` when the free list holds no fitting file (each unfit one is unlinked, never reused): the caller
+    /// creates a fresh segment with [`Lane::create`].
+    ///
+    /// # Errors
+    /// As [`Lane::create`].
+    pub fn create_recycled(
+        pool_root: BorrowedFd<'_>,
+        mut header: SegmentHeaderV1,
+    ) -> Result<Option<Self>, NvStxError> {
+        header.required_features |= SEG_REQ_RECYCLED;
+        let image = encode_segment_header(&header)?;
+        let Some(taken) = crate::recycle::take(pool_root, &header, &image)? else {
+            return Ok(None);
+        };
+        let first = first_record_offset(header.record_alignment);
+        // the old life's extents are written to its length: zeros are owed only past it (O_DIRECT-aligned down)
+        let zeroed = first.max(taken.old_len & !4095);
+        Self::open_written(taken.seg, &taken.ss, &taken.name, header, zeroed).map(Some)
+    }
+
+    /// The lane over segment file `seg` (named `name` in directory `ss`), whose header is durable; zero-ahead may
+    /// start writing at `zeroed`.
+    fn open_written(
+        seg: OwnedFd,
+        ss: &OwnedFd,
+        name: &str,
+        header: SegmentHeaderV1,
+        zeroed: u64,
+    ) -> Result<Self, NvStxError> {
+        let first = first_record_offset(header.record_alignment);
         let clone_err = |e: std::io::Error| {
             NvStxError::builder(pf::PF_IO)
                 .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
@@ -484,8 +524,8 @@ impl Lane {
         // the lane runs without zero-ahead
         let open = |flags: OFlags| {
             openat2(
-                &ss,
-                name.as_str(),
+                ss,
+                name,
                 OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
                 Mode::empty(),
                 resolve(),
@@ -506,6 +546,7 @@ impl Lane {
                     return Err(mismatch("segment replaced while it was opened"));
                 }
                 ZeroAhead::new(Some(zero_fd), direct, first, header.target_size_bytes)
+                    .already_zeroed_to(zeroed)
             }
             None => ZeroAhead::new(None, false, first, header.target_size_bytes),
         };
@@ -687,6 +728,14 @@ impl Lane {
                 || rh.allocation_generation != h.allocation_generation
             {
                 return Err(mismatch("record owner differs from the segment"));
+            }
+            // SEAM-04 INV-PF-18: (nv-stx7 C2) a record of a recycled segment carries the segment's CSPRNG ID in its
+            // CRC'd prefix, so no earlier life's bytes, forged or not, verify as this life's; the store sets it, a
+            // caller never does
+            let binding = nv_stx_format::record::TLV_SEGMENT_BINDING;
+            rh.tlvs.retain(|t| t.typ != binding);
+            if h.is_recycled() {
+                rh.tlvs.push(h.binding_tlv());
             }
             let stored = u64::try_from(r.payload.len()).map_err(|_| overflow())?;
             rh.stored_length = stored;
@@ -915,6 +964,11 @@ pub enum ReplayEnd {
         offset: u64,
         code: nv_stx_errors::ErrorCode,
     },
+    /// A RECYCLED segment's end of log at `offset`: the first bytes that are not a record of this life (the earlier
+    /// life's, or a record of this life torn at the crash). Silent like [`ReplayEnd::Clean`]: a receipt covers only a
+    /// synced prefix (nv-stx R1), so nothing past it was acknowledged. A locator MD published at or past it is a
+    /// corruption alarm, never an absence: its read is refused (the prefix CRC or binding differs).
+    RecycledEnd { offset: u64 },
 }
 
 /// Option (A) (S6.20 E5): what [`scan_segment_for_replay`] read of one segment.
@@ -1031,25 +1085,29 @@ pub fn scan_segment(
             // SEAM-04 INV-PF-13: only a pure zero-ahead tail ends the log (owner's ruling for the reclaim scan, 7 Nov
             // 2026); any non-zero byte from here to EOF (a torn or unsupported record, or a record past a zero gap)
             // leaves the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is
-            // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's.
-            clean = zero_to_eof(seg.as_fd(), off, len)?;
+            // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's. In a RECYCLED segment the
+            // log ends at the first offset that is not a complete record of this life (plan item 5, nv-stx R1: a
+            // receipt covers only a synced prefix, so nothing after it was ever acknowledged). A CRC-valid prefix bound
+            // to this segment that this reader cannot decode (a later writer's feature) is this life's record, so the
+            // scan is not clean and the segment is never reclaimed past it (XO ruling on #1900)
+            clean = if header.is_recycled() {
+                !bound_to(&buf, &header.segment_id)
+            } else {
+                zero_to_eof(seg.as_fd(), off, len)?
+            };
             break;
         };
         let h = &d.header;
-        if h.tenant != header.tenant_id
-            || h.namespace != header.namespace_id
-            || h.security_domain != header.security_domain_id
-            || h.allocation_id != header.allocation_id
-            || h.segment_generation != header.segment_generation
-        {
-            clean = false;
+        // SEAM-04 INV-PF-09: this segment's owner and generation, and in a recycled one its binding (INV-PF-18)
+        if !header.owns_record(h) {
+            clean = header.is_recycled() && !bound_to(&buf, &header.segment_id);
             break;
         }
         let span = u64::try_from(d.prefix_len)
             .ok()
             .and_then(|p| span_len(p, h.stored_length, header.record_alignment).ok());
         let Some(end) = span.and_then(|s| off.checked_add(s)).filter(|e| *e <= len) else {
-            clean = false;
+            clean = header.is_recycled();
             break;
         };
         records.push(ScannedSpan {
@@ -1073,7 +1131,6 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
 }
 
 /// What the length evidence of the bytes at a record start locates ([`prefix_span`]).
-#[cfg(feature = "object-meta")]
 enum PrefixSpan {
     /// The magic matches as far as the bytes reach, which end before a length field needed to locate the prefix.
     Unreadable,
@@ -1087,7 +1144,6 @@ enum PrefixSpan {
 /// SEAM-04 §3.8 lets a reader use before the CRC (the one structure that locates the checksummed span): the record
 /// magic, `total_header_len` (u32 at 12) inside its bounds, `stored_length` (u64 at 136) and `check_block_size`
 /// (u32 at 152), which fix the block table. Never used to accept a record.
-#[cfg(feature = "object-meta")]
 fn prefix_span(bytes: &[u8]) -> PrefixSpan {
     use nv_stx_format::record::{FIXED_HEADER_LEN, MAX_TOTAL_HEADER_LEN};
     let u32_at = |at: usize| {
@@ -1154,7 +1210,6 @@ fn raw_span_end(bytes: &[u8], off: u64, len: u64, align: u32) -> Option<u64> {
 /// broke a field the codec checks before its CRC (`header_format_version`, `fixed_header_len`): the codec's answer
 /// for those is unsupported, but SEAM-04 §3.8 lets nothing but the span-locating length evidence precede the CRC, so
 /// bytes whose CRC does not verify are no record, whatever field failed first.
-#[cfg(feature = "object-meta")]
 fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     let PrefixSpan::End(end) = prefix_span(bytes) else {
         return false;
@@ -1166,6 +1221,46 @@ fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     };
     let crc = crc32c_append(crc32c_append(crc32c(head), &[0; 4]), rest);
     stored == crc.to_le_bytes()
+}
+
+/// The first SEAM-04 `SEGMENT_BINDING` value in the TLV area of the record prefix at the start of `bytes`, walked by
+/// the v1 layout (TLVs from byte 192 to `total_header_len`; each type u16, flags u16, length u32, value, zero pad to
+/// 8) without decoding anything else. Read only from a prefix whose CRC verified ([`bound_to`]), never to accept a
+/// record.
+fn raw_binding(bytes: &[u8]) -> Option<[u8; 16]> {
+    use nv_stx_format::record::{FIXED_HEADER_LEN, TLV_SEGMENT_BINDING};
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let total = usize::try_from(u32_at(12)?).ok()?;
+    let mut at = FIXED_HEADER_LEN;
+    while at < total {
+        let typ = bytes
+            .get(at..at.checked_add(2)?)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_le_bytes)?;
+        let len = usize::try_from(u32_at(at.checked_add(4)?)?).ok()?;
+        let value = at.checked_add(8)?;
+        let end = value.checked_add(len)?;
+        if typ == TLV_SEGMENT_BINDING {
+            return bytes
+                .get(value..end)
+                .and_then(|v| <[u8; 16]>::try_from(v).ok());
+        }
+        at = end.checked_add(7)? & !7;
+    }
+    None
+}
+
+/// Whether the record prefix at the start of `bytes` is bound to segment `segment_id`: its prefix CRC verifies over
+/// the span its length evidence locates, and its raw `SEGMENT_BINDING` is that ID. Such bytes are this life's record
+/// in a RECYCLED segment even when this reader cannot decode them (a later writer's feature): they never end the log
+/// (XO ruling on #1900: a recycled log ends only where the raw binding is not this segment's).
+fn bound_to(bytes: &[u8], segment_id: &[u8; 16]) -> bool {
+    prefix_crc_verifies(bytes) && raw_binding(bytes).as_ref() == Some(segment_id)
 }
 
 /// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
@@ -1313,7 +1408,22 @@ pub fn scan_segment_for_replay_quarantining(
     let mut quarantine = false;
     let mut end = ReplayEnd::Clean;
     while off < len {
-        match p.examine(off)? {
+        let examined = p.examine(off)?;
+        // SEAM-04 INV-PF-18: (plan item 5, nv-stx R1) in a RECYCLED segment the log ends at the first offset that is
+        // not a record of this life: a prefix that does not verify, or a CRC-valid one without this segment's binding
+        // or of another generation (the earlier life's bytes, or a forgery inside its payloads). Nothing is resynced
+        // past it, so no earlier byte is ever read as a record, and no such byte refuses the start. A receipt covers
+        // only a synced prefix, so nothing past the end was acknowledged
+        // a CRC-valid prefix bound to this segment never ends the log, decodable or not: it is this life's record, and
+        // one this reader cannot accept stops the start with a report below (XO ruling on #1900)
+        if header.is_recycled()
+            && ends_recycled_log(&examined)
+            && !bound_to(&p.buf, &header.segment_id)
+        {
+            end = ReplayEnd::RecycledEnd { offset: off };
+            break;
+        }
+        match examined {
             Examined::ZerosToEof => break,
             Examined::Complete {
                 end: rec_end,
@@ -1414,6 +1524,21 @@ pub fn scan_segment_for_replay_quarantining(
     })
 }
 
+/// Whether `e`, in a RECYCLED segment, ends the log: bytes that are not a record of this life. A prefix that does not
+/// verify, a CRC-valid one the segment does not own ([`SegmentHeaderV1::owns_record`]: no binding, another binding,
+/// another generation or owner), or one the codec refused before its identity could be checked. A record this life
+/// owns that this reader cannot accept still stops the start with a report (§3.19 step 3).
+#[cfg(feature = "object-meta")]
+fn ends_recycled_log(e: &Examined) -> bool {
+    match e {
+        Examined::PrefixTorn { .. } => true,
+        Examined::Unsupported {
+            code, record_id, ..
+        } => *code == pf::PF_OWNERSHIP_MISMATCH || record_id.is_none(),
+        _ => false,
+    }
+}
+
 /// What [`Prober::examine`] found at one offset.
 #[cfg(feature = "object-meta")]
 enum Examined {
@@ -1506,13 +1631,9 @@ impl Prober<'_> {
             .and_then(|p| {
                 span_len(p, h.stored_length, header.record_alignment).map_err(Into::into)
             });
-        // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation is never read for data
-        if h.tenant != header.tenant_id
-            || h.namespace != header.namespace_id
-            || h.security_domain != header.security_domain_id
-            || h.allocation_id != header.allocation_id
-            || h.segment_generation != header.segment_generation
-        {
+        // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation, or (recycled, INV-PF-18) without this
+        // segment's binding, is never read for data
+        if !header.owns_record(h) {
             return Ok(Examined::Unsupported {
                 code: pf::PF_OWNERSHIP_MISMATCH,
                 end: span
@@ -1867,14 +1988,8 @@ impl SegmentReader {
         let d = decode_record_prefix_into(buf, reg, DecodeOptions::default(), prefix)?;
         loc.check_prefix_crc(d.prefix_crc)?;
         let h = &d.header;
-        // SEAM-04 INV-PF-09: the record is the one the caller resolved, of this segment's owner
-        if h.record_id != *record_id
-            || h.tenant != self.header.tenant_id
-            || h.namespace != self.header.namespace_id
-            || h.security_domain != self.header.security_domain_id
-            || h.allocation_id != self.header.allocation_id
-            || h.segment_generation != self.header.segment_generation
-        {
+        // SEAM-04 INV-PF-09: the record is the one the caller resolved, of this segment's owner and life (INV-PF-18)
+        if h.record_id != *record_id || !self.header.owns_record(h) {
             return Err(mismatch("record identity differs from the locator's"));
         }
         let prefix_len = u64::try_from(d.prefix_len).map_err(|_| overflow())?;
@@ -2024,6 +2139,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
         let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
         let sh = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment: 4096,
             check_block_size: 4096,
@@ -2223,6 +2339,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
         let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
         let sh = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment,
             check_block_size: 4096,
@@ -2321,6 +2438,35 @@ mod tests {
             sync.wait_durable(end_c).unwrap(),
             2,
             "a record written after a sync needs the next one"
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// nv-stx R1 (segment recycling's precondition): receipts are prefix-ordered. Three records in flight on one lane;
+    /// the LAST one's writer waits first. Its receipt is issued only once the synced length covers every byte from the
+    /// first record offset to its end, so the two records before it are durable too: an acknowledged record never
+    /// stands behind an unsynced (tearable) one, and a recycled segment's end of log never hides an acknowledged
+    /// record.
+    #[test]
+    fn r1_a_receipt_covers_every_earlier_record_of_its_segment() {
+        let mut f = group_fixture("r1-prefix");
+        let payload = vec![0x3Du8; 64 << 10];
+        let (end_a, _) = put_record(&mut f, 0x94, &payload);
+        let (end_b, _) = put_record(&mut f, 0x95, &payload);
+        let (end_c, _) = put_record(&mut f, 0x96, &payload);
+        assert!(end_a < end_b && end_b < end_c);
+        let sync = f.lane.sync();
+        assert!(f.lane.synced_len() < end_a, "nothing durable before a sync");
+        sync.wait_durable(end_c).unwrap();
+        let synced = f.lane.synced_len();
+        assert!(
+            synced >= end_c,
+            "the last record's receipt covers the whole prefix: {synced} < {end_c}"
+        );
+        // the earlier records' waits find them covered: no second sync, the same sync_seq
+        assert_eq!(
+            sync.wait_durable(end_a).unwrap(),
+            sync.wait_durable(end_c).unwrap()
         );
         let _ = std::fs::remove_dir_all(&f.dir);
     }

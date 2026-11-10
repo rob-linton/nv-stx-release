@@ -1849,6 +1849,28 @@ pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, Stri
     Ok(token.to_owned())
 }
 
+/// The bearer token in `path` by [`load_token`]'s rules, with the exit a refusal takes (SEAM-20 §3.26).
+///
+/// A token file that does not exist means no session: `unauthenticated`, exit 3, so a caller can tell "log in first"
+/// from a broken file. Every other refusal (a link, a wider mode, another owner, bad content, an unreadable path) is
+/// a usage error, exit 2.
+///
+/// # Errors
+/// The exit code and a message naming the file, never its content.
+pub(crate) fn load_bearer(path: &Path, owned: &OwnerCheck) -> Result<String, (u8, String)> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err((
+            exit_code(ErrorKind::Unauthenticated, Effect::None).unwrap_or(EXIT_USAGE),
+            format!(
+                "{}: no session: the token file does not exist (run `nv-stxctl login`)",
+                path.display()
+            ),
+        )),
+        // a file that vanished after this check is refused below as unreadable (2), never read
+        _ => load_token(path, owned).map_err(|e| (EXIT_USAGE, e)),
+    }
+}
+
 /// The whole content of the secret file `path` (a token, a password), read by the token file's rules: a regular file,
 /// never a link, of mode 0600 or stricter, that `owned` accepts.
 ///
@@ -2497,13 +2519,13 @@ pub(crate) fn run_paced(
     let token = match r
         .token_file
         .as_deref()
-        .map(|p| load_token(p, owned))
+        .map(|p| load_bearer(p, owned))
         .transpose()
     {
         Ok(t) => t,
-        Err(e) => {
+        Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
-            return EXIT_USAGE;
+            return code;
         }
     };
     let host = host_header(r);

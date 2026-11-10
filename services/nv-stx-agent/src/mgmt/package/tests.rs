@@ -3407,6 +3407,7 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
                 upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
                 owner: PrincipalId::from_bytes([2; 16]).unwrap(),
                 release_id: "fixture-0.3.0".to_owned(),
+                removal: None,
             };
             journal
                 .append_batch(&[(
@@ -4909,6 +4910,7 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
                 upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
                 owner: PrincipalId::from_bytes([2; 16]).unwrap(),
                 release_id: "fixture-0.3.0".to_owned(),
+                removal: None,
             };
             journal
                 .append_batch(&[(

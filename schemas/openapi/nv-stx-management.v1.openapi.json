@@ -336,6 +336,11 @@
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
+          "revision": {
+            "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer",
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          },
           "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
         },
         "required": ["installation_id", "operation", "warnings"],
@@ -362,6 +367,85 @@
           "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
         },
         "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "type": "object"
+      },
+      "InstallationPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "properties": {
+          "config": {
+            "description": "Refused (unsupported_feature): PCFG configuration is not served"
+          },
+          "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
+          "release": {
+            "description": "Refused (unsupported_feature): a release change is a new POST at the next generation"
+          }
+        },
+        "type": "object"
+      },
+      "InstallationRemoved": {
+        "additionalProperties": false,
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "prior_state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["removed"], "type": "string" },
+          "state_reason": { "enum": ["release_kept_reclaim_pending"], "type": "string" },
+          "teardown": { "enum": ["drain", "cancel"], "type": "string" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": [
+          "installation_id",
+          "state",
+          "prior_state",
+          "teardown",
+          "state_reason",
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "InstallationView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "dep_code": {
+            "description": "failed only: the registered SEAM-20 code name that failed it",
+            "type": "string"
+          },
+          "desired_state": {
+            "description": "removed once the installation is removed (S2.2 task 5d-a)",
+            "enum": ["enabled", "disabled", "removed"],
+            "type": "string"
+          },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "state_reason": {
+            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)",
+            "enum": ["pending_unit_edge", "release_kept_reclaim_pending"],
+            "type": "string"
+          },
+          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+        },
+        "required": [
+          "installation_id",
+          "target_instance",
+          "artifact_digest",
+          "generation",
+          "state",
+          "desired_state",
+          "revision"
+        ],
         "type": "object"
       },
       "InventoryClaim": {
@@ -2030,10 +2114,11 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404. Over the console channel (group observe; S2.2 task 5b) a binding sees only the operations its own console delegate initiated, never a node administrator's or another binding's (the same concealed 404)",
         "x-nv-stx-action": "mgmt:operations.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2920,6 +3005,194 @@
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/system/plugin-installations/{installation_id}": {
+      "delete": {
+        "operationId": "system.plugin_installations.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationRemoved" } }
+            },
+            "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "get": {
+        "operationId": "system.plugin_installations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationView" } }
+            },
+            "description": "The installation",
+            "headers": {
+              "ETag": {
+                "description": "the installation's revision, `\"r<n>\"`, the If-Match of `PATCH /v1/system/plugin-installations/{installation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "system.plugin_installations.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/InstallationPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
+            },
+            "description": "Recorded (or the replay of the same key and body, or the no-op of the desired state it already has): the installation ID, the plugin_installation operation that set that desired state, the plugin-change warning and the installation's revision",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, a revoked installation included. enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.update",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-packages/staged/{artifact_digest}": {
+      "delete": {
+        "operationId": "system.plugin_packages.staged.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "Removed (or the replay of the same key)" },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove a staged artifact no installation references and reclaim its staged tree (SEAM-16 §3.7.1 Staged -> [*]; DIST §4 L119; S2.2 task 5c, code first). No body and no If-Match; Idempotency-Key required (the same key replays the 204, the key used for another digest is ERR_IDEMPOTENCY_KEY_REUSED). An installation in any state but removed that pins the digest (revoked and failed included), or an upload of the same digest still open, is 409 EXT_PACKAGE_REFERENCED, journalling nothing and keeping the tree; the check and the removal are one host-journal lock. Otherwise one host-journal batch (the 0x8030 record, payload version 2, state removed, with the remover and the key; ext.package.staged_removed, action 75) before the tree is removed and the 204. A re-upload of the same artifact stages it again. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that uploaded it: ownership is checked before the artifact is looked up, and another binding's or a node administrator's artifact, an unknown or a malformed digest is the same concealed 404 (INV-MGT-09)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.staged.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "artifact_digest",
+          "required": true,
+          "schema": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        }
+      ]
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {

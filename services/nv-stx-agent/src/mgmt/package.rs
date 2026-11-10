@@ -243,6 +243,10 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
+    /// The hosted provider supervisors' statuses, in `providers::HOSTED` order (S2.2 task 5d-a): which provider
+    /// process has a session up from which admitted release. Set once the supervisors start; unset (a test's store, or
+    /// before they start), no provider process is known to run.
+    providers: std::sync::OnceLock<Vec<(&'static str, super::providers::ProviderStatus)>>,
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
@@ -817,6 +821,7 @@ impl PackageHost {
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
+            providers: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
@@ -1890,6 +1895,63 @@ impl PackageHost {
         let _ = self.channel_config.set(c);
     }
 
+    /// The hosted provider supervisors' statuses by instance (S2.2 task 5d-a), set once after they start.
+    pub(crate) fn set_providers(
+        &self,
+        statuses: Vec<(&'static str, super::providers::ProviderStatus)>,
+    ) {
+        let _ = self.providers.set(statuses);
+    }
+
+    /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
+    /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
+    pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
+        self.providers
+            .get()?
+            .iter()
+            .find(|(i, _)| *i == instance)
+            .and_then(|(_, s)| s.running_release())
+    }
+
+    /// Whether any hosted provider has a session up from release `digest` (S2.2 task 5c-1, "mapped"; it holds even
+    /// after the installation that started it is gone).
+    pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
+        self.providers.get().is_some_and(|ps| {
+            ps.iter()
+                .any(|(_, s)| s.running_release().as_ref() == Some(digest))
+        })
+    }
+
+    /// Whether `instance` is removed (S2.2 task 5d-a, condition 2: the supervisor start set leaves it out): its current
+    /// installation ([`super::installations::current_installation`]) is removed, or, when none of its installations
+    /// was ever active, every one of them is. Removing a failed or a replaced installation leaves the instance's
+    /// current one running. A record that does not decode counts as removed (fail closed: nothing starts what may be
+    /// removed); an instance with no record is not removed.
+    pub(crate) fn instance_removed(&self, instance: &str) -> bool {
+        use nv_stx_config::installation_record::InstallationState;
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let mine: Vec<_> = records
+            .iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.instance.as_str() == instance)
+            .collect();
+        let removed = |id| {
+            mine.iter()
+                .rev()
+                .find(|r| r.installation_id == id)
+                .is_some_and(|r| r.state == InstallationState::Removed)
+        };
+        match super::installations::current_installation(mine.iter().copied(), instance) {
+            Some((current, _)) => removed(current),
+            None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
+        }
+    }
+
     /// See [`Self::set_channel_config`].
     pub(crate) fn channel_config(&self) -> Option<&ChannelConfig> {
         self.channel_config.get()
@@ -2389,11 +2451,8 @@ impl PackageHost {
                 tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
                 failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
             })?;
-            batch.push((
-                staged_rec::RECORD_TYPE,
-                staged_rec::PAYLOAD_VERSION,
-                payload,
-            ));
+            // the version is the record's own: a staged record is version 1 (only `removed` is ever version 2)
+            batch.push((staged_rec::RECORD_TYPE, rec.payload_version(), payload));
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
@@ -2567,6 +2626,18 @@ impl PackageHost {
             .get(id)
             .filter(|u| u.owner == owner)
             .map(|u| u.reservation.artifact_kind)
+    }
+
+    /// The kind of the served staged artifact `digest` when `owner` staged it (S2.2 task 5c fix: the console
+    /// channel's staged removal takes the group its upload chose by kind); `None` for another owner's, an unknown or a
+    /// malformed digest, which the route answers with the concealed 404.
+    pub(crate) fn staged_kind(&self, owner: PrincipalId, digest: &str) -> Option<ArtifactKind> {
+        let d = ArtifactDigest::from_str(digest).ok()?;
+        self.lock()
+            .staged
+            .get(&d.0)
+            .filter(|r| r.owner == owner)
+            .map(|r| r.kind)
     }
 
     /// `POST .../uploads`.
@@ -3457,8 +3528,10 @@ fn reservation_modes(
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
-/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
-/// every digest any record names (whose trees the store keeps).
+/// names it) is never served; a record that names no digest is skipped with a warning. A digest whose last record is
+/// `removed` (S2.2 task 5c, [`staged_remove`]) is neither served nor kept, so its tree is removed at start; a later
+/// `staged` record of it (a re-upload) serves it again. Returns the served records and every digest whose tree the
+/// store keeps.
 fn fold_staged<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
 ) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
@@ -3469,7 +3542,11 @@ fn fold_staged<'a>(
     {
         match staged_rec::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
-                if !matches!(last.get(&rec.artifact), Some(None)) {
+                if matches!(last.get(&rec.artifact), Some(None)) {
+                    // never served again once a record of it did not decode
+                } else if rec.staged_state == StagedState::Removed {
+                    last.remove(&rec.artifact);
+                } else {
                     last.insert(rec.artifact, Some(rec));
                 }
             }
@@ -3537,6 +3614,7 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         upload_id: u.upload_id,
         owner: u.owner,
         release_id: m.release_id.clone(),
+        removal: None,
     })
 }
 
@@ -3817,6 +3895,7 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
 }
 
 pub(crate) mod staged_manifest;
+pub(crate) mod staged_remove;
 
 #[cfg(test)]
 mod tests;

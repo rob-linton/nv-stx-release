@@ -530,6 +530,13 @@ are in §3.7 "Integrity alarms".
 
 [PROPOSED] (#1153, lane nv-stx3) **SEAM-18:** `con.binding.activated` 0x000B0002 and `con.binding.removed` 0x000B0003 with their details. `alg` is owed in the activated details (MED above).
 
+[PROPOSED] (#1664, WP-D1-01 S2.1; on main at f65aba775) **SEAM-18 §3.6, `con.binding.removed` 0x000B0003** also records a
+node-root unregister (SEAM-23 §3.7.3): action 14 (SEAM-17 `system.console_bindings.delete`), actor node-root, the
+request ID in field 12, and `ConBindingRemoved`'s unregister form, fields 5-8 (`from_state`, `credential_generation`,
+`unchanged`, `initiator` = 1 local), with an empty `claim_id` and `cause` 0. A claim failure keeps action 10, its
+`cause` 1-8 and fields 5-8 at 0. A repeat on a removed binding is one audit-only record with `unchanged` = true. The
+registry row's comment in `audit-kinds.v1.toml` still names only the claim-failure use (a code-side follow-up).
+
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
 
 [PROPOSED] (#1303, WP-D1-01 T6b, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's rulings as owner of
