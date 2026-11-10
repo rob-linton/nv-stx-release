@@ -3259,11 +3259,24 @@ pub enum Guard {
     /// No writer lock holds this object key (SEAM-06 §3.9 rows 9-13, S4.6). An absent WriterLock `0x12` record, or one
     /// in state `released`, passes. A present record is decoded in the same read (nv-stx5's condition 1): `active` is
     /// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`, an unknown state,
-    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). Until
-    /// slice 3 carries the token, an owner's own PUT is refused under its lock too. The key enters the write set.
+    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). A
+    /// mutation with no token is refused under any lock, its owner's included; since slice 3 an owner's PutObject that
+    /// presents its token declares [`Guard::WriterLockHeld`] instead. The key enters the write set.
     NoWriterLock {
         bucket: BucketId,
         key: ObjectKey,
+    },
+    /// S4.6 slice 3 (nv-stx5's ruling of 9 November 2026): the publisher holds the writer lock on this object key, in
+    /// place of [`Guard::NoWriterLock`] when the mutation presents the lock's token (opened and fingerprint-checked by
+    /// the storage kernel before the transaction). The same WriterLock `0x12` key, evaluated where `NoWriterLock`'s is:
+    /// locked and checked in the commit's one locking batch (CP-019's `apply`), never from a snapshot read, so a break,
+    /// release or orphaning that commits in between conflicts this one. The answer is
+    /// [`crate::records::writer_lock::WriterLock::held_refusal`] (absent: `held_absent_refusal`, `LK_FENCED`). The key
+    /// enters the write set.
+    WriterLockHeld {
+        bucket: BucketId,
+        key: ObjectKey,
+        holder: crate::records::writer_lock::LockHolder,
     },
     PolicyGuards {
         set: PolicyGuardSet,

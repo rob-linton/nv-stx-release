@@ -461,6 +461,14 @@ impl Flat {
                     let p = f.m("details.con_device_group_changed");
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::LkWriterLockBroken(x)) => {
+                    let p = f.m("details.lk_writer_lock_broken");
+                    f.s(&format!("{p}reason"), &x.reason);
+                    f.u(
+                        &format!("{p}expected_fencing_counter"),
+                        x.expected_fencing_counter,
+                    );
+                }
                 Some(Details::ConSourceChanged(x)) => {
                     let p = f.m("details.con_source_changed");
                     f.b(&format!("{p}source_id"), &x.source_id);

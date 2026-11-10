@@ -2965,6 +2965,7 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "nv-stx-version-lifecycle-reference",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3054,6 +3055,15 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-version-lifecycle-reference"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-types",
 ]
 
 [[package]]

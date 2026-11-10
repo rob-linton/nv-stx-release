@@ -604,6 +604,10 @@ def validate_member(name, m):
         need(grp(m.get("effective_groups", b"")), "details.effective_groups")
     elif name == "con_device_group_changed":
         need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "lk_writer_lock_broken":  # S4.6 slice 3 (the XO's ruling): the break's reason and counter
+        r = m.get("reason", "").encode()
+        need(1 <= len(r) <= 1024 and all(0x20 <= c <= 0x7e for c in r), "details.reason")
+        need(m.get("expected_fencing_counter", 0) >= 1, "details.expected_fencing_counter")
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
@@ -827,6 +831,11 @@ GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
 # WP-D3-29 task 5 (nv-stx3's ruling D329g-R7; the code #1416 reserved): con.device_group.changed, action 29, the group
 # as the target and the change as a closed code (1 created, 2 renamed, 3 deleted)
 K_DEVICE_GROUP_CHANGED, DEVICE_GROUPS_CHANGE = 0x000B0012, 29
+# S4.6 slice 3 (nv-stx3's ruling, 9 November 2026): the lk.writer_lock.* rows; action = the S3 operation code
+# (nv_stx_s3::op::S3OperationId: 58 acquire, 60 release, 61 reconcile, 62 break)
+K_LK_ACQUIRED, K_LK_RELEASED, K_LK_ORPHANED = 0x00030001, 0x00030002, 0x00030003
+K_LK_RECONCILED, K_LK_BROKEN, K_LK_ACQUIRE_DENIED = 0x00030004, 0x00030005, 0x00030006
+LOCK_ACQUIRE, LOCK_RELEASE, LOCK_RECONCILE, LOCK_BREAK = 58, 60, 61, 62
 DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 # WP-D3-29 task 2 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026): con.source.changed, action 34, the source as the
 # target and in the details with the change as a closed code (1 created, 2 updated, 3 deleted); never the URL, the hosts
@@ -929,6 +938,26 @@ def goldens():
               details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
                                                "public_version_id": "null", "version_seq": 1}})
     g["kind-io-object-published"] = ev
+    # S4.6 slice 3 (nv-stx3's ruling): the lk.writer_lock.* T1 records of a lock transaction, no details (the key, the
+    # counter and the session travel only in lock.changed); the denial carries the LK code it answered
+    for n, kind, name, action, outcome in (
+            (61, K_LK_ACQUIRED, "kind-lk-writer-lock-acquired", LOCK_ACQUIRE, {"succeeded": {}}),
+            (62, K_LK_RELEASED, "kind-lk-writer-lock-released", LOCK_RELEASE, {"succeeded": {}}),
+            (63, K_LK_ORPHANED, "kind-lk-writer-lock-orphaned", LOCK_BREAK, {"succeeded": {}}),
+            (64, K_LK_RECONCILED, "kind-lk-writer-lock-reconciled", LOCK_RECONCILE, {"succeeded": {}}),
+            (65, K_LK_BROKEN, "kind-lk-writer-lock-broken", LOCK_BREAK, {"succeeded": {}}),
+            (66, K_LK_ACQUIRE_DENIED, "kind-lk-writer-lock-acquire-denied", LOCK_ACQUIRE,
+             {"denied": {"reason": "LK_LOCK_HELD"}})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+                  target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=action, outcome=outcome, trace_id=REQ)
+        if kind == K_LK_BROKEN:  # the XO's ruling: a break records its reason and the counter it named
+            ev["details"] = {"lk_writer_lock_broken": {"reason": "owner host lost (ticket 42)",
+                                                       "expected_fencing_counter": 7}}
+        g[name] = ev
     # io.replay.record_quarantined: the storage replay is the actor (a system actor, never the PUT's principal); the
     # target is the bucket when the record's OBJECT_META decodes, else the namespace (a scan-level quarantine)
     ev = base(61, K_QUARANTINED)
@@ -1555,6 +1584,12 @@ def refusals(g):
     for n, change in (("zero", 0), ("four", 4)):
         mutate(f"refuse-device-group-change-{n}", "kind-con-device-group-changed", "Invalid(details.change)",
                lambda e, change=change: e["details"]["con_device_group_changed"].update(change=change))
+    # S4.6 slice 3: a break's reason is 1-1,024 printable ASCII bytes and its counter at least 1
+    for n, reason in (("empty", ""), ("long", "r" * 1025), ("control", "lost\nhost")):
+        mutate(f"refuse-lk-broken-reason-{n}", "kind-lk-writer-lock-broken", "Invalid(details.reason)",
+               lambda e, reason=reason: e["details"]["lk_writer_lock_broken"].update(reason=reason))
+    mutate("refuse-lk-broken-counter-zero", "kind-lk-writer-lock-broken", "Invalid(details.expected_fencing_counter)",
+           lambda e: e["details"]["lk_writer_lock_broken"].update(expected_fencing_counter=0))
     for n, change in (("zero", 0), ("four", 4)):
         mutate(f"refuse-source-change-{n}", "kind-con-source-changed", "Invalid(details.change)",
                lambda e, change=change: e["details"]["con_source_changed"].update(change=change))
