@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use nv_stx_auth::decision::{ChoiceError, EvaluatorChoice};
 use nv_stx_errors::{NvStxError, auz, dm, err};
+use nv_stx_kernel_clock::{self as kernel_clock, KernelClockReading};
 use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, SigningKey};
 use nv_stx_s3::adapter::ParsedRequest;
@@ -244,10 +245,21 @@ fn pipeline(
     clock: bool,
     client: crate::session::streams::Client,
 ) -> Pipeline {
+    let clock =
+        clock.then(|| HeadClock::Bed(BedClock::admit("dev-bed", node()).expect("the bed clock")));
+    pipeline_clocked(dir, clock, client)
+}
+
+/// [`pipeline`] with any producer (or none).
+fn pipeline_clocked(
+    dir: EndpointDirectory,
+    clock: Option<HeadClock>,
+    client: crate::session::streams::Client,
+) -> Pipeline {
     Pipeline {
         adapter: Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN),
         endpoints: dir,
-        clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
+        clock,
         meta: MetaClient::new(client),
         policy_cache: authz::PolicyCache::default(),
         bucket_hints: authz::BucketHints::default(),
@@ -307,11 +319,24 @@ fn answers_probed(
     clock: bool,
     reqs: Vec<(&str, Vec<u8>)>,
 ) -> (Vec<Answer>, Arc<Double>, Probed) {
+    let clock =
+        clock.then(|| HeadClock::Bed(BedClock::admit("dev-bed", node()).expect("the bed clock")));
+    answers_clocked(tag, d, dir, clock, reqs)
+}
+
+/// [`answers_probed`] with any producer (or none).
+fn answers_clocked(
+    tag: &str,
+    d: Double,
+    dir: EndpointDirectory,
+    clock: Option<HeadClock>,
+    reqs: Vec<(&str, Vec<u8>)>,
+) -> (Vec<Answer>, Arc<Double>, Probed) {
     let d = Arc::new(d);
     let (c, storage) = case(tag);
     let sc = script(&storage, &d);
     let ((out, probed), _, _) = with_streams(&c, storage, sc, async move |client| {
-        let p = pipeline(dir, clock, client);
+        let p = pipeline_clocked(dir, clock, client);
         let mut out = Vec::new();
         // the connection: no body bytes to read; what the pipeline writes on it (an interim 100) is kept
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
@@ -719,6 +744,128 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
     assert!(d.seen.lock().unwrap().is_empty());
     let (a, _) = one("p-clock-ok", world(), get_own());
     assert_authorized(&a, "Some(BedClock)");
+}
+
+// ---- P8: the product QualifiedNow producer (SEAM-06 OD-LK-25 widened, XO ruling on q89 A) -----------------------
+
+/// A kernel reading at the host's realtime clock with this state, status and maximum error.
+fn kernel_at(state: i32, status: i32, max_error_us: i64) -> std::io::Result<KernelClockReading> {
+    let ms = i128::from(crate::admission::system_now_ms().expect("HARNESS: the host clock"));
+    Ok(KernelClockReading {
+        realtime_ns: ms * 1_000_000,
+        state,
+        status,
+        max_error_us,
+        est_error_us: max_error_us / 2,
+    })
+}
+fn kernel_synced() -> std::io::Result<KernelClockReading> {
+    kernel_at(0, 0, 20_000)
+}
+fn kernel_at_the_limit() -> std::io::Result<KernelClockReading> {
+    kernel_at(0, 0, clock::SYNC_MAX_ERROR_US)
+}
+fn kernel_unsync_bit() -> std::io::Result<KernelClockReading> {
+    kernel_at(0, kernel_clock::STA_UNSYNC, 20_000)
+}
+fn kernel_time_error() -> std::io::Result<KernelClockReading> {
+    kernel_at(kernel_clock::TIME_ERROR, 0, 20_000)
+}
+fn kernel_too_wide() -> std::io::Result<KernelClockReading> {
+    kernel_at(0, 0, clock::SYNC_MAX_ERROR_US + 1)
+}
+fn kernel_unreadable() -> std::io::Result<KernelClockReading> {
+    Err(std::io::Error::from_raw_os_error(1))
+}
+
+fn synced(read: fn() -> std::io::Result<KernelClockReading>) -> Option<HeadClock> {
+    Some(HeadClock::Synced(SyncedClock::with_source(node(), read)))
+}
+
+fn one_clocked(
+    tag: &str,
+    d: Double,
+    clock: Option<HeadClock>,
+    head: Vec<u8>,
+) -> (Answer, Arc<Double>) {
+    let (mut a, d, _) = answers_clocked(tag, d, directory(NAME), clock, vec![(NAME, head)]);
+    (a.remove(0), d)
+}
+
+fn assert_time_untrusted(a: &Answer, d: &Double, what: &str) {
+    assert_eq!(a.response.status, 503, "DENY {what}");
+    assert_eq!(
+        a.code,
+        auz::AUZ_TIME_UNTRUSTED,
+        "DENY {what}: SEAM-07 §3.6.3"
+    );
+    assert_eq!(a.stage, Stage::Time, "DENY {what}");
+    assert!(!authorized(a), "DENY {what}: never the authorized answer");
+    assert!(
+        d.seen.lock().unwrap().is_empty(),
+        "DENY {what}: no META call"
+    );
+}
+
+/// DENY (authn): a kernel clock that is unsynchronised (`STA_UNSYNC`, or `TIME_ERROR`) or unreadable gives no time, so
+/// a correctly signed request is 503 `AUZ_TIME_UNTRUSTED` before any lookup. ALLOW: the same request on a synchronised
+/// clock is authorized through the real pipeline.
+#[test]
+fn p8_an_unsynchronised_kernel_clock_is_503_and_a_synchronised_one_authorizes() {
+    for (read, what) in [
+        (kernel_unsync_bit as fn() -> _, "STA_UNSYNC"),
+        (kernel_time_error, "TIME_ERROR"),
+        (kernel_unreadable, "an unreadable kernel clock"),
+    ] {
+        let (a, d) = one_clocked("p8-unsync", world(), synced(read), get_own());
+        assert_time_untrusted(&a, &d, what);
+    }
+    let (a, _) = one_clocked("p8-sync", world(), synced(kernel_synced), get_own());
+    assert_authorized(&a, "a synchronised kernel clock (maxerror 20 ms)");
+}
+
+/// DENY (authn): a maximum error over [`clock::SYNC_MAX_ERROR_US`] is 503, even with the clock synchronised; ALLOW:
+/// at the limit it is authorized.
+#[test]
+fn p8_an_error_bound_over_the_limit_is_503_and_at_the_limit_authorizes() {
+    let (a, d) = one_clocked("p8-wide", world(), synced(kernel_too_wide), get_own());
+    assert_time_untrusted(&a, &d, "maxerror 5 s + 1 us");
+    let (a, _) = one_clocked("p8-limit", world(), synced(kernel_at_the_limit), get_own());
+    assert_authorized(&a, "maxerror exactly 5 s");
+}
+
+/// DENY (authn): on a synchronised kernel clock, a credential whose `not_after_ms` is at or before the interval's
+/// upper end is refused, never served (the protective side: `upper` is now + maxerror). ALLOW: one valid past the
+/// upper end is authorized.
+#[test]
+fn p8_an_expired_credential_is_refused_on_the_synced_clock() {
+    let now = crate::admission::system_now_ms().expect("HARNESS: the host clock");
+    let mut d = world();
+    d.not_after_ms = Some(now - 60_000);
+    let (a, _) = one_clocked("p8-expired", d, synced(kernel_synced), get_own());
+    assert!(
+        !authorized(&a),
+        "DENY an expired credential: never authorized"
+    );
+    assert_eq!(
+        a.code,
+        auz::AUZ_CREDENTIAL_REVOKED,
+        "DENY an expired credential (SEAM-14 INV-AUZ-18: answered like a revoked one): {:?}",
+        a.stage
+    );
+    // within the kernel's error bound of now: still refused (the bound counts against the credential)
+    let mut d = world();
+    d.not_after_ms = Some(now + 5_000);
+    let (a, _) = one_clocked("p8-in-bound", d, synced(kernel_at_the_limit), get_own());
+    assert_eq!(
+        a.code,
+        auz::AUZ_CREDENTIAL_REVOKED,
+        "DENY a credential valid only inside the error bound"
+    );
+    let mut d = world();
+    d.not_after_ms = Some(now + 3_600_000);
+    let (a, _) = one_clocked("p8-valid", d, synced(kernel_synced), get_own());
+    assert_authorized(&a, "a credential valid for another hour");
 }
 
 #[test]
@@ -7502,14 +7649,14 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     let (c, storage) = case("p-dobj-1000");
     let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
     let started = Instant::now();
-    let (a, held, _) =
+    let ((a, peak), held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
             let mut p = pipeline(directory(NAME), true, client.clone());
             p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(
+            let a = Box::pin(p.answer(
                 &facts(NAME),
                 &head,
                 Root::unsampled(mint()),
@@ -7517,9 +7664,22 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
                 false,
                 &mut conn,
             ))
-            .await
+            .await;
+            (
+                a,
+                p.probe
+                    .entries_peak
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         });
     let took = started.elapsed();
+    // #1855 (the card's ~30 s DeleteObjects, review L2): through the real request path, more than one entry is in flight
+    // at once and never more than the window; a handler back on a serial loop peaks at 1 (or 0, past `delete_entry`)
+    assert!(
+        peak > 1 && peak <= super::delete_objects::ENTRY_WINDOW,
+        "DeleteObjects entries in flight at once: {peak} (window {})",
+        super::delete_objects::ENTRY_WINDOW
+    );
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
     assert_eq!(
         (a.response.status, a.stage, a.op),
@@ -7579,6 +7739,51 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     assert!(
         took >= DEADLINE * 5 / 2,
         "harness: the batch outlasts the request's deadline, took {took:?}"
+    );
+}
+
+/// The defect (nv-stx2's card run, 10 November 2026): DeleteObjects ran its 1,000 entries one after another, each ~32 ms
+/// of round trips, so every warp cleanup call took ~30 s (lb span p50 29.8 s). DENY of the serial shape: 1,000 entries of
+/// 20 ms through the entries' runner finish in well under the serial 20 s, with more than one and at most
+/// [`super::delete_objects::ENTRY_WINDOW`] in flight. ALLOW: every entry's output lands at its own index (the
+/// `DeleteResult` stays in document order), each entry run once.
+#[test]
+fn delete_objects_entries_run_a_window_at_a_time_in_document_order() {
+    use super::delete_objects::{ENTRY_WINDOW, windowed};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 1000;
+    const DELAY: Duration = Duration::from_millis(20);
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let out = rt.block_on(windowed(N, ENTRY_WINDOW, |i| {
+        let (live, peak, runs) = (Arc::clone(&live), Arc::clone(&peak), Arc::clone(&runs));
+        Box::pin(async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(DELAY).await;
+            live.fetch_sub(1, Ordering::SeqCst);
+            i
+        })
+    }));
+    let took = started.elapsed();
+    assert_eq!(out, (0..N).map(Some).collect::<Vec<_>>(), "document order");
+    assert_eq!(runs.load(Ordering::SeqCst), N, "each entry run once");
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= ENTRY_WINDOW,
+        "in flight at once: {peak} (window {ENTRY_WINDOW})"
+    );
+    let serial = DELAY * u32::try_from(N).unwrap();
+    assert!(
+        took < serial / 4,
+        "{N} entries of {DELAY:?} took {took:?}; one at a time takes {serial:?}"
     );
 }
 
