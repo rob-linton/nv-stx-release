@@ -577,8 +577,9 @@ fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
 /// - **DENY:** 443 and 1023 are a usage error (2) naming the floor, with no binary run; an injected higher floor
 ///   (`T1_TEST_UNPRIV_PORT_FILE`, honoured only with `T1_TEST=1`) refuses a port under it; an injected 0 never lowers
 ///   the floor below 1024; the launcher script holds no setcap, capsh, setuid, setpriv or runuser, and sudo only as
-///   the generic profile's two-account prefixes and their fsp0* guard (S1.23 blocker 1, XO GO of 10 November 2026);
-///   the one-user start never calls sudo (a recording stand-in first in PATH is never run).
+///   the generic profile's two-account prefixes and their host guard (S1.23 blocker 1, XO GO of 10 November 2026;
+///   the guard an allowlist, XO ruling of the same day); the one-user start, pid and stop never call sudo (a
+///   recording stand-in first in PATH is never run; M3 of the review of 1d88baa59).
 /// - **PRESERVE:** a port at or above the floor (a claimed one, `t1_bed.claim_port`, held for the test) starts; the
 ///   stub lb binds that address and port from its own config; the lb process runs with the launcher's uid and no
 ///   capability beyond the launcher's own (none, when not root).
@@ -621,7 +622,8 @@ fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
             .collect();
         if word == "sudo" {
             // the generic profile's two-account switch only (S1.23 blocker 1, XO GO of 10 November 2026): the two
-            // prefix defaults and the guard that refuses them on the fleet box and fsp01; every other line holds none
+            // prefix defaults and the host guard's test stand-in rule (a prefix not named sudo, with T1_TEST=1);
+            // every other line holds none
             let allowed = ["AS_USER=(sudo -n -u)", "AS_ROOT=(sudo -n)", "!= sudo ]"];
             let other: Vec<&&str> = code_lines
                 .iter()
@@ -717,7 +719,21 @@ fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
             assert_eq!(l, 0, "{cap} a non-root lb holds a capability: {l:x}");
         }
     }
-    assert_eq!(code(&b.run("stop", &[])), 0);
+    // M3: pid and stop in the one-user profile never call sudo either (the lb's own PID, signalled directly)
+    assert_eq!(code(&b.run("pid", &[("PATH", path.as_str())])), 0);
+    assert_eq!(code(&b.run("stop", &[("PATH", path.as_str())])), 0);
+    assert!(
+        !ran.exists(),
+        "the one-user stop called sudo: {:?}",
+        std::fs::read_to_string(&ran)
+    );
+    let order = b.order();
+    assert!(
+        ["stop nv-stx-lb", "stop nv-stx-storage"]
+            .iter()
+            .all(|s| order.iter().any(|l| l == s)),
+        "stop did not stop both: {order:?}"
+    );
     drop(holder.stdin.take());
     let _ = holder.wait();
 }
