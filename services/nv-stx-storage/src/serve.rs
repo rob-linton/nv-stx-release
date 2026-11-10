@@ -437,16 +437,18 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
-/// The product start's first-tenant step (S1.23 P6): `crate::first_tenant::start` on the product META host's store.
-/// The host's identity or meta-plane refusal is 78, PD unreached and a refused claim 70 (a latch of another statement,
-/// or an expired statement no latch records, is never claimed over).
+/// The product start's first-tenant step (S1.23 P6): `crate::first_tenant::start` on the product META host's store, as
+/// the instance `product`'s own-admission probe answers for at the claim. The host's identity or meta-plane refusal,
+/// an admission no longer held at the claim and a latch of another statement (or an expired statement no latch
+/// records) are 78; PD unreached or any other store failure is 70.
 #[cfg(feature = "first-tenant")]
 async fn first_tenant_step(
     cfg: &StorageConfig,
     store: &crate::config::IdentityStore,
+    product: &crate::product_start::ProductStart,
     checked: &crate::product_start::Checked,
 ) -> Result<(), StartError> {
-    let (host, admission) = crate::first_tenant::product_host(cfg, store)
+    let host = crate::first_tenant::product_host(cfg, store)
         .await
         .map_err(|e| match e {
             crate::product_meta::ProductRefused::Config(s) => {
@@ -456,12 +458,18 @@ async fn first_tenant_step(
                 StartError::Internal(format!("first tenant: META host: {s}"))
             }
         })?;
-    crate::first_tenant::start(&host.ports().store, admission, checked)
+    // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
+    let own = product.identity.own_admission();
+    crate::first_tenant::start(&host.ports().store, &|| own.admitted_now(), checked)
         .await
         .map(|_| ())
         .map_err(|e| {
             tracing::error!(reason = %e, "storage: the first-tenant step refused the start");
-            StartError::Internal(e)
+            match e {
+                // SEAM-19 INV-DEP-30: a decision a restart cannot change is 78, never restarted
+                crate::first_tenant::StartRefused::Config(s) => StartError::Config(s),
+                crate::first_tenant::StartRefused::Internal(s) => StartError::Internal(s),
+            }
         })
 }
 
@@ -546,7 +554,7 @@ async fn start_and_serve(
             // before anything else is written and before READY; a refusal never reports READY
             #[cfg(feature = "first-tenant")]
             if let Some(checked) = &p.bootstrap {
-                first_tenant_step(cfg, store, checked).await?;
+                first_tenant_step(cfg, store, &p, checked).await?;
             }
             Some(p)
         }

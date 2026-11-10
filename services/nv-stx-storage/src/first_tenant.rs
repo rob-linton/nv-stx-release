@@ -24,7 +24,7 @@ use nv_stx_cp_019_tikv_metadata::first_tenant::{
     BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front_against_latch,
     first_tenant_start,
 };
-use nv_stx_errors::Deadline;
+use nv_stx_errors::{Deadline, md};
 use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
 use nv_stx_kernel::bootstrap::{draw_first_tenant_ids, mint_cluster_bootstrap_grant};
@@ -95,21 +95,19 @@ pub(crate) fn own_admission(si: &ServiceIdentity) -> Result<AdmissionRef, String
     })
 }
 
-/// The product META host (`crate::product_meta`, P5b) for the first-tenant step and `check-front`, and the storage
-/// admission its identity names, at the synchronised kernel clock. The latch is read and written through the host's
-/// store alone and no adapter port is asked, so no catalog is loaded (`ProductStandIns::None`).
+/// The product META host (`crate::product_meta`, P5b) for the first-tenant step, at the synchronised kernel clock.
+/// The latch is read and written through the host's store alone and no adapter port is asked, so no catalog is loaded
+/// (`ProductStandIns::None`).
 ///
 /// # Errors
 /// [`ProductRefused`]: the identity or meta-plane credential refused (78), PD not reached (70).
 pub(crate) async fn product_host(
     cfg: &StorageConfig,
     store: &IdentityStore,
-) -> Result<(ProductAdapter<TikvAuthority>, AdmissionRef), ProductRefused> {
+) -> Result<ProductAdapter<TikvAuthority>, ProductRefused> {
     let (now_ms, _) = crate::product_start::synced_clock();
     let id = crate::product_meta::identity(store, now_ms)?;
-    let admission = own_admission(&id.service).map_err(ProductRefused::Config)?;
-    let host = crate::product_meta::build(cfg, &id, ProductStandIns::None).await?;
-    Ok((host, admission))
+    crate::product_meta::build(cfg, &id, ProductStandIns::None).await
 }
 
 /// The `check-front` run (S1.23 P6) for the storage config `cfg`, as the product start reads it: the synchronised
@@ -154,16 +152,45 @@ fn fresh_commit() -> Result<CommitId, String> {
         .map_err(|e| format!("first-tenant CommitId not drawn: {e:?}"))
 }
 
-/// The product start's first-tenant step (P6): [`run`] on `authority` (the product META host's store) as the storage
-/// instance `admission` names, with the OS CSPRNG and a fresh CommitId.
+/// Why the first-tenant step refused the start, with its exit class (SEAM-19: 78 never restarted, 70 internal).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartRefused {
+    /// A decision a restart cannot change (exit 78): this instance's admission no longer holds at the claim, or
+    /// CP-019 answers `MD_CONFLICT` (another statement's latch, or an expired statement no latch records).
+    Config(String),
+    /// Anything else (exit 70): the store unreachable or failing, the CSPRNG, an answer CP-019 never gives.
+    Internal(String),
+}
+
+impl core::fmt::Display for StartRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Config(s) | Self::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+/// The product start's first-tenant step (P6): [`run`] on `authority` (the product META host's store), with the OS
+/// CSPRNG and a fresh CommitId, as the storage instance `admitted` answers for. `admitted` is the own-admission probe
+/// (`acceptor::OwnAdmission::admitted_now`, `own_admission::admitted_at` at the identity's clock and revocation
+/// source), asked immediately before the claim: the latch write is irreversible, so an admission that expired or was
+/// revoked since the start's identity check claims nothing.
 ///
 /// # Errors
-/// [`run`]'s, and a CommitId the CSPRNG could not draw.
+/// [`StartRefused::Config`] when `admitted` answers `None` (nothing is written), and [`run`]'s.
 pub(crate) async fn start<A: MetadataAuthority>(
     authority: &A,
-    admission: AdmissionRef,
+    admitted: &dyn Fn() -> Option<AdmissionRef>,
     checked: &Checked,
-) -> Result<StartOutcome, String> {
+) -> Result<StartOutcome, StartRefused> {
+    let commit = fresh_commit().map_err(StartRefused::Internal)?;
+    // SEAM-13 INV-ID-01: no first-tenant latch without a current admission, re-verified at the claim (XO ruling, MED-1)
+    let Some(admission) = admitted() else {
+        return Err(StartRefused::Config(
+            "first tenant: this storage instance's admission no longer holds; nothing is claimed"
+                .to_owned(),
+        ));
+    };
     let (local, live) = as_admitted(admission);
     run(
         authority,
@@ -171,7 +198,7 @@ pub(crate) async fn start<A: MetadataAuthority>(
         &local,
         checked,
         &mut OsEntropy::new(),
-        fresh_commit()?,
+        commit,
         step_deadline(),
     )
     .await
@@ -204,8 +231,9 @@ pub(crate) async fn front<A: MetadataAuthority>(
 /// Step 2 (module docs). `commit` is the CommitId this attempt's latch would record; `entropy` the OS CSPRNG.
 ///
 /// # Errors
-/// A refusal reason for the start: the kernel's grant refused (not an admitted storage instance), the draw failed,
-/// or CP-019's decision (`MD_CONFLICT` for another statement's latch or an unlatched expired statement).
+/// [`StartRefused::Config`]: the kernel's grant refused (not an admitted storage instance), or CP-019's `MD_CONFLICT`
+/// (another statement's latch or an unlatched expired statement). [`StartRefused::Internal`]: the draw failed, any
+/// other store error.
 pub(crate) async fn run<A: MetadataAuthority>(
     authority: &A,
     live: &dyn LiveAuthority,
@@ -214,16 +242,19 @@ pub(crate) async fn run<A: MetadataAuthority>(
     entropy: &mut impl IdEntropy,
     commit: CommitId,
     deadline: Deadline,
-) -> Result<StartOutcome, String> {
+) -> Result<StartOutcome, StartRefused> {
     let digest = checked.digest();
-    let grant = mint_cluster_bootstrap_grant(live, local, digest, commit, deadline)
-        .map_err(|e| format!("first-tenant bootstrap grant refused: {e:?}"))?;
+    let grant =
+        mint_cluster_bootstrap_grant(live, local, digest, commit, deadline).map_err(|e| {
+            StartRefused::Config(format!("first-tenant bootstrap grant refused: {e:?}"))
+        })?;
     let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
     let statement = match checked {
         Checked::Current(_) => {
             // SEAM-02 INV-DM-32: the pair is drawn once per attempt; a resume answers the latched pair instead
-            let ids = draw_first_tenant_ids(entropy)
-                .map_err(|e| format!("first-tenant IDs not drawn: {e:?}"))?;
+            let ids = draw_first_tenant_ids(entropy).map_err(|e| {
+                StartRefused::Internal(format!("first-tenant IDs not drawn: {e:?}"))
+            })?;
             StartStatement::Current(BootstrapLatch {
                 statement_digest: digest,
                 tenant: ids.tenant,
@@ -236,7 +267,15 @@ pub(crate) async fn run<A: MetadataAuthority>(
     };
     let outcome = first_tenant_start(authority, &scope, &statement)
         .await
-        .map_err(|e| format!("first-tenant start refused: {}", e.code()))?;
+        .map_err(|e| {
+            let why = format!("first-tenant start refused: {}", e.code());
+            // a latch of another statement, or an expired statement no latch records: no restart changes it (78)
+            if e.code() == md::MD_CONFLICT {
+                StartRefused::Config(why)
+            } else {
+                StartRefused::Internal(why)
+            }
+        })?;
     let (kind, tenant, namespace) = match (&outcome, &statement) {
         (StartOutcome::Claimed, StartStatement::Current(l)) => ("claimed", l.tenant, l.namespace),
         (StartOutcome::Resumed { tenant, namespace }, _) => ("resumed", *tenant, *namespace),
@@ -245,7 +284,9 @@ pub(crate) async fn run<A: MetadataAuthority>(
         }
         // CP-019 answers `Claimed` only for a current statement
         (StartOutcome::Claimed, StartStatement::Expired { .. }) => {
-            return Err("first-tenant start: Claimed for an expired statement".to_owned());
+            return Err(StartRefused::Internal(
+                "first-tenant start: Claimed for an expired statement".to_owned(),
+            ));
         }
     };
     // XO ruling of 10 November 2026, option (a): the launcher arms the catalog's `endpoints[].front` row from this
