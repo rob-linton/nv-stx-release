@@ -27,17 +27,28 @@
 //! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
 //! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
 //! scope's CommitId), and the unchecked operations are refused.
+//!
+//! (R-CRED; nv-stx5's and nv-stx's SEAM-03 rulings of 10 November 2026, points 3-5) The owner-mint form of that scope
+//! (a grant carrying the funnel's drawn pair, `MetadataScope::for_cluster_bootstrap`) also reaches the pair's own
+//! namespace, for the first owner's rows written in the latch's transaction, and only: get and put of the
+//! PolicyStripe `0x05` principal mirror (stripe kind `0x03`, value `LocalUser` homed in the scope's tenant), the
+//! S3Credential `0x08` and the S3CredentialById `0x45`. Each of those puts is insert-only (expected absent: an
+//! existing row is a conflict, never an overwrite); one transaction writes at most one row of each of `0x2B`, `0x05`,
+//! `0x08` and `0x45`; and the `0x08` body, the `0x45` key and the latch body name one credential ID.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
-    FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_PLUGIN_BINDING, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    BootstrapView, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION,
+    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE,
+    FAMILY_S3_CREDENTIAL, FAMILY_S3_CREDENTIAL_BY_ID, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, STRIPE_SCOPE_PRINCIPAL,
+    ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
+use crate::records::principal_mirror::{HomeCode, PrincipalKindCode};
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,10 +85,17 @@ pub fn family_admitted(
         return true;
     }
     if purpose == ScopePurpose::ClusterBootstrap {
-        // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch only (nv-stx5, Q1)
-        return domain == DomainClass::Administrative
-            && family == FAMILY_CLUSTER_BOOTSTRAP
-            && matches!(op, Get | Put);
+        // SEAM-03 INV-MD-02: the bootstrap scope reaches its one latch (nv-stx5, Q1) and, in its owner-mint form, the
+        // drawn pair's owner rows (R-CRED, point 4); the key check confines both to their own headers
+        return matches!(op, Get | Put)
+            && match domain {
+                DomainClass::Administrative => family == FAMILY_CLUSTER_BOOTSTRAP,
+                DomainClass::Namespace => matches!(
+                    family,
+                    FAMILY_POLICY_STRIPE | FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID
+                ),
+                _ => false,
+            };
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -126,6 +144,16 @@ pub struct ScopeGate {
     /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
     /// marker only then.
     wrote: bool,
+    /// `ClusterBootstrap`: the system administrative header `01 20 00` the latch key starts with (the namespace
+    /// `header` is the owner-mint scope's pair, or empty for the system-only scope).
+    admin_header: Vec<u8>,
+    /// `ClusterBootstrap` (R-CRED): the families this transaction has written, at most one row of each.
+    bootstrap_wrote: Vec<u8>,
+    /// `ClusterBootstrap` (R-CRED): the credential ID the first of `0x08`, `0x45` and the latch named; the others must
+    /// name the same.
+    bootstrap_credential: Option<Vec<u8>>,
+    /// `ClusterBootstrap` (R-CRED): the scope's tenant bytes, the mirror's only admitted home.
+    bootstrap_tenant: Option<[u8; 16]>,
 }
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
@@ -157,17 +185,20 @@ impl ScopeGate {
             (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
                 .as_bytes()
                 .to_vec(),
-            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte
-            (None, None) if scope.purpose() == ScopePurpose::ClusterBootstrap => {
-                let mut k = crate::key::KeyBuf::administrative(
-                    crate::key::AdminScope::System,
-                    FAMILY_CLUSTER_BOOTSTRAP,
-                )?
-                .finish()?;
-                k.pop();
-                k
-            }
             _ => Vec::new(),
+        };
+        let bootstrap = scope.purpose() == ScopePurpose::ClusterBootstrap;
+        let admin_header = if bootstrap {
+            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte
+            let mut k = crate::key::KeyBuf::administrative(
+                crate::key::AdminScope::System,
+                FAMILY_CLUSTER_BOOTSTRAP,
+            )?
+            .finish()?;
+            k.pop();
+            k
+        } else {
+            Vec::new()
         };
         Ok(Self {
             purpose: scope.purpose(),
@@ -175,6 +206,10 @@ impl ScopeGate {
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
+            admin_header,
+            bootstrap_wrote: Vec::new(),
+            bootstrap_credential: None,
+            bootstrap_tenant: t.filter(|_| bootstrap).map(|t| *t.as_bytes()),
         })
     }
 
@@ -185,11 +220,84 @@ impl ScopeGate {
         if !self.restricted() {
             return Ok(());
         }
-        // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
+        // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names; the bootstrap
+        // scope's latch key only under the system administrative header
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
-        if self.header.is_empty() || !key.starts_with(self.header.as_slice()) || !named {
+        let prefix = if self.purpose == ScopePurpose::ClusterBootstrap
+            && family == FAMILY_CLUSTER_BOOTSTRAP
+        {
+            &self.admin_header
+        } else {
+            &self.header
+        };
+        if prefix.is_empty() || !key.starts_with(prefix.as_slice()) || !named {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-02: (R-CRED, point 4) under the bootstrap scope a PolicyStripe key is the principal mirror's
+        if self.purpose == ScopePurpose::ClusterBootstrap
+            && family == FAMILY_POLICY_STRIPE
+            && key.get(prefix.len().saturating_add(1)) != Some(&STRIPE_SCOPE_PRINCIPAL)
+        {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
+    /// (R-CRED; nv-stx5's and nv-stx's SEAM-03 rulings, points 3-5) The bootstrap scope's write rules (module doc):
+    /// owner rows insert-only, one row per family, the mirror homed `LocalUser` in the scope's tenant, one credential
+    /// ID across `0x08`, `0x45` and the latch.
+    fn bootstrap_put<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-16: the owner rows are created on a fresh namespace, never overwritten (nv-stx, point 4)
+        if R::FAMILY != FAMILY_CLUSTER_BOOTSTRAP && expected != Some(None) {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: one latch and one owner, at most four rows (nv-stx5, point 4)
+        if self.bootstrap_wrote.contains(&R::FAMILY) {
+            return Err(violation());
+        }
+        let credential: Option<&[u8]> = match (R::FAMILY, v.bootstrap_view()) {
+            (
+                FAMILY_POLICY_STRIPE,
+                BootstrapView::Mirror {
+                    kind,
+                    home,
+                    home_tenant,
+                },
+            ) => {
+                // SEAM-02 INV-DM-30: a LocalUser homed in the scope's own tenant, checked on the value
+                let own = self.bootstrap_tenant.as_ref().map(<[u8; 16]>::as_slice);
+                if kind != PrincipalKindCode::LocalUser as i32
+                    || home != HomeCode::Tenant as i32
+                    || own != Some(home_tenant)
+                {
+                    return Err(violation());
+                }
+                None
+            }
+            (FAMILY_S3_CREDENTIAL, BootstrapView::Credential { credential_id }) => {
+                Some(credential_id)
+            }
+            // the 0x45 key's tail is the credential ID (§3.4.4)
+            (FAMILY_S3_CREDENTIAL_BY_ID, _) => key.len().checked_sub(16).and_then(|i| key.get(i..)),
+            (FAMILY_CLUSTER_BOOTSTRAP, BootstrapView::Latch { credential_id }) => {
+                (!credential_id.is_empty()).then_some(credential_id)
+            }
+            _ => return Err(violation()),
+        };
+        if let Some(c) = credential {
+            // SEAM-03 INV-MD-38: the 0x08 body, the 0x45 key and the latch name one credential (nv-stx5, point 4)
+            match &self.bootstrap_credential {
+                Some(seen) if seen.as_slice() != c => return Err(violation()),
+                Some(_) => {}
+                None => self.bootstrap_credential = Some(c.to_vec()),
+            }
+        }
+        self.bootstrap_wrote.push(R::FAMILY);
         Ok(())
     }
 
@@ -274,6 +382,9 @@ impl ScopeGate {
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
+        if self.purpose == ScopePurpose::ClusterBootstrap {
+            self.bootstrap_put(key, v, expected)?;
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());

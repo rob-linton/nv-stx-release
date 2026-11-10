@@ -15,15 +15,17 @@
 //! start verified at the synchronised kernel clock ([`StartAdmission`]), is the only live answer the kernel's mint
 //! asks for.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nv_stx_auth::s3cred::{SECRET_LEN, SecretSealer};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
-    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
-    read_latch,
+    BootstrapLatch, FrontRefusal, OwnerMint, StartOutcome, StartStatement, check_front,
+    first_tenant_start, read_latch,
 };
 use nv_stx_errors::{Deadline, md};
+use nv_stx_identity::first_owner::{OwnerBinding, OwnerDelivery, seal_owner_secret};
 use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
 use nv_stx_kernel::bootstrap::{draw_first_tenant_ids, mint_cluster_bootstrap_grant};
@@ -33,7 +35,8 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::{AdmissionRef, BucketContext};
 use nv_stx_types::generation::{AdmissionGeneration, EndpointGeneration};
 use nv_stx_types::id::{
-    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, TenantId,
+    AdmissionId, BucketId, CommitId, CommitKind, CredentialKind, EndpointId, IdEntropy,
+    NamespaceId, PrincipalKind, TenantId,
 };
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
@@ -194,6 +197,7 @@ pub(crate) async fn start<A: MetadataAuthority>(
     authority: &A,
     admitted: &dyn Fn() -> Option<AdmissionRef>,
     checked: &Checked,
+    sealer: &dyn SecretSealer,
 ) -> Result<StartOutcome, StartRefused> {
     let commit = fresh_commit().map_err(StartRefused::Internal)?;
     // SEAM-13 INV-ID-01: no first-tenant latch without a current admission, re-verified at the claim (XO ruling, MED-1)
@@ -212,6 +216,7 @@ pub(crate) async fn start<A: MetadataAuthority>(
         &mut OsEntropy::new(),
         commit,
         step_deadline(),
+        sealer,
     )
     .await
 }
@@ -247,21 +252,39 @@ pub(crate) async fn latched<A: MetadataAuthority>(
 ) -> Result<Option<BootstrapLatch>, String> {
     let (local, live) = as_admitted(admission);
     let deadline = step_deadline();
-    let grant =
-        mint_cluster_bootstrap_grant(&live, &local, checked.digest(), fresh_commit()?, deadline)
-            .map_err(|e| format!("bootstrap grant refused: {e:?}"))?;
+    let grant = mint_cluster_bootstrap_grant(
+        &live,
+        &local,
+        checked.digest(),
+        fresh_commit()?,
+        deadline,
+        None,
+    )
+    .map_err(|e| format!("bootstrap grant refused: {e:?}"))?;
     let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
     read_latch(authority, &scope)
         .await
         .map_err(|e| format!("latch not read: {}", e.code()))
 }
 
-/// Step 2 (module docs). `commit` is the CommitId this attempt's latch would record; `entropy` the OS CSPRNG.
+/// Step 2 (module docs). `commit` is the CommitId this attempt's latch would record; `entropy` the OS CSPRNG; `sealer`
+/// the `s3-credential-seal` ring's `Active` member.
+///
+/// (R-CRED) A current v2 statement draws the first tenant's pair and its owner (principal, credential, access key ID
+/// and the 30-byte secret, all from the OS CSPRNG), seals the secret to the statement's `owner_recipient`
+/// (`first_owner::seal_owner_secret`), and claims the latch with the owner in one transaction under the grant carrying
+/// the draw; the clear secret is zeroized when this returns and is never logged. A resume answers the latched owner and
+/// mints nothing. A current v1 statement (no `owner_recipient`) writes no new latch (nv-stx5's and nv-stx's ruling
+/// (a)): only its own existing latch lets the start go on.
 ///
 /// # Errors
-/// [`StartRefused::Config`]: the kernel's grant refused (not an admitted storage instance), or CP-019's `MD_CONFLICT`
-/// (another statement's latch or an unlatched expired statement). [`StartRefused::Internal`]: the draw failed, any
-/// other store error.
+/// [`StartRefused::Config`]: the kernel's grant refused (not an admitted storage instance), CP-019's `MD_CONFLICT`
+/// (another statement's latch, an unlatched expired statement, or an owner row that already exists), or a v1 statement
+/// on a store with no latch. [`StartRefused::Internal`]: a draw or seal failed, any other store error.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the start's inputs, each from a different source"
+)]
 pub(crate) async fn run<A: MetadataAuthority>(
     authority: &A,
     live: &dyn LiveAuthority,
@@ -270,62 +293,149 @@ pub(crate) async fn run<A: MetadataAuthority>(
     entropy: &mut impl IdEntropy,
     commit: CommitId,
     deadline: Deadline,
+    sealer: &dyn SecretSealer,
 ) -> Result<StartOutcome, StartRefused> {
     let digest = checked.digest();
-    let grant =
-        mint_cluster_bootstrap_grant(live, local, digest, commit, deadline).map_err(|e| {
+    let grant = |draw| {
+        mint_cluster_bootstrap_grant(live, local, digest, commit, deadline, draw).map_err(|e| {
             StartRefused::Config(format!("first-tenant bootstrap grant refused: {e:?}"))
-        })?;
-    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
-    let statement = match checked {
-        Checked::Current(_) => {
+        })
+    };
+    let recipient = match checked {
+        Checked::Current(v) => v.statement().owner_recipient.clone(),
+        Checked::Expired(_) => None,
+    };
+    let v1 = matches!(checked, Checked::Current(_)) && recipient.is_none();
+    let outcome = match (checked, recipient) {
+        (Checked::Current(_), Some(recipient)) => {
             // SEAM-02 INV-DM-32: the pair is drawn once per attempt; a resume answers the latched pair instead
             let ids = draw_first_tenant_ids(entropy).map_err(|e| {
                 StartRefused::Internal(format!("first-tenant IDs not drawn: {e:?}"))
             })?;
-            StartStatement::Current(BootstrapLatch {
+            let owner = draw_owner(entropy)?;
+            let binding = OwnerBinding {
                 statement_digest: digest,
-                tenant: ids.tenant,
-                namespace: ids.namespace,
-            })
+                tenant: *ids.tenant().as_bytes(),
+                namespace: *ids.namespace().as_bytes(),
+                principal: *owner.principal.as_bytes(),
+                credential: *owner.credential.as_bytes(),
+                access_key_id: &owner.access_key_id,
+            };
+            // SEAM-14 INV-AUZ-42: delivered only sealed to the statement's recipient, never in clear
+            let sealed = seal_owner_secret(&recipient, &binding, &owner.secret).map_err(|e| {
+                StartRefused::Internal(format!("first owner not sealed to owner_recipient: {e}"))
+            })?;
+            let scope = MetadataScope::for_cluster_bootstrap(grant(Some(ids))?, deadline);
+            let statement = StartStatement::Current {
+                latch: BootstrapLatch {
+                    statement_digest: digest,
+                    tenant: ids.tenant(),
+                    namespace: ids.namespace(),
+                    owner: None,
+                },
+                owner: OwnerMint {
+                    principal: owner.principal,
+                    credential: owner.credential,
+                    access_key_id: &owner.access_key_id,
+                    secret: &owner.secret,
+                    owner_secret_sealed: sealed,
+                    // the record's creation time is informational; no decision reads it
+                    created_at_ms: crate::product_start::synced_clock().0,
+                    sealer,
+                },
+            };
+            first_tenant_start(authority, &scope, &statement).await
         }
-        Checked::Expired(d) => StartStatement::Expired {
-            statement_digest: *d,
-        },
+        (Checked::Current(_), None) => {
+            let scope = MetadataScope::for_cluster_bootstrap(grant(None)?, deadline);
+            let statement = StartStatement::CurrentWithoutOwner {
+                statement_digest: digest,
+            };
+            first_tenant_start(authority, &scope, &statement).await
+        }
+        (Checked::Expired(d), _) => {
+            let scope = MetadataScope::for_cluster_bootstrap(grant(None)?, deadline);
+            let statement = StartStatement::Expired {
+                statement_digest: *d,
+            };
+            first_tenant_start(authority, &scope, &statement).await
+        }
+    }
+    .map_err(|e| {
+        let why = format!("first-tenant start refused: {}", e.code());
+        // a latch of another statement, an expired statement no latch records, an owner row already there: no
+        // restart changes it (78)
+        if e.code() == md::MD_CONFLICT {
+            StartRefused::Config(why)
+        } else if v1 && e.code() == md::MD_VALUE_MALFORMED {
+            // Interim, SEAM-03: dedicated statement-version code owed (nv-stx, 10 November 2026)
+            StartRefused::Config(format!(
+                "{why}: input: v1 bootstrap statement; a new latch needs owner_recipient (v2)"
+            ))
+        } else {
+            StartRefused::Internal(why)
+        }
+    })?;
+    let kind = match &outcome {
+        StartOutcome::Claimed(_) => "claimed",
+        StartOutcome::Resumed(_) => "resumed",
+        StartOutcome::AlreadyLatched(_) => "already_latched",
     };
-    let outcome = first_tenant_start(authority, &scope, &statement)
-        .await
-        .map_err(|e| {
-            let why = format!("first-tenant start refused: {}", e.code());
-            // a latch of another statement, or an expired statement no latch records: no restart changes it (78)
-            if e.code() == md::MD_CONFLICT {
-                StartRefused::Config(why)
-            } else {
-                StartRefused::Internal(why)
-            }
-        })?;
-    let (kind, tenant, namespace) = match (&outcome, &statement) {
-        (StartOutcome::Claimed, StartStatement::Current(l)) => ("claimed", l.tenant, l.namespace),
-        (StartOutcome::Resumed { tenant, namespace }, _) => ("resumed", *tenant, *namespace),
-        (StartOutcome::AlreadyLatched { tenant, namespace }, _) => {
-            ("already_latched", *tenant, *namespace)
-        }
-        // CP-019 answers `Claimed` only for a current statement
-        (StartOutcome::Claimed, StartStatement::Expired { .. }) => {
-            return Err(StartRefused::Internal(
-                "first-tenant start: Claimed for an expired statement".to_owned(),
-            ));
-        }
-    };
+    let l = outcome.latch();
     // XO ruling of 10 November 2026, option (a): the launcher arms the catalog's `endpoints[].front` row from this
-    // latched pair (public IDs only, no key material)
+    // latched pair (public IDs only, no key material; the owner's secret is never logged)
     tracing::info!(
         outcome = kind,
-        tenant = %tenant,
-        namespace = %namespace,
+        tenant = %l.tenant,
+        namespace = %l.namespace,
+        owner = l.owner.is_some(),
         "first-tenant latched"
     );
     Ok(outcome)
+}
+
+/// The first owner storage draws before T1 (R-CRED): principal and credential (the storage-issued pilot kinds), the
+/// access key ID and the secret, all from the OS CSPRNG.
+struct DrawnOwner {
+    principal: nv_stx_types::id::PrincipalId,
+    credential: nv_stx_types::id::CredentialId,
+    access_key_id: String,
+    secret: zeroize::Zeroizing<[u8; SECRET_LEN]>,
+}
+
+fn draw_owner(entropy: &mut impl IdEntropy) -> Result<DrawnOwner, StartRefused> {
+    // SEAM-02 INV-DM-32: storage-minted (the STORAGE_PILOT_ISSUED kinds, as CreateTenantPrincipal); an entropy failure
+    // is an error, never a substitute
+    let (Ok(principal), Ok(credential)) = (
+        ids::mint::<Storage, PrincipalKind>(entropy),
+        ids::mint::<Storage, CredentialKind>(entropy),
+    ) else {
+        return Err(StartRefused::Internal(
+            "first-owner IDs not drawn".to_owned(),
+        ));
+    };
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let mut secret = zeroize::Zeroizing::new([0u8; SECRET_LEN]);
+    let mut akid = [0u8; 18];
+    // SEAM-14 INV-AUZ-42: the secret comes from the OS CSPRNG alone; an RNG failure creates nothing
+    if aws_lc_rs::rand::SecureRandom::fill(&rng, &mut *secret).is_err()
+        || aws_lc_rs::rand::SecureRandom::fill(&rng, &mut akid).is_err()
+    {
+        return Err(StartRefused::Internal(
+            "first-owner secret not drawn".to_owned(),
+        ));
+    }
+    // `NX` and 18 RFC 4648 base32 characters (as exec's CreateTenantPrincipal mints it)
+    const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut access_key_id = String::with_capacity(20);
+    access_key_id.push_str("NX");
+    access_key_id.extend(akid.iter().map(|x| char::from(B32[usize::from(*x) % 32])));
+    Ok(DrawnOwner {
+        principal,
+        credential,
+        access_key_id,
+        secret,
+    })
 }
 
 /// The `check-front` subcommand (XO ruling of 10 November 2026, option (a); nv-stx8's #1834 phase-2 contract): before
@@ -455,6 +565,163 @@ pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (St
     }
 }
 
+/// The `first-owner` subcommand (R-CRED; XO GO (ii)+(A), nv-stx3's SEAM-13/17 rulings B1 and B3): a local bootstrap
+/// read like `check-front`. It reads the latch under the kernel-minted `ClusterBootstrap` scope and writes the
+/// latched owner's [`OwnerDelivery`] (IDs, access key ID and the HPKE blob sealed to the statement's
+/// `owner_recipient`) to a new file; `provision-identity bootstrap-open` opens it with the recipient's key. It writes
+/// nothing to the store, mints nothing and holds no clear secret, so it can run beside the service and as often as
+/// asked: the blob opens only under the recipient's key.
+pub(crate) const FIRST_OWNER: &str = "first-owner";
+
+/// Exit code of `first-owner` when the delivery file was written.
+pub(crate) const OWNER_WRITTEN: i32 = 0;
+/// Exit code when the read could not run (bad arguments, run as root, no latch read).
+pub(crate) const OWNER_UNCHECKED: i32 = 1;
+/// Exit code when no statement holds the latch.
+pub(crate) const OWNER_NOT_LATCHED: i32 = 3;
+/// Exit code when the latch is a v1 latch, with no owner.
+pub(crate) const OWNER_NO_OWNER: i32 = 4;
+/// Exit code when the output path was refused (it exists, is a link or could not be written).
+pub(crate) const OWNER_OUT_REFUSED: i32 = 5;
+
+/// `first-owner`'s arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OwnerArgs {
+    /// The storage config the start reads.
+    pub config: PathBuf,
+    /// The new delivery file.
+    pub out: PathBuf,
+}
+
+/// Parses the arguments after `first-owner`: exactly `--config <path> --out <path>`, in any order, each once.
+///
+/// # Errors
+/// A missing, repeated or unknown flag, or a flag without its value.
+pub(crate) fn parse_first_owner(args: &[String]) -> Result<OwnerArgs, String> {
+    let (mut config, mut out) = (None, None);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let slot_taken = match flag.as_str() {
+            "--config" => config.replace(PathBuf::from(value)).is_some(),
+            "--out" => out.replace(PathBuf::from(value)).is_some(),
+            other => return Err(format!("unknown flag {other}")),
+        };
+        if slot_taken {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    Ok(OwnerArgs {
+        config: config.ok_or("--config is required")?,
+        out: out.ok_or("--out is required")?,
+    })
+}
+
+/// What the latch holds for `first-owner`.
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per first-owner run; never in a collection"
+)]
+pub(crate) enum OwnerRead {
+    /// The latched owner's delivery.
+    Delivery(OwnerDelivery),
+    /// No statement holds the latch.
+    NotLatched,
+    /// A v1 latch: no owner was minted with it.
+    NoOwner,
+}
+
+/// The delivery a latch carries (pure).
+pub(crate) fn owner_read(latch: Option<&BootstrapLatch>) -> OwnerRead {
+    let Some(l) = latch else {
+        return OwnerRead::NotLatched;
+    };
+    let Some(o) = &l.owner else {
+        return OwnerRead::NoOwner;
+    };
+    OwnerRead::Delivery(OwnerDelivery {
+        statement_digest: l.statement_digest,
+        tenant: *l.tenant.as_bytes(),
+        namespace: *l.namespace.as_bytes(),
+        principal: *o.principal.as_bytes(),
+        credential: *o.credential.as_bytes(),
+        access_key_id: o.access_key_id.clone(),
+        sealed: o.owner_secret_sealed,
+    })
+}
+
+/// `first-owner`'s run: the same latch read as `read-latch` ([`read_latch_run`]); [`owner_read`] takes the owner from it.
+pub(crate) async fn first_owner_run(cfg: &StorageConfig) -> Result<Option<BootstrapLatch>, String> {
+    read_latch_run(cfg).await
+}
+
+/// Refuses a run as root (nv-stx3's B3): the delivery file is the operator's, never root's.
+///
+/// # Errors
+/// The effective uid is 0, or the process ids could not be read (fail closed).
+pub(crate) fn refuse_root() -> Result<(), String> {
+    let ids = nv_stx_net::proc_ids::current().map_err(|e| format!("process ids: {e:?}"))?;
+    if ids.euid == 0 {
+        return Err("first-owner refuses to run as root".to_owned());
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to the new file `path`: created exclusively (an existing path, a link or any other existing inode is
+/// refused), mode 0600, then `fsync`ed; a failed write removes what it created.
+///
+/// # Errors
+/// The path exists or could not be created, written or synced.
+pub(crate) fn write_delivery(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // SEAM-14 INV-AUZ-42: the delivery is written once, to a file no one else can have prepared
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        // O_CREAT | O_EXCL: an existing path is refused, a symbolic link included whatever it points to (open(2))
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    if let Err(e) = written {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// The one output line and exit code of `first-owner`: `first-owner: written <akid>` (0), `first-owner: refused
+/// NotLatched` (3), `first-owner: refused NoOwner` (4), `first-owner: refused Output <reason>` (5),
+/// `first-owner: unchecked <reason>` (1).
+pub(crate) fn owner_report(
+    read: &Result<OwnerRead, String>,
+    written: Option<&Result<(), String>>,
+) -> (String, i32) {
+    match (read, written) {
+        (Ok(OwnerRead::Delivery(d)), Some(Ok(()))) => (
+            format!("first-owner: written {}", d.access_key_id),
+            OWNER_WRITTEN,
+        ),
+        (Ok(OwnerRead::Delivery(_)), Some(Err(e))) => (
+            format!("first-owner: refused Output {e}"),
+            OWNER_OUT_REFUSED,
+        ),
+        (Ok(OwnerRead::Delivery(_)), None) => (
+            "first-owner: unchecked nothing written".to_owned(),
+            OWNER_UNCHECKED,
+        ),
+        (Ok(OwnerRead::NotLatched), _) => (
+            "first-owner: refused NotLatched".to_owned(),
+            OWNER_NOT_LATCHED,
+        ),
+        (Ok(OwnerRead::NoOwner), _) => ("first-owner: refused NoOwner".to_owned(), OWNER_NO_OWNER),
+        (Err(reason), _) => (format!("first-owner: unchecked {reason}"), OWNER_UNCHECKED),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod check_front_tests {
@@ -468,6 +735,7 @@ mod check_front_tests {
             statement_digest: [0xD5; 32],
             tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
             namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+            owner: None,
         }
     }
 
@@ -625,5 +893,143 @@ mod check_front_tests {
         ] {
             assert!(parse_read_latch(&bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod first_owner_tests {
+    //! The `first-owner` subcommand's pure half (R-CRED): arguments, the latch's delivery, the output file and the
+    //! exit codes. The store read is `acceptor::product_tests::rcred_*`.
+    use super::*;
+    use nv_stx_cp_019_tikv_metadata::first_tenant::LatchOwner;
+    use nv_stx_types::id::{CredentialId, PrincipalId};
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    fn latch(owner: bool) -> BootstrapLatch {
+        BootstrapLatch {
+            statement_digest: [0xD5; 32],
+            tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+            owner: owner.then(|| LatchOwner {
+                principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
+                credential: CredentialId::from_bytes([0x71; 16]).unwrap(),
+                access_key_id: "NXAAAAAAAAAAAAAAAAAA".to_owned(),
+                owner_secret_sealed: [0x5E; 111],
+            }),
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("nvstx-first-owner-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// ALLOW and DENY: exactly `--config` and `--out`, any order, each once.
+    #[test]
+    fn arguments_are_config_and_out_once_each() {
+        let a = parse_first_owner(&s(&["--out", "/o", "--config", "/c"])).unwrap();
+        assert_eq!(
+            a,
+            OwnerArgs {
+                config: PathBuf::from("/c"),
+                out: PathBuf::from("/o")
+            }
+        );
+        for bad in [
+            &["--config", "/c"][..],
+            &["--out", "/o"],
+            &["--config", "/c", "--out", "/o", "--out", "/p"],
+            &["--config", "/c", "--out"],
+            &["--config", "/c", "--out", "/o", "--tenant", "x"],
+        ] {
+            assert!(parse_first_owner(&s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// One exit code per latch state: no latch 3, a v1 latch (no owner) 4, a v2 latch's delivery written 0 (its fields
+    /// the latch's), an output refused 5, nothing read 1.
+    #[test]
+    fn each_latch_state_has_its_exit_code() {
+        assert_eq!(
+            owner_report(&Ok(owner_read(None)), None),
+            (
+                "first-owner: refused NotLatched".to_owned(),
+                OWNER_NOT_LATCHED
+            )
+        );
+        assert_eq!(
+            owner_report(&Ok(owner_read(Some(&latch(false)))), None),
+            ("first-owner: refused NoOwner".to_owned(), OWNER_NO_OWNER)
+        );
+        let OwnerRead::Delivery(d) = owner_read(Some(&latch(true))) else {
+            panic!("a v2 latch delivers")
+        };
+        assert_eq!(
+            (
+                d.statement_digest,
+                d.tenant,
+                d.principal,
+                d.credential,
+                d.sealed
+            ),
+            ([0xD5; 32], [0x0A; 16], [0x61; 16], [0x71; 16], [0x5E; 111])
+        );
+        assert_eq!(
+            owner_report(&Ok(owner_read(Some(&latch(true)))), Some(&Ok(()))),
+            (
+                "first-owner: written NXAAAAAAAAAAAAAAAAAA".to_owned(),
+                OWNER_WRITTEN
+            )
+        );
+        assert_eq!(
+            owner_report(
+                &Ok(owner_read(Some(&latch(true)))),
+                Some(&Err("exists".to_owned()))
+            )
+            .1,
+            OWNER_OUT_REFUSED
+        );
+        assert_eq!(
+            owner_report(&Err("no latch read".to_owned()), None).1,
+            OWNER_UNCHECKED
+        );
+    }
+
+    /// DENY: an existing file, a symbolic link (dangling or not) and a directory are refused and left as they were.
+    /// ALLOW: a new path is written once, mode 0600.
+    #[test]
+    fn the_output_is_a_new_file_never_an_existing_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = scratch("out");
+        let existing = d.join("existing");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(write_delivery(&existing, b"x").is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        let target = d.join("target");
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_delivery(&link, b"x").is_err(), "a dangling link");
+        assert!(!target.exists(), "nothing created through the link");
+        std::fs::write(&target, b"keep").unwrap();
+        assert!(write_delivery(&link, b"x").is_err(), "a link to a file");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(write_delivery(&d, b"x").is_err(), "a directory");
+
+        let new = d.join("delivery");
+        write_delivery(&new, b"delivery").unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"delivery");
+        assert_eq!(
+            std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(write_delivery(&new, b"again").is_err(), "written once");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -22,13 +22,24 @@ use nv_stx_types::id::{CommitId, IdEntropy, NamespaceKind, TenantKind, TypedId};
 use crate::authority::{LiveAuthority, LocalService, SEAL, storage_admitted_now};
 use crate::ids::{self, Storage};
 
-/// The cluster's first tenant and its first namespace, drawn together.
+/// The cluster's first tenant and its first namespace, drawn together. Only [`draw_first_tenant_ids`] builds one (the
+/// fields are private), so a grant carrying a pair ([`mint_cluster_bootstrap_grant`]) names a drawn pair, never one a
+/// caller chose (R-CRED; nv-stx5's SEAM-03 ruling, point 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirstTenantIds {
+    tenant: TypedId<TenantKind>,
+    namespace: TypedId<NamespaceKind>,
+}
+
+impl FirstTenantIds {
     /// The first TenantId (0x0001).
-    pub tenant: TypedId<TenantKind>,
+    pub fn tenant(&self) -> TypedId<TenantKind> {
+        self.tenant
+    }
     /// Its first NamespaceId (0x0002).
-    pub namespace: TypedId<NamespaceKind>,
+    pub fn namespace(&self) -> TypedId<NamespaceKind> {
+        self.namespace
+    }
 }
 
 /// Draws the first tenant's pair from `entropy` (the OS CSPRNG in production). Called once per cluster, before T1;
@@ -47,7 +58,9 @@ pub fn draw_first_tenant_ids(entropy: &mut impl IdEntropy) -> Result<FirstTenant
 /// Mints the [`ClusterBootstrapGrant`] the first-tenant steps' system-scope administrative scope is built from
 /// (`MetadataScope::for_cluster_bootstrap`), for the statement whose verified payload digest is `statement_digest`
 /// (nv-stx-identity `VerifiedBootstrap::payload_digest`, or `verify_bootstrap_digest` for an expired statement's latch
-/// read). Only an admitted storage instance gets one; check-layers lets only storage's listed first-tenant driver call
+/// read). With `draw` (R-CRED: a current statement's claim), the grant also carries that drawn pair, so its scope may
+/// write the pair's owner rows beside the latch; without, it reaches the latch alone. Only an admitted storage instance
+/// gets one; check-layers lets only storage's listed first-tenant driver call
 /// it, and that driver passes a digest only from a verified statement.
 ///
 /// # Errors
@@ -62,14 +75,21 @@ pub fn mint_cluster_bootstrap_grant(
     statement_digest: [u8; 32],
     commit: CommitId,
     deadline: Deadline,
+    draw: Option<FirstTenantIds>,
 ) -> Result<ClusterBootstrapGrant, DomainError> {
     storage_admitted_now(live, local)?;
+    // SEAM-03 INV-MD-02: the pair is the funnel's own draw output (private fields), never caller bytes
+    let pair = draw.map(|d| nv_stx_types::NamespaceScope {
+        tenant: d.tenant,
+        namespace: d.namespace,
+    });
     Ok(ClusterBootstrapGrant::mint(
         &SEAL,
         statement_digest,
         commit,
         local.issuer,
         deadline,
+        pair,
     ))
 }
 
@@ -171,6 +191,7 @@ mod tests {
                 [0xD5; 32],
                 CommitId::from_bytes([9; 16]).unwrap(),
                 Deadline::after(Instant::now(), Duration::from_secs(5)),
+                None,
             )
         }
 
@@ -196,6 +217,39 @@ mod tests {
                 Some(&CommitId::from_bytes([9; 16]).unwrap())
             );
             assert!(scope.tenant_id().is_none() && scope.namespace_id().is_none());
+            assert!(scope.principal().is_none());
+        }
+
+        /// (R-CRED) ALLOW: a grant minted with the funnel's draw carries exactly that pair, and its scope is the pair's
+        /// namespace under the bootstrap purpose; without a draw it stays the system-only scope (above).
+        #[test]
+        fn a_grant_with_the_draw_carries_that_pair() {
+            let s = local(ServiceRole::Storage, 2);
+            let drawn = draw_first_tenant_ids(&mut Counter(0)).unwrap();
+            let g = mint_cluster_bootstrap_grant(
+                &Live(Some(s.admission)),
+                &s,
+                [0xD5; 32],
+                CommitId::from_bytes([9; 16]).unwrap(),
+                Deadline::after(Instant::now(), Duration::from_secs(5)),
+                Some(drawn),
+            )
+            .unwrap();
+            let pair = g.pair().unwrap();
+            assert_eq!(
+                (pair.tenant, pair.namespace),
+                (drawn.tenant(), drawn.namespace())
+            );
+            let scope = nv_stx_metadata::authority::MetadataScope::for_cluster_bootstrap(
+                g,
+                Deadline::after(Instant::now(), Duration::from_secs(5)),
+            );
+            assert_eq!(
+                scope.purpose(),
+                nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap
+            );
+            assert_eq!(scope.tenant_id(), Some(drawn.tenant()));
+            assert_eq!(scope.namespace_id(), Some(drawn.namespace()));
             assert!(scope.principal().is_none());
         }
 

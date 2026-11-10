@@ -193,8 +193,11 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
-        // CP-019's header_of: a system-scope administrative value's owner is all-zero
-        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero (R-CRED: also the latch the
+        // owner-mint bootstrap scope writes beside its pair's rows)
+        let system = R::DOMAIN == nv_stx_metadata::key::DomainClass::Administrative
+            && self.scope.purpose() == ScopePurpose::ClusterBootstrap;
+        let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();

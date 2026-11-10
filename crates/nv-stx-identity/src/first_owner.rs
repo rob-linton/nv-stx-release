@@ -256,7 +256,7 @@ pub fn open_owner_secret(
     binding: &OwnerBinding<'_>,
     sealed: &[u8],
 ) -> Result<Zeroizing<[u8; OWNER_SECRET_LEN]>, OwnerSealError> {
-    // SEAM-03 INV-MD-12 (nv-stx5, nv-stx, point 1): exactly the sealed length, refused before the open
+    // SEAM-03 INV-MD-12: exactly the sealed length, refused before the open (nv-stx5, nv-stx, point 1)
     let (Some(enc), Some(ct)) = (sealed.get(..ENC_LEN), sealed.get(ENC_LEN..)) else {
         return Err(OwnerSealError::BadLength);
     };

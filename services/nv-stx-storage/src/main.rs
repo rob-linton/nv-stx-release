@@ -152,6 +152,13 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     {
         return read_latch(rest);
     }
+    // R-CRED: the `first-owner` subcommand, a local bootstrap read like `check-front`
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::FIRST_OWNER
+    {
+        return first_owner(rest);
+    }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
@@ -241,6 +248,44 @@ fn read_latch(args: &[std::ffi::OsString]) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 
+/// `nv-stx-storage first-owner --config <path> --out <path>` (R-CRED): reads the latch like `check-front` and writes
+/// the latched first owner's delivery (IDs, access key ID, the HPKE blob sealed to the bootstrap statement's
+/// `owner_recipient`) to a new 0600 file, which `provision-identity bootstrap-open` opens. One stdout line and the
+/// exit code of `first_tenant::owner_report`: 0 written, 3 not latched, 4 a v1 latch with no owner, 5 the output path
+/// refused (it exists, is a link, or could not be written), 1 unchecked (arguments, run as root, no latch read). It
+/// writes nothing to the store, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "first-owner's one output line, as check-front's"
+)]
+fn first_owner(args: &[std::ffi::OsString]) -> u8 {
+    let (read, out) = match first_owner_read(args) {
+        Ok((read, out)) => (Ok(read), Some(out)),
+        Err(e) => (Err(e), None),
+    };
+    let written = match (&read, &out) {
+        (Ok(first_tenant::OwnerRead::Delivery(d)), Some(out)) => Some(
+            d.encode()
+                .map_err(|e| format!("delivery not encoded: {e}"))
+                .and_then(|bytes| first_tenant::write_delivery(out, &bytes)),
+        ),
+        _ => None,
+    };
+    if let (Ok(first_tenant::OwnerRead::Delivery(d)), Some(Ok(()))) = (&read, &written) {
+        // SEAM-14 INV-AUZ-42: public IDs only; the blob opens only under the recipient's key
+        tracing::info!(
+            event = "first_owner.delivered",
+            statement_digest = %hex_of(&d.statement_digest),
+            access_key_id = %d.access_key_id,
+            "first owner delivery written"
+        );
+    }
+    let (line, code) = first_tenant::owner_report(&read, written.as_ref());
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
 #[cfg(feature = "first-tenant")]
 fn read_latch_read(
     args: &[std::ffi::OsString],
@@ -258,6 +303,37 @@ fn read_latch_read(
     ))
     .map_err(|e| format!("runtime: {e}"))?;
     rt.block_on(first_tenant::read_latch_run(&cfg))
+}
+
+#[cfg(feature = "first-tenant")]
+fn first_owner_read(
+    args: &[std::ffi::OsString],
+) -> Result<(first_tenant::OwnerRead, std::path::PathBuf), String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let a = first_tenant::parse_first_owner(&args)?;
+    first_tenant::refuse_root()?;
+    let cfg = config::load(&a.config)
+        .map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-first-owner",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    let latch = rt.block_on(first_tenant::first_owner_run(&cfg))?;
+    Ok((first_tenant::owner_read(latch.as_ref()), a.out))
+}
+
+#[cfg(feature = "first-tenant")]
+fn hex_of(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
 }
 
 /// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a

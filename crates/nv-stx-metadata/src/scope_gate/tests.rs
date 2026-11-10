@@ -523,6 +523,164 @@ fn wp_d1_07_feed_delivery_reads_its_own_bindings_and_writes_none() {
     scope_violation(gs.scan(0x80), "0x80 range read under OutboxScan");
 }
 
+/// (R-CRED; nv-stx5's and nv-stx's SEAM-03 rulings of 10 November 2026, points 3-5) The owner-mint bootstrap scope.
+/// ALLOW: the latch, the mirror, `0x08` and `0x45` of the scope's own pair, each once, insert-only, one credential.
+/// DENY: a second row of a family; a plain put or a compare-and-set (an overwrite); a mirror homed in another tenant or
+/// the system, or not a LocalUser; a `0x08` or `0x45` naming another credential than the latch; another namespace's
+/// key; a policy stripe that is not the mirror's; a delete or a scan.
+#[test]
+fn rcred_owner_mint_gate_admits_the_four_rows_once() {
+    use crate::authority::{
+        ClusterBootstrapKey, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey,
+    };
+    use crate::records::cluster_bootstrap::ClusterBootstrap;
+    use crate::records::credential::S3CredentialBody;
+    use crate::records::policy_state::S3CredentialById;
+    use crate::records::principal_mirror::PrincipalMirror;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{CommitId, CredentialId, PrincipalId};
+    use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
+
+    let commit = CommitId::from_bytes([0xC1; 16]).unwrap();
+    let pair = NamespaceScope {
+        tenant: tenant(),
+        namespace: ns(2),
+    };
+    let s = MetadataScope::for_test_cluster_bootstrap_owner(pair, deadline(), commit);
+    let p = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    let c = CredentialId::from_bytes([0x62; 16]).unwrap();
+    let akid = b"NXAAAAAAAAAAAAAAAAAA".to_vec();
+    let mirror = |kind, home| PrincipalMirror::new(&p, 1, kind, home, true);
+    let own_mirror = mirror(PrincipalKind::LocalUser, PrincipalHome::Tenant(tenant()));
+    let cred = S3CredentialBody {
+        credential_id: c.as_bytes().to_vec(),
+        access_key_id: akid.clone(),
+        principal_id: p.as_bytes().to_vec(),
+        ..S3CredentialBody::default()
+    };
+    let by_id = S3CredentialById {
+        access_key_id: akid.clone(),
+    };
+    let latch = ClusterBootstrap {
+        statement_digest: vec![0xD5; 32],
+        tenant_id: tenant().as_bytes().to_vec(),
+        namespace_id: ns(2).as_bytes().to_vec(),
+        commit_id: commit.as_bytes().to_vec(),
+        principal_id: p.as_bytes().to_vec(),
+        credential_id: c.as_bytes().to_vec(),
+        access_key_id: "NXAAAAAAAAAAAAAAAAAA".to_owned(),
+        owner_secret_sealed: vec![0x5E; 111],
+    };
+    let mk = PrincipalMirrorKey { principal: p }.encode(&s).unwrap();
+    let ck = S3CredentialKey {
+        access_key_id: akid.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    let ik = S3CredentialByIdKey { credential: c }.encode(&s).unwrap();
+    let lk = ClusterBootstrapKey.encode(&s).unwrap();
+    assert_eq!(lk, vec![0x01, 0x20, 0x00, 0x2B]);
+    let fresh = || ScopeGate::new(&s).unwrap();
+
+    // ALLOW: the latch's own transaction
+    let mut g = fresh();
+    g.get::<ClusterBootstrap>(&lk).unwrap();
+    g.get::<S3CredentialBody>(&ck).unwrap();
+    g.put(&mk, &own_mirror, Some(None)).unwrap();
+    g.put(&ck, &cred, Some(None)).unwrap();
+    g.put(&ik, &by_id, Some(None)).unwrap();
+    g.put(&lk, &latch, Some(None)).unwrap();
+    // DENY: a second row of any family (at most four rows)
+    scope_violation(g.put(&ik, &by_id, Some(None)), "a second 0x45");
+    scope_violation(g.put(&lk, &latch, Some(None)), "a second latch");
+
+    // DENY: an overwrite (plain put, compare-and-set) of an owner row
+    scope_violation(fresh().put(&ck, &cred, None), "a plain 0x08 put");
+    scope_violation(fresh().put(&ck, &cred, Some(Some(3))), "a 0x08 CAS");
+    scope_violation(fresh().put(&mk, &own_mirror, None), "a plain mirror put");
+    // DENY: the mirror's value (home, kind)
+    let elsewhere = TenantId::from_bytes([9; 16]).unwrap();
+    for (bad, what) in [
+        (
+            mirror(PrincipalKind::LocalUser, PrincipalHome::Tenant(elsewhere)),
+            "a mirror homed in another tenant",
+        ),
+        (
+            mirror(PrincipalKind::LocalUser, PrincipalHome::System),
+            "a system-homed mirror",
+        ),
+        (
+            mirror(
+                PrincipalKind::ServiceAccount,
+                PrincipalHome::Tenant(tenant()),
+            ),
+            "a service-account mirror",
+        ),
+    ] {
+        scope_violation(fresh().put(&mk, &bad, Some(None)), what);
+    }
+    // DENY: 0x08 or 0x45 naming another credential than the latch
+    let mut g2 = fresh();
+    g2.put(&lk, &latch, Some(None)).unwrap();
+    let other_cred = S3CredentialBody {
+        credential_id: vec![0x63; 16],
+        ..cred.clone()
+    };
+    scope_violation(
+        g2.put(&ck, &other_cred, Some(None)),
+        "0x08 names another credential",
+    );
+    let ik_other = S3CredentialByIdKey {
+        credential: CredentialId::from_bytes([0x63; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g2.put(&ik_other, &by_id, Some(None)),
+        "0x45 names another credential",
+    );
+    // DENY: another namespace's key, and a policy stripe that is not the mirror's
+    let other = MetadataScope::for_test_cluster_bootstrap_owner(
+        NamespaceScope {
+            tenant: tenant(),
+            namespace: ns(3),
+        },
+        deadline(),
+        commit,
+    );
+    let ck_other = S3CredentialKey {
+        access_key_id: akid.clone(),
+    }
+    .encode(&other)
+    .unwrap();
+    scope_violation(
+        fresh().put(&ck_other, &cred, Some(None)),
+        "another namespace's 0x08",
+    );
+    scope_violation(
+        fresh().get::<S3CredentialBody>(&ck_other),
+        "another namespace's 0x08 read",
+    );
+    let kind_at = mk.len() - 19;
+    assert_eq!(mk[kind_at], 0x03);
+    let mut stripe = mk.clone();
+    stripe[kind_at] = 0x01;
+    scope_violation(
+        fresh().put(&stripe, &own_mirror, Some(None)),
+        "a policy stripe that is not the mirror",
+    );
+    // DENY: delete and scan
+    scope_violation(fresh().delete::<S3CredentialBody>(&ck), "a 0x08 delete");
+    scope_violation(fresh().scan(0x08), "a 0x08 scan");
+    scope_violation(fresh().marker(&standalone()), "a marker row");
+    // PRESERVE: the four rows in another order on a fresh transaction
+    let mut g3 = fresh();
+    g3.put(&lk, &latch, Some(None)).unwrap();
+    g3.put(&ik, &by_id, Some(None)).unwrap();
+    g3.put(&ck, &cred, Some(None)).unwrap();
+    g3.put(&mk, &own_mirror, Some(None)).unwrap();
+}
+
 /// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) The ClusterBootstrap gate, against a hand-written oracle: get and put of
 /// the system-scope administrative ClusterBootstrap `0x2B` latch only. DENY: every other family, domain and op; a
 /// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header. ALLOW: get and
@@ -542,9 +700,11 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
     for domain in DOMAINS {
         for family in 0..=u8::MAX {
             for op in OPS {
-                let want = domain == DomainClass::Administrative
-                    && family == 0x2B
-                    && matches!(op, Get | Put);
+                // (R-CRED, point 4) plus the owner-mint form's namespace rows: 0x05 mirror, 0x08, 0x45
+                let want = matches!(op, Get | Put)
+                    && ((domain == DomainClass::Administrative && family == 0x2B)
+                        || (domain == DomainClass::Namespace
+                            && matches!(family, 0x05 | 0x08 | 0x45)));
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
                     want,
@@ -554,7 +714,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 2);
+    assert_eq!(admitted, 8);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -579,6 +739,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         tenant_id: vec![0x0A; 16],
         namespace_id: vec![0x0B; 16],
         commit_id: vec![0xC1; 16],
+        ..ClusterBootstrap::default()
     };
     g.get::<ClusterBootstrap>(&latch).unwrap();
     g.put(&latch, &row, Some(None)).unwrap();

@@ -91,8 +91,8 @@ fn marker(principal: PrincipalId, commit_id: CommitId) -> PublicationMarker {
 
 /// The credential record the transaction stores: `Permanent`, `Active`, generation 1, no restriction or expiry, in
 /// the scope's namespace, its secret sealed by `sealer` (the ring's `Active` member; AAD binds tenant, namespace and
-/// credential).
-fn credential_record(
+/// credential). (R-CRED) The first-tenant latch's owner credential is built the same way ([`crate::first_tenant`]).
+pub(crate) fn credential_record(
     ns: NamespaceScope,
     req: &CreatePrincipalRequest<'_>,
     sealer: &dyn SecretSealer,

@@ -463,9 +463,13 @@ async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
     authority: &A,
     own: &crate::acceptor::OwnAdmission,
     checked: &crate::product_start::Checked,
+    product: &crate::product_start::ProductStart,
 ) -> Result<(), StartError> {
     // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
-    crate::first_tenant::start(authority, &|| own.admitted_now(), checked)
+    let sealer = product
+        .credential_sealer()
+        .map_err(|s| StartError::Config(format!("first tenant: {s}")))?;
+    crate::first_tenant::start(authority, &|| own.admitted_now(), checked, &sealer)
         .await
         .map(|_| ())
         .map_err(|e| {
@@ -734,7 +738,7 @@ pub(crate) async fn product_prestart(
             // refusal never reports READY
             #[cfg(feature = "first-tenant")]
             if let Some(checked) = &start.bootstrap {
-                first_tenant_step(adapter.ports().store.authority(), &own, checked).await?;
+                first_tenant_step(adapter.ports().store.authority(), &own, checked, &start).await?;
             }
             // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
             // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator

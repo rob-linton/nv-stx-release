@@ -404,7 +404,24 @@ fn with_boot_member(w: &World, boot: &EcdsaKeyPair) -> TrustBundleContent {
     c
 }
 
-fn statement() -> TenantBootstrap {
+/// The owner's key store under `w` (R-CRED), its key `OWNER_KEY`; its SPKI is the v2 statement's `owner_recipient`.
+fn owner_recipient(w: &World) -> Vec<u8> {
+    let dir = w.dir.join("owner-keys");
+    let store = if dir.exists() {
+        FileKeyStore::open(&dir)
+    } else {
+        FileKeyStore::create(&dir)
+    }
+    .unwrap();
+    store
+        .generate(OWNER_KEY)
+        .or_else(|_| store.public_key_spki(OWNER_KEY))
+        .unwrap()
+}
+
+const OWNER_KEY: &str = "owner";
+
+fn statement(owner_recipient: Option<Vec<u8>>) -> TenantBootstrap {
     TenantBootstrap {
         trust_domain: TD.to_owned(),
         cluster_id: CLUSTER,
@@ -415,13 +432,23 @@ fn statement() -> TenantBootstrap {
         nonce: [0x5A; 16],
         issued_at_ms: NOW_MS - 1000,
         not_after_ms: NOW_MS + 600_000,
-        owner_recipient: None,
+        owner_recipient,
     }
 }
 
 /// Storage's store under `content`, with its ring-recipient key, both cluster rings sealed to it by the admission
 /// member, and a bootstrap statement signed by `boot_signer`.
 fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair) -> IdentityStore {
+    p9_store_with(w, content, boot_signer, Some(owner_recipient(w)))
+}
+
+/// [`p9_store`] with the statement's `owner_recipient` (`None`: a v1 statement).
+fn p9_store_with(
+    w: &World,
+    content: &TrustBundleContent,
+    boot_signer: &EcdsaKeyPair,
+    recipient: Option<Vec<u8>>,
+) -> IdentityStore {
     let mut s = w.storage(content);
     let spki = FileKeyStore::open(&s.key_store)
         .unwrap()
@@ -460,7 +487,7 @@ fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair)
     let b = w.dir.join("bootstrap");
     fs::write(
         &b,
-        sign_bootstrap(&statement(), sign_with(boot_signer)).unwrap(),
+        sign_bootstrap(&statement(recipient), sign_with(boot_signer)).unwrap(),
     )
     .unwrap();
     s.bootstrap_statement = Some(b);
@@ -532,7 +559,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
     // signed, but by the admission-sign member: not a tenant-bootstrap member
     fs::write(
         &stmt,
-        sign_bootstrap(&statement(), sign_with(&w.member)).unwrap(),
+        sign_bootstrap(&statement(None), sign_with(&w.member)).unwrap(),
     )
     .unwrap();
     let e = check(&s, None, at_now).err().unwrap();
@@ -544,7 +571,7 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
     drop(with_boot_member(&other, &other_boot));
     fs::write(
         &stmt,
-        sign_bootstrap(&statement(), sign_with(&other_boot)).unwrap(),
+        sign_bootstrap(&statement(None), sign_with(&other_boot)).unwrap(),
     )
     .unwrap();
     let e = check(&s, None, at_now).err().unwrap();
@@ -573,7 +600,28 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
 // ---- S1.23 P6 wiring: the product start's first-tenant step and `check-front`, on one store ----
 
 /// The product start's checked statement and storage's product identity (whose own-admission probe the start asks at
-/// the claim) from the same store, and the admission `check-front` reads as.
+/// the claim) from the same store, and the admission `check-front` reads as. `v2`: the statement names the owner key
+/// under the world's `owner-keys` store as its `owner_recipient` (R-CRED); otherwise it is a v1 statement.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn p6_bed_v(
+    name: &str,
+    v2: bool,
+) -> (
+    World,
+    crate::product_start::Checked,
+    Identity,
+    nv_stx_types::context::AdmissionRef,
+) {
+    let w = World::new(name);
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let recipient = v2.then(|| owner_recipient(&w));
+    let s = p9_store_with(&w, &with_boot_member(&w, &boot), &boot, recipient);
+    let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
+    let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
+    let admission = crate::first_tenant::own_admission(&si).unwrap();
+    (w, checked, ident, admission)
+}
+
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 fn p6_bed(
     name: &str,
@@ -583,18 +631,19 @@ fn p6_bed(
     Identity,
     nv_stx_types::context::AdmissionRef,
 ) {
-    let w = World::new(name);
-    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
-    let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
-    let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
-    let admission = crate::first_tenant::own_admission(&si).unwrap();
-    (w, checked, ident, admission)
+    p6_bed_v(name, true)
+}
+
+/// The `s3-credential-seal` ring's Active member `p9_store` delivers (key 1, `0x11` bytes), as a sealer.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn cred_sealer() -> nv_stx_auth::s3cred::seal::RingSecretSealer {
+    nv_stx_auth::s3cred::seal::RingSecretSealer::new(Some((1, Zeroizing::new([0x11; 32])))).unwrap()
 }
 
 /// ALLOW over the in-memory metadata double (TEST-ONLY, never integration evidence; a fresh bed's store): the start
-/// claims the latch once, writing exactly one row; a restart with the same statement (another CommitId) and one with the
-/// statement since expired both answer the latched pair and write nothing; `check-front` for that pair exits 0.
+/// claims the latch once with its owner, writing the latch and the owner's mirror, `0x08` and `0x45` rows; a restart
+/// with the same statement (another CommitId) and one with the statement since expired both answer the latched pair
+/// and owner and write nothing (a resume mints nothing); `check-front` for that pair exits 0.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
 fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
@@ -614,25 +663,36 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         ))),
         ("latch: none".to_owned(), 3)
     );
-    assert!(matches!(
-        block_on(start(&mem, &probe, &checked)).unwrap(),
-        StartOutcome::Claimed
-    ));
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch row alone");
-    let StartOutcome::Resumed { tenant, namespace } =
-        block_on(start(&mem, &probe, &checked)).unwrap()
+    let StartOutcome::Claimed(claimed) =
+        block_on(start(&mem, &probe, &checked, &cred_sealer())).unwrap()
+    else {
+        panic!("a fresh bed claims")
+    };
+    assert!(claimed.owner.is_some(), "a v2 statement latches its owner");
+    let rows = mem.rows.lock().unwrap().clone();
+    assert_eq!(rows.len(), 4, "the latch and the owner's three rows");
+    let StartOutcome::Resumed(resumed) =
+        block_on(start(&mem, &probe, &checked, &cred_sealer())).unwrap()
     else {
         panic!("a restart resumes the latched pair")
     };
+    assert_eq!(
+        resumed, claimed,
+        "the latched pair and owner, never a new draw"
+    );
     let expired = Checked::Expired(checked.digest());
     assert_eq!(
-        block_on(start(&mem, &probe, &expired)).unwrap(),
-        StartOutcome::AlreadyLatched { tenant, namespace }
+        block_on(start(&mem, &probe, &expired, &cred_sealer())).unwrap(),
+        StartOutcome::AlreadyLatched(claimed.clone())
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "nothing more written");
+    assert_eq!(*mem.rows.lock().unwrap(), rows, "nothing more written");
     assert_eq!(
         front_report(&block_on(front(
-            &mem, admission, &checked, tenant, namespace
+            &mem,
+            admission,
+            &checked,
+            claimed.tenant,
+            claimed.namespace
         ))),
         ("front: ok".to_owned(), 0)
     );
@@ -641,13 +701,132 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         crate::first_tenant::latch_report(&block_on(crate::first_tenant::latched(
             &mem, admission, &checked
         ))),
-        (format!("latch: {tenant} {namespace}"), 0)
+        (
+            format!("latch: {} {}", claimed.tenant, claimed.namespace),
+            0
+        )
     );
     assert_eq!(
-        mem.rows.lock().unwrap().len(),
-        1,
+        *mem.rows.lock().unwrap(),
+        rows,
         "read-latch writes nothing"
     );
+}
+
+/// R-CRED ALLOW: `first-owner` reads the latched owner's delivery; its encoding round-trips, and the owner key opens
+/// the blob to the very secret the `0x08` copy seals under the ring (so its SigV4 signing key is the one the lb
+/// derives). Twice gives the same delivery (a read mints nothing), and the file is written once, 0600.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn rcred_first_owner_delivery_opens_to_the_credential_copy() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{
+        OwnerRead, latched as owner, owner_read, owner_report, start, write_delivery,
+    };
+    use nv_stx_auth::s3cred::seal::RingSecretOpener;
+    use nv_stx_auth::s3cred::{SealedSecret, SecretOpener as _, sigv4_signing_key};
+    use nv_stx_identity::first_owner::{OwnerDelivery, open_owner_secret};
+    use nv_stx_metadata::authority::Record as _;
+    use nv_stx_metadata::records::credential::S3CredentialBody;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (w, checked, ident, admission) = p6_bed("rcred-allow");
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    block_on(start(
+        &mem,
+        &|| own.admitted_now(),
+        &checked,
+        &cred_sealer(),
+    ))
+    .unwrap();
+    let latch = block_on(owner(&mem, admission, &checked)).unwrap();
+    let OwnerRead::Delivery(d) = owner_read(latch.as_ref()) else {
+        panic!("a v2 latch carries its owner")
+    };
+    let again = block_on(owner(&mem, admission, &checked)).unwrap();
+    assert_eq!(again, latch, "a read mints nothing");
+    let bytes = d.encode().unwrap();
+    let d = OwnerDelivery::decode(&bytes).unwrap();
+    let keys = FileKeyStore::open(w.dir.join("owner-keys")).unwrap();
+    let opened = open_owner_secret(&keys, OWNER_KEY, &d.binding(), &d.sealed).unwrap();
+
+    // the 0x08 copy: the one row whose body names this access key ID and credential
+    let rows = mem.rows.lock().unwrap().clone();
+    let body = rows
+        .values()
+        .filter_map(|(_, b)| {
+            S3CredentialBody::decode_body(b, S3CredentialBody::SCHEMA_VERSION).ok()
+        })
+        .find(|c| c.access_key_id == d.access_key_id.as_bytes() && c.credential_id == d.credential)
+        .expect("the owner's 0x08 row");
+    let stored = body.sealed_secret.as_ref().unwrap();
+    let sealed = SealedSecret {
+        key_id: stored.key_id,
+        nonce: stored.nonce.as_slice().try_into().unwrap(),
+        ct: stored.ciphertext.as_slice().try_into().unwrap(),
+        tag: stored.tag.as_slice().try_into().unwrap(),
+    };
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes(d.tenant).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(d.namespace).unwrap(),
+    };
+    let credential = nv_stx_types::id::CredentialId::from_bytes(d.credential).unwrap();
+    let copy = RingSecretOpener::new([(1, Zeroizing::new([0x11; 32]))])
+        .unwrap()
+        .open(scope, credential, &sealed)
+        .unwrap();
+    assert_eq!(
+        *opened, *copy,
+        "the delivered secret is the stored credential's"
+    );
+    assert_eq!(
+        *sigv4_signing_key(&opened, *b"20261110", "us-east-1"),
+        *sigv4_signing_key(&copy, *b"20261110", "us-east-1")
+    );
+
+    let out = w.dir.join("first-owner.cbor");
+    let written = write_delivery(&out, &bytes);
+    assert_eq!(
+        owner_report(&Ok(OwnerRead::Delivery(d)), Some(&written)).1,
+        0
+    );
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+/// R-CRED DENY (nv-stx5's and nv-stx's ruling (a)): a v1 statement (no `owner_recipient`) on a fresh store claims
+/// nothing, refused 78 with the interim rule named, and `first-owner` then reads `NotLatched` (3).
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn rcred_a_v1_statement_writes_no_new_latch() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{
+        OwnerRead, StartRefused, latched as owner, owner_read, owner_report, start,
+    };
+
+    let (_w, checked, ident, admission) = p6_bed_v("rcred-v1", false);
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    let Err(StartRefused::Config(why)) = block_on(start(
+        &mem,
+        &|| own.admitted_now(),
+        &checked,
+        &cred_sealer(),
+    )) else {
+        panic!("a v1 statement on a fresh store is refused 78")
+    };
+    assert!(
+        why.contains("a new latch needs owner_recipient (v2)"),
+        "{why}"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "nothing written");
+    let latch = block_on(owner(&mem, admission, &checked)).unwrap();
+    assert!(matches!(owner_read(latch.as_ref()), OwnerRead::NotLatched));
+    assert_eq!(owner_report(&Ok(owner_read(latch.as_ref())), None).1, 3);
 }
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
@@ -676,26 +855,40 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
     );
     assert!(
         matches!(
-            block_on(start(&mem, &probe, &Checked::Expired(checked.digest()))),
+            block_on(start(
+                &mem,
+                &probe,
+                &Checked::Expired(checked.digest()),
+                &cred_sealer()
+            )),
             Err(StartRefused::Config(_))
         ),
         "an expired statement never claims (78)"
     );
     assert!(mem.rows.lock().unwrap().is_empty());
-    block_on(start(&mem, &probe, &checked)).unwrap();
-    let StartOutcome::Resumed { tenant, namespace } =
-        block_on(start(&mem, &probe, &checked)).unwrap()
+    block_on(start(&mem, &probe, &checked, &cred_sealer())).unwrap();
+    let StartOutcome::Resumed(l) = block_on(start(&mem, &probe, &checked, &cred_sealer())).unwrap()
     else {
         panic!("the latched pair")
     };
+    let (tenant, namespace) = (l.tenant, l.namespace);
     assert!(
         matches!(
-            block_on(start(&mem, &probe, &Checked::Expired([0xEE; 32]))),
+            block_on(start(
+                &mem,
+                &probe,
+                &Checked::Expired([0xEE; 32]),
+                &cred_sealer()
+            )),
             Err(StartRefused::Config(_))
         ),
         "another statement's digest against the latch is MD_CONFLICT: 78"
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch unchanged");
+    assert_eq!(
+        mem.rows.lock().unwrap().len(),
+        4,
+        "the latch and its owner unchanged"
+    );
     assert_ne!(tenant, other_t);
     assert_eq!(
         front_report(&block_on(front(
@@ -712,7 +905,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
 /// MED-1 (XO ruling): the latch write is irreversible, so the start re-verifies its own admission immediately before
 /// the claim. DENY: the start's decision revoked since the identity check (the revocation source covers exactly this
 /// admission and generation), or expired since it (the identity's clock two days on), refuses the claim 78 and writes
-/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the one row.
+/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the latch and its owner's three rows.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
 fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
@@ -746,7 +939,12 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
     let mem = Mem::default();
     assert!(
         matches!(
-            block_on(start(&mem, &|| probe_under(&covers_it), &checked)),
+            block_on(start(
+                &mem,
+                &|| probe_under(&covers_it),
+                &checked,
+                &cred_sealer()
+            )),
             Err(StartRefused::Config(_))
         ),
         "revoked since the start: 78"
@@ -758,7 +956,12 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
     let expired = expired_ident.own_admission();
     assert!(
         matches!(
-            block_on(start(&mem, &|| expired.admitted_now(), &checked)),
+            block_on(start(
+                &mem,
+                &|| expired.admitted_now(),
+                &checked,
+                &cred_sealer()
+            )),
             Err(StartRefused::Config(_))
         ),
         "expired since the start: 78"
@@ -766,11 +969,17 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
     assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
 
     let covers_none = |_: &[u8; 16], _: u64| false;
-    assert_eq!(
-        block_on(start(&mem, &|| probe_under(&covers_none), &checked)).unwrap(),
-        StartOutcome::Claimed
-    );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1);
+    assert!(matches!(
+        block_on(start(
+            &mem,
+            &|| probe_under(&covers_none),
+            &checked,
+            &cred_sealer()
+        ))
+        .unwrap(),
+        StartOutcome::Claimed(_)
+    ));
+    assert_eq!(mem.rows.lock().unwrap().len(), 4);
 }
 
 // ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------

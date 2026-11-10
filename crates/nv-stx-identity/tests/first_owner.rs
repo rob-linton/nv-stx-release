@@ -158,7 +158,8 @@ fn deny_wrong_lengths_flips_bad_recipients_and_bad_records() {
     let nv_stx_dcbor::DValue::Map(m) = nv_stx_dcbor::decode(&enc, 512).unwrap() else {
         unreachable!()
     };
-    let with = |f: &dyn Fn(&mut Vec<(nv_stx_dcbor::DValue, nv_stx_dcbor::DValue)>)| {
+    type Entries = Vec<(nv_stx_dcbor::DValue, nv_stx_dcbor::DValue)>;
+    let with = |f: &dyn Fn(&mut Entries)| {
         let mut m = m.clone();
         f(&mut m);
         nv_stx_dcbor::encode(&nv_stx_dcbor::DValue::Map(m)).unwrap()

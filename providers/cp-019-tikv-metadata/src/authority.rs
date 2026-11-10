@@ -903,6 +903,13 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // (R-CRED) the owner-mint bootstrap scope writes the system latch beside its pair's rows: the latch's owner is
+        // all-zero too, never the pair's
+        _ if R::DOMAIN == DomainClass::Administrative
+            && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         _ => {
             let (t, n) = owner(scope)?;
             (*t.as_bytes(), *n.as_bytes())

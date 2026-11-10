@@ -599,16 +599,53 @@ impl MetadataScope {
         }
     }
 
+    /// (R-CRED) The test half of [`MetadataScope::for_cluster_bootstrap`]'s owner-mint form: the `ClusterBootstrap`
+    /// purpose over `pair`'s namespace, no principal, `commit` as its reconcile identity (the product form takes the
+    /// kernel's grant carrying the funnel's draw).
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_bootstrap_owner(
+        pair: NamespaceScope,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Namespace,
+            tenant: Some(pair.tenant),
+            namespace: Some(pair.namespace),
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ClusterBootstrap,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+        }
+    }
+
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
     /// the ClusterBootstrap `0x2B` latch only ([`crate::scope_gate`]).
+    ///
+    /// (R-CRED; nv-stx5's and nv-stx's SEAM-03 rulings of 10 November 2026, points 3 and 4) A grant carrying the
+    /// funnel's drawn pair builds the pair's namespace-domain scope under the same purpose: beside the latch it reaches
+    /// that one namespace's owner rows (the mirror, `0x08`, `0x45`), insert-only, and nothing else
+    /// ([`crate::scope_gate`]).
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_cluster_bootstrap(grant: ClusterBootstrapGrant, deadline: Deadline) -> Self {
+        let pair = grant.pair();
         Self {
-            domain: DomainClass::Administrative,
-            tenant: None,
-            namespace: None,
+            domain: if pair.is_some() {
+                DomainClass::Namespace
+            } else {
+                DomainClass::Administrative
+            },
+            tenant: pair.map(|p| p.tenant),
+            namespace: pair.map(|p| p.namespace),
             principal: None,
             delivery_consumer: None,
             authority: AuthorityKind::Kernel,
@@ -1264,6 +1301,30 @@ pub trait Record: Sized + Send + Sync {
     fn self_key_in(&self, _ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         Ok(None)
     }
+    /// (R-CRED) What the `ClusterBootstrap` scope's gate checks on this value before admitting its write
+    /// ([`crate::scope_gate::ScopeGate::put`]): the principal mirror, the S3 credential and the latch say what they
+    /// are; every other record is [`BootstrapView::Other`], which that scope never writes.
+    fn bootstrap_view(&self) -> BootstrapView<'_> {
+        BootstrapView::Other
+    }
+}
+
+/// (R-CRED; nv-stx5's SEAM-03 ruling of 10 November 2026, point 4) The facts the `ClusterBootstrap` gate reads from a
+/// value it is asked to write: the mirror's kind and home, and the credential ID the `0x08` body and the latch carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapView<'a> {
+    /// A record the bootstrap scope never writes.
+    Other,
+    /// A PrincipalMirror `0x05` row: its kind and home codes and its home tenant's bytes.
+    Mirror {
+        kind: i32,
+        home: i32,
+        home_tenant: &'a [u8],
+    },
+    /// An S3Credential `0x08` body's `credential_id`.
+    Credential { credential_id: &'a [u8] },
+    /// A ClusterBootstrap `0x2B` body's owner `credential_id` (empty in a v1 body).
+    Latch { credential_id: &'a [u8] },
 }
 
 fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -1488,6 +1549,11 @@ impl Record for credential::S3CredentialBody {
     fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         // SEAM-03 INV-MD-38: R17, the same check for a scope-free reader (OD-MD-30)
         Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+    fn bootstrap_view(&self) -> BootstrapView<'_> {
+        BootstrapView::Credential {
+            credential_id: &self.credential_id,
+        }
     }
 }
 
@@ -1773,13 +1839,14 @@ pub struct ClusterBootstrapKey;
 
 impl RecordKey for ClusterBootstrapKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: only the system-scope bootstrap scope reaches the latch; a namespace scope never builds
-        // a system administrative key (nv-stx5, Q1)
-        if scope.purpose != ScopePurpose::ClusterBootstrap
-            || scope.domain != DomainClass::Administrative
-            || scope.tenant.is_some()
-            || scope.namespace.is_some()
-        {
+        // SEAM-03 INV-MD-02: only the bootstrap scope reaches the latch (nv-stx5, Q1): the system-only scope (no pair),
+        // or (R-CRED, nv-stx's point 3) the owner-mint scope of the funnel's one drawn pair; any other namespace scope
+        // never builds a system administrative key
+        let shape_ok = matches!(
+            (scope.domain, scope.tenant, scope.namespace),
+            (DomainClass::Administrative, None, None) | (DomainClass::Namespace, Some(_), Some(_))
+        );
+        if scope.purpose != ScopePurpose::ClusterBootstrap || !shape_ok {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(
@@ -1796,15 +1863,27 @@ impl Record for crate::records::cluster_bootstrap::ClusterBootstrap {
     const SCHEMA_VERSION: u16 = crate::records::cluster_bootstrap::CLUSTER_BOOTSTRAP_SCHEMA_VERSION;
     type Key = ClusterBootstrapKey;
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-12: (R-CRED, nv-stx5 point 2) every latch written is v2, never a v1 body
+        self.check_version(Self::SCHEMA_VERSION)?;
         out.extend_from_slice(&bodies::encode_body(self)?);
         Ok(())
     }
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
-            schema_version,
-            crate::records::cluster_bootstrap::CLUSTER_BOOTSTRAP_SCHEMA_VERSION,
-        )?;
-        Ok(bodies::decode_body(body)?)
+        use crate::records::cluster_bootstrap::{
+            CLUSTER_BOOTSTRAP_SCHEMA_VERSION, CLUSTER_BOOTSTRAP_SCHEMA_VERSION_V1,
+        };
+        // SEAM-03 INV-MD-39: (R-CRED) a v1 latch from P9 9b-1 still decodes; its shape is the header's version's
+        if schema_version != CLUSTER_BOOTSTRAP_SCHEMA_VERSION_V1 {
+            check_schema_version(schema_version, CLUSTER_BOOTSTRAP_SCHEMA_VERSION)?;
+        }
+        let latch: Self = bodies::decode_body(body)?;
+        latch.check_version(schema_version)?;
+        Ok(latch)
+    }
+    fn bootstrap_view(&self) -> BootstrapView<'_> {
+        BootstrapView::Latch {
+            credential_id: &self.credential_id,
+        }
     }
 }
 
@@ -3197,6 +3276,13 @@ impl Record for crate::records::principal_mirror::PrincipalMirror {
             crate::records::principal_mirror::PRINCIPAL_MIRROR_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+    fn bootstrap_view(&self) -> BootstrapView<'_> {
+        BootstrapView::Mirror {
+            kind: self.kind,
+            home: self.home,
+            home_tenant: &self.home_tenant,
+        }
     }
     fn self_key(&self) -> Result<Option<PrincipalMirrorKey>, MdError> {
         // SEAM-03 INV-MD-38: the row names the principal it is stored under (R9's rule)

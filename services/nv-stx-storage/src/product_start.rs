@@ -115,7 +115,38 @@ pub(crate) struct ProductStart {
     pub(crate) meta: Option<crate::product_meta::ProductIdentity>,
 }
 
+impl ProductStart {
+    /// (R-CRED) A sealer over the installed `s3-credential-seal` ring's `Active` member, for the first owner's `0x08`
+    /// copy; the key bytes stay in the ring and the sealer's schedule.
+    ///
+    /// # Errors
+    /// No `s3-credential-seal` ring installed, or its `Active` member's key is refused.
+    #[cfg(feature = "first-tenant")]
+    pub(crate) fn credential_sealer(
+        &self,
+    ) -> Result<nv_stx_auth::s3cred::seal::RingSecretSealer, String> {
+        let ring = self
+            .rings
+            .iter()
+            .map(RingInstall::ring)
+            .find(|r| r.purpose == RingPurpose::S3CredentialSeal)
+            .ok_or("no s3-credential-seal ring installed")?;
+        // SEAM-14 INV-AUZ-42: the Active member alone seals (the ring holds exactly one)
+        let active = ring
+            .keys
+            .iter()
+            .find(|k| k.state == nv_stx_identity::secrets::RingKeyState::Active)
+            .map(|k| (k.key_id, k.secret.clone()));
+        nv_stx_auth::s3cred::seal::RingSecretSealer::new(active)
+            .map_err(|_| "the s3-credential-seal Active member is not a usable key".to_owned())
+    }
+}
+
 /// A configured statement after its check (step 4).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per process, held for its life; never in a collection"
+)]
 pub(crate) enum Checked {
     /// Verified in its window.
     Current(VerifiedBootstrap),

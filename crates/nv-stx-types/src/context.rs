@@ -1459,6 +1459,11 @@ impl core::fmt::Debug for OutboxScanPass<'_> {
 /// takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it only for an admitted storage
 /// instance (`nv_stx_kernel::bootstrap::mint_cluster_bootstrap_grant`, kernel feature `bootstrap-mint`).
 ///
+/// (R-CRED; nv-stx5's and nv-stx's SEAM-03 rulings of 10 November 2026, point 3) A grant minted for a current
+/// statement also carries the first tenant's pair the kernel funnel drew for it ([`ClusterBootstrapGrant::pair`]): its
+/// scope then reaches that one namespace's owner rows (the mirror, `0x08`, `0x45`) beside the latch, and nothing else.
+/// The pair comes only from the funnel's draw, never from a caller.
+///
 /// Neither `Clone` nor `Copy`, with no serde, DM-CBE or prost form.
 ///
 /// ```compile_fail
@@ -1480,6 +1485,7 @@ pub struct ClusterBootstrapGrant {
     commit: crate::id::CommitId,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+    pair: Option<crate::NamespaceScope>,
 }
 
 impl ClusterBootstrapGrant {
@@ -1492,12 +1498,14 @@ impl ClusterBootstrapGrant {
         commit: crate::id::CommitId,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
+        pair: Option<crate::NamespaceScope>,
     ) -> Self {
         Self {
             statement_digest,
             commit,
             minted_by,
             deadline,
+            pair,
         }
     }
     /// The verified statement's payload digest (nv-stx-identity `payload_digest`) the steps act for.
@@ -1515,6 +1523,11 @@ impl ClusterBootstrapGrant {
     /// The grant's deadline.
     pub fn deadline(&self) -> nv_stx_errors::Deadline {
         self.deadline
+    }
+    /// (R-CRED) The first tenant's pair the kernel funnel drew for a current statement, whose owner rows the grant's
+    /// scope may write beside the latch; `None` for a latch-only grant (a read, an expired statement).
+    pub fn pair(&self) -> Option<crate::NamespaceScope> {
+        self.pair
     }
 }
 
