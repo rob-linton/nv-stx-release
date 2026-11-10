@@ -410,3 +410,197 @@ impl Body for BindingSetHead {
         Ok(())
     }
 }
+
+/// The length of a [`BindingChanged`] v1 payload.
+pub const BINDING_CHANGED_LEN: usize = 51;
+/// The version byte of a [`BindingChanged`] v1 payload.
+pub const BINDING_CHANGED_VERSION: u8 = 1;
+
+/// The `data` of one `binding.changed` outbox event, v1 (SEAM-16 §3.18.4; emitted in the transaction of the PluginBinding
+/// `0x80` write it describes). Fixed 51 bytes, big-endian: `version` (1), `bucket` (16), `binding` (16),
+/// `binding_generation` (u64), `binding_set_generation` (u64), `desired_state` (u8, 1 Enabled or 2 Disabled),
+/// `disable_mode` (u8: 0 with Enabled, 1 Drain or 2 Cancel with Disabled). Anything else is refused on both encode and
+/// decode, so a writer never stores what a reader refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingChanged {
+    pub bucket: BucketId,
+    pub binding: BindingId,
+    /// The binding's generation after the change, ≥ 1.
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after the change, ≥ 1.
+    pub binding_set_generation: u64,
+    pub desired: DesiredState,
+    pub disable_mode: DisableMode,
+}
+
+impl BindingChanged {
+    fn check(&self) -> Result<(), MdCodecError> {
+        // SEAM-03 INV-MD-38: every value explicit; generation 0 and an uncoupled disable mode are refused
+        if self.binding_generation == 0 || self.binding_set_generation == 0 {
+            return Err(bad("binding.changed generation is 0"));
+        }
+        match (self.desired, self.disable_mode) {
+            (DesiredState::Enabled, DisableMode::Unspecified)
+            | (DesiredState::Disabled, DisableMode::Drain | DisableMode::Cancel) => Ok(()),
+            _ => Err(bad(
+                "binding.changed desired_state and disable_mode do not pair",
+            )),
+        }
+    }
+
+    /// The v1 bytes.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a generation of 0 or a desired state and disable mode that do not pair.
+    pub fn encode(&self) -> Result<[u8; BINDING_CHANGED_LEN], MdCodecError> {
+        self.check()?;
+        let desired = match self.desired {
+            DesiredState::Enabled => 1,
+            DesiredState::Disabled => 2,
+            DesiredState::Unspecified => return Err(bad("binding.changed desired_state is 0")),
+        };
+        let disable_mode = match self.disable_mode {
+            DisableMode::Unspecified => 0,
+            DisableMode::Drain => 1,
+            DisableMode::Cancel => 2,
+        };
+        let mut v = Vec::with_capacity(BINDING_CHANGED_LEN);
+        v.push(BINDING_CHANGED_VERSION);
+        v.extend_from_slice(self.bucket.as_bytes());
+        v.extend_from_slice(self.binding.as_bytes());
+        v.extend_from_slice(&self.binding_generation.to_be_bytes());
+        v.extend_from_slice(&self.binding_set_generation.to_be_bytes());
+        v.extend_from_slice(&[desired, disable_mode]);
+        v.try_into()
+            .map_err(|_| bad("binding.changed payload is not 51 bytes"))
+    }
+
+    /// The payload `b` holds.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for any length but 51, another version, an all-zero ID, an unlisted code, or what
+    /// [`Self::encode`] refuses.
+    pub fn decode(b: &[u8]) -> Result<Self, MdCodecError> {
+        if b.len() != BINDING_CHANGED_LEN {
+            return Err(bad("binding.changed payload is not 51 bytes"));
+        }
+        // SEAM-03 INV-MD-38: untrusted bytes, read by checked field only
+        let (&version, b) = b.split_first().ok_or_else(short)?;
+        if version != BINDING_CHANGED_VERSION {
+            return Err(bad("binding.changed payload version is not 1"));
+        }
+        let (bucket, b) = take::<16>(b)?;
+        let (binding, b) = take::<16>(b)?;
+        let (generation, b) = take::<8>(b)?;
+        let (set_generation, b) = take::<8>(b)?;
+        let ([desired, disable_mode], _) = take::<2>(b)?;
+        let v = Self {
+            bucket: BucketId::from_bytes(bucket)
+                .map_err(|_| bad("binding.changed bucket is all zero"))?,
+            binding: BindingId::from_bytes(binding)
+                .map_err(|_| bad("binding.changed binding is all zero"))?,
+            binding_generation: u64::from_be_bytes(generation),
+            binding_set_generation: u64::from_be_bytes(set_generation),
+            desired: match desired {
+                1 => DesiredState::Enabled,
+                2 => DesiredState::Disabled,
+                _ => return Err(bad("binding.changed desired_state is not listed")),
+            },
+            disable_mode: match disable_mode {
+                0 => DisableMode::Unspecified,
+                1 => DisableMode::Drain,
+                2 => DisableMode::Cancel,
+                _ => return Err(bad("binding.changed disable_mode is not listed")),
+            },
+        };
+        v.check()?;
+        Ok(v)
+    }
+}
+
+fn short() -> MdCodecError {
+    bad("binding.changed payload is short")
+}
+
+/// The first `N` bytes of `b` and the rest; a shorter `b` is refused.
+fn take<const N: usize>(b: &[u8]) -> Result<([u8; N], &[u8]), MdCodecError> {
+    let (head, rest) = b.split_at_checked(N).ok_or_else(short)?;
+    Ok((head.try_into().map_err(|_| short())?, rest))
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod binding_changed_tests {
+    use super::*;
+
+    fn sample() -> BindingChanged {
+        BindingChanged {
+            bucket: BucketId::from_bytes([0x11; 16]).unwrap(),
+            binding: BindingId::from_bytes([0x22; 16]).unwrap(),
+            binding_generation: 3,
+            binding_set_generation: 0x0102_0304_0506_0708,
+            desired: DesiredState::Disabled,
+            disable_mode: DisableMode::Cancel,
+        }
+    }
+
+    #[test]
+    fn a_binding_changed_payload_round_trips_at_its_fixed_offsets() {
+        let b = sample().encode().unwrap();
+        assert_eq!(b[0], 1);
+        assert_eq!(&b[1..17], &[0x11; 16]);
+        assert_eq!(&b[17..33], &[0x22; 16]);
+        assert_eq!(&b[33..41], &[0, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(&b[41..49], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&b[49..], &[2, 2]);
+        assert_eq!(BindingChanged::decode(&b).unwrap(), sample());
+        let on = BindingChanged {
+            desired: DesiredState::Enabled,
+            disable_mode: DisableMode::Unspecified,
+            ..sample()
+        };
+        assert_eq!(BindingChanged::decode(&on.encode().unwrap()).unwrap(), on);
+    }
+
+    #[test]
+    fn a_malformed_binding_changed_payload_is_refused() {
+        let good = sample().encode().unwrap();
+        let refused = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = good.to_vec();
+            f(&mut b);
+            assert!(BindingChanged::decode(&b).is_err(), "{b:02x?}");
+        };
+        refused(&|b| {
+            b.pop();
+        });
+        refused(&|b| b.push(0));
+        refused(&|b| b[0] = 2);
+        refused(&|b| b[1..17].fill(0));
+        refused(&|b| b[17..33].fill(0));
+        refused(&|b| b[33..41].fill(0));
+        refused(&|b| b[41..49].fill(0));
+        refused(&|b| b[49] = 0);
+        refused(&|b| b[49] = 3);
+        refused(&|b| b[50] = 3);
+        // Disabled without a mode, Enabled with one
+        refused(&|b| b[50] = 0);
+        refused(&|b| b[49] = 1);
+        for (desired, disable_mode) in [
+            (DesiredState::Unspecified, DisableMode::Unspecified),
+            (DesiredState::Enabled, DisableMode::Drain),
+            (DesiredState::Disabled, DisableMode::Unspecified),
+        ] {
+            let v = BindingChanged {
+                desired,
+                disable_mode,
+                ..sample()
+            };
+            assert!(v.encode().is_err(), "{v:?}");
+        }
+        let zero = BindingChanged {
+            binding_generation: 0,
+            ..sample()
+        };
+        assert!(zero.encode().is_err());
+    }
+}

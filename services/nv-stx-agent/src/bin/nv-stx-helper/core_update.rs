@@ -709,9 +709,24 @@ pub(crate) fn run_system() -> u8 {
         Err(r) => {
             tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.code = r.code,
                 f.transient = r.transient, f.detail = %r.detail, "core-update: refused");
+            // no subscriber is installed in the helper yet, so the event above goes nowhere: this line is what
+            // journald files under the updater unit (as `prepare`'s `report_refusal`). Without it a refusal left
+            // only its code in the updater journal (S1.2 x86 attempt 4, 10 Nov 2026)
+            crate::prepare::stderr_line(&refusal_line(&r));
             r.exit()
         }
     }
+}
+
+/// The stderr line of a refusal: the code, whether it is transient, the exit status and the detail.
+fn refusal_line(r: &Refusal) -> String {
+    format!(
+        "nv-stx-helper core-update: result=refused code={} transient={} exit={} detail={}",
+        r.code,
+        r.transient,
+        r.exit(),
+        r.detail
+    )
 }
 
 /// The path `dpkg` is given, for tests.

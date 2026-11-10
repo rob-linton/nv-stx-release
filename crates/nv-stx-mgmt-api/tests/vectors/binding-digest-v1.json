@@ -1,0 +1,589 @@
+{
+ "bodies": [
+  {
+   "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "body_hex": "7b226e616d65223a226231222c2276657273696f6e696e67223a747275657d",
+   "digest_input_hex": "7b226e616d65223a226231222c2276657273696f6e696e67223a747275657d",
+   "expect": "ok",
+   "json": true,
+   "name": "json-body",
+   "secret_inputs": []
+  },
+  {
+   "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "body_hex": "7b202276657273696f6e696e6722203a20747275652c20226e616d6522203a2022623122207d",
+   "digest_input_hex": "7b226e616d65223a226231222c2276657273696f6e696e67223a747275657d",
+   "expect": "ok",
+   "json": true,
+   "name": "json-body-reordered-same-digest",
+   "secret_inputs": []
+  },
+  {
+   "body_digest": "43bc684ab8f81c001e842655b95fbbf427ac8470c803150e2febee527ae493e0",
+   "body_hex": "7b2275736572223a2261646d696e222c2270617373776f7264223a2268756e74657232227d",
+   "digest_input_hex": "7b2275736572223a2261646d696e227d",
+   "expect": "ok",
+   "json": true,
+   "name": "json-secret-removed",
+   "secret_inputs": [
+    "password"
+   ]
+  },
+  {
+   "body_digest": "43bc684ab8f81c001e842655b95fbbf427ac8470c803150e2febee527ae493e0",
+   "body_hex": "7b2270617373776f7264223a226f74686572222c2275736572223a2261646d696e227d",
+   "digest_input_hex": "7b2275736572223a2261646d696e227d",
+   "expect": "ok",
+   "json": true,
+   "name": "json-secret-other-password-same-digest",
+   "secret_inputs": [
+    "password"
+   ]
+  },
+  {
+   "body_digest": "43bc684ab8f81c001e842655b95fbbf427ac8470c803150e2febee527ae493e0",
+   "body_hex": "7b2275736572223a2261646d696e227d",
+   "digest_input_hex": "7b2275736572223a2261646d696e227d",
+   "expect": "ok",
+   "json": true,
+   "name": "json-secret-absent",
+   "secret_inputs": [
+    "password"
+   ]
+  },
+  {
+   "body_hex": "5b2270617373776f7264225d",
+   "expect": "not_object",
+   "json": true,
+   "name": "json-secret-not-object-refused",
+   "secret_inputs": [
+    "password"
+   ]
+  },
+  {
+   "body_digest": "fbd78c8cb31882a0da9ba5911d93604c230a3f8ae3abc1aa47ac4e23c8685a31",
+   "body_hex": "000162696e617279ff207061796c6f6164",
+   "digest_input_hex": "000162696e617279ff207061796c6f6164",
+   "expect": "ok",
+   "json": false,
+   "name": "non-json-raw-bytes",
+   "secret_inputs": []
+  },
+  {
+   "body_digest": "d94932a711b5a8c27ca8df9b7d7ca947ff4830185bfa46d94f8d910202b7791d",
+   "body_hex": "7b202262223a312c202261223a32207d",
+   "digest_input_hex": "7b202262223a312c202261223a32207d",
+   "expect": "ok",
+   "json": false,
+   "name": "non-json-looks-like-json-not-canonicalized",
+   "secret_inputs": []
+  },
+  {
+   "body_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "body_hex": "",
+   "digest_input_hex": "",
+   "expect": "ok",
+   "json": false,
+   "name": "empty-non-json",
+   "secret_inputs": []
+  }
+ ],
+ "ct": "CT-ERR-14",
+ "jcs": [
+  {
+   "canonical_hex": "7b226c69746572616c73223a5b6e756c6c2c747275652c66616c73655d2c226e756d62657273223a5b3333333333333333332e333333333333332c31652b33302c342e352c302e3030322c31652d32375d2c22737472696e67223a22e282ac245c75303030665c6e4127425c225c5c5c5c5c222f227d",
+   "expect": "ok",
+   "input_hex": "7b0a2020226e756d62657273223a205b3333333333333333332e33333333333332392c20314533302c20342e35302c0a202020202020202020202020202032652d332c20302e3030303030303030303030303030303030303030303030303030315d2c0a202022737472696e67223a20225c7532306163245c75303030465c753030306141275c75303034325c75303032325c75303035635c5c5c225c2f222c0a2020226c69746572616c73223a205b6e756c6c2c20747275652c2066616c73655d0a7d",
+   "name": "rfc8785-3.2.2-example"
+  },
+  {
+   "canonical_hex": "7b225c72223a2243617272696167652052657475726e222c2231223a224f6e65222c22c280223a22436f6e74726f6c222c22c3b6223a224c6174696e20536d616c6c204c6574746572204f205769746820446961657265736973222c22e282ac223a224575726f205369676e222c22f09f9880223a22456d6f6a693a204772696e6e696e672046616365222c22efacb3223a22486562726577204c65747465722044616c6574205769746820446167657368227d",
+   "expect": "ok",
+   "input_hex": "7b0a2020225c7532306163223a20224575726f205369676e222c0a2020225c72223a202243617272696167652052657475726e222c0a2020225c7566623333223a2022486562726577204c65747465722044616c6574205769746820446167657368222c0a20202231223a20224f6e65222c0a2020225c75643833645c7564653030223a2022456d6f6a693a204772696e6e696e672046616365222c0a2020225c7530303830223a2022436f6e74726f6c222c0a2020225c7530306636223a20224c6174696e20536d616c6c204c6574746572204f205769746820446961657265736973220a7d",
+   "name": "rfc8785-3.2.3-sorting"
+  },
+  {
+   "canonical_hex": "7b2261223a5b747275652c6e756c6c5d2c2262223a317d",
+   "expect": "ok",
+   "input_hex": "207b20226222203a2031202c20226122203a205b2074727565202c206e756c6c205d207d20",
+   "name": "whitespace-and-order"
+  },
+  {
+   "canonical_hex": "7b2261223a7b2263223a5b7b2261223a312c2262223a307d5d7d2c227a223a7b2278223a322c2279223a317d7d",
+   "expect": "ok",
+   "input_hex": "7b227a223a7b2279223a312c2278223a327d2c2261223a7b2263223a5b7b2262223a302c2261223a317d5d7d7d",
+   "name": "nested-sort"
+  },
+  {
+   "canonical_hex": "7b22f09f9880223a312c22efacb3223a327d",
+   "expect": "ok",
+   "input_hex": "7b22f09f9880223a312c22efacb3223a327d",
+   "name": "utf16-order-astral-vs-bmp"
+  },
+  {
+   "canonical_hex": "5b31652b32312c3130303030303030303030303030303030303030302c3132333435363738393031323334353638303030302c302e3030303030312c31652d372c302c302c312c3130302c312e35652b3330302c342e33355d",
+   "expect": "ok",
+   "input_hex": "5b316532312c316532302c3132333435363738393031323334353637383930312c302e3030303030312c31652d372c2d302c2d302e302c312e302c3130302c312e35653330302c342e33355d",
+   "name": "numbers-es6-forms"
+  },
+  {
+   "canonical_hex": "5b393030373139393235343734303939322c31383434363734343037333730393535323030305d",
+   "expect": "ok",
+   "input_hex": "5b393030373139393235343734303939332c31383434363734343037333730393535313631375d",
+   "name": "numbers-integers-as-doubles"
+  },
+  {
+   "canonical_hex": "5b313432343935333932333738313230362e325d",
+   "expect": "ok",
+   "input_hex": "5b313432343935333932333738313230362e32355d",
+   "name": "number-round-to-even"
+  },
+  {
+   "canonical_hex": "5b222f222c225c7530303166222c227f222c22c3a9222c225c625c665c6e5c725c74222c225c225c5c225d",
+   "expect": "ok",
+   "input_hex": "5b225c2f222c225c7530303166222c225c7530303766222c225c7530306539222c225c625c665c6e5c725c74222c225c225c5c225d",
+   "name": "escapes-minimal"
+  },
+  {
+   "canonical_hex": "7b2261223a7b7d2c2262223a5b5d7d",
+   "expect": "ok",
+   "input_hex": "7b2261223a7b7d2c2262223a5b5d7d",
+   "name": "empty-containers"
+  },
+  {
+   "canonical_hex": "227465787422",
+   "expect": "ok",
+   "input_hex": "227465787422",
+   "name": "scalar-root"
+  },
+  {
+   "canonical_hex": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b315d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+   "expect": "ok",
+   "input_hex": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b315d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+   "name": "depth-128-ok"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b315d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+   "name": "depth-129-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "7b2261223a312c2261223a327d",
+   "name": "duplicate-member-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b225c7564383030225d",
+   "name": "lone-high-surrogate-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b225c756463303078225d",
+   "name": "lone-low-surrogate-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b4e614e5d",
+   "name": "nan-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b496e66696e6974795d",
+   "name": "infinity-literal-refused"
+  },
+  {
+   "expect": "out_of_range",
+   "input_hex": "5b31653430305d",
+   "name": "overflow-number-refused"
+  },
+  {
+   "expect": "out_of_range",
+   "input_hex": "5b31303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030305d",
+   "name": "overflow-integer-refused"
+  },
+  {
+   "canonical_hex": "5b302c305d",
+   "expect": "ok",
+   "input_hex": "5b31652d3430302c2d31652d3430305d",
+   "name": "underflow-to-zero"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "7b2261223a317d2078",
+   "name": "trailing-data-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b30315d",
+   "name": "leading-zero-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b22610962225d",
+   "name": "raw-control-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b22ff225d",
+   "name": "not-utf8-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "efbbbf7b2261223a317d",
+   "name": "bom-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b312e5d",
+   "name": "trailing-dot-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b225c752b303431225d",
+   "name": "signed-unicode-escape-refused"
+  },
+  {
+   "canonical_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "expect": "ok",
+   "input_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "name": "power-of-two-2^-1017"
+  },
+  {
+   "canonical_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "expect": "ok",
+   "input_hex": "5b372e31323032333633343732323330343434652d3330375d",
+   "name": "power-of-two-2^-1017-long-form-same"
+  }
+ ],
+ "rfc8785_appendix_b": [
+  {
+   "expect": "0",
+   "ieee754": "0000000000000000"
+  },
+  {
+   "expect": "0",
+   "ieee754": "8000000000000000"
+  },
+  {
+   "expect": "5e-324",
+   "ieee754": "0000000000000001"
+  },
+  {
+   "expect": "-5e-324",
+   "ieee754": "8000000000000001"
+  },
+  {
+   "expect": "1.7976931348623157e+308",
+   "ieee754": "7fefffffffffffff"
+  },
+  {
+   "expect": "-1.7976931348623157e+308",
+   "ieee754": "ffefffffffffffff"
+  },
+  {
+   "expect": "9007199254740992",
+   "ieee754": "4340000000000000"
+  },
+  {
+   "expect": "-9007199254740992",
+   "ieee754": "c340000000000000"
+  },
+  {
+   "expect": "295147905179352830000",
+   "ieee754": "4430000000000000"
+  },
+  {
+   "expect": null,
+   "ieee754": "7fffffffffffffff"
+  },
+  {
+   "expect": null,
+   "ieee754": "7ff0000000000000"
+  },
+  {
+   "expect": "9.999999999999997e+22",
+   "ieee754": "44b52d02c7e14af5"
+  },
+  {
+   "expect": "1e+23",
+   "ieee754": "44b52d02c7e14af6"
+  },
+  {
+   "expect": "1.0000000000000001e+23",
+   "ieee754": "44b52d02c7e14af7"
+  },
+  {
+   "expect": "999999999999999700000",
+   "ieee754": "444b1ae4d6e2ef4e"
+  },
+  {
+   "expect": "999999999999999900000",
+   "ieee754": "444b1ae4d6e2ef4f"
+  },
+  {
+   "expect": "1e+21",
+   "ieee754": "444b1ae4d6e2ef50"
+  },
+  {
+   "expect": "9.999999999999997e-7",
+   "ieee754": "3eb0c6f7a0b5ed8c"
+  },
+  {
+   "expect": "0.000001",
+   "ieee754": "3eb0c6f7a0b5ed8d"
+  },
+  {
+   "expect": "333333333.3333332",
+   "ieee754": "41b3de4355555553"
+  },
+  {
+   "expect": "333333333.33333325",
+   "ieee754": "41b3de4355555554"
+  },
+  {
+   "expect": "333333333.3333333",
+   "ieee754": "41b3de4355555555"
+  },
+  {
+   "expect": "333333333.3333334",
+   "ieee754": "41b3de4355555556"
+  },
+  {
+   "expect": "333333333.33333343",
+   "ieee754": "41b3de4355555557"
+  },
+  {
+   "expect": "-0.0000033333333333333333",
+   "ieee754": "becbf647612f3696"
+  },
+  {
+   "expect": "1424953923781206.2",
+   "ieee754": "43143ff3c1cb0959"
+  }
+ ],
+ "seam": "SEAM-20",
+ "section": "3.18",
+ "tuples": [
+  {
+   "binding_digest": "1b39f5fa2fc064d2693b9f0010de7b701fef5be9974a68610633ff03922f9cd1",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f30303030303030303030303030303030303030303030303035610000f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 172,
+   "expect": "ok",
+   "name": "node-system-minimal",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "cbbf207ab43dc58ff49dffe5d3cd7506e06b6fa20bee35be3cfef4f7840dffd2",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100021000000000000000000000000000005a010100000000000000000000000000005a0f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f30303030303030303030303030303030303030303030303035610000f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 172,
+   "expect": "ok",
+   "name": "cluster-tenant",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": "0100000000000000000000000000005a",
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "cluster",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "622865157191cb1e06bd07362c048159aaf319f09f0f0ce26d6decd20df9cd98",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f3030303030303030303030303030303030303030303030303561010007227265762d372200f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 181,
+   "expect": "ok",
+   "name": "if-match-present",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": "\"rev-7\"",
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "2ead6d7a2a428385535d6f31198314678e63ab8416ae9dad9dd8762d58e66c07",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f303030303030303030303030303030303030303030303030356101000000f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 174,
+   "expect": "ok",
+   "name": "if-match-empty-string",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": "",
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "ddd7a073429ca160838d045dea65ce4166ceac60a5066760a127106570a01281",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f30303030303030303030303030303030303030303030303035610001ababababababababababababababababababababababababababababababababf25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 204,
+   "expect": "ok",
+   "name": "schema-digest-present",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "createBucket",
+    "schema_digest": "abababababababababababababababababababababababababababababababab",
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "c56a83256f4a548cb170c6bce2c67118575cb3f1ce60baaf30f6cd9020d98440",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100021000000000000000000000000000005a010100000000000000000000000000005a0f00000000000000000000000000005a000c6372656174654275636b657400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f3030303030303030303030303030303030303030303030303561010005572f22782201cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdf25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 211,
+   "expect": "ok",
+   "name": "all-optional-present",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": "0100000000000000000000000000005a",
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "cluster",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": "W/\"x\"",
+    "operation_id": "createBucket",
+    "schema_digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "4bb92152602b1c72e8e4c7ccb7df5a92428ca30a2bc74be23f076040f98c41c7",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a0009636c61696d4e6f6465000f2f6c6f63616c2f76312f636c61696d000043bc684ab8f81c001e842655b95fbbf427ac8470c803150e2febee527ae493e0",
+   "digest_input_len": 127,
+   "expect": "ok",
+   "name": "secret-body",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "43bc684ab8f81c001e842655b95fbbf427ac8470c803150e2febee527ae493e0",
+    "if_match": null,
+    "operation_id": "claimNode",
+    "schema_digest": null,
+    "target": "/local/v1/claim"
+   }
+  },
+  {
+   "binding_digest": "90bdbc74dcced6e86122fc6dfa61f955b3abd7a908969232463a99b78b6abd3e",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000a75706c6f61645061727400392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f30303030303030303030303030303030303030303030303035610000fbd78c8cb31882a0da9ba5911d93604c230a3f8ae3abc1aa47ac4e23c8685a31",
+   "digest_input_len": 170,
+   "expect": "ok",
+   "name": "non-json-body",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "fbd78c8cb31882a0da9ba5911d93604c230a3f8ae3abc1aa47ac4e23c8685a31",
+    "if_match": null,
+    "operation_id": "uploadPart",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "badf752030050bc930fd969e26a8a33a8d5fe2cd502f8c08c878db8b44c609a8",
+   "digest_input_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a00066372c3a9657200392f76312f6e616d657370616365732f7b6e737d2f6275636b657473206e735f30303030303030303030303030303030303030303030303035610000f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "digest_input_len": 166,
+   "expect": "ok",
+   "name": "utf8-operation",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "cr\u00e9er",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  },
+  {
+   "binding_digest": "5c365cc1a6312e3a2ef0d7d63a3517f9c50014e61a2ec09eb83d9828e31e8829",
+   "digest_input_head_hex": "6e762d7374782f6964656d2f763100011000000000000000000000000000005a00000000000000000000000000000000000f00000000000000000000000000005a000c6372656174654275636b6574ffff61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+   "digest_input_len": 65650,
+   "digest_input_tail_hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+   "expect": "ok",
+   "name": "target-65535-bytes",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": {
+     "count": 65535,
+     "repeat": "a"
+    }
+   }
+  },
+  {
+   "expect": "too_long:target",
+   "name": "target-65536-bytes-refused",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": null,
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": {
+     "count": 65536,
+     "repeat": "a"
+    }
+   }
+  },
+  {
+   "expect": "too_long:if_match",
+   "name": "if-match-65536-bytes-refused",
+   "tuple": {
+    "actor": "0f00000000000000000000000000005a",
+    "actor_tenant": null,
+    "authority_id": "1000000000000000000000000000005a",
+    "authority_scope": "node",
+    "body_digest": "f25473ec367b9c662f4e445adec6bbe554375ef943f34515a4c5e0399eb97f1a",
+    "if_match": {
+     "count": 65536,
+     "repeat": "x"
+    },
+    "operation_id": "createBucket",
+    "schema_digest": null,
+    "target": "/v1/namespaces/{ns}/buckets ns_0000000000000000000000005a"
+   }
+  }
+ ]
+}
