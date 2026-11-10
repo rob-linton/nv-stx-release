@@ -1105,7 +1105,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConJobCreated(c) => {
             ensure(id16(&c.job_id), "details.job_id")?;
-            ensure((1..=2).contains(&c.job_kind), "details.job_kind")?;
+            ensure((1..=5).contains(&c.job_kind), "details.job_kind")?;
             ensure(c.device_count >= 1, "details.device_count")
         }
         Details::ConDevSessionCreated(c) => {
