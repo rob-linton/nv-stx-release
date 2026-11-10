@@ -2,6 +2,7 @@
 //! `agent.mgmt` listener ([`listener`]). Routes, sessions and the local sockets arrive with local accounts and node
 //! bootstrap (PR-2, PR-3).
 
+pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod audit_read;
 pub(crate) mod claim_audit;
