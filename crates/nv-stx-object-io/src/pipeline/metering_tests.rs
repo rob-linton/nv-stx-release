@@ -25,6 +25,9 @@ const METER_EVENT: [u8; 16] = [0x25; 16];
 fn metered_req<'a>(c: &'a Case, ctx: &'a RequestContext) -> PublishRequest<'a> {
     let mut r = c.req(ctx);
     r.metering_event_id = Some(OutboxEventId::from_bytes(METER_EVENT).unwrap());
+    // main's S4.6 versioning: a versioned or Suspended bucket publishes only with a bound provider (else 501), so the
+    // metering cases bind the AWS-table double; an Unversioned bucket is unchanged by it
+    r.versioning = Some(&crate::pipeline::versioning::tests::Aws { attachment: false });
     r
 }
 
