@@ -1,0 +1,230 @@
+//! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2):
+//! the v1 request and its 202 answer.
+//!
+//! SEAM-17 owner ruling (10 November 2026; code first, the seam rows in the PR body): `InstallationCreate` v1 is
+//! `{release: {artifact_digest}, target_instance, expected_generation, desired_state}`.
+//! - `release.package_id` and `release.release_id` may be present and are then refused `unsupported_feature`: package
+//!   registration is not served (API-B29 Planned). So are `initial_config` and `resources`.
+//! - `desired_state` must be `"active"`; anything else is `unsupported_feature`.
+//! - `expected_generation` is a canonical decimal string, the installation generation `n` the caller expects current.
+//! - `target_instance` is checked here for its shape only; the agent admits only an entry of SEAM-19's closed
+//!   `HOSTABLE_PROVIDERS` list (this crate has no `nv-stx-config` edge).
+//!
+//! The answer is SEAM-17 §3.14.3's 202 operation: [`InstallationAccepted`] carries the installation ID, the
+//! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
+//! §3.9 plugin-change warning, byte-identical to MVP §20 L1456 (INV-MGT-21). Pure: no I/O.
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth::WarningView;
+use crate::config::DesiredGeneration;
+use crate::operation::Operation;
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::InstallationId;
+
+/// The collection path.
+pub const INSTALLATIONS_PATH: &str = "/v1/system/plugin-installations";
+
+/// SEAM-17 §3.9's warning code of every plugin or provider change.
+pub const PLUGIN_CHANGE_WARNING_CODE: &str = "plugin_change_compatibility";
+
+// SEAM-17 INV-MGT-21: the text is byte-identical to MVP §20 L1456 (a test reads that line as its oracle)
+/// SEAM-17 §3.9's warning text, MVP §20 L1456 verbatim.
+pub const PLUGIN_CHANGE_WARNING_TEXT: &str = "Changing, disabling or removing this plugin may make existing \
+data, backups or plugin state unusable and may interrupt services. You are responsible for compatibility, \
+migration and recovery. nv-stx does not preserve compatibility with the previous plugin or configuration.";
+
+/// The one `desired_state` v1 accepts.
+pub const DESIRED_ACTIVE: &str = "active";
+
+/// The longest `target_instance` text.
+pub const MAX_INSTANCE_BYTES: usize = 64;
+
+/// `release`: the pinned artifact only ("no latest"); the registered-package members are refused in v1.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRelease {
+    /// The staged, verified artifact (`sha256:<64 lowercase hex>`).
+    pub artifact_digest: ArtifactDigest,
+    /// Refused when present (`unsupported_feature`): registration is not served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<serde_json::Value>,
+    /// Refused when present (`unsupported_feature`): registration is not served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<serde_json::Value>,
+}
+
+/// The request body, v1.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationCreate {
+    /// The release to install.
+    pub release: InstallationRelease,
+    /// The hosted provider instance, e.g. `cp-023`.
+    pub target_instance: String,
+    /// The installation generation `n` the caller expects current; the activation writes `n + 1`.
+    pub expected_generation: DesiredGeneration,
+    /// Must be [`DESIRED_ACTIVE`].
+    pub desired_state: String,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_config: Option<serde_json::Value>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<serde_json::Value>,
+}
+
+/// Why a well-formed body is refused, in the order [`InstallationCreate::check`] tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateRefusal {
+    /// A member v1 does not serve is present, or `desired_state` is not `active`: `unsupported_feature`.
+    Unsupported(&'static str),
+    /// The member is malformed: `validation_failed` naming it.
+    Field(&'static str),
+}
+
+impl InstallationCreate {
+    /// The owner ruling's checks: first the members v1 does not serve, then `desired_state`, then the shapes of
+    /// `target_instance` (1..=64 bytes of `[a-z0-9-]`, a letter first) and `expected_generation` (at most
+    /// 2^53 - 2, so `n + 1` fits SEAM-19's helper bound).
+    ///
+    /// # Errors
+    /// The first [`CreateRefusal`].
+    pub fn check(&self) -> Result<(), CreateRefusal> {
+        for (present, field) in [
+            (self.release.package_id.is_some(), "release.package_id"),
+            (self.release.release_id.is_some(), "release.release_id"),
+            (self.initial_config.is_some(), "initial_config"),
+            (self.resources.is_some(), "resources"),
+        ] {
+            if present {
+                return Err(CreateRefusal::Unsupported(field));
+            }
+        }
+        if self.desired_state != DESIRED_ACTIVE {
+            return Err(CreateRefusal::Unsupported("desired_state"));
+        }
+        let t = self.target_instance.as_bytes();
+        let shaped = t.len() <= MAX_INSTANCE_BYTES
+            && t.first().is_some_and(u8::is_ascii_lowercase)
+            && t.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        if !shaped {
+            return Err(CreateRefusal::Field("target_instance"));
+        }
+        if self.expected_generation.get() >= MAX_EXPECTED_GENERATION_EXCLUSIVE {
+            return Err(CreateRefusal::Field("expected_generation"));
+        }
+        Ok(())
+    }
+}
+
+/// `expected_generation` must be below this: SEAM-19's helper caps a generation at 2^53 - 1, so `n + 1` must fit.
+pub const MAX_EXPECTED_GENERATION_EXCLUSIVE: u64 = (1 << 53) - 1;
+
+/// The 202 body: the installation, its operation and the §3.9 warning.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationAccepted {
+    /// The installation this create minted (SEAM-02 0x0042; a replay names the same one).
+    pub installation_id: InstallationId,
+    /// The `plugin_installation` operation; its outcome is read from `GET /v1/operations/{operation_id}`.
+    pub operation: Operation,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
+/// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
+/// yet).
+#[must_use]
+pub fn plugin_change_warning() -> WarningView {
+    WarningView {
+        code: PLUGIN_CHANGE_WARNING_CODE.to_owned(),
+        text: PLUGIN_CHANGE_WARNING_TEXT.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )] // test module; SEAM-01 §3.11
+    use super::*;
+
+    const D: &str = "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
+    fn body(extra: &str) -> String {
+        format!(
+            r#"{{"release":{{"artifact_digest":"{D}"{extra}}},"target_instance":"cp-023","expected_generation":"0","desired_state":"active"}}"#
+        )
+    }
+
+    /// SEAM-17 INV-MGT-21: the text is MVP §20 L1456's quoted sentence, read from the architecture document itself.
+    #[test]
+    fn the_warning_text_is_mvp_l1456() {
+        let mvp = include_str!("../../../PLANS/architecture/MVP-ARCHITECTURE.md");
+        let line = mvp.lines().nth(1455).expect("MVP has a line 1456");
+        assert!(
+            line.contains(PLUGIN_CHANGE_WARNING_TEXT),
+            "MVP L1456 does not quote the warning: {line}"
+        );
+    }
+
+    /// ALLOW: the ruling's v1 body reads and passes. DENY: each member v1 does not serve is unsupported, a desired
+    /// state other than active is unsupported, a malformed instance or generation names its field, and an unknown
+    /// member or a JSON-number generation does not read.
+    #[test]
+    fn the_v1_body_and_its_refusals() {
+        let ok: InstallationCreate = serde_json::from_str(&body("")).unwrap();
+        assert_eq!(ok.check(), Ok(()));
+        assert_eq!(ok.expected_generation.get(), 0);
+        for (extra, field) in [
+            (r#","package_id":"p""#, "release.package_id"),
+            (r#","release_id":"r""#, "release.release_id"),
+        ] {
+            let r: InstallationCreate = serde_json::from_str(&body(extra)).unwrap();
+            assert_eq!(r.check(), Err(CreateRefusal::Unsupported(field)));
+        }
+        for (key, field) in [
+            ("initial_config", "initial_config"),
+            ("resources", "resources"),
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+            v[key] = serde_json::json!({});
+            let r: InstallationCreate = serde_json::from_value(v).unwrap();
+            assert_eq!(r.check(), Err(CreateRefusal::Unsupported(field)));
+        }
+        for state in ["enabled", "disabled", "Active", ""] {
+            let mut r = ok.clone();
+            r.desired_state = state.to_owned();
+            assert_eq!(
+                r.check(),
+                Err(CreateRefusal::Unsupported("desired_state")),
+                "{state}"
+            );
+        }
+        for inst in ["", "CP-023", "../x", "cp/023", "1cp", &"a".repeat(65)] {
+            let mut r = ok.clone();
+            r.target_instance = inst.to_owned();
+            assert_eq!(
+                r.check(),
+                Err(CreateRefusal::Field("target_instance")),
+                "{inst}"
+            );
+        }
+        let mut r = ok.clone();
+        r.expected_generation = DesiredGeneration::new(MAX_EXPECTED_GENERATION_EXCLUSIVE);
+        assert_eq!(r.check(), Err(CreateRefusal::Field("expected_generation")));
+        r.expected_generation = DesiredGeneration::new(MAX_EXPECTED_GENERATION_EXCLUSIVE - 1);
+        assert_eq!(r.check(), Ok(()));
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["expected_generation"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
+    }
+}

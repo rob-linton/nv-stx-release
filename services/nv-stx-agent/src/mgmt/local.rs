@@ -117,6 +117,9 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
+    /// route answers 503, never an empty exposition.
+    pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -165,6 +168,8 @@ pub(crate) struct ClaimHost {
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
     /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
     mgmt_spki_sha256: Option<[u8; 32]>,
+    /// The account creates' replays (S0.7 WP-M0-07 task 7, `POST /v1/system/accounts`).
+    pub(crate) account_replays: super::accounts::Replays,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -260,6 +265,7 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                metrics: None,
                 ownership: None,
                 topology: None,
                 resource_policy: None,
@@ -281,6 +287,7 @@ impl ClaimHost {
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
+                account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
             },
             created,
         ))
@@ -326,6 +333,15 @@ impl ClaimHost {
         footprint: Option<Arc<crate::footprint::FootprintHost>>,
     ) -> Self {
         self.footprint = footprint;
+        self
+    }
+
+    /// The host with its system-scope metric source (S4.22 step 2).
+    pub(crate) fn with_metrics(
+        mut self,
+        metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    ) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -395,14 +411,33 @@ impl ClaimHost {
     /// # Errors
     /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
     pub(crate) fn require_node_admin(&self, session: &VerifiedSession) -> Result<(), Refusal> {
+        self.require_any_role(session, &[NODE_ADMIN_ROLE])
+    }
+
+    /// The registry's role gate (S0.7 WP-M0-07 task 7; SEAM-14 INV-AUZ-13): the claim's restricted host-maintenance
+    /// session is refused, and only an active account holding at least one of `roles` passes. An empty `roles` passes
+    /// no one: a row that needs no role never calls this.
+    ///
+    /// # Errors
+    /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
+    pub(crate) fn require_any_role(
+        &self,
+        session: &VerifiedSession,
+        roles: &[&str],
+    ) -> Result<(), Refusal> {
         if session.restriction == Restriction::HostMaintenance {
             return Err(Refusal::problem(auz::AUZ_DENIED));
         }
         match self.store.active_account_of(session.principal_id) {
-            Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => Ok(()),
+            Ok(Some((_, _, held))) if held.iter().any(|r| roles.contains(&r.as_str())) => Ok(()),
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The password policy new verifiers are made under (the claim consume's and an account create's).
+    pub(crate) fn password_policy(&self) -> &PasswordPolicy {
+        &self.policy
     }
 
     /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
@@ -1483,7 +1518,7 @@ pub(crate) fn problem_body_reconciled(
                 vec![FieldError {
                     code: entry.name().to_owned(),
                     field_id: f.to_owned(),
-                    pointer: format!("/{f}"),
+                    pointer: field_pointer(f),
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
@@ -1521,9 +1556,10 @@ pub(crate) fn problem_body_reconciled(
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()
                         }
-                        _ => {
-                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
-                        }
+                        // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
+                        _ => nv_stx_telemetry::export::sink::field_constraint(f)
+                            .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
+                            .to_owned(),
                     },
                     correction: String::new(),
                 }]
@@ -1535,6 +1571,19 @@ pub(crate) fn problem_body_reconciled(
         vendor: None,
     };
     Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`.
+fn field_pointer(f: &str) -> String {
+    if f.contains('[') {
+        format!(
+            "/{}",
+            f.replace('[', "/").replace("].", "/").replace(']', "")
+        )
+    } else {
+        format!("/{f}")
+    }
 }
 
 #[cfg(test)]

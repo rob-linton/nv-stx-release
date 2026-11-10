@@ -260,6 +260,68 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, S1.7 PR-2) with a
+    /// JSON body (an `InstallationCreate`) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn install_head(&self, idempotency_key: &str, len: usize) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::installation::INSTALLATIONS_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// The head of `POST /v1/system/accounts` with a JSON body of `len` bytes under `idempotency_key` (S0.7 WP-M0-07
+    /// task 7); the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn account_create_head(
+        &self,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::accounts::ACCOUNTS_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// `POST /v1/system/accounts/{principal_id}/disable` under `idempotency_key`, no body (S0.7 WP-M0-07 task 7).
+    ///
+    /// # Errors
+    /// [`RequestError::UploadId`] for anything but the canonical SEAM-02 `pr_…` text (nothing else reaches the request
+    /// line), and the head's errors.
+    pub fn account_disable(
+        &self,
+        principal_id: &str,
+        idempotency_key: &str,
+    ) -> Result<String, RequestError> {
+        nv_stx_types::id::PrincipalId::parse_text(principal_id)
+            .map_err(|_| RequestError::UploadId)?;
+        let key = idempotency(idempotency_key)?;
+        self.head(
+            "POST",
+            &crate::accounts::disable_path(principal_id),
+            &[("Idempotency-Key", key), ("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/search` with a JSON body of `len` bytes (S4.2 c); the body follows it.
     ///
     /// # Errors
@@ -286,6 +348,23 @@ impl UploadClient<'_> {
             "POST",
             crate::support_bundle::SUPPORT_BUNDLES_PATH,
             &[("Content-Length", "0")],
+        )
+    }
+
+    /// The head of `POST /v1/system/observability/config/validate` (WP-D3-22 task 3) with a JSON body of `len` bytes;
+    /// the candidate document follows it.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn observability_validate_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::observability::VALIDATE_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
         )
     }
 }

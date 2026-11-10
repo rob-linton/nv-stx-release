@@ -182,6 +182,28 @@ fn persist_error(e: &PersistError) -> StoreError {
     }
 }
 
+/// What [`JournalBootstrapStore::create_account`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountWrite {
+    /// The account and its audit record are durable.
+    Written,
+    /// An account of the realm has that login; nothing was written.
+    LoginTaken,
+}
+
+/// What [`JournalBootstrapStore::disable_account`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Disable {
+    /// The disabled record and its audit record are durable; the record written.
+    Disabled(AccountRecord),
+    /// The account is already disabled or revoked; nothing was written.
+    Unchanged(AccountRecord),
+    /// The account holds `node.admin`; nothing was written.
+    Admin,
+    /// No account of that principal; nothing was written.
+    NotFound,
+}
+
 /// Whether an account carries the first administrator's role.
 fn is_admin(a: &AccountRecord) -> bool {
     a.roles.iter().any(|r| r == NODE_ADMIN_ROLE)
@@ -577,6 +599,122 @@ impl JournalBootstrapStore {
                 .find(|a| a.record.principal_id == principal)
                 .filter(|a| a.record.state == CredentialState::Active)
                 .map(|a| (a.login.clone(), a.record.generation, a.roles.clone())))
+        })
+    }
+
+    /// Every account of the node realm, as last journalled (S0.7 WP-M0-07 task 7, `GET /v1/system/accounts`), by login.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] while the handle is damaged or the journal read-only.
+    pub(crate) fn accounts(&self) -> Result<Vec<AccountRecord>, StoreError> {
+        self.with(|inner, _| {
+            let mut all = inner.fold.accounts.clone();
+            all.sort_by(|a, b| a.login.cmp(&b.login));
+            Ok(all)
+        })
+    }
+
+    /// Writes `account`, a node administrator's new account, with its `audit` record in one batch (S0.7 WP-M0-07 task
+    /// 7). A taken login (any account of the realm, disabled or revoked included) writes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] for an account of another realm, at a later generation, not active, holding
+    /// `node.admin`, or a step the refold would refuse (nothing written); the journal's persistence error.
+    pub(crate) fn create_account(
+        &self,
+        account: AccountRecord,
+        audit: (u16, u16, Vec<u8>),
+    ) -> Result<AccountWrite, StoreError> {
+        self.with(|inner, j| {
+            // the first administrator is the claim consume's alone (SEAM-14 §3.19); this path grants no node.admin
+            if account.record.realm != inner.node_realm
+                || account.record.generation != CredentialGeneration::FIRST
+                || account.record.state != CredentialState::Active
+                || is_admin(&account)
+            {
+                return Err(StoreError::Unavailable);
+            }
+            if inner
+                .fold
+                .accounts
+                .iter()
+                .any(|a| a.record.realm == account.record.realm && a.login == account.login)
+            {
+                return Ok(AccountWrite::LoginTaken);
+            }
+            if inner
+                .fold
+                .accounts
+                .iter()
+                .any(|a| a.record.credential_id == account.record.credential_id)
+                || !account_step_ok(&inner.fold.accounts, &account)
+            {
+                return Err(StoreError::Unavailable);
+            }
+            let bytes = codec::encode_account(&account).map_err(|_| StoreError::Unavailable)?;
+            append(
+                inner,
+                j,
+                &[(ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, bytes), audit],
+            )?;
+            inner.fold.put_account(account);
+            Ok(AccountWrite::Written)
+        })
+    }
+
+    /// Disables the active account of `principal` (S0.7 WP-M0-07 task 7): its next credential generation in state
+    /// disabled, written with the record `audit` builds from it, in one batch. Its sessions stop at their next use (the
+    /// standing check reads [`JournalBootstrapStore::active_account_of`]). An account already disabled writes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] at the last generation or when `audit` fails (nothing written); the journal's
+    /// persistence error.
+    pub(crate) fn disable_account(
+        &self,
+        principal: PrincipalId,
+        audit: impl FnOnce(&AccountRecord) -> Result<(u16, u16, Vec<u8>), StoreError>,
+    ) -> Result<Disable, StoreError> {
+        self.with(|inner, j| {
+            let Some(current) = inner
+                .fold
+                .accounts
+                .iter()
+                .find(|a| a.record.principal_id == principal)
+                .cloned()
+            else {
+                return Ok(Disable::NotFound);
+            };
+            // never the node's administrator: disabling the last one would leave the node with none (fail closed)
+            if is_admin(&current) {
+                return Ok(Disable::Admin);
+            }
+            if current.record.state != CredentialState::Active {
+                return Ok(Disable::Unchanged(current));
+            }
+            let next = AccountRecord {
+                record: LocalCredentialRecord {
+                    generation: current
+                        .record
+                        .generation
+                        .next()
+                        .map_err(|_| StoreError::Unavailable)?,
+                    state: CredentialState::Disabled,
+                    ..current.record.clone()
+                },
+                ..current
+            };
+            if !account_step_ok(&inner.fold.accounts, &next) {
+                return Err(StoreError::Unavailable);
+            }
+            let bytes = codec::encode_account(&next).map_err(|_| StoreError::Unavailable)?;
+            let record = audit(&next)?;
+            append(
+                inner,
+                j,
+                &[(ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, bytes), record],
+            )?;
+            inner.fold.put_account(next.clone());
+            Ok(Disable::Disabled(next))
         })
     }
 
