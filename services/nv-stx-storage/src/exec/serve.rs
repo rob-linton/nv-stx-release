@@ -24,7 +24,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
     PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
-    create_bucket, create_destination_grant, delete_bucket, put_bucket_policy,
+    create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
     put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
@@ -576,8 +576,16 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
+        // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
+        let grants = BedGrantLive {
+            reads: ExecReads::new(self.meta.clone(), self.source.clone()),
+            local: self.service,
+            admitted: self.admitted.clone(),
+        };
         let feed = Arc::new(
-            CommittedFeed::new(deliver, self.spans.clone()).with_buckets(self.gate_buckets.clone()),
+            CommittedFeed::new(deliver, self.spans.clone())
+                .with_grant_live(Box::new(grants))
+                .with_buckets(self.gate_buckets.clone()),
         );
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
@@ -622,6 +630,32 @@ impl ExecHost {
     pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
         self.sealer.reserve().set_budget(events);
         self
+    }
+
+    /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
+    /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
+    /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
+    #[cfg(feature = "bed-config-source")]
+    fn start_window(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+        use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            return;
+        };
+        let port = Arc::new(MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        let windows = Arc::new(NodeWindows::new(node, port));
+        windows.ready();
+        bench.set_window(Arc::clone(&windows));
+        let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        // the settle runs on the window's own thread: this caller may be inside the runtime (pilot review HIGH-1)
+        if spawn_ticks(windows, pending, self.source.source().namespaces()).is_err() {
+            tracing::error!(
+                "q90: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
+            );
+        }
     }
 
     /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
@@ -902,12 +936,27 @@ impl DataSink for ExecHost {
                 },
                 super::bench_ack::start_replay_pause,
             );
+            // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
+            // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
+            // their own thread
+            if let Some(b) = self.bench.as_ref()
+                && b.object_meta()
+                && !b.two_sync_everywhere()
+                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
+            {
+                self.start_window(b);
+            }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();
             }
             self.replayed
                 .store(true, std::sync::atomic::Ordering::Release);
+            // S6.25 (F): every replayed namespace is handed to the committed feed, which grants and probes it on its
+            // next pass, so an undelivered event no PUT will note again is delivered with no new commit
+            if let Some(feed) = self.committed.as_ref() {
+                feed.scan_idle(&scopes);
+            }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
@@ -1047,6 +1096,32 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
         });
     if spawned.is_err() {
         tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
+    }
+}
+
+/// S6.25 (F): the committed feed's live view for its idle namespaces' grants: this storage instance's own admission
+/// and the namespace's current values, read as a `Dispatch`'s view is (`ExecReads::recovery_live`, no bucket).
+/// `admitted` is the host's own admitted-now probe (SEAM-13 INV-ID-09): a view built while it answers `None` refuses
+/// every grant.
+struct BedGrantLive {
+    reads: ExecReads<SharedAuthority, SharedBedSource>,
+    local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
+}
+
+impl super::outbox_scan::GrantLive for BedGrantLive {
+    fn local(&self) -> LocalService {
+        self.local
+    }
+
+    fn live(&self, scope: NamespaceScope) -> super::outbox_scan::LiveFuture<'_> {
+        Box::pin(async move {
+            self.reads
+                .recovery_live(self.local, &*self.admitted, scope, &[])
+                .await
+                .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
     }
 }
 
@@ -2235,7 +2310,7 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
-                    _ => self.delete_bucket(&md_scope, *bucket),
+                    _ => self.delete_bucket(&md_scope, &scope, *bucket),
                 };
             }
         };
@@ -2567,7 +2642,21 @@ impl SessionExec {
     /// start's crash replay finished (`MD_AUTHORITY_UNAVAILABLE`) and while an answered PUT of the bucket is still being
     /// published in the background (`MD_BUCKET_NOT_EMPTY`), and otherwise holds the bucket's early places closed until
     /// CP-019's transaction has ended, so no answered PUT is ever left in a deleted bucket.
-    fn delete_bucket(&self, md_scope: &MetadataScope, bucket: BucketId) -> proto::ResponseEnvelope {
+    fn delete_bucket(
+        &self,
+        md_scope: &MetadataScope,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+    ) -> proto::ResponseEnvelope {
+        // q90 Q3: another node's answered PUTs of the bucket are published first (its window passed this arrival)
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::cross_node_barrier(ack, scope, bucket)
+        {
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let _fence = match super::bench_ack::delete_bucket_gate(
             self.host.bench.as_ref(),
             self.host
@@ -2590,11 +2679,16 @@ impl SessionExec {
             bucket,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(delete_bucket(self.host.meta.authority(), &req))
-        {
+        // q90 Q3 (review M2): the delete's own transaction locks the other nodes' window rows and refuses while one
+        // lists the bucket, so no PUT another node answers after the barrier above lands in a bucket this deletes
+        let others = self.host.bench.as_deref().and_then(|ack| {
+            super::bench_ack::fence_nodes(ack, self.host.source.source().holder_nodes())
+        });
+        match self.host.rt.block_on(delete_bucket_fenced(
+            self.host.meta.authority(),
+            &req,
+            others.as_deref().unwrap_or(&[]),
+        )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
@@ -3636,7 +3730,7 @@ impl SessionExec {
         // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
         #[cfg(feature = "bed-config-source")]
         if let Some(ack) = self.host.bench.as_deref()
-            && !super::bench_ack::read_barrier(ack, target, bucket)
+            && !super::bench_ack::read_barrier(ack, target, bucket, &scope)
         {
             tracing::warn!(
                 "BENCH CEILING: a read waited out the read barrier; refused as unavailable"

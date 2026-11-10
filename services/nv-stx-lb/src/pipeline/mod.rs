@@ -257,6 +257,10 @@ pub(crate) struct Probe {
     pub(crate) facts_missing: std::sync::atomic::AtomicUsize,
     /// `from_s3` built an authority.
     pub(crate) authorities: std::sync::atomic::AtomicUsize,
+    /// DeleteObjects entries in flight now, and the most at once (#1855: a serial handler peaks at 1).
+    pub(crate) entries_live: std::sync::atomic::AtomicUsize,
+    /// See `entries_live`.
+    pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
