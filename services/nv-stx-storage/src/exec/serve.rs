@@ -37,7 +37,7 @@ use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -604,8 +604,8 @@ impl ExecHost {
     ) -> Self {
         tracing::warn!(
             only_listed_buckets = buckets.is_some(),
-            "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
@@ -927,11 +927,10 @@ impl DataSink for ExecHost {
             );
             // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
             // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread
+            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
+            // the others' (`starts_window`)
             if let Some(b) = self.bench.as_ref()
-                && b.object_meta()
-                && !b.two_sync_everywhere()
-                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
+                && super::bench_ack::starts_window(b, self.source.source().holder_count())
             {
                 self.start_window(b);
             }
@@ -2721,12 +2720,21 @@ impl SessionExec {
             document,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(put_bucket_policy(self.host.meta.authority(), &req))
-        {
-            Ok(_) => {
+        let authority = self.host.meta.authority();
+        let outcome = self.host.rt.block_on(async {
+            let CommitOutcome::Committed { commit_ts } = put_bucket_policy(authority, &req).await?;
+            // SEAM-05 OD-IO-05: G2 option 2, the change is answered only after every publication this process started
+            // before its commit has ended, so none that read the old document commits after the answer
+            authority
+                .drain_writers_before(commit_ts, md_scope.deadline())
+                .await?;
+            // option (A): PUTs answered under the old policy publish in the background, after their answer, where the
+            // drain above cannot see them; the change is answered only once they have finished
+            super::bench_ack::policy_drain(self.host.bench.as_deref(), bucket, md_scope.deadline())
+                .await
+        });
+        match outcome {
+            Ok(()) => {
                 tracing::info!("exec: bucket policy committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
@@ -2744,7 +2752,12 @@ impl SessionExec {
             }
             Err(e) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                if e.effect() == Effect::Committed {
+                    // SEAM-05 OD-IO-05: committed and in effect, but its G2 drain did not finish by the deadline
+                    tracing::warn!(status = status.name(), code = %e.code(), "exec: bucket policy committed; its drain is incomplete");
+                } else {
+                    tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                }
                 failure(status, &e)
             }
         }
@@ -3743,8 +3756,11 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
-                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. A bucket the
-                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
+                // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
+                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
+                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
+                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -3755,7 +3771,7 @@ impl SessionExec {
                 match super::put_admit::then_put(
                     &*gate,
                     package,
-                    list.as_deref().map(|l| (l, meta.authority())),
+                    package.map(|_| (list.as_deref(), meta.authority())),
                     |f| rt.block_on(f),
                     &ctx,
                     t,

@@ -1,0 +1,1 @@
+{"scope":"system","outcome":"refused","code":"MGT_FIELD_INVALID","path":"sinks","basis":"S7: at most 16 sinks per document [PROPOSED]; 17 well-formed sinks are refused as a whole"}

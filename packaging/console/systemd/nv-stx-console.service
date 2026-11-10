@@ -1,0 +1,58 @@
+# nv-stx console package: /usr/lib/systemd/system/nv-stx-console.service (SEAM-19 §3.2, §3.5; WP-D3-29 task 8).
+# The production console on the off-card mgmt-host, x86_64 Linux (SEAM-19 OD-DEP-16, operator decision D29 (4)).
+# Every comment sits on its own line: systemd reads a "#" only at the start of a line, so a trailing comment would
+# become part of the value.
+# Installed disabled (90-nv-stx-console.preset). Before the first start the operator applies the two fragments under
+# /usr/lib/nv-stx/console/share/ and runs `nv-stx-console init` as nvstx-console (packaging/README.md). Directive set
+# qualified per OS in M0 (OD-DEP-23).
+[Unit]
+Description=nv-stx console (headless console backend)
+Documentation=file:/usr/lib/nv-stx/console/share/
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# the console never calls sd_notify: no Type=notify, no watchdog
+Type=simple
+User=nvstx-console
+Group=nvstx-console
+Slice=nvstx-mgmt.slice
+# console.api (SEAM-12 0x0050, port 443) on loopback with the default --name; the operator sets the real address and
+# --name in an /etc drop-in that clears and replaces ExecStart (packaging/README.md)
+ExecStart=/usr/lib/nv-stx/console/bin/nv-stx-console serve --state-dir /var/lib/nv-stx/console --listen 127.0.0.1:443
+Restart=on-failure
+RestartSec=2s
+# usage, unavailable, store or key store missing or damaged: explicit failure, no loop
+RestartPreventExitStatus=64 69 78
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+UMask=0077
+# the console store and key store; init creates the same directory 0700
+StateDirectory=nv-stx/console
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+# console.api binds 443 as a non-root account, as nv-stx-lb and nv-stx-frontend do (SEAM-19 §3.5)
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# the key store holds the device-management CA key: no core dump
+LimitCORE=0
+# IPv4/IPv6 packet and byte counters of the unit (SEAM-19 §3.5, INV-DEP-67)
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

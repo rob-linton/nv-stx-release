@@ -100,10 +100,10 @@ impl Cbe for ReprTag {
         w.u16(self.version);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
-        // SEAM-02 INV-DM-15: code 0x0000 is invalid in every family
+        // SEAM-02 INV-DM-15: code 0x0000 is invalid in every family; decoding it is `MissingRepresentation` (§3.11)
         let code = r.u16()?;
         if code == 0 {
-            return Err(DomainError::UnknownRepresentation { code: 0 });
+            return Err(DomainError::MissingRepresentation);
         }
         Ok(Self {
             code,

@@ -10,19 +10,32 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-// P3a of the product data path: built in every build. A product build has the product identity (`[identity.store]`) but
-// no SEAM-06 trusted time yet (P8), so it starts no acceptor: `serve` refuses the store (78, OD-LK-25) and keeps D9-1a's
-// accept-and-close otherwise
+// P3a of the product data path: built in every build. A product build checks the product identity (`[identity.store]`)
+// at start (P9, `product_start`) but starts no acceptor yet (P3b): it keeps D9-1a's accept-and-close
 #[cfg_attr(
     not(feature = "bed-file-identity"),
-    allow(dead_code, reason = "a product start runs no acceptor until P8")
+    allow(dead_code, reason = "a product start runs no acceptor until P3b")
 )]
 mod acceptor;
+// S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
+mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
+// S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
+// `product_start`) for the pools' rows and P5b's product META host
+#[cfg(feature = "provider-cp-019")]
+mod catalog_source;
 mod config;
 mod engines;
+// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
+// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+#[cfg(feature = "provider-cp-019")]
+#[allow(dead_code, reason = "served by the product acceptor at P8")]
+mod product_meta;
+// P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
+#[cfg(feature = "first-tenant")]
+mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
@@ -31,7 +44,7 @@ mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
-// pool rows are the bed's registration source, the P6 catalog's (a stub that refuses until q88) the product's
+// pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
@@ -43,9 +56,16 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
-// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
-// wired with the extension host's worker pool, unit-tested here
-#[allow(dead_code, reason = "wired with the worker pool")]
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule,
+// and the systemd worker launcher; wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
+// extension host's worker pool later
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "wired by [dev_worker] slot_uid in dev-worker builds"
+    )
+)]
 mod workers;
 
 use std::process::ExitCode;
@@ -263,13 +283,24 @@ mod bed_config_source_feature_is_bed_only {
         // bench ceiling `bench-ack-before-publish`, each itself a bed feature built on it; and no other entry names
         // either of those, so none of the three reaches a release set (the bench one: `bench_ack_feature_is_never_in_a_
         // release_set` below)
-        const BUILT_ON_IT: [&str; 2] = ["dev-gate", "bench-ack-before-publish"];
+        // `dev-worker` (WP-D1-07 task 2 t2b) is built on `dev-gate`, so it is bed only too, and no entry names it
+        const BUILT_ON_IT: [&str; 3] = ["dev-gate", "bench-ack-before-publish", "dev-worker"];
         for (k, v) in &f {
             if k != "bed-config-source" && !BUILT_ON_IT.contains(&k.as_str()) {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
                 assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
+            assert!(!v.contains("\"dev-worker\""), "{k} = {v}");
         }
+        let dev_worker = f
+            .iter()
+            .find(|(k, _)| k == "dev-worker")
+            .unwrap_or_else(|| panic!("harness: no dev-worker entry: {f:?}"));
+        assert!(
+            dev_worker.1.contains("\"dev-gate\""),
+            "dev-worker is bed only: {}",
+            dev_worker.1
+        );
         let dev_gate = f
             .iter()
             .find(|(k, _)| k == "dev-gate")
