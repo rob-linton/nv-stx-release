@@ -6,7 +6,7 @@
 
 use core::net::SocketAddr;
 
-use nv_stx_types::topology::DeploymentRole;
+use nv_stx_types::topology::{DeploymentRole, ServiceRole};
 
 use crate::plane::NetworkPlane;
 
@@ -22,6 +22,28 @@ pub fn listener(id: ListenerId) -> Option<&'static ListenerSpec> {
 #[must_use]
 pub fn listener_by_name(name: &str) -> Option<&'static ListenerSpec> {
     LISTENERS.iter().find(|l| l.name == name)
+}
+
+/// The one template component a socket path may carry: the process's own role token (SEAM-19 §3.7
+/// `supervisor/<role>/supervisor.sock`).
+pub const ROLE_PLACEHOLDER: &str = "<role>";
+
+/// The `<role>` token of a role service, as SEAM-19 §3.7 and §3.9 name its directories (`supervisor/lb/`, ...);
+/// `None` for a role that is no role service (§3.3 0x0005: nv-stx-lb, nv-stx-storage, nv-stx-kms).
+#[must_use]
+pub fn role_service_token(role: ServiceRole) -> Option<&'static str> {
+    match role {
+        ServiceRole::Lb => Some("lb"),
+        ServiceRole::Storage => Some("storage"),
+        ServiceRole::Kms => Some("kms"),
+        ServiceRole::Agent
+        | ServiceRole::Console
+        | ServiceRole::Verifier
+        | ServiceRole::PluginWorker
+        | ServiceRole::MetadataTikv
+        | ServiceRole::MetadataPd
+        | ServiceRole::Frontend => None,
+    }
 }
 
 /// A listener's registry ID (`u16`, append-only; retired IDs stay reserved).
@@ -54,6 +76,10 @@ pub enum ServiceKind {
     Console,
     /// nv-stx-verifier.
     Verifier,
+    /// Each role service (nv-stx-lb, nv-stx-storage, nv-stx-kms) binds its own instance of the row, at the row's
+    /// per-role socket path (`<role>`, resolved by the unix `Binder` from the process's own role), for example 0x0005
+    /// `svc.supervisor` (§3.3, OD-NET-21 (1a)).
+    RoleService,
     /// The extension host.
     ExtensionHost,
     /// A provider process unit, `nv-stx-provider@<instance>`.
@@ -140,6 +166,8 @@ pub enum EnableCondition {
     ProfileSelected(&'static str),
     /// A telemetry assignment is installed.
     AssignmentInstalled,
+    /// A role service is installed on the node (0x0005 `svc.supervisor`, one per installed role).
+    RoleServiceInstalled,
     /// Reserved.
     Reserved,
 }
@@ -174,7 +202,9 @@ pub struct ListenerSpec {
     pub transport: ListenerTransport,
     /// The default TCP/UDP port.
     pub default_port: Option<u16>,
-    /// The default socket path, relative to the SEAM-19 runtime directory.
+    /// The default socket path, relative to the SEAM-19 runtime directory. A [`ServiceKind::RoleService`] row's path
+    /// may carry the component [`ROLE_PLACEHOLDER`], which only `bind::bind_unix_seqpacket` resolves, from the
+    /// process's own role.
     pub default_socket: Option<&'static str>,
     /// The local socket's permission bits (§3.3.1, 0.8), for example `0o660`; `None` for an IP listener and for a
     /// `Local` row whose mode §3.3.1 does not state yet, which `bind::bind_unix` refuses (fail closed).
