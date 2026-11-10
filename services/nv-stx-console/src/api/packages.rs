@@ -131,6 +131,7 @@ impl Packages {
                 uploads,
                 cache,
                 inner: Mutex::new(Inner::default()),
+                cache_lock: Mutex::new(()),
             });
         }
         let keep: HashSet<String> = store
