@@ -398,6 +398,58 @@ requested by SEAM-18 0.10 §13).
   `dep.core.enabled` event as built (it was 1, which is `unrouted`; `ACTION_CORE_ENABLE`,
   `services/nv-stx-agent/src/mgmt/core_audit.rs`, with a test that pins it). The next free code is 25.
 
+  [PROPOSED] (SEAM-17 owner rulings, lane nv-stx3, 9-10 November 2026; as built on main) **The register past 24.**
+  These are the codes main's code writes in field 10 `action` (constants cited; the four agent rows are also
+  `audit_code`s in `route-registry.v1.json`):
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 25 | `system.plugin_installations.create` | `POST /v1/system/plugin-installations` (agent; `mgmt/installations.rs` `ACTION_PLUGIN_INSTALLATION`). See the note below the table |
+  | 25 | `console.administrators.role_change` | console: `POST /v1/system/console-administrators` with a role and `PATCH …/{principal_id}` (`con.admin.role_changed` 0x000B000E; console `api/audit.rs` `ACTION_ADMINISTRATORS_ROLE_CHANGE`) |
+  | 28 | `console.trust.update` | console: `PUT /v1/system/trust`, the console's own trust policy in its store (interim string kind `con.trust.changed` on the `0xC00C` path; `api/trust.rs` `AUDIT_TRUST_CHANGED_ACTION`) |
+  | 29 | `console.device_groups.change` | console: `/v1/system/device-groups` create, rename and delete (`con.device_group.changed` 0x000B0012; `api/groups.rs`) |
+  | 34 | `console.package_sources.change` | console: `/v1/system/package-sources` create, update and delete (`con.source.changed` 0x000B0013; `api/sources.rs`) |
+  | 36 | `console.package_cache.evict` | console: `DELETE /v1/system/package-cache/{digest}` (interim `con.package.evicted` on the `0xC00C` path; `api/cache_evict.rs`) |
+  | 37 | the console's package import (operation name owed) | console: an import under `/v1/system/plugin-packages` that reached the dial step (interim `con.package.imported` on the `0xC00C` path; `api/import.rs` `AUDIT_PACKAGE_IMPORTED_ACTION`) |
+  | 38 | `local.recovery.policy.update` | `POST /local/v1/recovery/policy` (agent.mgmt.local; `mgmt/claim_audit.rs`) |
+  | 39 | `system.accounts.create` | `POST /v1/system/accounts` (`mgt.account.created`; `mgmt/accounts.rs`) |
+  | 40 | `system.accounts.disable` | `POST /v1/system/accounts/{principal_id}/disable` (`mgt.account.disabled`; `mgmt/accounts.rs`) |
+  | 55 | `recovery.sessions.create` | `POST /v1/recovery/sessions` (`recovery/login.rs` `ACTION_RECOVERY_SESSION_CREATE`) |
+  | 56 | `system.device_authorizations.create` | console: `POST /v1/system/device-authorizations` (anonymous; only a create the pre-authentication budget admitted) |
+  | 57 | `system.device_authorizations.approve` | console: `POST /v1/system/device-authorizations/{dz}/approve` |
+  | 58 | `system.device_authorizations.deny` | console: `POST /v1/system/device-authorizations/{dz}/deny` |
+  | 59 | `system.device_authorizations.redeem` | console: `POST /v1/system/device-authorizations/{dz}/redeem` (anonymous) |
+  | 60 | `system.registered_devices.update` | console: `PATCH /v1/system/registered-devices/{device_id}` |
+  | 61 | `system.deployment_jobs.create` | console: `POST /v1/system/deployment-jobs` |
+  | 62 | `dev.sessions.create` | PDK console: `POST /dev/v1/sessions` |
+  | 63 | `dev.sessions.stop` | `POST /dev/v1/sessions/{ds}/stop` |
+  | 64 | `dev.sessions.os_actions.create` | `POST /dev/v1/sessions/{ds}/os-actions` |
+  | 65 | `dev.sessions.builds.create` | `POST /dev/v1/sessions/{ds}/builds` |
+  | 66 | `dev.sessions.builds.cancel` | `POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` |
+  | 67 | `dev.sessions.artifacts.create` | `POST /dev/v1/sessions/{ds}/artifacts` |
+  | 68 | `dev.sessions.bundles.create` | `POST /dev/v1/sessions/{ds}/bundles` |
+  | 69 | `dev.sessions.core_bootstraps.create` | `POST /dev/v1/sessions/{ds}/core-bootstraps` |
+  | 70 | `console.store.recover` | none: the console store's recovery after a reboot under an earlier boot's poison marker (`con.store.recovered`), system-originated like 19 and 22 |
+
+  Codes 56-70 name console write routes that had no registered operation name, so the names were assigned, not
+  copied. They are path-derived in the style of 21 and 23, and a route nested under `/dev/v1/sessions/{ds}/` keeps
+  `sessions` in its name. They were ruled as 40-54 on 9 November 2026 and renumbered to 56-70 on 10 November before
+  merge, because 39 and 40 went to `system.accounts.*` and 55 to `recovery.sessions.create` (console `api/audit.rs`
+  `ACTION_DEVICE_AUTHORIZATIONS_CREATE` ff.). Code 70 has no route: SEAM-18's codec refuses `action` 0 except on a
+  `.denied` kind with `action_zero = "pre-parse-denial"`, so a system-originated event takes a code with route `none`.
+  The SEAM-18 kinds these codes go with are SEAM-18 §3.6's console C1 rows.
+
+  A code the console shares with the card registry names the same operation. The console's `PUT /v1/system/trust`
+  (28) changes the console's own trust policy in its store, and the card's (11, `system.trust.update`) changes the
+  card's journal: they are two operations with two codes.
+
+  Finding (main as built): 25 is written by both the agent's `system.plugin_installations.create` and the console's
+  `console.administrators.role_change`. Records of the two are told apart by kind (`ext.installation.*`
+  0x00080004-0x00080006 against `con.admin.role_changed`). The owner ruling of 10 November 2026 keeps 25 for the
+  console and moves `system.plugin_installations.create` to 73; that move is not on main yet, and its row lands with
+  the code. No code on main writes 26, 27, 30-33, 35 or 41-54. Codes from 71 up are assigned to open PRs (lanes
+  nv-stx3 and nv-stx4) and land here when their code merges.
+
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
 `/v1/system/upgrades`, `/v1/system/enrollment-claims`, `/v1/system/console-bindings`, `/local/v1/` are
@@ -2709,8 +2761,14 @@ adapter use the same operations (ADMIN §9.5 L338; MVP §20 L1532-L1534; CPD §6
 `services/nv-stx-console/src/api/dev.rs`). Only a `pdk` console serves these; any other role answers the concealed 404.
 - **Planned rows** (SEAM-17 owner ruling, nv-stx3, 10 November 2026). A planned `/dev/v1` row answers an
   authenticated PDK administrator `unsupported_feature` (INV-MGT-34). The concealed 404 is only for an unknown path
-  or another principal's (or an unknown) session ID. Not yet as built: main's console routes only the served rows
-  (`api/actions.rs`), so a planned row still gets the unknown path's concealed 404 until the console follow-up lands.
+  or another principal's (or an unknown) session ID. As built (#1798): every operation that
+  `nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` is a planned row (`api/dev.rs` `planned_rows`, read once
+  from the document), and the console router answers it 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`) after the
+  session (401), action (403) and owner (concealed 404) checks (`api.rs`, the INV-MGT-34 site). An unknown path stays
+  the concealed 404, and the retired `D/debug-sessions` family is unknown, not planned. `D/faults`
+  (create/list/detail/remove, stage `DEV-1`) stays a planned 501 row until its executor slice: a records-only
+  `D/faults` would be a silent no-op (SEAM-17/SEAM-23 owner ruling, nv-stx3 with nv-stx4, 11 November 2026). No
+  console store family is allocated for faults (`0xC018` decodes as unknown, console test `tests/dev.rs`).
 - **`D/os-actions`** (served, `api/dev.rs` `os_actions`): `POST` records one SSH/OS action the tooling reports in the
   session, `inspect` or `restart` of a discovered unit on one of the session's pinned cards (another card is
   `CON_TARGET_MISMATCH`); `GET` lists the session's records. The bodies are SEAM-23 §3.20.4 `OsActionRecord`s

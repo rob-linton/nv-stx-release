@@ -2455,6 +2455,30 @@ or a secret.
 
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-23 INV-CON-48:** the card records the actual algorithms in `con.binding.activated` (not in 0x8021, which has no key for them; key 24 is a later row).
 
+[PROPOSED] (#1710, which folds #1709, #1721, #1727 and #1734, lanes nv-stx4 and nv-stx3; nv-stx3's rulings as
+SEAM-23 owner, 9-10 November 2026) **The console's C1 records as built.** The kinds, details and codes are SEAM-18
+§3.6's "Console C1 kinds as built" and SEAM-17 §3.2's; this lists what writes them
+(`services/nv-stx-console/src/api/enroll.rs`, `api/jobs.rs`, `api/dev.rs`, `store.rs`):
+- **Enrollment.** The device-authorization create (only one the pre-authentication budget admitted, INV-CON-35; a
+  budget refusal stays a metric), approve, deny and redeem write `con.enrollment.requested`, `approved`, `denied` and
+  `redeemed`. The actor is anonymous on create and redeem; the target is the card. A repeat redeem with a valid proof
+  re-delivers the stored credential (INV-CON-06) and writes `redeemed` with `delivery` 2.
+- **Enrollment refusals that write state.** An approve whose `expected_fingerprint` does not match is counted and
+  writes `con.enrollment.mismatch`. The transition to Expired (TTL passed, third mismatch, third `slow_down`) writes
+  `con.enrollment.expired` from the route that observes it, in the same batch as the state; a later look at an
+  authorization already Expired writes nothing. Polls answered `pending` or `slow_down` write no record and are counted
+  by `nvstx_console_enrollment_polls_total{answer}` (SEAM-18 §3.12).
+- **Registry and jobs.** The registered-device `PATCH` writes `con.device.updated` (changed fields 1 labels, 2 groups,
+  3 delegated_actions). A recorded deployment job writes `con.job.created` (job kind 1 stage, 2 core_upgrade).
+- **Development sessions.** The create writes `con.dev_session.created`. Stop, OS actions, builds, build cancels,
+  artifacts, bundles and core bootstraps write `con.dev_session.operation`. `D/runs` (#1601, family `0xC017`) writes
+  no C1 record on main yet.
+- **Recovery.** The store's open after a reboot under an earlier boot's `POISONED` marker writes `con.store.recovered`
+  first, in its own batch, before the marker is removed.
+- **Common rules.** Every record is in the batch of the state it records, before the answer. None carries a user code,
+  `device_code`, secret, payload or path. Trust-policy changes, cache evictions and imports still write their interim
+  string kinds through the `0xC00C` family (SEAM-18 §3.6).
+
 ### 3.26 Tunables and proposed defaults
 
 All values [PROPOSED]; owners of shared values in brackets. Shared keys keep their owner's exact name; this seam's
