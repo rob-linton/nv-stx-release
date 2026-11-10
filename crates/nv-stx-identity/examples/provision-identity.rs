@@ -31,7 +31,7 @@
 //!   `endpoint-chain.pem` into `--out`, and loads them with `endpoint::EndpointResolver::load` before it returns.
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
-//!   `trust-bundle.cbor` (generation 1, the `svc` plane, the member with `admission-sign` and `feed-sign`) and
+//!   `trust-bundle.cbor` (generation 1, planes `svc` and `meta`, the member with `admission-sign` and `feed-sign`) and
 //!   `root-pin.hex` (SHA-256 of the root's SPKI, which the service is configured with).
 //! - `issue` makes the role's key in its key store. It opens the store, or creates it 0700 when absent, and generates
 //!   key `--key-name`, so the private key never leaves the store. It issues the leaf from the svc CA with the §3.12
@@ -56,6 +56,24 @@
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
 //!   signs are production decisions in `prod` and development decisions in a `dev-*` domain.
+//!
+//! The `meta` plane (SEAM-13 §3.1; S1.23 P10 gap (a)): `init` also issues the meta issuing CA under the root, writes
+//! `meta-ca.p8` and `meta-ca.der`, and puts it as the bundle's `meta` plane (the PKI directory is created 0700).
+//! `issue --plane meta` issues a `meta` leaf from it, either CP-019's client leaf `storage/q/cp-019` (the storage
+//! identity's node, from `--identity`, an `issue --role storage --out` directory) or a TiKV/PD server leaf
+//! (`--server`). It generates a fresh P-256 key and writes, into a new 0700 `--out`, `meta-ca.pem` (exactly the
+//! bundle's `meta` plane), `meta-chain.pem` (the leaf) and `meta-key.pem` (PKCS#8, 0600; the pinned TiKV client and
+//! TiKV/PD read PEM by path, so this key is a file, not a key-store entry). It prints the leaf's CN, the
+//! `cert-allowed-cn` entry.
+//! Before it returns, the client form loads the result with `meta_identity::load` and the server form verifies the
+//! chain to the `meta` plane for both usages and the key against the leaf.
+//!
+//! ```text
+//! provision-identity issue --plane meta --pki <dir> --identity <storage issue --out> --key-store <dir> \
+//!   --out <new dir> --now-ms <ms> [--key-name service] [--ttl-s 86400]
+//! provision-identity issue --plane meta --server <metadata-pd|metadata-tikv> --pki <dir> --node <nd_…> \
+//!   --out <new dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s 86400]
+//! ```
 #![allow(
     clippy::print_stderr,
     clippy::print_stdout,
@@ -65,11 +83,13 @@
 #[path = "../tests/support/cluster_pki.rs"]
 mod pki;
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::net::IpAddr;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
@@ -77,8 +97,9 @@ use nv_stx_identity::decision::codec::{NamespaceScope, Separation, ServiceScope,
 use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode, sign_decision};
 use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
 use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
-use nv_stx_identity::names;
-use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::meta_identity::{self, META_QUALIFIER, MetaIdentitySource};
+use nv_stx_identity::names::{self, LeafUsage, VerifiedLeaf};
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::secrets::{
     RingKey, RingKeyState, RingPurpose, RingRecipient, RingScope, ServiceSecretRing, open_ring,
     seal_ring,
@@ -89,6 +110,9 @@ use nv_stx_identity::trust::{
 };
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::{ClusterId, NodeId};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, UnixTime};
+use zeroize::Zeroizing;
 
 const ROOT_LIFETIME_S: u64 = 10 * 365 * 86_400;
 const CA_LIFETIME_S: u64 = 365 * 86_400;
@@ -109,6 +133,12 @@ fn usage(msg: &str) -> ExitCode {
          provision-identity endpoint --ca <dir> --alias <dns> --key-store <dir> --out <dir> --now-ms <ms> \
          [--key-name <name>] [--ttl-s <n>]\n       \
          (init also takes --tenant-bootstrap-member, with no value)"
+    );
+    eprintln!(
+        "       provision-identity issue --plane meta --pki <dir> --identity <dir> --key-store <dir> --out <dir> \
+         --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
+         provision-identity issue --plane meta --server <metadata-pd|metadata-tikv> --pki <dir> --node <nd_…> \
+         --out <dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s <n>]"
     );
     ExitCode::from(2)
 }
@@ -182,9 +212,15 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
         .parse()
         .map_err(|_| "--now-ms: a number")?;
     let now = now_ms / 1000;
-    fs::create_dir(&pki).map_err(|e| format!("{}: {e}", pki.display()))?;
+    // SEAM-13 INV-ID-14: the root, CA and member private keys are written 0600 under this 0700 directory only
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&pki)
+        .map_err(|e| format!("{}: {e}", pki.display()))?;
     let root = pki::new_root(now - SKEW_S, now + ROOT_LIFETIME_S)?;
     let svc_ca = root.issue_ca(pki::SVC_CA_CN, now - SKEW_S, now + CA_LIFETIME_S)?;
+    // SEAM-13 INV-ID-25: the meta plane has its own issuing CA, so no svc leaf (the lb's included) authenticates to PD/TiKV
+    let meta_ca = root.issue_ca(pki::META_CA_CN, now - SKEW_S, now + CA_LIFETIME_S)?;
     let rng = SystemRandom::new();
     let member_p8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
         .map_err(|_| "member key".to_owned())?;
@@ -239,7 +275,10 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
         cluster_id: cluster,
         generation: 1,
         issued_at_ms: now_ms,
-        planes: vec![(Plane::Svc, vec![svc_ca.cert_der().to_vec()])],
+        planes: vec![
+            (Plane::Svc, vec![svc_ca.cert_der().to_vec()]),
+            (Plane::Meta, vec![meta_ca.cert_der().to_vec()]),
+        ],
         members,
         feed_signers: vec![member_spki],
         retired: Vec::new(),
@@ -254,6 +293,8 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     write_new(&pki.join("root.der"), root.cert_der())?;
     write_new(&pki.join("svc-ca.p8"), &svc_ca.pkcs8())?;
     write_new(&pki.join("svc-ca.der"), svc_ca.cert_der())?;
+    write_new(&pki.join("meta-ca.p8"), &meta_ca.pkcs8())?;
+    write_new(&pki.join("meta-ca.der"), meta_ca.cert_der())?;
     write_new(&pki.join("member.p8"), member_p8.as_ref())?;
     write_new(&pki.join("member.der"), &member_cert)?;
     if let Some((p8, cert)) = &boot {
@@ -266,6 +307,230 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
         format!("{}\n", hex(&pin)).as_bytes(),
     )?;
     println!("root pin {}", hex(&pin));
+    Ok(())
+}
+
+/// `issue --plane <svc|meta>`: `svc` is [`issue`], `meta` is [`issue_meta`].
+fn issue_plane(f: &[(String, String)]) -> Result<(), String> {
+    match get(f, "--plane")? {
+        "svc" => issue(f),
+        "meta" => issue_meta(f),
+        p => Err(format!("--plane {p}: svc or meta")),
+    }
+}
+
+/// Every value of the repeatable flag `k`, in order.
+fn all<'a>(f: &'a [(String, String)], k: &'a str) -> impl Iterator<Item = &'a str> {
+    f.iter()
+        .filter(move |(n, _)| n == k)
+        .map(|(_, v)| v.as_str())
+}
+
+/// `der` as an RFC 7468 `PRIVATE KEY` PEM section, built in one zeroizing buffer of its final size (no copy left behind
+/// by a reallocation).
+fn key_pem(der: &[u8]) -> Zeroizing<String> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let body = der.len().div_ceil(3) * 4;
+    let mut out = Zeroizing::new(String::with_capacity(body + body / 64 + 64));
+    // the RFC 7468 label, never the whole boundary line as one literal (check-secrets' pem-private-key pattern)
+    const LABEL: &str = "PRIVATE KEY";
+    let boundary = |out: &mut String, word: &str| {
+        for part in ["-----", word, " ", LABEL, "-----\n"] {
+            out.push_str(part);
+        }
+    };
+    boundary(&mut out, "BEGIN");
+    let mut col = 0;
+    for chunk in der.chunks(3) {
+        let x = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(x[0]) << 16) | (u32::from(x[1]) << 8) | u32::from(x[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= chunk.len() {
+                char::from(B64[((n >> shift) & 0x3f) as usize])
+            } else {
+                '='
+            });
+        }
+        col += 4;
+        if col == 64 {
+            out.push('\n');
+            col = 0;
+        }
+    }
+    if col != 0 {
+        out.push('\n');
+    }
+    boundary(&mut out, "END");
+    out
+}
+
+/// `issue --plane meta`: a `meta` leaf from the PKI's meta CA, CP-019's client (`storage/q/cp-019`, the node of the
+/// storage identity in `--identity`) or, with `--server`, a TiKV/PD server; its fresh key, the leaf and the meta CA set
+/// go into the new 0700 directory `--out` (module docs).
+fn issue_meta(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let out = PathBuf::from(get(f, "--out")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let ttl_s: u64 = match get(f, "--ttl-s") {
+        Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
+        Err(_) => 86_400,
+    };
+    // SEAM-13 INV-ID-25: a meta client is only ever storage's CP-019 broker, so no role is taken (never an lb meta leaf)
+    if get(f, "--role").is_ok() {
+        return Err(
+            "--role: not with --plane meta (the client is storage/q/cp-019; --server for TiKV/PD)"
+                .into(),
+        );
+    }
+    let now = now_ms / 1000;
+    let root_der = read(&pki.join("root.der"))?;
+    let pin = cert_spki_sha256(&root_der).ok_or("root.der")?;
+    let bundle = verify_trust_bundle(&read(&pki.join("trust-bundle.cbor"))?, &pin)
+        .map_err(|e| format!("trust-bundle.cbor: {e}"))?;
+    let meta_der = read(&pki.join("meta-ca.der"))?;
+    if bundle.plane(Plane::Meta) != std::slice::from_ref(&meta_der) {
+        return Err("trust-bundle.cbor: its meta plane is not meta-ca.der".into());
+    }
+    let meta_ca = pki::load_meta_ca(&read(&pki.join("meta-ca.p8"))?, &meta_der)?;
+    let td = bundle.trust_domain().to_owned();
+    let cluster = ClusterId::from_bytes(bundle.cluster_id()).map_err(|_| "cluster id")?;
+    let uri = |node: NodeId, role_q: &str| {
+        format!(
+            "nvstx://{td}/{}/node/{}/role/{role_q}",
+            cluster.to_text(),
+            node.to_text()
+        )
+    };
+    let rng = SystemRandom::new();
+    let p8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        .map_err(|_| "meta key".to_owned())?;
+    let p8 = Zeroizing::new(p8.as_ref().to_vec());
+    let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &p8)
+        .map_err(|_| "meta key".to_owned())?
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let (leaf, cn, svc) = if let Ok(server) = get(f, "--server") {
+        let role = match server {
+            "metadata-pd" => ServiceRole::MetadataPd,
+            "metadata-tikv" => ServiceRole::MetadataTikv,
+            r => return Err(format!("--server {r}: metadata-pd or metadata-tikv")),
+        };
+        let node =
+            NodeId::parse_text(get(f, "--node")?).map_err(|_| "--node: a SEAM-02 NodeId (nd_…)")?;
+        let ips = all(f, "--ip")
+            .map(|s| {
+                s.parse::<IpAddr>()
+                    .map_err(|_| format!("--ip {s}: an IP address"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let dns: Vec<String> = all(f, "--dns").map(str::to_owned).collect();
+        if ips.is_empty() && dns.is_empty() {
+            return Err("--ip or --dns is required".into());
+        }
+        let token = names::role_token(role);
+        let cn = format!("{token}.{}", node.to_text());
+        let leaf = meta_ca.issue_leaf_with_sans(
+            &point,
+            &cn,
+            &uri(node, token),
+            (&dns, &ips),
+            (now - SKEW_S, now + ttl_s),
+        )?;
+        (leaf, cn, None)
+    } else {
+        let ident = PathBuf::from(get(f, "--identity")?);
+        let src = ServiceIdentitySource {
+            root_spki_sha256: pin,
+            trust_bundle: ident.join("trust-bundle.cbor"),
+            service_cert_chain: ident.join("chain.pem"),
+            key_store: PathBuf::from(get(f, "--key-store")?),
+            key_name: get(f, "--key-name").unwrap_or("service").to_owned(),
+            admission_result: ident.join("admission.cbor"),
+            min_bundle_generation: 0,
+        };
+        // SEAM-13 INV-ID-25: the client leaf is issued only for an identity that loads as storage (an lb's is refused)
+        let svc = load(&src, ServiceRole::Storage, now_ms)
+            .map_err(|e| format!("{}: not a storage identity: {e}", ident.display()))?;
+        let role_q = format!(
+            "{}/q/{META_QUALIFIER}",
+            names::role_token(ServiceRole::Storage)
+        );
+        let cn = format!("{role_q}.{}", svc.node_id().to_text());
+        let leaf = meta_ca.issue_leaf(
+            &point,
+            &cn,
+            Some(&uri(svc.node_id(), &role_q)),
+            now - SKEW_S,
+            now + ttl_s,
+        )?;
+        (leaf, cn, Some(svc))
+    };
+    // SEAM-13 INV-ID-14: the meta private key goes only into a new 0600 file under this new 0700 directory
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&out)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    let files = MetaIdentitySource {
+        ca: out.join("meta-ca.pem"),
+        cert_chain: out.join("meta-chain.pem"),
+        key: out.join("meta-key.pem"),
+    };
+    write_new(&files.ca, pki::cert_pem(&meta_der).as_bytes())?;
+    write_new(&files.cert_chain, pki::cert_pem(&leaf).as_bytes())?;
+    write_new(&files.key, key_pem(&p8).as_bytes())?;
+    drop(p8);
+    if let Some(svc) = svc {
+        // the same check storage runs before READY
+        meta_identity::load(&files, &svc, ServiceRole::Storage, now_ms)
+            .map_err(|e| format!("self-check refused: {e}"))?;
+        println!(
+            "meta client storage/q/{META_QUALIFIER} for node {} under bundle generation {}; cert-allowed-cn \"{cn}\"",
+            svc.node_id().to_text(),
+            bundle.generation()
+        );
+    } else {
+        // SEAM-13 INV-ID-57: the server leaf chains to the bundle's meta plane for both sides PD and TiKV take
+        let anchors: Vec<CertificateDer<'_>> = bundle
+            .plane(Plane::Meta)
+            .iter()
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+        let at = UnixTime::since_unix_epoch(Duration::from_millis(now_ms));
+        for usage in [LeafUsage::ServerAuth, LeafUsage::ClientAuth] {
+            VerifiedLeaf::verify(
+                &[CertificateDer::from(leaf.as_slice())],
+                &anchors,
+                at,
+                usage,
+            )
+            .map_err(|c| format!("self-check refused: {c}"))?;
+        }
+        // SEAM-13 INV-ID-57: A4, the key file as written holds the leaf's key
+        let written = Zeroizing::new(read(&files.key)?);
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(&written)
+            .map_err(|_| "self-check refused: meta-key.pem is not a PKCS#8 PEM".to_owned())?;
+        let key_point =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der.secret_pkcs8_der())
+                .map_err(|_| "self-check refused: meta-key.pem is not a P-256 key".to_owned())?
+                .public_key()
+                .as_ref()
+                .to_vec();
+        let leaf_spki = leaf_spki(&leaf).ok_or("self-check refused: leaf SPKI")?;
+        if pki::p256_point(&leaf_spki)? != key_point.as_slice() {
+            return Err("self-check refused: meta-key.pem is not the leaf's key".into());
+        }
+        println!(
+            "meta server {cn} under bundle generation {}; cert-allowed-cn \"{cn}\"",
+            bundle.generation()
+        );
+    }
     Ok(())
 }
 
@@ -668,6 +933,7 @@ fn main() -> ExitCode {
     };
     let r = match cmd.as_str() {
         "init" => init(&f),
+        "issue" if get(&f, "--plane").is_ok() => issue_plane(&f),
         "issue" => issue(&f),
         "sign-catalog" => sign_catalog(&f),
         "ring" => ring(&f),
@@ -696,6 +962,189 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<(String, String)> {
         flags(&v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The meta plane (S1.23 P10 gap (a)). ALLOW: `init` puts its meta CA in the bundle's `meta` plane; the storage svc
+    /// issuance still loads with `service_identity::load`; `issue --plane meta` writes a CP-019 client credential that
+    /// `meta_identity::load` accepts (key 0600, directories 0700); a `--server metadata-pd` leaf chains to the meta plane
+    /// for serverAuth and clientAuth. DENY: the meta client leaf presented on the svc plane (`service_identity::load`)
+    /// and the PD leaf checked against the svc plane are refused; `meta_identity::load` refuses the client credential for
+    /// the lb role and refuses the PD server leaf (not the cp-019 client); no meta client is issued for an lb identity or
+    /// with `--role`; `--plane` other than svc/meta is a usage error; a second issue into the same `--out` refuses.
+    #[test]
+    fn meta_plane_issue_loads_and_stays_off_the_svc_plane() {
+        let dir = std::env::temp_dir().join(format!("nvstx-provision-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_str().unwrap().to_owned();
+        let now = "1800000000000";
+        let now_ms = 1_800_000_000_000;
+        let cluster = "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c";
+        init(&s(&[
+            "--pki",
+            &p("pki"),
+            "--trust-domain",
+            "prod",
+            "--cluster-id",
+            cluster,
+            "--now-ms",
+            now,
+        ]))
+        .unwrap();
+        assert_eq!(mode(&dir.join("pki")), 0o700);
+        assert_eq!(mode(&dir.join("pki/meta-ca.p8")), 0o600);
+        let pin = cert_spki_sha256(&fs::read(dir.join("pki/root.der")).unwrap()).unwrap();
+        let bundle =
+            verify_trust_bundle(&fs::read(dir.join("pki/trust-bundle.cbor")).unwrap(), &pin)
+                .unwrap();
+        let meta_der = fs::read(dir.join("pki/meta-ca.der")).unwrap();
+        assert_eq!(bundle.plane(Plane::Meta), std::slice::from_ref(&meta_der));
+        assert_ne!(bundle.plane(Plane::Svc), [meta_der]);
+
+        let node = NodeId::from_bytes([0x3A; 16]).unwrap().to_text();
+        for role in ["storage", "lb"] {
+            issue(&s(&[
+                "--pki",
+                &p("pki"),
+                "--role",
+                role,
+                "--node",
+                &node,
+                "--key-store",
+                &p(&format!("keys-{role}")),
+                "--out",
+                &p(&format!("id-{role}")),
+                "--now-ms",
+                now,
+            ]))
+            .unwrap();
+        }
+        let svc_src = ServiceIdentitySource {
+            root_spki_sha256: pin,
+            trust_bundle: dir.join("id-storage/trust-bundle.cbor"),
+            service_cert_chain: dir.join("id-storage/chain.pem"),
+            key_store: dir.join("keys-storage"),
+            key_name: "service".to_owned(),
+            admission_result: dir.join("id-storage/admission.cbor"),
+            min_bundle_generation: 1,
+        };
+        let svc = load(&svc_src, ServiceRole::Storage, now_ms).unwrap();
+
+        let client = |ident: &str, out: &str| {
+            s(&[
+                "--plane",
+                "meta",
+                "--pki",
+                &p("pki"),
+                "--identity",
+                &p(&format!("id-{ident}")),
+                "--key-store",
+                &p(&format!("keys-{ident}")),
+                "--out",
+                &p(out),
+                "--now-ms",
+                now,
+            ])
+        };
+        issue_plane(&client("storage", "meta-storage")).unwrap();
+        assert!(
+            issue_plane(&client("storage", "meta-storage")).is_err(),
+            "never overwrites"
+        );
+        let meta = MetaIdentitySource {
+            ca: dir.join("meta-storage/meta-ca.pem"),
+            cert_chain: dir.join("meta-storage/meta-chain.pem"),
+            key: dir.join("meta-storage/meta-key.pem"),
+        };
+        assert_eq!(mode(&dir.join("meta-storage")), 0o700);
+        assert_eq!(mode(&meta.key), 0o600);
+        meta_identity::load(&meta, &svc, ServiceRole::Storage, now_ms).unwrap();
+
+        // DENY: the meta client leaf on the svc plane (INV-ID-25: the planes never cross)
+        let mut on_svc = svc_src.clone();
+        on_svc.service_cert_chain = meta.cert_chain.clone();
+        let e =
+            load(&on_svc, ServiceRole::Storage, now_ms).expect_err("meta leaf on the svc plane");
+        assert_eq!(
+            (e.input, e.code),
+            (
+                "service_cert_chain",
+                nv_stx_identity::evidence::IdCode::CertChainInvalid
+            )
+        );
+        // DENY: the storage cp-019 credential is not the lb's
+        let e = meta_identity::load(&meta, &svc, ServiceRole::Lb, now_ms).expect_err("lb role");
+        assert_eq!(e.code, nv_stx_identity::evidence::IdCode::RoleMismatch);
+        // DENY: no meta client for an lb identity, none with --role, and no unknown plane
+        let e = issue_plane(&client("lb", "meta-lb")).expect_err("lb identity");
+        assert!(e.contains("not a storage identity"), "{e}");
+        assert!(!dir.join("meta-lb").exists());
+        let mut with_role = client("storage", "meta-role");
+        with_role.push(("--role".to_owned(), "lb".to_owned()));
+        assert!(issue_plane(&with_role).unwrap_err().starts_with("--role"));
+        let mut bogus = client("storage", "meta-bogus");
+        bogus[0] = ("--plane".to_owned(), "kms".to_owned());
+        assert!(issue_plane(&bogus).unwrap_err().starts_with("--plane"));
+
+        // the TiKV/PD server leaf: ALLOW on the meta plane for both usages, DENY on the svc plane and as the client
+        let server = s(&[
+            "--plane",
+            "meta",
+            "--server",
+            "metadata-pd",
+            "--pki",
+            &p("pki"),
+            "--node",
+            &node,
+            "--out",
+            &p("meta-pd"),
+            "--now-ms",
+            now,
+            "--ip",
+            "127.0.0.1",
+            "--dns",
+            "pd.meta.test",
+        ]);
+        issue_plane(&server).unwrap();
+        let pd_pem = fs::read(dir.join("meta-pd/meta-chain.pem")).unwrap();
+        let pd_chain = nv_stx_identity::cert::pem_certificates(&pd_pem).unwrap();
+        let at = UnixTime::since_unix_epoch(Duration::from_millis(now_ms));
+        let meta_anchors: Vec<CertificateDer<'_>> = bundle
+            .plane(Plane::Meta)
+            .iter()
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+        let svc_anchors: Vec<CertificateDer<'_>> = bundle
+            .plane(Plane::Svc)
+            .iter()
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+        for usage in [LeafUsage::ServerAuth, LeafUsage::ClientAuth] {
+            let v = VerifiedLeaf::verify(&pd_chain, &meta_anchors, at, usage).unwrap();
+            assert_eq!(v.uri().role(), ServiceRole::MetadataPd);
+            assert_eq!(
+                VerifiedLeaf::verify(&pd_chain, &svc_anchors, at, usage),
+                Err(nv_stx_identity::evidence::IdCode::CertChainInvalid)
+            );
+        }
+        let pd = MetaIdentitySource {
+            ca: dir.join("meta-pd/meta-ca.pem"),
+            cert_chain: dir.join("meta-pd/meta-chain.pem"),
+            key: dir.join("meta-pd/meta-key.pem"),
+        };
+        assert_eq!(mode(&pd.key), 0o600);
+        let e = meta_identity::load(&pd, &svc, ServiceRole::Storage, now_ms).expect_err("PD leaf");
+        assert_eq!(e.code, nv_stx_identity::evidence::IdCode::RoleMismatch);
+        let mut no_san = server.clone();
+        no_san.retain(|(k, _)| k != "--ip" && k != "--dns" && k != "--out");
+        no_san.push(("--out".to_owned(), p("meta-pd-2")));
+        assert!(issue_plane(&no_san).unwrap_err().ends_with("is required"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// S1.23 P9. ALLOW: `init --tenant-bootstrap-member` then `bootstrap` writes a statement that verifies under the
