@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nv-stx.invalid/schemas/telemetry/footprint-report.v1.schema.json",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.46",
+  "x-nv-stx-seam-version": "1.0",
   "title": "nv-stx core footprint report v1 (SEAM-19 §3.23 FootprintReport; shared with SEAM-18 §3.30)",
   "description": "The agent's own measurement of nvstx-core.slice over one interval, as serialized by services/nv-stx-agent/src/footprint (serde, Serialize only). Members appear in the SEAM-19 §3.23 sketch order (core_version, core_artifact, platform, state, interval, then the fourteen measured fields); JSON Schema cannot express order, so readers must not depend on it. Every measured field is SEAM-17 §3.11.1's Measured<u64> form: a measurement or an explicit unavailable with a reason, never a 0 standing in for a missing source (SEAM-19 §3.23, SEAM-17 INV-MGT-44). u64 values are canonical decimal strings (SEAM-17's u64 rule), including the interval's monotonic milliseconds, which count from a process-local origin and compare only within one agent process. wall_quality is a report label only, never a SEAM-26 clock-quality observation. v1 has no limits or active_peaks member; they arrive with role units and a preset in force as footprint-report.v2, and v1 refuses unknown members.",
   "type": "object",

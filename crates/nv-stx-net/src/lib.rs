@@ -18,4 +18,4 @@ pub mod registry;
 pub mod tls;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-12-network-topology.md`).
-pub const SEAM_VERSION: &str = "0.10";
+pub const SEAM_VERSION: &str = "1.0";

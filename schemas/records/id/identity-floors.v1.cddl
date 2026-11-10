@@ -1,5 +1,5 @@
 ; x-nv-stx-seam: SEAM-13
-; x-nv-stx-seam-version: 0.32
+; x-nv-stx-seam-version: 1.0
 ;
 ; SEAM-13 §3.3 `IdentityFloors`: the payload of SEAM-19 host-journal record 0x8013 (critical), payload_version 1
 ; (0.26). One SEAM-02 §3.16b `nvstx-dcbor-v1` map with uint keys, decoded strictly: an unknown key, a missing required

@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-21"
-x-nv-stx-seam-version = "0.3"
+x-nv-stx-seam-version = "1.0"
 
 # SEAM-21 admission-quotas codes, domain 0x15 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)). PARTIAL DOMAIN.
 # Meanings: the SEAM-21 §6.1 table; kind and retry: SEAM-20 §3.6's ADM rows (`overloaded`, `backoff`), which match

@@ -9,7 +9,7 @@
  * its directory on the include path (native/include here, the SDK's include directory elsewhere), so this file can
  * be copied out of this repository unchanged.
  * x-nv-stx-seam: SEAM-16
- * x-nv-stx-seam-version: 0.23
+ * x-nv-stx-seam-version: 1.0
  */
 #ifndef NVSTX_EXT_PROVIDER_ABI_V1_H
 #define NVSTX_EXT_PROVIDER_ABI_V1_H
