@@ -57,13 +57,21 @@ fn after_install(loaded: Loaded) -> Facts {
 
 /// Journals a production-verified `core` and `plugin` and their staged trees under `d` (through a plain host).
 fn stage(d: &Path) {
+    stage_these(
+        d,
+        &[
+            (core(), ArtifactKind::Core, CORE_MANIFEST),
+            (plugin(), ArtifactKind::Plugin, PLUGIN_MANIFEST),
+        ],
+    );
+}
+
+/// Journals each production-verified `(digest, kind, manifest)` and its staged tree under `d`.
+fn stage_these(d: &Path, these: &[(ArtifactDigest, ArtifactKind, &[u8])]) {
     let h = host(d, card_facts());
     let p = h.packages.as_ref().unwrap();
     let mut journal = p.journal.lock().unwrap();
-    for (digest, kind) in [
-        (core(), ArtifactKind::Core),
-        (plugin(), ArtifactKind::Plugin),
-    ] {
+    for (digest, kind) in these.iter().map(|(d, k, _)| (*d, *k)) {
         let rec = StagedArtifactRecord {
             artifact: digest.0,
             kind,
@@ -94,7 +102,7 @@ fn stage(d: &Path) {
             .unwrap();
     }
     drop(journal);
-    for (digest, m) in [(core(), CORE_MANIFEST), (plugin(), PLUGIN_MANIFEST)] {
+    for (digest, m) in these.iter().map(|(d, _, m)| (*d, *m)) {
         let staged_dir = d.join("packages/staged");
         fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
         staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
@@ -103,6 +111,14 @@ fn stage(d: &Path) {
 
 /// A claim host over `d` whose packages store takes the upgrade facts `s` and queues into `d/queue`.
 fn upgrade_host(d: &Path, s: Facts) -> Arc<ClaimHost> {
+    upgrade_host_with(d, Arc::new(s))
+}
+
+/// [`upgrade_host`] with any upgrade sources.
+fn upgrade_host_with(
+    d: &Path,
+    s: Arc<dyn crate::upgrade::reconcile::UpgradeSources>,
+) -> Arc<ClaimHost> {
     let store = Arc::new(Mutex::new(
         Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
     ));
@@ -121,7 +137,7 @@ fn upgrade_host(d: &Path, s: Facts) -> Arc<ClaimHost> {
         Arc::clone(&j),
     )
     .unwrap()
-    .with_upgrade_sources(Arc::new(s), d.join("queue"));
+    .with_upgrade_sources(s, d.join("queue"));
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -760,4 +776,74 @@ fn the_upgrade_routes_over_the_channel_need_core_upgrade() {
     assert_eq!(again.http_status, 202);
     assert_eq!(ch_body(&again), ch_body(&r));
     assert_eq!(queued(&d.0), 1);
+}
+
+/// WP-D1-03 task 1, end to end on real inputs (not a test double): a full core manifest targeting the card, staged
+/// and journalled under a temp root, planned and started through the routes over the card's own sources
+/// (`CardSources`: the store's admitted platform facts, the kept manifest, the host journal, `statvfs` of the packages
+/// directory; systemd reports every role slice inactive). ALLOW: the plan passes all six checks (201) and the start
+/// queues the updater's request (202). DENY: on the same inputs with a role slice running, the plan fails closed
+/// (`drain`) and queues nothing.
+#[test]
+fn a_plan_on_the_cards_real_sources_passes_and_its_start_queues_the_request() {
+    use crate::upgrade::sources::tests::{Systemd, card_sources, core_manifest};
+    let manifest = core_manifest("aarch64-unknown-linux-gnu", &"00".repeat(32), 4096);
+    let digest = ArtifactDigest(sha256(&manifest));
+    let sources = |d: &Path, sd| {
+        Arc::new(card_sources(
+            card_facts(),
+            d.join("packages/staged"),
+            d.join("packages"),
+            sd,
+        ))
+    };
+    // ALLOW
+    let d = tmp("upgrade-card-sources");
+    stage_these(&d.0, &[(digest, ArtifactKind::Core, &manifest)]);
+    let h = upgrade_host_with(&d.0, sources(&d.0, Systemd::State("inactive")));
+    let (_, admin) = tokens(&h);
+    let (s, _, b) = post(
+        &h,
+        &admin,
+        UPGRADES_PATH,
+        KEY,
+        &plan_body(&digest, "0", Some("0")),
+    );
+    assert_eq!(s, 201, "{b}");
+    assert!(
+        json(&b)["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["result"] == "pass"),
+        "{b}"
+    );
+    let id = json(&b)["upgrade_id"].as_str().unwrap().to_owned();
+    let (s, _, b) = post(
+        &h,
+        &admin,
+        &format!("{UPGRADES_PATH}/{id}/start"),
+        START_KEY,
+        b"",
+    );
+    assert_eq!(
+        (s, json(&b)["state"].as_str()),
+        (202, Some("started")),
+        "{b}"
+    );
+    assert_eq!(queued(&d.0), 1);
+    // DENY: a running role slice fails the plan closed
+    let d = tmp("upgrade-card-sources-busy");
+    stage_these(&d.0, &[(digest, ArtifactKind::Core, &manifest)]);
+    let h = upgrade_host_with(&d.0, sources(&d.0, Systemd::State("active")));
+    let (_, admin) = tokens(&h);
+    let (s, _, b) = post(
+        &h,
+        &admin,
+        UPGRADES_PATH,
+        KEY,
+        &plan_body(&digest, "0", Some("0")),
+    );
+    assert!(s >= 400, "{s} {b}");
+    assert_eq!(queued(&d.0), 0);
 }

@@ -33,6 +33,7 @@ pub mod error;
 pub mod extension;
 pub mod json;
 pub mod manifest;
+pub mod pinned;
 pub mod tar;
 pub mod trust;
 pub mod verify;

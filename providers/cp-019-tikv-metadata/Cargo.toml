@@ -109,6 +109,13 @@ name = "bed-seed-bucket"
 path = "examples/bed-seed-bucket/main.rs"
 required-features = ["bed-config-source"]
 
+# WP-D1-07 task 3 (2b): the bed binding seed tool (a bucket's first PluginBinding 0x80 and its head row, SEAM-03
+# §3.6.11 R22/R23), test tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-binding"
+path = "examples/bed-seed-binding/main.rs"
+required-features = ["bed-config-source"]
+
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
 # packaged (SEAM-01 INV-WS-50)
 [[example]]
@@ -139,6 +146,12 @@ required-features = ["bed-config-source"]
 [[test]]
 name = "bed_seed_binding"
 path = "tests/bed_seed_binding.rs"
+required-features = ["bed-config-source"]
+
+# WP-D1-07 task 3 (2b): the bed binding seed tool (`examples/bed-seed-binding`) end to end over the in-memory store
+[[test]]
+name = "bed_seed_binding_tool"
+path = "tests/bed_seed_binding_tool.rs"
 required-features = ["bed-config-source"]
 
 # SEAM-03 OD-MD-29: the real-TiKV scenarios include S9-S11, which stand in guard values through the sealed
