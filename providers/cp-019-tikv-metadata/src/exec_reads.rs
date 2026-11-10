@@ -32,13 +32,14 @@ use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey, ObjectHeadKey,
-    PolicyStripeKey, StripeScope,
+    PolicyStripeKey, StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
+use nv_stx_metadata::records::writer_lock::WriterLock;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
@@ -113,18 +114,33 @@ pub enum HeadOrder {
     PreTso,
 }
 
-/// [`read_exec_facts_at`] for a PUT of `key` in `bucket`: the same facts and TSO, plus the key's [`HeadOrder`] from the
-/// same snapshot, its ObjectHead primed in the facts' first batch round (one more key, no extra round trip).
+/// S6.25 slice 1 (SEAM-06 §3.9 rows 9-13): what the key's WriterLock `0x12` record says about a mutation, read in a
+/// one-sync PUT's permit view at its `T`, so a PUT the publication's `Guard::NoWriterLock` would refuse is never
+/// answered before its publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLock {
+    /// No lock record, or a `released` one ([`WriterLock::publish_refusal`] is `None`): the key admits a mutation.
+    Free,
+    /// A record the publication guard refuses, with its code (`LK_LOCK_HELD`, `LK_LOCK_ORPHANED`,
+    /// `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`), or a row that fails its read, decode or the §3.5 owner
+    /// check, with that failure's code: fail-closed, never `Free`.
+    Refuses(nv_stx_errors::ErrorCode),
+}
+
+/// [`read_exec_facts_at`] for a PUT of `key` in `bucket`: the same facts and TSO, plus the key's [`HeadOrder`] and its
+/// [`KeyLock`] from the same snapshot, its ObjectHead and WriterLock rows primed in the facts' first batch round (two
+/// more keys, no extra round trip).
 ///
 /// # Errors
-/// As [`read_exec_facts`]; the head row's own failures are answered [`HeadOrder::PreTso`], never an error.
+/// As [`read_exec_facts`]; the head row's own failures are answered [`HeadOrder::PreTso`] and the lock row's
+/// [`KeyLock::Refuses`], never an error.
 pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
     store: &S,
     stand_ins: &G,
     scope: &NamespaceScope,
     bucket: BucketId,
     key: &ObjectKey,
-) -> Result<(ExecFacts, Option<u64>, HeadOrder), MdError> {
+) -> Result<(ExecFacts, Option<u64>, HeadOrder, KeyLock), MdError> {
     let mut snap = store.snapshot().await?;
     let ts = snap.read_ts();
     let mut snap = Prefetch::new(&mut snap);
@@ -134,10 +150,15 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
         key: key.clone(),
     }
     .encode_in(scope)?;
+    let lock_key = WriterLockKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
     prime_view(
         &mut snap,
         scope,
-        vec![bucket_key, head_key.clone()],
+        vec![bucket_key, head_key.clone(), lock_key.clone()],
         stand_ins.namespace_authority(scope).is_some(),
         &[],
     )
@@ -153,7 +174,17 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
             HeadOrder::PreTso
         }
     };
-    Ok((facts, ts, order))
+    // SEAM-06 INV-LK-47: the lock row is read at the PUT's T like the head (the §3.5 owner check included); any failure,
+    // and any record the publication guard refuses, is Refuses: the PUT is never answered before its publication
+    let lock = match read_record::<WriterLock, _>(&mut snap, lock_key).await {
+        Ok(None) => KeyLock::Free,
+        Ok(Some(l)) => l.publish_refusal().map_or(KeyLock::Free, KeyLock::Refuses),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a PUT's writer-lock row does not read; the key is treated as locked");
+            KeyLock::Refuses(e.code())
+        }
+    };
+    Ok((facts, ts, order, lock))
 }
 
 /// q87 MP1 (one-sync UploadPart on one node): what a part's early answer needs of its upload, read in its view's

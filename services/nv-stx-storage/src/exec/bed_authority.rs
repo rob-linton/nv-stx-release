@@ -17,8 +17,9 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, HeadOrder, ObjectPrime, PartUploadFacts, exec_facts_of, read_exec_facts,
-    read_exec_facts_at, read_exec_facts_held, read_part_facts_at, read_put_facts_at,
+    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, PartUploadFacts, exec_facts_of,
+    read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_part_facts_at,
+    read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -101,8 +102,9 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         ))
     }
 
-    /// [`Self::view_at`] for a one-sync PUT of `key` (S6.23 A2): also the key's head stamp source, read in the same
-    /// snapshot at the PUT's `T` (`HeadOrder::PreTso` when nothing was read: fail-closed).
+    /// [`Self::view_at`] for a one-sync PUT of `key` (S6.23 A2): also the key's head stamp source and (S6.25 slice 1)
+    /// its writer-lock state, both read in the same snapshot at the PUT's `T` (`HeadOrder::PreTso` and
+    /// `KeyLock::Refuses` when nothing was read: fail-closed).
     ///
     /// # Errors
     /// As [`Self::view`].
@@ -113,16 +115,17 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         scope: NamespaceScope,
         bucket: BucketId,
         key: &nv_stx_types::name::ObjectKey,
-    ) -> Result<(ExecView, Option<u64>, HeadOrder), ReadFailed> {
+    ) -> Result<(ExecView, Option<u64>, HeadOrder, KeyLock), ReadFailed> {
         // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
         if !peer.authorizes(&scope.namespace) {
             return Ok((
                 ExecView::empty(scope, peer, peer_admission),
                 None,
                 HeadOrder::PreTso,
+                KeyLock::Refuses(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
             ));
         }
-        let (facts, ts, order) =
+        let (facts, ts, order, lock) =
             read_put_facts_at(&self.store, &self.stand_ins, &scope, bucket, key)
                 .await
                 .map_err(|e| read_failed(&e, &scope))?;
@@ -130,6 +133,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             ExecView::from_facts(scope, Some(bucket), peer, peer_admission, facts),
             ts,
             order,
+            lock,
         ))
     }
 
@@ -181,7 +185,8 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
 
     /// BENCH ARM (A) crash replay ONLY: the live view one namespace's replay mints under (`super::bench_replay`): the
     /// namespace's current values and the context of each of `buckets` it owns (absent when not this namespace's or
-    /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's own admission (`local`).
+    /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's admission as `admitted`
+    /// verifies it now (`None` refuses every mint).
     ///
     /// # Errors
     /// `ReadFailed` when a read fails (the replay fails closed).
@@ -189,11 +194,14 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     pub(crate) async fn recovery_live(
         &self,
         local: nv_stx_kernel::authority::LocalService,
+        admitted: &dyn super::bench_replay::AdmittedNow,
         scope: NamespaceScope,
         buckets: &[BucketId],
     ) -> Result<super::bench_replay::RecoveryLive, ReadFailed> {
         let mut live = super::bench_replay::RecoveryLive {
             local,
+            // SEAM-13 INV-ID-09: re-verified for every view built, never cached
+            admission: admitted.admitted_now(),
             scope,
             namespace: None,
             buckets: std::collections::HashMap::new(),

@@ -4035,14 +4035,14 @@ mod put_admit_gate {
         fn a_listed_bucket_s_put_goes_through_put_admit_and_a_refusing_provider_refuses_it() {
             let (mem, ctx, g) = (stored("gated-bucket"), put_ctx(), deny());
             assert_eq!(
-                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                block_on(admit(&g, None, Some(&list()), &mem, &ctx, &target(true))),
                 Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
             );
             assert_eq!(calls(&g), 1);
             // and a provider that lets it through admits it
             let ok = fixed(Ok(GateOutcome::Continue));
             assert_eq!(
-                block_on(admit(&ok, None, &list(), &mem, &ctx, &target(true))),
+                block_on(admit(&ok, None, Some(&list()), &mem, &ctx, &target(true))),
                 Ok(())
             );
             assert_eq!(calls(&ok), 1);
@@ -4054,7 +4054,7 @@ mod put_admit_gate {
             let l = list();
             for _ in 0..2 {
                 assert_eq!(
-                    block_on(admit(&g, None, &l, &mem, &ctx, &target(true))),
+                    block_on(admit(&g, None, Some(&l), &mem, &ctx, &target(true))),
                     Ok(())
                 );
             }
@@ -4069,7 +4069,7 @@ mod put_admit_gate {
                 block_on(admit(
                     &g,
                     None,
-                    &list(),
+                    Some(&list()),
                     &Mem::default(),
                     &ctx,
                     &target(true)
@@ -4082,7 +4082,7 @@ mod put_admit_gate {
                 *body = vec![0xFF; 3];
             }
             assert_eq!(
-                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                block_on(admit(&g, None, Some(&list()), &mem, &ctx, &target(true))),
                 Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
             );
             assert_eq!(calls(&g), 2);
@@ -4100,7 +4100,7 @@ mod put_admit_gate {
                 let r = crate::exec::put_admit::then_put(
                     g,
                     None,
-                    Some((&list(), mem)),
+                    Some((Some(&list()), mem)),
                     |f| block_on(f),
                     &ctx,
                     &target(true),
@@ -4122,6 +4122,194 @@ mod put_admit_gate {
             assert_eq!(then_put(&ok, &stored("gated-bucket")), (Ok(()), 1));
             assert_eq!(calls(&ok), 1);
         }
+
+        /// The release a binding pins when this process's gate serves it, and another one.
+        const DEV: [u8; 32] = [0xD1; 32];
+        const OTHER: [u8; 32] = [0x07; 32];
+
+        /// Stores `v` at `k` under the PUT's scope as committed revision 1.
+        fn store<R: Record>(mem: &Mem, k: &R::Key, v: &R) {
+            let scope = MetadataScope::from_verified(&put_ctx(), ScopePurpose::ObjectIo).unwrap();
+            let mut body = Vec::new();
+            v.encode_body(&mut body).unwrap();
+            mem.rows
+                .lock()
+                .unwrap()
+                .insert(k.encode(&scope).unwrap(), (1, body));
+        }
+
+        /// `mem` with the PUT's bucket's binding-set head row, and an active `put.admit` gate pinned to `release`.
+        fn bound(mem: Mem, release: Option<[u8; 32]>) -> Mem {
+            use nv_stx_metadata::authority::PluginBindingKey;
+            use nv_stx_metadata::records::plugin_binding::{
+                BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+            };
+            store(
+                &mem,
+                &PluginBindingKey::head(tid(BUCKET)),
+                &BindingSetHead {
+                    binding_set_generation: 1,
+                },
+            );
+            if let Some(release) = release {
+                let b = PluginBinding {
+                    binding_id: raw(0x61).to_vec(),
+                    generation: 1,
+                    bucket_id: raw(BUCKET).to_vec(),
+                    installation_id: raw(0x62).to_vec(),
+                    installation_generation: 1,
+                    release_digest: release.to_vec(),
+                    schema_digest: vec![0xCD; 32],
+                    desired_state: DesiredState::Enabled as i32,
+                    disable_mode: 0,
+                    effective_state: EffectiveState::Active as i32,
+                    reason: 0,
+                    subscriptions: vec![Subscription {
+                        hook: 1,
+                        mode: HookMode::Sync as i32,
+                        required: true,
+                        deadline_ms: 2_000,
+                    }],
+                    order: 1,
+                };
+                store(&mem, &b.self_key().unwrap().unwrap(), &b);
+            }
+            mem
+        }
+
+        /// WP-D1-07 task 3 (2b): a bucket's stored binding records decide before the list. A listed bucket whose
+        /// records bind nothing takes the empty plan; an unlisted bucket with an active gate on this release runs it;
+        /// a gate pinned to another release refuses before any provider call (SEAM-16 INV-EXT-39).
+        #[test]
+        fn the_bucket_s_binding_records_decide_before_the_list() {
+            let (ctx, l) = (put_ctx(), list());
+            let put = |g: &Fixed, mem: &Mem| {
+                block_on(admit(g, Some(DEV), Some(&l), mem, &ctx, &target(true)))
+            };
+            // the records win over the list: listed, but its head row binds nothing, so no provider call
+            let g = deny();
+            assert_eq!(put(&g, &bound(stored("gated-bucket"), None)), Ok(()));
+            assert_eq!(calls(&g), 0, "the empty plan");
+            // ALLOW the gate: unlisted, but an active binding on this release runs put.admit, and its veto stands
+            let mem = bound(stored("plain-bucket"), Some(DEV));
+            let denied = (RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED);
+            assert_eq!(put(&g, &mem), Err(denied));
+            assert_eq!(calls(&g), 1);
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(put(&ok, &mem), Ok(()));
+            // DENY: the binding pins another release: refused, and the provider is never asked
+            let missing = (RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+            let other = bound(stored("gated-bucket"), Some(OTHER));
+            assert_eq!(put(&ok, &other), Err(missing));
+            assert_eq!(calls(&ok), 1, "only the allowed PUT reached the provider");
+            // and through `then_put`, the PUT arm's path: the records' refusal answers before the arm reads its stream
+            let read = std::cell::Cell::new(0);
+            let r = crate::exec::put_admit::then_put(
+                &ok,
+                Some(DEV),
+                Some((Some(&l), &other)),
+                |f| block_on(f),
+                &ctx,
+                &target(true),
+                || read.set(read.get() + 1),
+            );
+            assert_eq!((r, read.get()), (Err(missing), 0));
+        }
+    }
+
+    /// WP-D1-07 task 2 t2b: PutObjects through the worker supervisor's gate (the `[dev_worker]` route). On a scripted
+    /// launcher whose workers apply the dataset-id rule: ALLOW a PUT with the key, DENY one without (the worker's veto,
+    /// same worker), DENY a PUT whose worker crashes (refused, never a pass) and ALLOW the next PUT on a fresh worker.
+    /// And the real `[dev_worker]` gate over an executable that does not exist refuses the PUT.
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn a_dev_worker_build_puts_through_the_supervised_worker() {
+        use nv_stx_extension::supervisor::{LiveWorker, SupervisedGate, WorkerKey, WorkerLauncher};
+        use std::sync::atomic::{AtomicI32, Ordering};
+        const DIGEST: [u8; 32] = [0x5A; 32];
+        struct W(i32);
+        impl LiveWorker for W {
+            fn digest(&self) -> [u8; 32] {
+                DIGEST
+            }
+            fn pid(&self) -> i32 {
+                self.0
+            }
+            fn gate(
+                &mut self,
+                _: HookId,
+                input: MetadataView<'_>,
+                _: Duration,
+            ) -> Result<GateOutcome, ExtError> {
+                match input
+                    .user_metadata
+                    .iter()
+                    .find(|(k, _)| *k == b"dataset-id")
+                {
+                    Some((_, v)) if *v == b"crash" => Err(ExtError::WorkerCrashed),
+                    Some(_) => Ok(GateOutcome::Continue),
+                    None => Ok(GateOutcome::Deny {
+                        reason: BoundedReason::new("dataset-id metadata is required"),
+                    }),
+                }
+            }
+            fn kill(&mut self) {}
+        }
+        struct L(AtomicI32);
+        impl WorkerLauncher for L {
+            fn launch(&self, _: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+                Ok(Box::new(W(100 + self.0.fetch_add(1, Ordering::SeqCst))))
+            }
+        }
+        let key = WorkerKey {
+            binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+            generation: 1,
+            digest: DIGEST,
+        };
+        let gate = SupervisedGate::new(L(AtomicI32::new(0)), key);
+        let ctx = put_ctx();
+        let code = |r: Result<(), (RpcStatus, nv_stx_errors::ErrorCode)>| r.map_err(|(_, c)| c);
+        assert_eq!(code(run(&gate, &ctx, &target(true))), Ok(()));
+        assert_eq!(gate.supervisor().worker_pid(), Some(100));
+        assert_eq!(
+            code(run(&gate, &ctx, &target(false))),
+            Err(nv_stx_errors::ext::EXT_HOOK_DENIED)
+        );
+        assert_eq!(
+            gate.supervisor().worker_pid(),
+            Some(100),
+            "a veto kept the worker"
+        );
+        let mut crash = target(true);
+        crash.user_metadata[0].value = b"crash".to_vec();
+        assert_eq!(
+            code(run(&gate, &ctx, &crash)),
+            Err(nv_stx_errors::ext::EXT_WORKER_CRASHED)
+        );
+        assert_eq!(
+            gate.supervisor().worker_pid(),
+            None,
+            "the crashed worker was kept"
+        );
+        assert_eq!(code(run(&gate, &ctx, &target(true))), Ok(()));
+        assert_eq!(gate.supervisor().worker_pid(), Some(101), "no fresh worker");
+        // the real constructor: nothing to execute, so no worker and the PUT is refused
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-storage-devworker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let real = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe: dir.join("absent-worker"),
+            scratch: dir.clone(),
+            release_digest: DIGEST,
+            slot: None,
+        })
+        .unwrap();
+        assert_eq!(
+            code(run(&*real, &ctx, &target(true))),
+            Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
@@ -4131,8 +4319,8 @@ mod put_admit_gate {
     fn the_put_arm_reads_its_early_windows_only_after_put_admit_continue() {
         use crate::exec::audit_sealer::run_tests::{Mem, block_on};
         use crate::exec::gate_buckets::GateBuckets;
-        // no bucket list: every PUT goes through the gate
-        let no_list = None::<(&GateBuckets, &Mem)>;
+        // no gate provider: the zero-plugin path, every PUT through `run` and no metadata read
+        let no_records = None::<(Option<&GateBuckets>, &Mem)>;
         let ctx = put_ctx();
         for (gate, want) in [
             (
@@ -4154,7 +4342,7 @@ mod put_admit_gate {
             let r = crate::exec::put_admit::then_put(
                 &gate,
                 None,
-                no_list,
+                no_records,
                 |f| block_on(f),
                 &ctx,
                 &target(false),
@@ -4168,7 +4356,7 @@ mod put_admit_gate {
         let r = crate::exec::put_admit::then_put(
             &allow,
             None,
-            no_list,
+            no_records,
             |f| block_on(f),
             &ctx,
             &target(true),

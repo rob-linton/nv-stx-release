@@ -25,6 +25,8 @@ use super::*;
 use crate::profile::{Env, parse, run as run_invocation};
 use crate::remote::process_owns;
 
+mod cache;
+
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn tmp(tag: &str) -> PathBuf {
@@ -921,6 +923,115 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+const TRUST_VIEW: &str =
+    r#"{"generation":"3","policy_class":"pre-release","policy":{"generation":3}}"#;
+
+/// ALLOW: `console trust show` GETs `S/trust` with the bearer, prints the view and its ETag. DENY: a read-only
+/// administrator's `AUZ_DENIED` is exit 4 and prints no ETag.
+#[test]
+fn trust_show_gets_the_view_and_its_etag() {
+    let f = Fixture::new("tshow");
+    let got = serve_script(&f.l, &f.cfg, vec![(200, TRUST_VIEW), (403, DENIED)]);
+    let (code, out, err) = f.call(&f.pin, &["console", "trust", "show"]);
+    assert_eq!(code, 0, "{err}");
+    let head = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        head.starts_with("GET /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{head}"
+    );
+    assert_eq!(out, format!("{TRUST_VIEW}\n"));
+    assert!(err.contains("etag: \"3\"\n"), "{err}");
+    let (code, _, err) = f.call(&f.pin, &["console", "trust", "show"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(!err.contains("etag:"), "{err}");
+    let _ = got.recv().unwrap();
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// ALLOW: `console trust set --file --if-match` PUTs exactly the file's bytes with `If-Match: "<generation>"`. DENY: a
+/// missing option, a quoted or non-decimal generation, a directory, and `--file`/`--if-match` on another verb are usage
+/// errors before any connection; the console's refusal is its problem's exit, never 0.
+#[test]
+fn trust_set_puts_the_file_with_the_generation_as_if_match() {
+    let f = Fixture::new("tset");
+    let file = f.d.join("policy.json");
+    let bytes = br#"{"schema":"nv-stx.trust-policy.v1","generation":4}"#;
+    std::fs::write(&file, bytes).unwrap();
+    let path = file.to_str().unwrap();
+    let got = serve_script(&f.l, &f.cfg, vec![(200, TRUST_VIEW), (403, DENIED)]);
+    let verb = ["console", "trust", "set", "--file", path, "--if-match", "3"];
+    let (code, out, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 0, "{err}");
+    let sent = got.recv().unwrap();
+    let text = String::from_utf8(sent.clone()).unwrap();
+    assert!(
+        text.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("\r\nIf-Match: \"3\"\r\n"), "{text}");
+    assert!(
+        text.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{text}"
+    );
+    assert!(
+        sent.ends_with(&[&b"\r\n\r\n"[..], &bytes[..]].concat()),
+        "{text}"
+    );
+    assert_eq!(out, format!("{TRUST_VIEW}\n"));
+    assert!(err.contains("etag: \"3\"\n"), "{err}");
+    let (code, _, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 4, "{err}");
+    let _ = got.recv().unwrap();
+    let dir = f.d.to_str().unwrap();
+    for bad in [
+        &["console", "trust", "set", "--if-match", "3"][..],
+        &["console", "trust", "set", "--file", path],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "\"3\"",
+        ],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "r3",
+        ],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "-1",
+        ],
+        &["console", "trust", "set", "--file", dir, "--if-match", "3"],
+        &["console", "trust", "show", "--file", path],
+        &["console", "trust", "show", "--if-match", "3"],
+        &["console", "devices", "list", "--file", path],
+        &["console", "trust"],
+        &["console", "trust", "set", "-", "--if-match", "3"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+mod dev_sessions;
 mod devices_set;
 
 /// Serves one connection on `l`: reads the head and its `Content-Length` body, answers `status` with `body` (no body

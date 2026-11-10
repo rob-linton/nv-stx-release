@@ -1,0 +1,839 @@
+//! `drain-queue`'s `InstallRelease` and `ActivateGeneration` verbs (SEAM-19 §3.6, §3.17 steps 2-3; S1.7 PR-1, the
+//! SEAM-19 owner's rulings Q1-Q3, Q5 and Q7 of 10 November 2026). After this module the helper is the only code path
+//! that writes `releases/` and `installations/`; `release.rs` stays their one reader.
+//!
+//! **InstallRelease** `{artifact}` (no path in the request, Q1):
+//! 1. the epoch (in `unit_control.rs`, before this module runs);
+//! 2. `packages/staged/<artifact>.manifest.json`, opened beneath `/` with no symlink in any component, a regular
+//!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider` and `plugin` are installed (Q7); `core` stays with the updater;
+//! 3. an existing `releases/<hex>` is verified against the manifest (listed files only, root-owned, exact mode, size
+//!    and SHA-256, directories 0755): a match is Executed, anything else is refused and never overwritten;
+//! 4. a stale `releases/.tmp-<hex>` is removed (descriptor walk, `unlinkat`, never following a link) and created again
+//!    0700;
+//! 5. for each manifest file in order: a plain relative path; its directories created 0755 beneath the tmp tree; the
+//!    staged file opened beneath the staged tree with no symlink in any component and `O_NONBLOCK`, a regular
+//!    `nvstx-agent` file with one link and the manifest's size; one read pass that hashes while it copies into an
+//!    `O_CREAT|O_EXCL|O_NOFOLLOW` 0600 file; the SHA-256 compared, `fsync`, then `fchown` to root and `fchmod` to the
+//!    manifest's 0444 or 0555 (the staged mode, setuid included, is never copied);
+//! 6. every directory `fsync`ed, the tmp root `fchmod`ed 0755, `renameat2(.tmp-<hex>, <hex>, RENAME_NOREPLACE)`, then
+//!    `releases/` `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree.
+//!
+//! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
+//! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
+//! 2. the staged manifest as above, which must be kind `provider` with a provider execution class (an installation
+//!    is a provider process; a plugin release is refused, SEAM-16 INV-EXT-01) and must list the instance's
+//!    `bin/<entrypoint>` (the one table `INTERIM_PROVIDER_ENTRYPOINTS`, which the reader also uses) as a 0555
+//!    entrypoint;
+//! 3. `releases/<hex>` must pass InstallRelease's step 3;
+//! 4. `installations/<instance>/` created 0755 when absent, and opened with no symlink;
+//! 5. `generation` (u64 text, root 0444; absent = 0) must equal the request's `generation`, else
+//!    `DEP_GENERATION_CONFLICT` and nothing changes. A state already at (`generation + 1`, `<hex>`) is Executed. A link
+//!    with no generation file is refused, except the one state a crashed first activation leaves: the link already at
+//!    `<hex>` and an expected generation of 0, which the re-run finishes (Q3 "a re-run after a crash is idempotent on
+//!    the identical release"). A generation file with no link is refused;
+//! 6. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, renamed over `active`,
+//!    the directory `fsync`ed;
+//! 7. then `generation` written `n + 1` through `write_atomic` (0444). Link first, generation second: a crash between
+//!    leaves the link at `n + 1` and the generation at `n`, and a re-run with the expected `n` finishes the job.
+//!
+//! Every path below `/` is opened beneath its parent's descriptor: no symlink is followed in any component (owner
+//! ruling, "writer rules"). [`InstallPorts`] carries the test-only failpoints; production uses [`NoFailpoints`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
+
+use nv_stx_config::bootstrap::interim_provider_entrypoint;
+use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
+use nv_stx_package::ArtifactDigest;
+use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
+use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
+use nv_stx_package::pinned::PinnedManifest;
+use nv_stx_package::verify::MAX_MANIFEST_BYTES;
+use rustix::fs::{
+    AtFlags, Dir, FileType, Gid, Mode, OFlags, RenameFlags, ResolveFlags, Stat, Uid, fchmod,
+    fchown, fstat, fsync, mkdirat, openat, openat2, readlinkat, renameat, renameat_with, symlinkat,
+    unlinkat,
+};
+use rustix::io::Errno;
+
+use crate::fsview;
+use crate::queue::{self, Refusal, errno};
+use crate::release::CARD_STATE;
+
+/// The agent's staged trees, relative to `/` (SEAM-19 §3.9).
+const STAGED_REL: &str = "var/lib/nv-stx/packages/staged";
+
+/// The kept manifest beside a staged tree: `<artifact text>.manifest.json` (the agent's `staged_manifest::SUFFIX`).
+const MANIFEST_SUFFIX: &str = ".manifest.json";
+
+/// The code of a staged file or manifest that is not what the agent verified.
+pub(crate) const DIGEST_MISMATCH: &str = "DEP_ARTIFACT_DIGEST_MISMATCH";
+
+/// The code of a stale expected generation (SEAM-19 §6; registered by S1.7, owner ruling Q5).
+pub(crate) const GENERATION_CONFLICT: &str = "DEP_GENERATION_CONFLICT";
+
+const ACTIVE: &str = "active";
+const ACTIVE_TMP: &str = "active.tmp";
+const GENERATION: &str = "generation";
+
+/// The largest generation file: 16 digits and a newline, with room to see an oversize one.
+const MAX_GENERATION_BYTES: u64 = 32;
+
+/// The deepest tree the verifier and the remover walk.
+const MAX_TREE_DEPTH: usize = 32;
+
+/// The copy buffer.
+const CHUNK: usize = 64 << 10;
+
+/// The owners the rules name: root (uid 0, gid 0 on a card) and the agent's uid (the staged trees' owner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owners {
+    pub(crate) root_uid: u32,
+    pub(crate) root_gid: u32,
+    pub(crate) agent_uid: u32,
+}
+
+/// Where a test may stop a run as a crash would (the writer does no cleanup when a failpoint fires).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failpoint {
+    /// InstallRelease: file `n` (manifest order, from 0) is complete in `.tmp-<hex>`.
+    AfterFile(usize),
+    /// InstallRelease: the tmp tree is complete and synced, before the rename.
+    BeforeRename,
+    /// ActivateGeneration: `active.tmp` names the new release.
+    AfterTmpLink,
+    /// ActivateGeneration: `active` was renamed, before the directory `fsync`.
+    AfterLinkRename,
+    /// ActivateGeneration: the link is durable, before `generation` is written.
+    BeforeGeneration,
+}
+
+/// The writer's ports: a failpoint hook only tests use.
+pub(crate) trait InstallPorts {
+    fn failpoint(&mut self, at: Failpoint);
+}
+
+/// Production: no failpoint fires.
+pub(crate) struct NoFailpoints;
+
+impl InstallPorts for NoFailpoints {
+    fn failpoint(&mut self, _at: Failpoint) {}
+}
+
+/// `rel` is a plain relative path: no empty, `.` or `..` component, not absolute, no NUL.
+fn plain_relative(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\0')
+        && rel
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+const fn mode_of(f: &FileEntry) -> u32 {
+    match f.mode {
+        FileMode::ReadOnly => 0o444,
+        FileMode::Executable => 0o555,
+    }
+}
+
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// `fd` is a `want` owned by `owner` and not group- or other-writable.
+fn trust(fd: &OwnedFd, what: &str, owner: u32, want: FileType) -> Result<Stat, Refusal> {
+    let st = fstat(fd).map_err(|e| errno(what, e))?;
+    if FileType::from_raw_mode(st.st_mode) != want || st.st_uid != owner || st.st_mode & 0o022 != 0
+    {
+        return Err(Refusal::refused(format!(
+            "{what} is not a {want:?} owned by uid {owner} that only its owner can write"
+        )));
+    }
+    Ok(st)
+}
+
+/// Opens the directory `name` beneath `parent` without following a symlink, and checks it.
+fn dir_at(parent: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Refusal> {
+    let fd = openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
+        Errno::NOTDIR | Errno::LOOP => Refusal::refused(format!(
+            "{name} is not a directory reached without a symlink"
+        )),
+        e => errno(name, e),
+    })?;
+    trust(&fd, name, owner, FileType::Directory)?;
+    Ok(fd)
+}
+
+/// `/var/lib/nv-stx`, every component root-owned, opened beneath its parent with no symlink.
+fn state_dir(root: &OwnedFd, o: &Owners) -> Result<OwnedFd, Refusal> {
+    trust(root, "the root directory", o.root_uid, FileType::Directory)?;
+    let mut cur: Option<OwnedFd> = None;
+    for c in CARD_STATE {
+        let next = dir_at(cur.as_ref().unwrap_or(root), c, o.root_uid)?;
+        cur = Some(next);
+    }
+    cur.ok_or_else(|| Refusal::refused("no state directory"))
+}
+
+/// A staged-side open failure: a symlink anywhere is a refusal, never followed.
+fn staged_err(what: &str, e: Errno) -> Refusal {
+    match e {
+        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
+            Refusal::refused(format!("{what} is reached through a symlink"))
+        }
+        Errno::NOENT => Refusal::refused(format!("{what} is missing")),
+        e => errno(what, e),
+    }
+}
+
+/// The resolution of every staged-side open: beneath the descriptor, no symlink in any component.
+fn beneath() -> ResolveFlags {
+    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS
+}
+
+/// `fstat` of `rel` beneath `dir` through an `O_PATH|O_NOFOLLOW` descriptor: it opens nothing `rel` names, so a FIFO
+/// or device is seen by its type before any real open.
+fn stat_beneath(dir: &OwnedFd, rel: &str) -> Result<Stat, Errno> {
+    let fd = fsview::retry_eagain(|| {
+        openat2(
+            dir,
+            rel,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            beneath(),
+        )
+    })?;
+    fstat(&fd)
+}
+
+/// A staged file is a regular file of the agent's with exactly one link.
+fn staged_ok(st: &Stat, o: &Owners, what: &str) -> Result<(), Refusal> {
+    let kind = FileType::from_raw_mode(st.st_mode);
+    if kind == FileType::Symlink {
+        return Err(Refusal::refused(format!(
+            "{what} is reached through a symlink"
+        )));
+    }
+    if kind != FileType::RegularFile {
+        return Err(Refusal::refused(format!("{what} is not a regular file")));
+    }
+    if st.st_uid != o.agent_uid {
+        return Err(Refusal::refused(format!(
+            "{what} is owned by uid {}, not the agent",
+            st.st_uid
+        )));
+    }
+    if st.st_nlink != 1 {
+        return Err(Refusal::refused(format!("{what} has more than one link")));
+    }
+    Ok(())
+}
+
+/// Opens the staged file `rel` beneath `dir` for one read (module doc, step 5).
+fn open_staged(dir: &OwnedFd, rel: &str, o: &Owners, what: &str) -> Result<File, Refusal> {
+    // SEAM-19 INV-DEP-13: no symlink in any component, and a FIFO or device is refused before it is opened
+    let st = stat_beneath(dir, rel).map_err(|e| staged_err(what, e))?;
+    staged_ok(&st, o, what)?;
+    let fd = fsview::open_file(dir, rel).map_err(|e| staged_err(what, e))?;
+    let now = fstat(&fd).map_err(|e| errno(what, e))?;
+    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) {
+        return Err(Refusal::refused(format!(
+            "{what} changed while it was opened"
+        )));
+    }
+    staged_ok(&now, o, what)?;
+    Ok(File::from(fd))
+}
+
+/// The staged directory `packages/staged/`, beneath `/` with no symlink.
+fn staged_dir(root: &OwnedFd) -> Result<OwnedFd, Refusal> {
+    fsview::open_dir(root, STAGED_REL).map_err(|e| staged_err("the staged directory", e))
+}
+
+/// The verified manifest of `artifact`, bound to it, of a kind InstallRelease installs (module doc, step 2).
+fn pinned(
+    root: &OwnedFd,
+    artifact: &ArtifactDigest,
+    o: &Owners,
+) -> Result<PinnedManifest, Refusal> {
+    let staged = staged_dir(root)?;
+    let what = "the staged manifest";
+    let f = open_staged(&staged, &format!("{artifact}{MANIFEST_SUFFIX}"), o, what)?;
+    let mut bytes = Vec::new();
+    f.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| Refusal::transient(format!("{what}: {}", e.kind())))?;
+    // SEAM-19 INV-DEP-13: the manifest is the verified one only when its bytes hash to the artifact digest
+    let m = PinnedManifest::open(&bytes, artifact)
+        .map_err(|r| Refusal::coded(r.code.as_str(), format!("{what}: {}", r.detail)))?;
+    // SEAM-19 INV-DEP-20: core goes only through the core updater; InstallRelease takes provider and plugin (Q7)
+    if !matches!(m.kind(), ArtifactKind::Provider | ArtifactKind::Plugin) {
+        return Err(Refusal::refused(format!(
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only)",
+            m.kind()
+        )));
+    }
+    Ok(m)
+}
+
+/// The tree a manifest describes: its files by path and every directory they imply.
+struct Expect<'a> {
+    files: BTreeMap<&'a str, &'a FileEntry>,
+    dirs: BTreeSet<&'a str>,
+}
+
+fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
+    let mut files = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    for f in m.files() {
+        if !plain_relative(&f.path) {
+            return Err(Refusal::refused(format!(
+                "{} is not a plain relative path",
+                f.path
+            )));
+        }
+        if files.insert(f.path.as_str(), f).is_some() {
+            return Err(Refusal::refused(format!("{} is listed twice", f.path)));
+        }
+        if let Some((parent, _)) = f.path.rsplit_once('/') {
+            dirs.extend(fsview::prefixes(parent));
+        }
+    }
+    if let Some(both) = files.keys().find(|p| dirs.contains(*p)) {
+        return Err(Refusal::refused(format!(
+            "{both} is listed as a file and implied as a directory"
+        )));
+    }
+    Ok(Expect { files, dirs })
+}
+
+/// One read pass of at most `size + 1` bytes: hashed, and copied into `dst` when given.
+fn copy_hashed(
+    src: &mut File,
+    mut dst: Option<&mut File>,
+    size: u64,
+) -> std::io::Result<(u64, Sha256Bytes)> {
+    let mut h = Hasher::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut src = src.take(size.saturating_add(1));
+    let mut n: u64 = 0;
+    loop {
+        let k = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let chunk = buf.get(..k).unwrap_or_default();
+        h.update(chunk);
+        if let Some(d) = dst.as_deref_mut() {
+            d.write_all(chunk)?;
+        }
+        n = n.saturating_add(u64::try_from(k).unwrap_or(u64::MAX));
+    }
+    Ok((n, h.finish()))
+}
+
+/// Checks the release tree `dir` against `exp`: exactly the listed files, each root-owned, one link, its exact mode,
+/// size and SHA-256; exactly the implied directories, root-owned 0755; nothing else.
+fn verify_release(dir: &OwnedFd, exp: &Expect<'_>, o: &Owners) -> Result<(), String> {
+    let st = fstat(dir).map_err(|e| format!("fstat: {e}"))?;
+    if st.st_uid != o.root_uid || st.st_gid != o.root_gid || st.st_mode & 0o7777 != 0o755 {
+        return Err("the release directory is not root 0755".into());
+    }
+    let mut seen = 0usize;
+    walk(dir, "", exp, o, 0, &mut seen)?;
+    if seen != exp.files.len() {
+        return Err(format!(
+            "{} of {} listed files are present",
+            seen,
+            exp.files.len()
+        ));
+    }
+    Ok(())
+}
+
+fn walk(
+    dir: &OwnedFd,
+    prefix: &str,
+    exp: &Expect<'_>,
+    o: &Owners,
+    depth: usize,
+    seen: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err("the tree is deeper than any manifest".into());
+    }
+    for entry in Dir::read_from(dir).map_err(|e| format!("{prefix}: {e}"))? {
+        let entry = entry.map_err(|e| format!("{prefix}: {e}"))?;
+        let raw = entry.file_name();
+        if raw == c"." || raw == c".." {
+            continue;
+        }
+        let name = raw
+            .to_str()
+            .map_err(|_| format!("{prefix}: a name that is not UTF-8"))?;
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let p = openat(
+            dir,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("{rel}: {e}"))?;
+        let st = fstat(&p).map_err(|e| format!("{rel}: {e}"))?;
+        if st.st_uid != o.root_uid || st.st_gid != o.root_gid {
+            return Err(format!("{rel} is not owned by root"));
+        }
+        let perm = st.st_mode & 0o7777;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {
+                if !exp.dirs.contains(rel.as_str()) || perm != 0o755 {
+                    return Err(format!("{rel} is not a listed 0755 directory"));
+                }
+                let d = openat(dir, name, dir_flags(), Mode::empty())
+                    .map_err(|e| format!("{rel}: {e}"))?;
+                walk(&d, &rel, exp, o, depth.saturating_add(1), seen)?;
+            }
+            FileType::RegularFile => {
+                let f = exp
+                    .files
+                    .get(rel.as_str())
+                    .ok_or_else(|| format!("{rel} is not listed"))?;
+                if perm != mode_of(f)
+                    || u64::try_from(st.st_size).ok() != Some(f.size)
+                    || st.st_nlink != 1
+                {
+                    return Err(format!("{rel} differs in mode, size or links"));
+                }
+                let fd = openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| format!("{rel}: {e}"))?;
+                let (n, d) = copy_hashed(&mut File::from(fd), None, f.size)
+                    .map_err(|e| format!("{rel}: {}", e.kind()))?;
+                if n != f.size || hex(&d) != f.sha256 {
+                    return Err(format!("{rel} differs in its bytes"));
+                }
+                *seen = seen.saturating_add(1);
+            }
+            other => return Err(format!("{rel} is a {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Removes `name` beneath `parent`: a file or symlink itself (never its target), a directory depth-first through
+/// descriptors opened `O_NOFOLLOW`. Absent is done.
+fn remove_tree(parent: &OwnedFd, name: &CStr, depth: usize) -> Result<(), Errno> {
+    match unlinkat(parent, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::ISDIR | Errno::PERM) => {}
+        Err(e) => return Err(e),
+    }
+    if depth > MAX_TREE_DEPTH {
+        return Err(Errno::LOOP);
+    }
+    let dir = openat(parent, name, dir_flags(), Mode::empty())?;
+    let mut names: Vec<CString> = Vec::new();
+    for e in Dir::read_from(&dir)? {
+        let e = e?;
+        let n = e.file_name();
+        if n != c"." && n != c".." {
+            names.push(n.to_owned());
+        }
+    }
+    for n in &names {
+        remove_tree(&dir, n, depth.saturating_add(1))?;
+    }
+    match unlinkat(parent, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_named(parent: &OwnedFd, name: &str) -> Result<(), Errno> {
+    let c = CString::new(name).map_err(|_| Errno::INVAL)?;
+    remove_tree(parent, &c, 0)
+}
+
+fn chown_root(fd: &impl std::os::fd::AsFd, o: &Owners, what: &str) -> Result<(), Refusal> {
+    fchown(
+        fd,
+        Some(Uid::from_raw(o.root_uid)),
+        Some(Gid::from_raw(o.root_gid)),
+    )
+    .map_err(|e| errno(what, e))
+}
+
+/// Creates every directory of `parent_rel` beneath `top` (0755, root), remembering each descriptor in `dirs`.
+fn ensure_dirs(
+    top: &OwnedFd,
+    parent_rel: &str,
+    dirs: &mut BTreeMap<String, OwnedFd>,
+    o: &Owners,
+) -> Result<(), Refusal> {
+    for pre in fsview::prefixes(parent_rel) {
+        if dirs.contains_key(pre) {
+            continue;
+        }
+        let fd = {
+            let (par, name) = match pre.rsplit_once('/') {
+                Some((a, b)) => (
+                    dirs.get(a)
+                        .ok_or_else(|| Refusal::refused(format!("{a} was not created")))?,
+                    b,
+                ),
+                None => (top, pre),
+            };
+            mkdirat(par, name, Mode::from_raw_mode(0o700)).map_err(|e| errno(pre, e))?;
+            openat(par, name, dir_flags(), Mode::empty()).map_err(|e| errno(pre, e))?
+        };
+        chown_root(&fd, o, pre)?;
+        fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(pre, e))?;
+        dirs.insert(pre.to_owned(), fd);
+    }
+    Ok(())
+}
+
+/// Step 5: every manifest file, copied once and hashed, into the tmp tree `top`.
+fn copy_tree(
+    root: &OwnedFd,
+    m: &PinnedManifest,
+    top: &OwnedFd,
+    o: &Owners,
+    ports: &mut dyn InstallPorts,
+) -> Result<(), Refusal> {
+    let staged = staged_dir(root)?;
+    let tree = m.digest().to_string();
+    let src_root =
+        fsview::open_dir(&staged, &tree).map_err(|e| staged_err("the staged tree", e))?;
+    let st = fstat(&src_root).map_err(|e| errno("the staged tree", e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != o.agent_uid {
+        return Err(Refusal::refused(
+            "the staged tree is not a directory of the agent's",
+        ));
+    }
+    let mut dirs: BTreeMap<String, OwnedFd> = BTreeMap::new();
+    for (i, f) in m.files().iter().enumerate() {
+        let (parent_rel, name) = match f.path.rsplit_once('/') {
+            Some((p, n)) => (Some(p), n),
+            None => (None, f.path.as_str()),
+        };
+        if let Some(p) = parent_rel {
+            ensure_dirs(top, p, &mut dirs, o)?;
+        }
+        let parent = match parent_rel {
+            Some(p) => dirs
+                .get(p)
+                .ok_or_else(|| Refusal::refused(format!("{p} was not created")))?,
+            None => top,
+        };
+        // SEAM-19 INV-DEP-13: only the manifest's files are read, each from the staged tree with no symlink followed
+        let mut src = open_staged(&src_root, &f.path, o, &format!("staged {}", f.path))?;
+        let size = src
+            .metadata()
+            .map_err(|e| Refusal::transient(format!("{}: {}", f.path, e.kind())))?
+            .len();
+        if size != f.size {
+            return Err(Refusal::coded(
+                DIGEST_MISMATCH,
+                format!("staged {} is not the size the manifest lists", f.path),
+            ));
+        }
+        let dfd = openat(
+            parent,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| errno(&f.path, e))?;
+        let mut dst = File::from(dfd);
+        let (n, digest) = copy_hashed(&mut src, Some(&mut dst), f.size)
+            .map_err(|e| Refusal::transient(format!("{}: {}", f.path, e.kind())))?;
+        // SEAM-19 INV-DEP-13: the copied bytes are the verified bytes, or nothing is installed
+        if n != f.size || hex(&digest) != f.sha256 {
+            return Err(Refusal::coded(
+                DIGEST_MISMATCH,
+                format!("staged {} does not match the verified manifest", f.path),
+            ));
+        }
+        dst.sync_all()
+            .map_err(|e| Refusal::transient(format!("{}: {}", f.path, e.kind())))?;
+        // SEAM-19 INV-DEP-36: code is root-owned and read-only; the mode is the manifest's, never the staged one
+        chown_root(&dst, o, &f.path)?;
+        fchmod(&dst, Mode::from_raw_mode(mode_of(f))).map_err(|e| errno(&f.path, e))?;
+        ports.failpoint(Failpoint::AfterFile(i));
+    }
+    for (rel, fd) in dirs.iter().rev() {
+        fsync(fd).map_err(|e| errno(rel, e))?;
+    }
+    Ok(())
+}
+
+/// InstallRelease (module doc).
+pub(crate) fn install_release(
+    root: &OwnedFd,
+    o: &Owners,
+    artifact: &ArtifactDigest,
+    ports: &mut dyn InstallPorts,
+) -> Result<String, Refusal> {
+    let m = pinned(root, artifact, o)?;
+    let exp = expect(&m)?;
+    let name = hex(&artifact.0);
+    let state = state_dir(root, o)?;
+    let releases = dir_at(&state, "releases", o.root_uid)?;
+    match openat(
+        &releases,
+        name.as_str(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(_) => {
+            // SEAM-19 INV-DEP-13: an existing release is verified and kept, never overwritten
+            let differs = |e: String| {
+                Refusal::refused(format!(
+                    "releases/{name} exists and is not the verified release ({e}); it is never overwritten"
+                ))
+            };
+            let d = openat(&releases, name.as_str(), dir_flags(), Mode::empty())
+                .map_err(|e| differs(e.to_string()))?;
+            verify_release(&d, &exp, o).map_err(differs)?;
+            return Ok(format!("release {name} is already installed"));
+        }
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(errno("the release directory", e)),
+    }
+    let tmp = format!(".tmp-{name}");
+    remove_named(&releases, &tmp).map_err(|e| errno("a stale release tmp tree", e))?;
+    mkdirat(&releases, tmp.as_str(), Mode::from_raw_mode(0o700)).map_err(|e| errno(&tmp, e))?;
+    let top =
+        openat(&releases, tmp.as_str(), dir_flags(), Mode::empty()).map_err(|e| errno(&tmp, e))?;
+    if let Err(r) = copy_tree(root, &m, &top, o, ports) {
+        // a refusal leaves nothing behind; a crash leaves the tmp tree, which the next run removes
+        let _ = remove_named(&releases, &tmp);
+        return Err(r);
+    }
+    chown_root(&top, o, &tmp)?;
+    fsync(&top).map_err(|e| errno(&tmp, e))?;
+    fchmod(&top, Mode::from_raw_mode(0o755)).map_err(|e| errno(&tmp, e))?;
+    ports.failpoint(Failpoint::BeforeRename);
+    // SEAM-19 INV-DEP-13: the release appears whole or not at all, and never replaces another
+    renameat_with(
+        &releases,
+        tmp.as_str(),
+        &releases,
+        name.as_str(),
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|e| errno("the release rename", e))?;
+    fsync(&releases).map_err(|e| errno("releases/", e))?;
+    Ok(format!(
+        "release {name} installed ({} files)",
+        exp.files.len()
+    ))
+}
+
+/// The generation file of an installation directory: `None` when absent.
+fn read_generation(dir: &OwnedFd, o: &Owners) -> Result<Option<u64>, Refusal> {
+    let what = "the generation file";
+    let st = match stat_beneath(dir, GENERATION) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(staged_err(what, e)),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || st.st_uid != o.root_uid
+        || st.st_mode & 0o022 != 0
+        || u64::try_from(st.st_size).map_or(true, |n| n > MAX_GENERATION_BYTES)
+    {
+        return Err(Refusal::refused(format!("{what} is not trusted")));
+    }
+    let fd = fsview::open_file(dir, GENERATION).map_err(|e| staged_err(what, e))?;
+    let b = fsview::read_bounded(fd, MAX_GENERATION_BYTES).map_err(|e| errno(what, e))?;
+    let text = std::str::from_utf8(&b)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n'))
+        .filter(|t| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| Refusal::refused(format!("{what} is not one decimal generation")))?;
+    let g: u64 = text
+        .parse()
+        .ok()
+        .filter(|g| *g <= MAX_GENERATION)
+        .ok_or_else(|| Refusal::refused(format!("{what} is out of range")))?;
+    Ok(Some(g))
+}
+
+/// The `active` link's target text: `None` when absent; a non-symlink or another owner is refused.
+fn read_link(dir: &OwnedFd, o: &Owners) -> Result<Option<String>, Refusal> {
+    let fd = match openat(
+        dir,
+        ACTIVE,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(errno("the active link", e)),
+    };
+    let st = fstat(&fd).map_err(|e| errno("the active link", e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Symlink || st.st_uid != o.root_uid {
+        return Err(Refusal::refused(
+            "the active entry is not a root-owned symlink",
+        ));
+    }
+    let t = readlinkat(dir, ACTIVE, Vec::new()).map_err(|e| errno("the active link", e))?;
+    t.into_string()
+        .map(Some)
+        .map_err(|_| Refusal::refused("the active target is not UTF-8"))
+}
+
+/// `installations/<instance>/`, created 0755 when absent, opened with no symlink.
+fn installation_dir(state: &OwnedFd, instance: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
+    let installs = dir_at(state, "installations", o.root_uid)?;
+    match mkdirat(&installs, instance, Mode::from_raw_mode(0o700)) {
+        Ok(()) => {
+            let fd = openat(&installs, instance, dir_flags(), Mode::empty())
+                .map_err(|e| errno(instance, e))?;
+            chown_root(&fd, o, instance)?;
+            fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(instance, e))?;
+            fsync(&installs).map_err(|e| errno("installations/", e))?;
+        }
+        Err(Errno::EXIST) => {}
+        Err(e) => return Err(errno(instance, e)),
+    }
+    // SEAM-19 INV-DEP-36: a planted symlink in place of the instance directory is refused, never followed
+    dir_at(&installs, instance, o.root_uid)
+}
+
+/// ActivateGeneration (module doc).
+pub(crate) fn activate_generation(
+    root: &OwnedFd,
+    o: &Owners,
+    instance: HostedInstance,
+    artifact: &ArtifactDigest,
+    expected: u64,
+    ports: &mut dyn InstallPorts,
+) -> Result<String, Refusal> {
+    let inst = instance.as_str();
+    let Some(entrypoint) = interim_provider_entrypoint(inst) else {
+        return Err(Refusal::refused(format!(
+            "{inst} has no entrypoint in the compiled table"
+        )));
+    };
+    let next = expected
+        .checked_add(1)
+        .filter(|n| *n <= MAX_GENERATION)
+        .ok_or_else(|| Refusal::refused("the next generation is larger than 2^53 - 1"))?;
+    let m = pinned(root, artifact, o)?;
+    // SEAM-16 INV-EXT-01: an installation is a provider process; a plugin release (a sandboxed worker) never becomes one
+    if m.kind() != ArtifactKind::Provider
+        || !matches!(
+            m.manifest().execution_class,
+            ExecutionClass::ProductServiceProvider
+                | ExecutionClass::AuthProvider
+                | ExecutionClass::IntegrationAdapter
+                | ExecutionClass::DataPathProvider
+        )
+    {
+        return Err(Refusal::refused(format!(
+            "a {:?} {:?} release is not activated as installation {inst} (provider kind and class only)",
+            m.kind(),
+            m.manifest().execution_class
+        )));
+    }
+    let bin = format!("bin/{entrypoint}");
+    // the reader admits only releases/<d>/bin/<entrypoint> as a regular file: the manifest must carry it as code
+    if !m
+        .files()
+        .iter()
+        .any(|f| f.path == bin && f.mode == FileMode::Executable)
+        || !m.entrypoints().iter().any(|e| e.path == bin)
+    {
+        return Err(Refusal::refused(format!(
+            "the release has no 0555 entrypoint {bin} for {inst}"
+        )));
+    }
+    let exp = expect(&m)?;
+    let name = hex(&artifact.0);
+    let state = state_dir(root, o)?;
+    let releases = dir_at(&state, "releases", o.root_uid)?;
+    let rel =
+        openat(&releases, name.as_str(), dir_flags(), Mode::empty()).map_err(|e| match e {
+            Errno::NOENT => Refusal::refused(format!("releases/{name} is not installed")),
+            e => Refusal::refused(format!("releases/{name} is not a directory ({e})")),
+        })?;
+    verify_release(&rel, &exp, o).map_err(|e| {
+        Refusal::refused(format!("releases/{name} is not the verified release ({e})"))
+    })?;
+    let dir = installation_dir(&state, inst, o)?;
+    let current = read_generation(&dir, o)?;
+    let link = read_link(&dir, o)?;
+    let target = format!("../../releases/{name}");
+    match (current, link.as_deref()) {
+        (Some(g), Some(t)) if g == next && t == target => {
+            return Ok(format!(
+                "{inst} generation {next} is already active at release {name}"
+            ));
+        }
+        // Q3: a link with no generation file is refused, except the state a crashed first activation leaves
+        (None, Some(t)) if !(expected == 0 && t == target) => {
+            return Err(Refusal::refused(format!(
+                "installations/{inst}/active exists without its generation file"
+            )));
+        }
+        (Some(_), None) => {
+            return Err(Refusal::refused(format!(
+                "installations/{inst}/generation exists without its active link"
+            )));
+        }
+        _ => {}
+    }
+    let cur = current.unwrap_or(0);
+    // SEAM-19 INV-DEP-42: the expected generation is compared before anything changes
+    if cur != expected {
+        return Err(Refusal::coded(
+            GENERATION_CONFLICT,
+            format!("expected generation {expected}, but {inst} is at generation {cur}"),
+        ));
+    }
+    match unlinkat(&dir, ACTIVE_TMP, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => {
+            return Err(Refusal::refused(format!(
+                "a planted {ACTIVE_TMP} could not be removed ({e})"
+            )));
+        }
+    }
+    symlinkat(target.as_str(), &dir, ACTIVE_TMP).map_err(|e| errno(ACTIVE_TMP, e))?;
+    ports.failpoint(Failpoint::AfterTmpLink);
+    renameat(&dir, ACTIVE_TMP, &dir, ACTIVE).map_err(|e| errno("the active rename", e))?;
+    ports.failpoint(Failpoint::AfterLinkRename);
+    fsync(&dir).map_err(|e| errno("the installation directory", e))?;
+    ports.failpoint(Failpoint::BeforeGeneration);
+    // SEAM-19 INV-DEP-42: the generation follows the durable link, so a crash between them is finished by a re-run
+    queue::write_atomic(
+        &dir,
+        GENERATION,
+        format!("{next}\n").as_bytes(),
+        0o444,
+        None,
+    )?;
+    Ok(format!("{inst} generation {next} active at release {name}"))
+}
+
+#[cfg(test)]
+#[path = "install_tests.rs"]
+mod tests;
