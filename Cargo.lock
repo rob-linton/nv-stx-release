@@ -2285,7 +2285,6 @@ dependencies = [
  "rcgen",
  "rustix",
  "rustls",
- "serde",
  "serde_json",
  "tikv-client",
  "tokio",
@@ -2679,9 +2678,12 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
+ "serde",
+ "serde_json",
  "toml",
  "zeroize",
 ]
@@ -2867,6 +2869,7 @@ dependencies = [
 name = "nv-stx-runtime"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tokio",
  "tracing",
 ]

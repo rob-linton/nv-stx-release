@@ -60,6 +60,12 @@
 //! S1.9 C2c (owner ruling RN-7, card half): the channel task renews the credential ([`renew`]) and re-reads the binding
 //! from the journal before every attempt, so a durable renewal is dialled at once with the new credential. The view's
 //! `credential_generation` (RN-8) is the latest `0x8021`'s key 7.
+//!
+//! WP-D1-01 S2.1: `DELETE /v1/system/console-bindings/{binding_id}` ([`ConsoleHost::unregister`]), a `LocalOnly` row
+//! served only to node-root on `agent.mgmt.local` ([`super::local`]): an active or revoked binding moves to `removed`
+//! in one batch with its J1 `con.binding.removed` record (action 14), and its channel ends, so a lost console, a pin
+//! change or a port change no longer leaves a register refused `CON_OWNER_CONFLICT`. The network listener conceals it
+//! like every `LocalOnly` row, and the console channel refuses it (check 6: not `channel_delegable`).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -73,6 +79,7 @@ use nv_stx_console_proto::binding::{
     ClaimState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleClaimKind, ConsolePin,
     ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
+use nv_stx_console_proto::envelope::ReleaseReason;
 use nv_stx_errors::idempotency::{ActorScope, AuthorityScope, BindingTuple};
 use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
 use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, enroll_request_digest, enrollment_csr};
@@ -113,6 +120,10 @@ use renew::RenewStore;
 /// The most remembered replays (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
 pub(crate) const MAX_REPLAYS: usize = 1024;
 
+/// How long an unregister waits for a connected session to send `con.binding.released` and close (a bound of this
+/// host's, not a contract value: the notice is best effort and the channel ends either way).
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What a remembered register answered.
 #[derive(Clone)]
 enum Remembered {
@@ -120,6 +131,15 @@ enum Remembered {
     Accepted(Vec<u8>),
     /// A refusal after batch 1 (the reservation stays counted).
     Refused(Refusal),
+}
+
+/// What a local unregister did; both answer `204`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unregistered {
+    /// The binding moved to `removed` in this request's batch.
+    Removed,
+    /// The binding was already `removed`; nothing was journalled.
+    Already,
 }
 
 /// One remembered register: who, under which key, with which body, and what it answered.
@@ -1464,6 +1484,184 @@ impl ConsoleHost {
                 binding_generation = t.g,
                 "console redeem: the key store cannot open the seal; not resumed (the next start retries)"
             ),
+        }
+    }
+
+    /// Ends the channel task of `id`, if it runs (the unregister's "channel closed", SEAM-23 §3.7.3).
+    fn end_channel_of(&self, id: ConsoleBindingId) {
+        let mut slot = self.channel_slot();
+        if slot.as_ref().is_some_and(|c| c.binding_id == id)
+            && let Some(c) = slot.take()
+        {
+            c.task.abort();
+        }
+    }
+
+    /// Marks the channel of `id`, if it runs, released with `reason`, without waiting: its session refuses every later
+    /// request `CON_BINDING_STALE` and sends the notice. Called under the journal lock; takes only the slot lock.
+    fn mark_released(&self, id: ConsoleBindingId, reason: ReleaseReason) {
+        if let Some(c) = self.channel_slot().as_ref().filter(|c| c.binding_id == id) {
+            c.state.release(reason);
+        }
+    }
+
+    /// Ends the channel task of `id` after a durable release (SEAM-23 §3.7.3, §3.13): a connected session first sends
+    /// `con.binding.released` (`reason`) and `GOAWAY`, waited for at most [`RELEASE_WAIT`]; the task is aborted
+    /// either way and never dials again. Blocking (called off the async workers, like every journal handler).
+    fn release_channel_of(&self, id: ConsoleBindingId, reason: ReleaseReason) {
+        let channel = {
+            let mut slot = self.channel_slot();
+            if slot.as_ref().is_some_and(|c| c.binding_id == id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        let Some(c) = channel else {
+            return;
+        };
+        let connected = c.state.is_connected();
+        c.state.release(reason);
+        if connected {
+            let deadline = Instant::now() + RELEASE_WAIT;
+            while !c.task.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !c.task.is_finished() {
+                tracing::warn!(
+                    "nvcc/1 con.binding.released: the session did not close in time; the channel task is ended"
+                );
+            }
+        }
+        c.task.abort();
+    }
+
+    /// `DELETE /v1/system/console-bindings/{binding_id}` (WP-D1-01 S2.1; SEAM-17 §3.17.2 Unregister, SEAM-23 §3.7.3),
+    /// for node-root `peer` on `agent.mgmt.local`, answering request `rq`. Under the journal lock the binding's latest
+    /// frame decides:
+    /// - `active` or `revoked`: one batch [`0x8021` `removed` (every other key kept, so key 6 stays in the floor and
+    ///   keys 7 and 21 stay readable), J1 `con.binding.removed` (action 14, actor node-root, the request ID, the
+    ///   details' unregister form: initiator local, `from_state` 1 or 3, the credential generation, no claim)], one
+    ///   `fdatasync`, in the teardown batch class (SEAM-13 §3.3 item 8: both audit floors pass); then, if its session
+    ///   is up, `con.binding.released` (reason `removed`) and `GOAWAY`, and its channel task ends for good. A register
+    ///   is no longer refused `CON_OWNER_CONFLICT`, which only an `active` or `transferring` binding causes (OQ-8).
+    ///   Nothing reads a removed binding's credential or pin again: the channel and renewal start only for an `active`
+    ///   one, and a consumed claim's seal is never opened (resume takes authorized, unconsumed claims only).
+    /// - `removed`: [`Unregistered::Already`] and no state batch; one J1 audit-only `con.binding.removed` with
+    ///   `unchanged` (`from_state` 4), whose failure is logged and never changes the answer (SEAM-13's no-op rule).
+    /// - `pending` or `transferring`: `ERR_OPERATION_NOT_CANCELLABLE` (409), nothing journalled. A pending binding
+    ///   blocks no register (a newer register supersedes it), and its cancel needs a claim cause no code names yet;
+    ///   the `transferring` exits wait for SEAM-13 0.31 (SEAM-23 0.5).
+    ///
+    /// # Errors
+    /// The concealed `404` for a malformed or unknown ID (the item GET's rule); `ERR_DEPENDENCY_UNAVAILABLE` when the
+    /// journal cannot be read or folded; `ERR_INTERNAL` when no record can be built (nothing written);
+    /// `MGT_LOCAL_PERSIST_FAILED` or `TEL_AUDIT_RESERVE_FULL` (nothing written); `ERR_OUTCOME_UNKNOWN` with the request
+    /// to reconcile by (the batch may be durable: its audit record carries `rq`).
+    pub(crate) fn unregister(
+        &self,
+        binding_id: &str,
+        peer: crate::devmode::Peer,
+        rq: &RequestId,
+    ) -> Result<Unregistered, Refusal> {
+        let concealed = || Refusal::problem(err::ERR_CONCEALED_NOT_FOUND);
+        let unavailable = || Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE);
+        let internal = || Refusal::problem(err::ERR_INTERNAL);
+        // SEAM-20 INV-ERR-06: a malformed ID looks exactly like an unknown one
+        let id = ConsoleBindingId::parse_text(binding_id).map_err(|_| concealed())?;
+        let mut journal = self.journal.lock().map_err(|_| unavailable())?;
+        let folded = fold(journal.frames()).map_err(|_| unavailable())?;
+        let b = folded.binding(id).ok_or_else(concealed)?;
+        let from_state = match b.state {
+            BindingState::Active => 1,
+            BindingState::Revoked => 3,
+            BindingState::Removed => 4,
+            BindingState::Pending | BindingState::Transferring => {
+                tracing::warn!(
+                    binding_generation = b.binding_generation,
+                    state = b.state.name(),
+                    "console unregister: only an active or revoked binding is removed here; nothing is journalled"
+                );
+                return Err(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
+            }
+        };
+        let node = journal.node_id().ok_or_else(internal)?;
+        let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or_else(internal)?;
+        let g = b.binding_generation;
+        let audit = console_audit::Unregister {
+            binding_id: *id.as_bytes(),
+            binding_generation: g,
+            from_state,
+            credential_generation: b
+                .established
+                .as_ref()
+                .map_or(0, |e| e.credential_generation),
+        };
+        if b.state == BindingState::Removed {
+            // the no-op (SEAM-13 §3.3 item 8) writes no state batch, only one J1 audit-only `con.binding.removed` with
+            // `unchanged` (refused at the recovery floor, like every audit-only event); a failed audit write never
+            // changes the answer
+            let written =
+                console_audit::unregistered_decoded(node, at, &audit, peer, *rq.as_bytes())
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|ev| journal.append_audit_event(&ev).map_err(|e| e.to_string()));
+            drop(journal);
+            if let Err(e) = written {
+                tracing::warn!(
+                    binding_generation = g,
+                    route = "system.console_bindings.delete",
+                    error = %e,
+                    "console unregister: the binding is already removed; its unchanged record was not written"
+                );
+            }
+            return Ok(Unregistered::Already);
+        }
+        let removed = ConsoleBinding {
+            state: BindingState::Removed,
+            reservation: None,
+            ..b.clone()
+        };
+        let binding_bytes = binding::encode_binding(&removed).map_err(|e| {
+            tracing::error!(error = %e, "console unregister: the removed binding does not encode");
+            internal()
+        })?;
+        let audit = console_audit::unregistered_record(node, at, &audit, peer, *rq.as_bytes())
+            .map_err(|e| {
+                tracing::error!(error = ?e, "console unregister: no audit record; nothing is journalled");
+                internal()
+            })?;
+        // SEAM-17 INV-MGT-07: the removal and its audit record are one batch, acknowledged only after its fdatasync
+        // (and SEAM-19's INV-DEP-09); SEAM-13 §3.3 item 8 maps the local unregister to a teardown (the Recovery batch
+        // class: both audit floors pass), so a card whose journal is at the mutation floor can still leave its console
+        let appended = journal
+            .append_teardown(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes), audit]);
+        if appended.is_ok() {
+            // SEAM-23 INV-CON-16: the channel learns of the removal before the journal lock drops, so no request is
+            // authorized under the binding after its removal is durable (the notice and close follow, below)
+            self.mark_released(id, ReleaseReason::Removed);
+        }
+        drop(journal);
+        match appended {
+            Ok(_) => {
+                // then con.binding.released (removed) if connected, and the channel is closed (SEAM-23 §3.7.3)
+                self.release_channel_of(id, ReleaseReason::Removed);
+                tracing::info!(
+                    binding_generation = g,
+                    "console unregister: the binding is removed and its channel ended"
+                );
+                Ok(Unregistered::Removed)
+            }
+            Err(e) => {
+                tracing::warn!(binding_generation = g, error = %e, "console unregister: the batch was not journalled");
+                if matches!(e, PersistError::Io(_)) {
+                    // the batch may be durable: stop dialling with the binding; a restart re-folds and redials if not
+                    self.end_channel_of(id);
+                    return Err(Refusal::outcome_unknown(super::local::request_reconcile(
+                        rq,
+                    )));
+                }
+                Err(Refusal::problem(e.code(PersistPhase::Append)))
+            }
         }
     }
 
