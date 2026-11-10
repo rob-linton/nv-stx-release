@@ -114,6 +114,17 @@ pub(crate) fn audit(
     node: Option<&str>,
     refused: Option<ErrorCode>,
 ) -> Result<Rec, ErrorCode> {
+    audit::record(e, console_id, now, &draft(kind, who, grant, node, refused)?)
+}
+
+/// The draft [`audit`] records, for a batch that chains it with other C1 records ([`audit::records`]).
+pub(crate) fn draft(
+    kind: u32,
+    who: audit::Who,
+    grant: Option<&str>,
+    node: Option<&str>,
+    refused: Option<ErrorCode>,
+) -> Result<audit::Draft, ErrorCode> {
     let grant = grant
         .map(|g| EnrollmentGrantId::parse_text(g).map(|g| *g.as_bytes()))
         .transpose()
@@ -127,19 +138,14 @@ pub(crate) fn audit(
         AUDIT_REVOKED => audit::ACTION_GRANTS_REVOKE,
         _ => audit::ACTION_GRANTS_REDEEM,
     };
-    audit::record(
-        e,
-        console_id,
-        now,
-        &audit::Draft {
-            kind,
-            action,
-            who,
-            what: audit::What::Grant { grant, node },
-            refused,
-            details: None,
-        },
-    )
+    Ok(audit::Draft {
+        kind,
+        action,
+        who,
+        what: audit::What::Grant { grant, node },
+        refused,
+        details: None,
+    })
 }
 
 /// The grant routes' session rule: unrestricted and not under `must_change` (`AUZ_DENIED`); a failed store read is
@@ -279,7 +285,7 @@ pub(crate) async fn create(
         principal: *by.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let a = audit(
                 e,
@@ -364,7 +370,7 @@ pub(crate) async fn revoke(
         principal: *session.principal_id.as_bytes(),
         session: Some(*session.session_id.as_bytes()),
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.grant(&eg) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);

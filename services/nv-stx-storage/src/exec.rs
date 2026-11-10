@@ -29,8 +29,8 @@
 //! D9-4's (it owns the session), so `admit` only reports it.
 //!
 //! The authority is passed per call (D9 E3), never kept on the session. Since D9 E3 the bed build has a CP-019-backed
-//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`bed-config-source`
-//! only). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
+//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`data-path`
+//! builds, the product's too since P3b-2 S4). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
 //! until the carried guard set and SEAM-03's `WriterLock` exist. Not wired yet: the session (E4) passes the view, the
 //! production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
 
@@ -64,72 +64,95 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
-// WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer, fed by the PUT arm after its commits
-#[cfg(feature = "bed-config-source")]
+// S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
+// CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do
+// stays behind `bed-config-source` inside them: the environment-driven knobs (failpoints, the reclaim delay, the warm
+// worker switch, early windows), the bench ceiling (`bench-ack-before-publish`), the spool and the span clock.
+// WP-D0-11 (e) slice 2c-2: the T1 audit sealer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod audit_sealer;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod bed_authority;
-// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): PUTs answered before their publication; never in a release
-// feature set, refused by `xtask dist`, and active only with the config key and the environment marker
-#[cfg(feature = "bed-config-source")]
+// Option (A)'s early answers and read barrier; the BENCH CEILING (NOT CRASH-SAFE) inside it compiles only with
+// `bench-ack-before-publish`, never in a release feature set, refused by `xtask dist`
+#[cfg(feature = "data-path")]
 pub(crate) mod bench_ack;
-#[cfg(all(test, feature = "bed-config-source"))]
+#[cfg(all(test, feature = "data-path"))]
 mod bench_ack_tests;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
-#[cfg(all(test, feature = "bed-config-source"))]
+#[cfg(all(test, feature = "data-path"))]
 mod bench_replay_tests;
-// WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
+// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
 #[cfg(feature = "bed-config-source")]
+pub(crate) mod node_window;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_tests;
+// q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_q4_tests;
+// WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
-// WP-D1-07 task 3, interim: the bed's list of buckets bound to the development gate
-#[cfg(feature = "bed-config-source")]
+// WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
+// `[dev_gate]` table configures one; a product host binds none)
+#[cfg(feature = "data-path")]
 pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod jobs;
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it;
+// data-path with the put.admit gate and the committed feed that read it (P3b-2 S4)
+#[cfg(feature = "data-path")]
+pub(crate) mod binding_gate;
 // S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
-// OutboxScan probe and the FeedDelivery scope of one page)
-#[cfg(feature = "bed-config-source")]
+// OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
+#[cfg(feature = "data-path")]
 pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
-// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key
-#[cfg(feature = "bed-config-source")]
+// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key
+#[cfg(feature = "data-path")]
 pub(crate) mod writer_lock;
-// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
+// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the metadata authority and its one open pool
 mod credits;
 mod currency;
 pub(crate) mod entropy;
 // D9 S1.13 bed evidence: SEAM-05 §3.29 W6 failpoints that leave a PUT or DELETE commit undetermined, armed by key prefix
-#[cfg(feature = "bed-config-source")]
+// (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
+#[cfg(feature = "data-path")]
 pub(crate) mod failpoint;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod serve;
 // S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
-// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
-#[cfg(feature = "bed-config-source")]
+// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
-// WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
-#[cfg(feature = "bed-config-source")]
+// WP-D0-13 task 6 (basic CP-017): the reclaimer, fed by the PUT and DELETE arms after their commits
+#[cfg(feature = "data-path")]
 pub(crate) mod reclaim;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
+#[cfg(feature = "data-path")]
+pub(crate) mod source;
 // PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod warm;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope

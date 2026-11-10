@@ -22,6 +22,10 @@
 //!   consumption state (SEAM-23 §3.4.5, content SEAM-13 §3.6 rule 7), with the SHA-256 of its signed bytes; the signed
 //!   bytes themselves are never stored, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC017` `dev_run` (upsert by (`ds`, `seq`); WP-D1-09, PDK role only): a `D/runs` record (SEAM-17 §3.18.5): the
+//!   scenario, seed, cards, heartbeat and run cap a run was submitted with, its state and, once it has one, its
+//!   `RunOutcome`, JSON. The code is coordinated with nv-stx3: `0xC00D`-`0xC015` are held by families on open
+//!   branches and `0xC016` is left for nv-stx3's import-cache work.
 //! - `0xC010` `trust_policy` (singleton upsert; WP-D3-29 task 4): the console's `S/trust` package trust policy, the
 //!   accepted PUT body's exact bytes, re-parsed at every open ([`trust`]), JSON.
 //! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
@@ -30,7 +34,10 @@
 //! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
 //!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
 //! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
-//!   job, its wait reason or error code and the card's upload session, JSON.
+//!   job, its wait reason or error code and the card's upload session, JSON. WP-D1-02 task 6 adds optional members
+//!   (absent in older records, read as absent): `staged_unix_ms`, and for a `core_upgrade` job the card's
+//!   `upgrade_id`, `upgrade_started`, the `loaded_digest` it reported and `disconnected_unix_ms`; `0xC00E` gains
+//!   `drain` (a `core_upgrade` job only).
 //! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
 //!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
 //!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write
@@ -76,9 +83,10 @@ pub(crate) mod trust;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
     CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
-    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession,
-    DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, GrantState,
-    OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
+    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevRun,
+    DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
+    GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState,
+    RegisteredDevice, RunHeartbeat, RunOutcome, RunState, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -110,6 +118,8 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// A `D/runs` record of a PDK session (SEAM-17 §3.18.5; JSON payload, WP-D1-09).
+pub(crate) const REC_DEV_RUN: u16 = 0xC017;
 /// The console's package trust policy (`S/trust`, singleton upsert; JSON payload, WP-D3-29 task 4).
 pub(crate) const REC_TRUST_POLICY: u16 = 0xC010;
 /// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
@@ -259,6 +269,204 @@ struct State {
     trust: Option<trust::StoredTrust>,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
+    /// Opened under a same-boot [`POISON_FILE`] marker (or one that could not be judged): nothing was replayed, and every
+    /// read and write answers [`StoreError::Unavailable`] ([`ConsoleStore::live`]).
+    refused: bool,
+    /// The store directory (where [`POISON_FILE`] is written).
+    dir: PathBuf,
+    /// Test fault hook: a batch's bytes are written, then its `fdatasync` fails (an outcome-unknown batch).
+    #[cfg(test)]
+    fail_sync: bool,
+}
+
+/// Writes one batch's bytes and makes them durable (`fdatasync`). An error leaves the batch possibly durable: it
+/// poisons the store for this boot ([`poison`]) before it returns, and the store never retries the sync.
+fn write_batch(s: &mut State, bytes: &[u8]) -> io::Result<()> {
+    let r = write_and_sync(s, bytes);
+    if r.is_err() {
+        poison(&s.dir);
+    }
+    r
+}
+
+fn write_and_sync(s: &mut State, bytes: &[u8]) -> io::Result<()> {
+    s.file.write_all(bytes)?;
+    #[cfg(test)]
+    if s.fail_sync {
+        return Err(io::Error::other("injected fdatasync failure"));
+    }
+    s.file.sync_data()
+}
+
+/// The boot-scoped poison marker in the store directory, holding the `boot_id` of the boot whose journal write or
+/// `fdatasync` failed. After such a failure the page cache may hold frames the disk does not, so a restart in the same
+/// boot would replay records a later power loss drops (and the request ID lookup would answer `found: true` for one):
+/// a same-boot open is refused instead, and only a reboot (a different `boot_id`) replays from the disk again.
+pub(crate) const POISON_FILE: &str = "POISONED";
+
+/// The kernel's ID of the running boot.
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Test override of [`boot_id`], per store directory: the console's writes run on tokio worker threads, so a
+/// thread-local would not reach them, and per-directory entries keep concurrent tests apart.
+#[cfg(test)]
+static BOOT_ID_FOR_TEST: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Makes [`boot_id`] answer `boot_id` for the store in `dir` (tests: a same-boot restart or a reboot).
+#[cfg(test)]
+pub(crate) fn set_boot_id_for_test(dir: &Path, boot_id: &str) {
+    let mut m = BOOT_ID_FOR_TEST.lock().unwrap();
+    m.retain(|(d, _)| d != dir);
+    m.push((dir.to_path_buf(), boot_id.to_owned()));
+}
+
+/// The running boot's ID (trimmed), as the store in `dir` sees it.
+#[cfg_attr(
+    not(test),
+    allow(unused_variables, reason = "`dir` keys the test override only")
+)]
+fn boot_id(dir: &Path) -> io::Result<String> {
+    #[cfg(test)]
+    if let Some((_, b)) = BOOT_ID_FOR_TEST
+        .lock()
+        .map_err(|_| io::Error::other("boot id override lock"))?
+        .iter()
+        .find(|(d, _)| d == dir)
+    {
+        return Ok(b.clone());
+    }
+    std::fs::read_to_string(BOOT_ID_PATH).map(|s| s.trim().to_owned())
+}
+
+/// Whether `id` is a boot ID as the kernel writes it: 36 characters, lowercase hex with `-` at 8, 13, 18 and 23.
+fn well_formed_boot_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
+/// The 16 bytes of a [`well_formed_boot_id`] (its 32 hex digits in order), or `None`.
+fn boot_id_bytes(id: &str) -> Option<[u8; 16]> {
+    if !well_formed_boot_id(id) {
+        return None;
+    }
+    let hex: Vec<u8> = id.bytes().filter(|b| *b != b'-').collect();
+    let mut out = [0u8; 16];
+    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Test fault hook: the store directories whose next open starts with failing syncs, so the recovery batch an open
+/// writes ([`ConsoleStore::recover`]) fails.
+#[cfg(test)]
+static FAIL_SYNC_AT_OPEN_FOR_TEST: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Makes the next [`ConsoleStore::open`] of `dir` start with failing syncs (once).
+#[cfg(test)]
+pub(crate) fn fail_syncs_at_open_for_test(dir: &Path) {
+    FAIL_SYNC_AT_OPEN_FOR_TEST
+        .lock()
+        .unwrap()
+        .push(dir.to_path_buf());
+}
+
+/// Whether this open of `dir` starts with failing syncs (consumes the request).
+#[cfg(test)]
+fn fail_sync_at_open(dir: &Path) -> bool {
+    let mut m = FAIL_SYNC_AT_OPEN_FOR_TEST.lock().unwrap();
+    let before = m.len();
+    m.retain(|d| d != dir);
+    m.len() != before
+}
+
+/// Writes [`POISON_FILE`] in `dir` with the running boot's ID: mode 0600, never through a symlink (an existing marker
+/// is unlinked, then created with `O_CREAT | O_EXCL`, which never follows one). Not synced: it only has to survive a
+/// same-boot restart. A failure is logged and the store stays broken; it never panics.
+fn poison(dir: &Path) {
+    let path = dir.join(POISON_FILE);
+    let written = boot_id(dir).and_then(|b| {
+        if !well_formed_boot_id(&b) {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(format!("{b}\n").as_bytes())
+    });
+    if let Err(e) = written {
+        tracing::error!(
+            f.errno_class = ?e.kind(),
+            "console store: a journal write failed and the boot-scoped poison marker could not be written; the store \
+             stays broken, but a restart in this boot would replay what the page cache holds"
+        );
+    }
+}
+
+/// What the store directory's [`POISON_FILE`] says about this open.
+#[derive(Debug, PartialEq, Eq)]
+enum Poison {
+    /// No marker: open as usual.
+    Clear,
+    /// Refuse the open: the marker names this boot, or it or the running boot's ID cannot be read or parsed (fail
+    /// closed).
+    Refuse(&'static str),
+    /// The marker names another boot: the disk is all a replay can see, so replay, then remove the marker.
+    Rebooted { marker: String, current: String },
+}
+
+fn poison_state(dir: &Path) -> Poison {
+    let path = dir.join(POISON_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Poison::Clear,
+        Err(_) => return Poison::Refuse("the poison marker cannot be read"),
+        Ok(m) if !m.file_type().is_file() => {
+            return Poison::Refuse("the poison marker is not a regular file");
+        }
+        Ok(_) => {}
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Poison::Refuse("the poison marker cannot be read");
+    };
+    let marker = text.trim();
+    if !well_formed_boot_id(marker) {
+        return Poison::Refuse("the poison marker is not a boot ID");
+    }
+    let current = match boot_id(dir) {
+        Ok(c) if well_formed_boot_id(&c) => c,
+        _ => return Poison::Refuse("the running boot's ID cannot be read"),
+    };
+    if marker == current {
+        Poison::Refuse("a journal write failed earlier in this boot")
+    } else {
+        Poison::Rebooted {
+            marker: marker.to_owned(),
+            current,
+        }
+    }
+}
+
+/// The identity record of `bytes`' first frame (a refused open reads only that: the console's ID and realm).
+fn first_identity(bytes: &[u8]) -> Result<Identity, ConsoleStoreError> {
+    match frame::decode(bytes) {
+        Decoded::Ok(f, _) if f.seq == 1 && f.record_type == REC_IDENTITY => {
+            decode_identity(&f.payload).ok_or(ConsoleStoreError::Damaged("identity record"))
+        }
+        _ => Err(ConsoleStoreError::Damaged("no identity record")),
+    }
 }
 
 /// The journal-backed console store.
@@ -398,6 +606,66 @@ fn append(file: &mut File, seq: u64, record_type: u16, payload: Vec<u8>) -> io::
     file.sync_data()
 }
 
+/// Commits one administrator batch under the held lock: `updated`'s `0xC002` record, then `recs`, which must all be C1
+/// records continuing the chain (else nothing is written). One durable batch (`fdatasync` before return); a failed
+/// write or `fdatasync` breaks the store until the next open's replay decides, and reports the batch to
+/// [`crate::api::audit::note_unknown`] so the request may reconcile by its ID.
+fn commit_admin<E>(s: &mut State, updated: Admin, recs: Vec<Rec>) -> Result<(), TxnError<E>> {
+    let mut link = s.enrollment.c1_next();
+    for r in &recs {
+        let Rec::C1(c) = r else {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        };
+        if (c.index, c.prev) != link {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        link = (c.index.saturating_add(1), c.digest());
+    }
+    if s.broken {
+        return Err(TxnError::Store(StoreError::Unavailable));
+    }
+    let mut frames = vec![(
+        REC_ADMIN,
+        PAYLOAD_V1,
+        encode_admin(&updated).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+    )];
+    for r in &recs {
+        frames.push(r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?);
+    }
+    let n = frames.len();
+    let mut bytes = Vec::new();
+    for (i, (record_type, payload_version, payload)) in frames.into_iter().enumerate() {
+        let mut flags = 0;
+        if i == 0 {
+            flags |= FLAG_BATCH_START;
+        }
+        if i + 1 == n {
+            flags |= FLAG_BATCH_END;
+        }
+        let frame = Frame {
+            flags,
+            seq: s.next_seq.saturating_add(i as u64),
+            record_type,
+            payload_version,
+            payload,
+        }
+        .encode()
+        .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        bytes.extend_from_slice(&frame);
+    }
+    if write_batch(s, &bytes).is_err() {
+        s.broken = true;
+        crate::api::audit::note_unknown(&recs);
+        return Err(TxnError::Store(StoreError::OutcomeUnknown));
+    }
+    s.next_seq = s.next_seq.saturating_add(n as u64);
+    apply_admin(&mut s.admins, updated);
+    for r in recs {
+        s.enrollment.apply(r);
+    }
+    Ok(())
+}
+
 /// Upserts `a` into `admins` (by principal).
 fn apply_admin(admins: &mut Vec<Admin>, a: Admin) {
     if let Some(slot) = admins.iter_mut().find(|x| x.principal_id == a.principal_id) {
@@ -445,11 +713,18 @@ impl ConsoleStore {
                 enrollment: Enrollment::default(),
                 trust: None,
                 broken: false,
+                refused: false,
+                dir: dir.to_path_buf(),
+                #[cfg(test)]
+                fail_sync: false,
             }),
         }))
     }
 
-    /// Opens the journal in `dir` and replays it.
+    /// Opens the journal in `dir` and replays it, unless a [`POISON_FILE`] marker of this boot (or one that cannot be
+    /// judged) is there: then only the identity is read, nothing is replayed, and the store answers every read and
+    /// write [`StoreError::Unavailable`] while the process stays up. A marker of another boot is removed after the
+    /// replay, once the `con.store.recovered` C1 record is durable ([`Self::recover`]).
     ///
     /// # Errors
     /// I/O errors, and [`ConsoleStoreError::Damaged`] for anything but a clean sequence of known v1 frames that starts
@@ -457,6 +732,30 @@ impl ConsoleStore {
     pub(crate) fn open(dir: &Path) -> Result<Arc<Self>, ConsoleStoreError> {
         let path = journal_path(dir);
         let bytes = std::fs::read(&path)?;
+        let poison = poison_state(dir);
+        if let Poison::Refuse(reason) = poison {
+            tracing::error!(
+                f.reason = reason,
+                "console store refused at open: a journal write may not be durable and this boot's page cache could \
+                 replay it; every read and write answers unavailable until a reboot"
+            );
+            return Ok(Arc::new(Self {
+                identity: first_identity(&bytes)?,
+                state: Mutex::new(State {
+                    file: OpenOptions::new().append(true).open(&path)?,
+                    // never written: the store is broken and refused
+                    next_seq: 0,
+                    admins: Vec::new(),
+                    enrollment: Enrollment::default(),
+                    trust: None,
+                    broken: true,
+                    refused: true,
+                    dir: dir.to_path_buf(),
+                    #[cfg(test)]
+                    fail_sync: false,
+                }),
+            }));
+        }
         let mut at = 0usize;
         let mut expect_seq = 1u64;
         let mut identity = None;
@@ -513,6 +812,7 @@ impl ConsoleStore {
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
                             | REC_DEVICE_GROUP
+                            | REC_DEV_RUN
                             | REC_PACKAGE_CACHE
                             | REC_DEPLOYMENT_JOB
                             | REC_DEVICE_ROLLOUT
@@ -547,7 +847,7 @@ impl ConsoleStore {
             return Err(ConsoleStoreError::Damaged("C1 audit chain"));
         }
         let file = OpenOptions::new().append(true).open(&path)?;
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             identity,
             state: Mutex::new(State {
                 file,
@@ -556,16 +856,119 @@ impl ConsoleStore {
                 enrollment,
                 trust,
                 broken: false,
+                refused: false,
+                dir: dir.to_path_buf(),
+                #[cfg(test)]
+                fail_sync: fail_sync_at_open(dir),
             }),
-        }))
+        });
+        // a marker of an earlier boot: the replay above read what the disk holds, so the marker has done its work once
+        // the recovery is on the C1 chain
+        if let Poison::Rebooted { marker, current } = poison {
+            store.recover(dir, &marker, &current);
+        }
+        Ok(store)
+    }
+
+    /// After a replay under an earlier boot's poison marker (`marker`, the running boot `current`): writes the
+    /// `con.store.recovered` C1 record (SEAM-23 0x000B001F, action 70) in its own batch, and only once it is durable
+    /// removes the marker. A batch that fails poisons the store again ([`write_batch`] rewrites the marker with this
+    /// boot's ID) and leaves it broken, so a same-boot reopen is refused; a record that cannot be built leaves the marker
+    /// and the store as they are (the next open in another boot tries again).
+    fn recover(&self, dir: &Path, marker: &str, current: &str) {
+        let (Some(poisoned), Some(now_boot)) = (boot_id_bytes(marker), boot_id_bytes(current))
+        else {
+            tracing::error!(
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                "console store replayed after a reboot but the boot IDs do not convert; the recovery is not recorded \
+                 and the poison marker stays"
+            );
+            return;
+        };
+        let console_id = self.console_id_bytes();
+        let written = self.transact(|e: &Enrollment| {
+            let chain_index = e.c1.last().map_or(0, |r| r.index);
+            let draft = crate::api::audit::store_recovered(poisoned, now_boot, chain_index);
+            crate::api::audit::record(e, console_id, crate::now_unix().1, &draft)
+                .map(|r| (vec![r], chain_index))
+        });
+        let chain_index = match written {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::error!(
+                    f.marker_boot_id = %marker,
+                    f.boot_id = %current,
+                    f.outcome_unknown = matches!(e, TxnError::Store(StoreError::OutcomeUnknown)),
+                    "console store replayed after a reboot but its con.store.recovered record was not written; the \
+                     store stays broken and poisoned"
+                );
+                return;
+            }
+        };
+        match std::fs::remove_file(dir.join(POISON_FILE)) {
+            Ok(()) => tracing::warn!(
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                f.chain_index = chain_index,
+                "console store recovered after a reboot: a journal write had failed in an earlier boot; replayed from \
+                 the disk, recorded con.store.recovered and removed the poison marker"
+            ),
+            Err(e) => tracing::error!(
+                f.errno_class = ?e.kind(),
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                "console store replayed after a reboot and recorded con.store.recovered but could not remove the poison \
+                 marker"
+            ),
+        }
+    }
+
+    /// The state under the lock, unless the open was refused ([`POISON_FILE`]).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the lock is poisoned or the open was refused.
+    fn live(&self) -> Result<std::sync::MutexGuard<'_, State>, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        if s.refused {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(s)
+    }
+
+    /// Whether the open was refused by a same-boot (or unjudgeable) [`POISON_FILE`] marker (a poisoned lock counts as
+    /// refused). Startup asks it so a refused store keeps the process up without deciding anything from its (unread)
+    /// state.
+    pub(crate) fn refused(&self) -> bool {
+        match self.state.lock() {
+            Ok(s) => s.refused,
+            Err(_) => true,
+        }
     }
 
     /// Reads the enrollment state.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned or the open was refused.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&Enrollment) -> R) -> Result<R, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
+        Ok(f(&s.enrollment))
+    }
+
+    /// Reads the enrollment state only while every batch's outcome is known: after a batch whose write or
+    /// `fdatasync` failed, the state may lack a record that is durable after all (the next open's replay decides), so
+    /// an answer about a record's absence would be a guess.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned or a batch's outcome is unknown.
+    pub(crate) fn read_settled<R>(
+        &self,
+        f: impl FnOnce(&Enrollment) -> R,
+    ) -> Result<R, StoreError> {
+        let s = self.live()?;
+        if s.broken {
+            return Err(StoreError::Unavailable);
+        }
         Ok(f(&s.enrollment))
     }
 
@@ -580,10 +983,7 @@ impl ConsoleStore {
         &self,
         f: impl FnOnce(&Enrollment) -> Result<(Vec<Rec>, R), E>,
     ) -> Result<R, TxnError<E>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let (recs, answer) = f(&s.enrollment).map_err(TxnError::Refused)?;
         if recs.is_empty() {
             return Ok(answer);
@@ -624,12 +1024,9 @@ impl ConsoleStore {
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
             bytes.extend_from_slice(&frame);
         }
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        if write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
+            crate::api::audit::note_unknown(&recs);
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }
         s.next_seq = s.next_seq.saturating_add(n as u64);
@@ -660,6 +1057,12 @@ impl ConsoleStore {
         s.next_seq += 1;
     }
 
+    /// Test fault hook: every later batch is written and then its `fdatasync` fails, so its outcome is unknown.
+    #[cfg(test)]
+    pub(crate) fn fail_syncs(&self) {
+        self.state.lock().unwrap().fail_sync = true;
+    }
+
     /// Swaps the journal's handle for a read-only one on `journal`, so the next batch's write fails as a disk would:
     /// how a test fails a batch (the store is then broken until it is reopened).
     #[cfg(test)]
@@ -683,7 +1086,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<(LoginName, CredentialGeneration)>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -705,10 +1108,7 @@ impl ConsoleStore {
         verifier: PhcString,
         audit: impl FnOnce(&Enrollment, CredentialId) -> Result<Vec<Rec>, nv_stx_errors::ErrorCode>,
     ) -> Result<(), TxnError<nv_stx_errors::ErrorCode>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let current = s
             .admins
             .iter()
@@ -729,126 +1129,39 @@ impl ConsoleStore {
             ..current
         };
         let recs = audit(&s.enrollment, updated.credential_id).map_err(TxnError::Refused)?;
-        // the C1 records continue the chain, else nothing is written
-        let mut link = s.enrollment.c1_next();
-        for r in &recs {
-            let Rec::C1(c) = r else {
-                return Err(TxnError::Store(StoreError::Unavailable));
-            };
-            if (c.index, c.prev) != link {
-                return Err(TxnError::Store(StoreError::Unavailable));
-            }
-            link = (c.index.saturating_add(1), c.digest());
-        }
-        if s.broken {
-            return Err(TxnError::Store(StoreError::Unavailable));
-        }
-        let mut frames = vec![(
-            REC_ADMIN,
-            PAYLOAD_V1,
-            encode_admin(&updated).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
-        )];
-        for r in &recs {
-            frames.push(r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?);
-        }
-        let n = frames.len();
-        let mut bytes = Vec::new();
-        for (i, (record_type, payload_version, payload)) in frames.into_iter().enumerate() {
-            let mut flags = 0;
-            if i == 0 {
-                flags |= FLAG_BATCH_START;
-            }
-            if i + 1 == n {
-                flags |= FLAG_BATCH_END;
-            }
-            let frame = Frame {
-                flags,
-                seq: s.next_seq.saturating_add(i as u64),
-                record_type,
-                payload_version,
-                payload,
-            }
-            .encode()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-            bytes.extend_from_slice(&frame);
-        }
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
-            s.broken = true;
-            return Err(TxnError::Store(StoreError::OutcomeUnknown));
-        }
-        s.next_seq = s.next_seq.saturating_add(n as u64);
-        apply_admin(&mut s.admins, updated);
-        for r in recs {
-            s.enrollment.apply(r);
-        }
-        Ok(())
+        commit_admin(&mut s, updated, recs)
     }
 
-    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and returns the
-    /// record to write with its audit record, or `None` for no change. Both are one durable batch (`fdatasync` before
-    /// return), so a failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the
-    /// same state the write applies to: two concurrent changes can never both pass a check the second would fail.
+    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and the enrollment
+    /// state and returns the record to write with its C1 `con.admin.role_changed` record (built from that state, so
+    /// it continues the chain), or `None` for no change. Both are one durable batch (`fdatasync` before return), so a
+    /// failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the same state the
+    /// write applies to: two concurrent changes can never both pass a check the second would fail.
     ///
     /// # Errors
-    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be durable.
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write (also when it carries no C1
+    /// record, or one out of chain) or may or may not be durable.
     pub(crate) fn change_admin<E>(
         &self,
-        f: impl FnOnce(&[Admin]) -> Result<Option<(Admin, AuditRecord)>, E>,
+        f: impl FnOnce(&[Admin], &Enrollment) -> Result<Option<(Admin, Vec<Rec>)>, E>,
     ) -> Result<Option<Admin>, TxnError<E>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-        let Some((admin, audit)) = f(&s.admins).map_err(TxnError::Refused)? else {
+        let mut s = self.live().map_err(TxnError::Store)?;
+        let Some((admin, recs)) = f(&s.admins, &s.enrollment).map_err(TxnError::Refused)? else {
             return Ok(None);
         };
-        if s.broken {
+        // an administrator change is never written without its audit record
+        if recs.is_empty() {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
-        // interim: con.admin.role_changed has no registered C1 kind yet, so this one record stays the v1 interim record
-        // (read as legacy); it moves onto the C1 path when SEAM-18 registers the kind
-        let (audit_type, audit_payload) = (
-            REC_AUDIT,
-            serde_json::to_vec(&audit).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
-        );
-        let admin_payload =
-            encode_admin(&admin).map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-        let mut bytes = Vec::new();
-        for (i, (flags, record_type, payload)) in [
-            (FLAG_BATCH_START, REC_ADMIN, admin_payload),
-            (FLAG_BATCH_END, audit_type, audit_payload),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let frame = Frame {
-                flags,
-                seq: s.next_seq.saturating_add(i as u64),
-                record_type,
-                payload_version: PAYLOAD_V1,
-                payload,
-            }
-            .encode()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
-            bytes.extend_from_slice(&frame);
-        }
-        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
-            s.broken = true;
-            return Err(TxnError::Store(StoreError::OutcomeUnknown));
-        }
-        s.next_seq = s.next_seq.saturating_add(2);
-        apply_admin(&mut s.admins, admin.clone());
-        s.enrollment.apply(Rec::Audit(audit));
+        commit_admin(&mut s, admin.clone(), recs)?;
         Ok(Some(admin))
+    }
+
+    /// Every administrator record as held in memory (tests: the secrets a byte scan looks for, the roles after a
+    /// failed batch).
+    #[cfg(test)]
+    pub(crate) fn admins(&self) -> Vec<Admin> {
+        self.state.lock().unwrap().admins.clone()
     }
 
     /// The active administrator `principal`'s current role (`None`: no such administrator), read at every request so a
@@ -860,7 +1173,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<ConsoleRole>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -899,7 +1212,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<bool>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -952,7 +1265,7 @@ impl LocalCredentialStore for Accounts {
         if realm != self.0.identity.realm {
             return Ok(None);
         }
-        let s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.0.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.login == *login)
@@ -973,7 +1286,7 @@ impl LocalCredentialStore for Accounts {
         generation: CredentialGeneration,
         rehash: Option<PhcString>,
     ) -> Result<Recorded, StoreError> {
-        let mut s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let mut s = self.0.live()?;
         let Some(current) = s
             .admins
             .iter()
@@ -1000,6 +1313,7 @@ impl LocalCredentialStore for Accounts {
             // later frame is appended after a possibly partial one
             if append(&mut s.file, seq, REC_ADMIN, payload).is_err() {
                 s.broken = true;
+                poison(&s.dir);
                 return Err(StoreError::OutcomeUnknown);
             }
             s.next_seq = seq.saturating_add(1);

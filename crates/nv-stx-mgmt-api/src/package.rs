@@ -260,6 +260,25 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, S1.7 PR-2) with a
+    /// JSON body (an `InstallationCreate`) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn install_head(&self, idempotency_key: &str, len: usize) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::installation::INSTALLATIONS_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
     /// The head of `POST /v1/system/accounts` with a JSON body of `len` bytes under `idempotency_key` (S0.7 WP-M0-07
     /// task 7); the body follows it.
     ///
@@ -312,6 +331,23 @@ impl UploadClient<'_> {
         self.head(
             "POST",
             crate::search::SEARCH_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// The head of `POST /v1/system/observability/config/validate` (WP-D3-22 task 3) with a JSON body of `len` bytes;
+    /// the candidate document follows it.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn observability_validate_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::observability::VALIDATE_PATH,
             &[
                 ("Content-Type", "application/json"),
                 ("Content-Length", &len),

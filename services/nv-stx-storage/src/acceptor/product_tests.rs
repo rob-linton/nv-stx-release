@@ -1,7 +1,12 @@
 //! P3a of the product data path: storage's [`Identity`] from the product `identity.store` (the signed SEAM-13 §3.4
 //! trust bundle) and the lb checks on it, at an injected clock (SEAM-06 trusted time is P8). Every DENY departs from
 //! its ALLOW by one input.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
@@ -204,6 +209,10 @@ impl World {
             service_cert_chain: self.dir.join("chain.pem"),
             key_store: store_dir,
             admission_result: self.dir.join("decision"),
+            meta: None,
+            secret_rings: None,
+            ring_key: crate::config::DEFAULT_RING_KEY.to_owned(),
+            bootstrap_statement: None,
         };
         fs::write(&s.trust_bundle, self.root.sign_bundle(content).unwrap()).unwrap();
         fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
@@ -353,4 +362,1225 @@ fn lb_checks_on_the_product_identity() {
         id_code(verify_lb_credentials(&ident, &chain, &d)),
         format!("{:?}", super::role_mismatch().1.code())
     );
+}
+
+// ---- S1.23 P9 integration: the product start's rings and bootstrap statement (`crate::product_start::check`) ----
+
+use nv_stx_identity::bootstrap::{TenantBootstrap, sign_bootstrap};
+use nv_stx_identity::keystore::Zeroizing;
+use nv_stx_identity::secrets::{
+    RingKey, RingKeyState, RingPurpose, RingScope, ServiceSecretRing, seal_ring,
+};
+
+use crate::config::SecretRings;
+use crate::product_start::check;
+
+const BOOT_MEMBER_ID: [u8; 16] = [0x4E; 16];
+
+fn sign_with(key: &EcdsaKeyPair) -> impl FnOnce(&[u8]) -> Option<Vec<u8>> + '_ {
+    move |tbs: &[u8]| {
+        key.sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|s| s.as_ref().to_vec())
+    }
+}
+
+/// [`World::content`] plus one tenant-bootstrap member holding `boot`'s key.
+fn with_boot_member(w: &World, boot: &EcdsaKeyPair) -> TrustBundleContent {
+    let cert = w
+        .root
+        .issue_leaf(
+            boot.public_key().as_ref(),
+            "bootstrap",
+            None,
+            NOW_S - 3600,
+            NOW_S + 86_400 * 30,
+        )
+        .unwrap();
+    let mut c = w.content();
+    c.members.push(BundleMember {
+        id: BOOT_MEMBER_ID,
+        node: [0x12; 16],
+        cert,
+        capabilities: vec![Capability::TenantBootstrap],
+    });
+    c
+}
+
+fn statement() -> TenantBootstrap {
+    TenantBootstrap {
+        trust_domain: TD.to_owned(),
+        cluster_id: CLUSTER,
+        tenant_name: "acme".to_owned(),
+        namespace_name: "acme-ns".to_owned(),
+        principal_name: "acme-root".to_owned(),
+        bucket_name: "acme-data".to_owned(),
+        nonce: [0x5A; 16],
+        issued_at_ms: NOW_MS - 1000,
+        not_after_ms: NOW_MS + 600_000,
+    }
+}
+
+/// Storage's store under `content`, with its ring-recipient key, both cluster rings sealed to it by the admission
+/// member, and a bootstrap statement signed by `boot_signer`.
+fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair) -> IdentityStore {
+    let mut s = w.storage(content);
+    let spki = FileKeyStore::open(&s.key_store)
+        .unwrap()
+        .generate(crate::config::DEFAULT_RING_KEY)
+        .unwrap();
+    let (_, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
+    let serial = si.leaf_serial().to_vec();
+    let mut paths = Vec::new();
+    for (purpose, name) in [
+        (RingPurpose::S3CredentialSeal, "ring-s3"),
+        (RingPurpose::Cp019TokenRoot, "ring-cp019"),
+    ] {
+        let ring = ServiceSecretRing {
+            purpose,
+            scope: RingScope::Cluster,
+            generation: 1,
+            keys: vec![RingKey {
+                key_id: 1,
+                state: RingKeyState::Active,
+                not_after_ms: NOW_MS + 7 * 86_400_000,
+                secret: Zeroizing::new([0x11; 32]),
+            }],
+        };
+        let p = w.dir.join(name);
+        fs::write(
+            &p,
+            seal_ring(&ring, &spki, &serial, sign_with(&w.member)).unwrap(),
+        )
+        .unwrap();
+        paths.push(p);
+    }
+    s.secret_rings = Some(SecretRings {
+        s3_credential_seal: paths[0].clone(),
+        cp019_token_root: paths[1].clone(),
+    });
+    let b = w.dir.join("bootstrap");
+    fs::write(
+        &b,
+        sign_bootstrap(&statement(), sign_with(boot_signer)).unwrap(),
+    )
+    .unwrap();
+    s.bootstrap_statement = Some(b);
+    s
+}
+
+fn unsynced() -> (u64, UnixTime) {
+    (0, UnixTime::since_unix_epoch(core::time::Duration::ZERO))
+}
+
+/// ALLOW: a signed bootstrap statement and both delivered rings: the product start passes, holding both rings and the
+/// verified statement (its signer the tenant-bootstrap member).
+#[test]
+fn p9_a_signed_bootstrap_and_delivered_rings_start() {
+    let w = World::new("p9-allow");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let p = check(&s, None, at_now).unwrap();
+    assert_eq!(p.rings.len(), 2);
+    assert_eq!(p.rings[0].ring().purpose, RingPurpose::S3CredentialSeal);
+    assert_eq!(p.rings[1].ring().purpose, RingPurpose::Cp019TokenRoot);
+    let Some(crate::product_start::Checked::Current(v)) = p.bootstrap else {
+        panic!("a statement in its window is held verified")
+    };
+    assert_eq!(v.statement().tenant_name, "acme");
+    // a restart with the same rings is Unchanged, and still starts
+    assert!(check(&s, None, at_now).is_ok());
+    // no statement configured: the rings alone start (the statement is only for a first-tenant bootstrap)
+    let mut no_stmt = s.clone();
+    no_stmt.bootstrap_statement = None;
+    assert!(check(&no_stmt, None, at_now).unwrap().bootstrap.is_none());
+}
+
+/// DENY, one input each from the ALLOW: no ring configured, a ring file missing, an unsigned (corrupt) statement, a
+/// statement signed by a key outside the bundle's tenant-bootstrap members (the admission member; another root's
+/// member), and an unsynchronised clock. Each refuses the start (78).
+#[test]
+fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
+    let w = World::new("p9-deny");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let content = with_boot_member(&w, &boot);
+    let s = p9_store(&w, &content, &boot);
+
+    let mut none = s.clone();
+    none.secret_rings = None;
+    let e = check(&none, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.secret_rings"), "{e}");
+
+    let mut missing = s.clone();
+    missing.secret_rings = Some(SecretRings {
+        s3_credential_seal: s.secret_rings.as_ref().unwrap().s3_credential_seal.clone(),
+        cp019_token_root: w.dir.join("no-such-ring"),
+    });
+    let e = check(&missing, None, at_now).err().unwrap();
+    assert!(
+        e.starts_with("identity.store.secret_rings.cp019_token_root"),
+        "{e}"
+    );
+
+    let stmt = s.bootstrap_statement.clone().unwrap();
+    let good = fs::read(&stmt).unwrap();
+    let mut corrupt = good.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0x01;
+    fs::write(&stmt, &corrupt).unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    // signed, but by the admission-sign member: not a tenant-bootstrap member
+    fs::write(
+        &stmt,
+        sign_bootstrap(&statement(), sign_with(&w.member)).unwrap(),
+    )
+    .unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    // signed by another cluster root's tenant-bootstrap member
+    let other = World::new("p9-other");
+    let other_boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    drop(with_boot_member(&other, &other_boot));
+    fs::write(
+        &stmt,
+        sign_bootstrap(&statement(), sign_with(&other_boot)).unwrap(),
+    )
+    .unwrap();
+    let e = check(&s, None, at_now).err().unwrap();
+    assert!(e.starts_with("identity.store.bootstrap_statement"), "{e}");
+
+    fs::write(&stmt, &good).unwrap();
+    assert!(
+        check(&s, None, at_now).is_ok(),
+        "the restored statement starts"
+    );
+    // an unsynchronised clock is the restartable refusal (75); every other refusal above is 78
+    let e = check(&s, None, unsynced).err().unwrap();
+    assert!(e.contains("unsynchronised"), "{e}");
+    assert!(
+        matches!(e, crate::product_start::Refused::Unsynced(_)),
+        "{e}"
+    );
+    let mut none = s.clone();
+    none.secret_rings = None;
+    assert!(matches!(
+        check(&none, None, at_now).err().unwrap(),
+        crate::product_start::Refused::Config(_)
+    ));
+}
+
+// ---- S1.23 P6 wiring: the product start's first-tenant step and `check-front`, on one store ----
+
+/// The product start's checked statement and storage's product identity (whose own-admission probe the start asks at
+/// the claim) from the same store, and the admission `check-front` reads as.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn p6_bed(
+    name: &str,
+) -> (
+    World,
+    crate::product_start::Checked,
+    Identity,
+    nv_stx_types::context::AdmissionRef,
+) {
+    let w = World::new(name);
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
+    let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
+    let admission = crate::first_tenant::own_admission(&si).unwrap();
+    (w, checked, ident, admission)
+}
+
+/// ALLOW over the in-memory metadata double (TEST-ONLY, never integration evidence; a fresh bed's store): the start
+/// claims the latch once, writing exactly one row; a restart with the same statement (another CommitId) and one with the
+/// statement since expired both answer the latched pair and write nothing; `check-front` for that pair exits 0.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{front, front_report, start};
+    use crate::product_start::Checked;
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let (_w, checked, ident, admission) = p6_bed("p6-allow");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now();
+    let mem = Mem::default();
+    // read-latch (nv-stx8's launcher contract) on a fresh store: nothing latched, 3
+    assert_eq!(
+        crate::first_tenant::latch_report(&block_on(crate::first_tenant::latched(
+            &mem, admission, &checked
+        ))),
+        ("latch: none".to_owned(), 3)
+    );
+    assert!(matches!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Claimed
+    ));
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch row alone");
+    let StartOutcome::Resumed { tenant, namespace } =
+        block_on(start(&mem, &probe, &checked)).unwrap()
+    else {
+        panic!("a restart resumes the latched pair")
+    };
+    let expired = Checked::Expired(checked.digest());
+    assert_eq!(
+        block_on(start(&mem, &probe, &expired)).unwrap(),
+        StartOutcome::AlreadyLatched { tenant, namespace }
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "nothing more written");
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, tenant, namespace
+        ))),
+        ("front: ok".to_owned(), 0)
+    );
+    // read-latch after the claim: the latched pair the start resumed, 0, and still nothing written
+    assert_eq!(
+        crate::first_tenant::latch_report(&block_on(crate::first_tenant::latched(
+            &mem, admission, &checked
+        ))),
+        (format!("latch: {tenant} {namespace}"), 0)
+    );
+    assert_eq!(
+        mem.rows.lock().unwrap().len(),
+        1,
+        "read-latch writes nothing"
+    );
+}
+
+/// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
+/// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
+/// does not record is refused 78 (`MD_CONFLICT`: no restart changes it; #1834 parses the start's exit).
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, front, front_report, start};
+    use crate::product_start::Checked;
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+    use nv_stx_types::id::{NamespaceId, TenantId};
+
+    let (_w, checked, ident, admission) = p6_bed("p6-deny");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now();
+    let mem = Mem::default();
+    let other_t = TenantId::from_bytes([0x0D; 16]).unwrap();
+    let other_n = NamespaceId::from_bytes([0x0C; 16]).unwrap();
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, other_t, other_n
+        ))),
+        ("front: refused NotLatched".to_owned(), 3)
+    );
+    assert!(
+        matches!(
+            block_on(start(&mem, &probe, &Checked::Expired(checked.digest()))),
+            Err(StartRefused::Config(_))
+        ),
+        "an expired statement never claims (78)"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty());
+    block_on(start(&mem, &probe, &checked)).unwrap();
+    let StartOutcome::Resumed { tenant, namespace } =
+        block_on(start(&mem, &probe, &checked)).unwrap()
+    else {
+        panic!("the latched pair")
+    };
+    assert!(
+        matches!(
+            block_on(start(&mem, &probe, &Checked::Expired([0xEE; 32]))),
+            Err(StartRefused::Config(_))
+        ),
+        "another statement's digest against the latch is MD_CONFLICT: 78"
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch unchanged");
+    assert_ne!(tenant, other_t);
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, other_t, namespace
+        ))),
+        ("front: refused OtherTenant".to_owned(), 4)
+    );
+    assert_eq!(
+        front_report(&block_on(front(&mem, admission, &checked, tenant, other_n))),
+        ("front: refused OtherNamespace".to_owned(), 5)
+    );
+}
+
+/// MED-1 (XO ruling): the latch write is irreversible, so the start re-verifies its own admission immediately before
+/// the claim. DENY: the start's decision revoked since the identity check (the revocation source covers exactly this
+/// admission and generation), or expired since it (the identity's clock two days on), refuses the claim 78 and writes
+/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the one row.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+    use crate::own_admission::{OwnInputs, Revocation, admitted_at};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let (_w, checked, ident, _) = p6_bed("p6-revoked");
+    let own = ident.own_admission();
+    let target = (ident.admission_id, ident.admission_generation);
+    // the probe's own check (`admitted_at` over the start's decision and inputs) under revocation source `revoked`
+    let probe_under = |revoked: &dyn Fn(&[u8; 16], u64) -> bool| {
+        let keys = own.peers.member_keys();
+        let inputs = OwnInputs {
+            trust_domain: &own.peers.trust_domain,
+            cluster_id: own.peers.cluster_id,
+            member_keys: &keys,
+            require_production: own.peers.require_production,
+            presented_spki_sha256: own.presented_spki_sha256,
+        };
+        admitted_at(
+            &own.admission_result,
+            &inputs,
+            NOW_MS,
+            Revocation::ById(revoked),
+        )
+        .ok()
+    };
+    let covers_it = |id: &[u8; 16], g: u64| (*id, g) == target;
+    let mem = Mem::default();
+    assert!(
+        matches!(
+            block_on(start(&mem, &|| probe_under(&covers_it), &checked)),
+            Err(StartRefused::Config(_))
+        ),
+        "revoked since the start: 78"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let mut expired_ident = ident;
+    expired_ident.clock = two_days_on;
+    let expired = expired_ident.own_admission();
+    assert!(
+        matches!(
+            block_on(start(&mem, &|| expired.admitted_now(), &checked)),
+            Err(StartRefused::Config(_))
+        ),
+        "expired since the start: 78"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let covers_none = |_: &[u8; 16], _: u64| false;
+    assert_eq!(
+        block_on(start(&mem, &|| probe_under(&covers_none), &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1);
+}
+
+// ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------
+
+/// A complete v1 catalog of `w`'s trust domain and cluster: storage's node holds one pool at `/srv/pool-a`.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_doc() -> Vec<u8> {
+    use nv_stx_types::id::{
+        EndpointId, InstanceId, NamespaceId, NamespaceProfileId, PoolId, PrincipalId, TenantId,
+    };
+    let tenant = TenantId::from_bytes([0x11; 16]).unwrap().to_text();
+    let namespace = NamespaceId::from_bytes([0x22; 16]).unwrap().to_text();
+    let node = NodeId::from_bytes(STORAGE_NODE).unwrap().to_text();
+    serde_json::to_vec(&serde_json::json!({
+        "schema": nv_stx_cp_019_tikv_metadata::catalog::SCHEMA,
+        "trust_domain": TD,
+        "cluster": ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+        "endpoints": [{
+            "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+            "generation": 7,
+            "tenant": tenant,
+            "namespace": namespace,
+        }],
+        "assignments": [{ "node": node, "tenant": tenant, "namespace": namespace }],
+        "namespaces": [{
+            "tenant": tenant,
+            "namespace": namespace,
+            "tenant_mirror": 2,
+            "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
+            "default_bucket_profile": "none",
+            "namespace_authority": {
+                "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                "profile_version": 2,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 3,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": "not-required",
+                "storage_provider_profile_generation": 5,
+            },
+        }],
+        "holders": [{
+            "node": node,
+            "instance": InstanceId::from_bytes([0x49; 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        }],
+        "pools": [{
+            "node": node,
+            "mount": "/srv/pool-a",
+            "pool": PoolId::from_bytes([0x50; 16]).unwrap().to_text(),
+            "fs_uuid": "51515151-5151-5151-5151-515151515151",
+            "attachment": "dpu-pcie",
+        }],
+    }))
+    .unwrap()
+}
+
+/// `[metadata] catalog` for a catalog file signed by `signer`, its floor file beside it.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+fn p7b_catalog_cfg(w: &World, signer: &pki::Ca, tag: &str) -> crate::config::CatalogConfig {
+    let path = w.dir.join(format!("catalog-{tag}.cbor"));
+    fs::write(&path, signer.sign_catalog(4, &p7b_catalog_doc()).unwrap()).unwrap();
+    crate::config::CatalogConfig {
+        path,
+        min_generation: core::num::NonZeroU64::new(1).unwrap(),
+        floor: w.dir.join(format!("catalog-{tag}.floor")),
+    }
+}
+
+/// P7b ALLOW: a catalog the cluster root signed loads at start, its floor file is raised to its generation, and the
+/// pools' rows are its row under its cluster, on storage's own node.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_root_signed_catalog_loads_at_start_and_gives_the_pool_rows() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-allow");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let c = p7b_catalog_cfg(&w, &w.root, "allow");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::Catalog(_)));
+    assert_eq!(fs::read(&c.floor).unwrap(), b"4\n");
+    let rows = CatalogPoolRows::of(&p.catalog).rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].mount, PathBuf::from("/srv/pool-a"));
+    assert_eq!(rows[0].node_id, p.identity.node_id());
+    assert_eq!((rows[0].cluster_id, rows[0].pool_id), (CLUSTER, [0x50; 16]));
+}
+
+/// P7b DENY (SEAM-03 OD-MD-36 C1): a catalog signed by another root is no stand-in, never a start refusal: the start
+/// passes, the floor file is not written and the pools' rows refuse (`DEP_CONFIG_INVALID`); no catalog configured is
+/// the same.
+#[cfg(all(feature = "provider-cp-019", feature = "provider-cp-014"))]
+#[test]
+fn p7b_a_catalog_under_another_root_holds_no_rows_and_raises_no_floor() {
+    use crate::pools::{CatalogPoolRows, PoolRowSource};
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let w = World::new("p7b-deny");
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let other = pki::new_root(NOW_S - 3600, NOW_S + 86_400 * 365).unwrap();
+    let c = p7b_catalog_cfg(&w, &other, "deny");
+    let p = check(&s, Some(&c), at_now).unwrap();
+    assert!(matches!(p.catalog, ProductStandIns::None));
+    assert!(!c.floor.exists());
+    assert_eq!(
+        CatalogPoolRows::of(&p.catalog).rows().err(),
+        Some("DEP_CONFIG_INVALID")
+    );
+    let none = check(&s, None, at_now).unwrap();
+    assert!(matches!(none.catalog, ProductStandIns::None));
+}
+
+// ---- S1.23 P3b: the product acceptor's peer rule and an in-process product HELLO ------------------------------------
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use nv_stx_auth::capability::CapKeyShare;
+use nv_stx_identity::cert::{CertificateDer, KeyUsage, trust_anchors, verify_chain_to_bundle};
+use nv_stx_identity::decision::{DecisionKind, MemberKey, VerifyContext, verify_decision};
+use nv_stx_identity::peer_binding::{
+    self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
+};
+use nv_stx_net::proc_ids::ProcessIds;
+use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, decode_datagram};
+use nv_stx_rpc::{hello, proto};
+use nv_stx_transport::local_ipc::peer::PeerCred;
+use nv_stx_transport::local_ipc::seqpacket::{SeqpacketListener, SeqpacketSocket, connect};
+use nv_stx_types::topology::ServiceRole;
+use prost::Message;
+
+use super::{PeerRefusal, PeerRule, ProcessCtx, admit_peer};
+use crate::config::TopologyValues;
+
+/// S1.23 P3b, a product build's `SO_PEERCRED` rule ([`PeerRule::Account`], SEAM-09 OD-TR-05) through the real
+/// [`admit_peer`]. ALLOW: the peer runs as the `nvstx-lb` account's uid. DENY: another uid; storage's own uid (the bed's
+/// same-uid rule is bed-only), even when the account lookup named it; a peer whose uid is the overflow uid, even when
+/// listed; storage's own uid unmapped; a pid that does not convert.
+#[test]
+fn the_product_peer_rule_admits_the_lb_account_only() {
+    const LB: u32 = 4_242;
+    const STORAGE: u32 = 4_243;
+    const OVERFLOW: u32 = 65_534;
+    let own = ProcessIds {
+        euid: STORAGE,
+        overflow: OVERFLOW,
+    };
+    let peer = |uid, pid| PeerCred { pid, uid, gid: 5 };
+    let lb = PeerRule::Account { lb: LB };
+
+    // ALLOW
+    assert_eq!(admit_peer(own, peer(LB, 77), lb), Ok(77));
+
+    // DENY
+    assert_eq!(
+        admit_peer(own, peer(LB + 7, 77), lb),
+        Err(PeerRefusal::OtherUid)
+    );
+    assert_eq!(
+        admit_peer(own, peer(0, 77), lb),
+        Err(PeerRefusal::OtherUid),
+        "root is not the lb account"
+    );
+    assert_eq!(
+        admit_peer(own, peer(STORAGE, 77), lb),
+        Err(PeerRefusal::OtherUid),
+        "storage's own uid is never the lb's"
+    );
+    assert_eq!(
+        admit_peer(own, peer(STORAGE, 77), PeerRule::Account { lb: STORAGE }),
+        Err(PeerRefusal::OwnUid),
+        "distinct uids even if the lookup names storage's own"
+    );
+    assert_eq!(
+        admit_peer(own, peer(OVERFLOW, 77), PeerRule::Account { lb: OVERFLOW }),
+        Err(PeerRefusal::UnmappedPeer),
+        "an unmapped peer names no account"
+    );
+    let unmapped = ProcessIds {
+        euid: OVERFLOW,
+        overflow: OVERFLOW,
+    };
+    assert_eq!(
+        admit_peer(unmapped, peer(LB, 77), lb),
+        Err(PeerRefusal::Unmapped)
+    );
+    assert_eq!(admit_peer(own, peer(LB, -1), lb), Err(PeerRefusal::BadPid));
+}
+
+/// The lb's key name in its test key store.
+const LB_KEY: &str = "lb-service";
+
+/// An lb provisioned in `w`'s product world: a `FileKeyStore` key, a clientAuth leaf for it from `ca` naming the lb
+/// node, and a decision for `role` by the member.
+struct ProductLb {
+    store: FileKeyStore,
+    chain: Vec<Vec<u8>>,
+    decision: Vec<u8>,
+}
+
+impl World {
+    fn product_lb(&self, tag: &str, ca: &pki::Ca, role: u16) -> ProductLb {
+        let store = FileKeyStore::create(self.dir.join(format!("lb-keys-{tag}"))).unwrap();
+        let spki = store.generate(LB_KEY).unwrap();
+        let leaf = ca
+            .issue_leaf(
+                pki::p256_point(&spki).unwrap(),
+                "lb",
+                Some(&uri(LB_NODE, "lb")),
+                NOW_S - 300,
+                NOW_S + 86_400,
+            )
+            .unwrap();
+        let d = self.decision(
+            role,
+            leaf_spki_sha256(&leaf).unwrap(),
+            LB_NODE,
+            DecisionMode::Production,
+        );
+        ProductLb {
+            store,
+            chain: vec![leaf],
+            decision: self.sign(&self.member, &d),
+        }
+    }
+}
+
+fn send(sock: &SeqpacketSocket, t: FrameType, flags: u16, stream: u64, body: &[u8]) {
+    let h = FrameHeader::new(
+        t,
+        flags,
+        stream,
+        u32::try_from(body.len()).unwrap(),
+        DecodeLimits::PRE_HELLO,
+    )
+    .unwrap();
+    let mut p = h.encode().to_vec();
+    p.extend_from_slice(body);
+    sock.send(&p).unwrap();
+}
+
+/// The next frame within 10 s; `None` when the peer closed (or nothing came).
+fn recv(sock: &SeqpacketSocket) -> Option<(FrameHeader, Vec<u8>)> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if !matches!(super::poll_in(sock, 200), Ok(true)) {
+            continue;
+        }
+        let mut buf = vec![0u8; 1 << 21];
+        let n = sock.recv(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let (h, body) = decode_datagram(
+            &buf[..n],
+            DecodeLimits {
+                max_body: 1 << 20,
+                inline_payload: false,
+            },
+        )
+        .unwrap();
+        return Some((h, body.to_vec()));
+    }
+    None
+}
+
+fn topology() -> TopologyValues {
+    TopologyValues {
+        site: "s1".into(),
+        rack: "r1".into(),
+        server: "storage-0".into(),
+    }
+}
+
+/// Storage's product acceptor context on `path`, its identity from `w`'s product store.
+fn product_ctx(w: &World, path: &std::path::Path, rule: PeerRule) -> ProcessCtx {
+    let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+    ProcessCtx::new(ident, path, topology(), None, rule).unwrap()
+}
+
+/// What the lb saw of the handshake.
+#[derive(Debug, PartialEq, Eq)]
+enum Saw {
+    /// Ready: a PING was answered and each REQUEST answered, in order, with these statuses.
+    Ready { statuses: Vec<u32> },
+    /// One SESSION_ERROR with this SEAM-20 code, then the close.
+    Refused(u32),
+}
+
+/// The lb's half of one product handshake on `sock` (dialled at `path`): HELLO with `lb`'s chain and decision; the
+/// HELLO_ACK checked as the lb checks it (storage's chain to the svc CA, serverAuth; its production decision under the
+/// bundle's member bound to that leaf with role Storage; its proof with the acceptor's side over storage's
+/// `SO_PEERCRED`); HELLO_FINISH with the lb's proof; then a PING and each of `requests` on its own stream, one at a
+/// time, each answer awaited (P3b-2 S5: each within 5 s, a prompt answer, never a hang).
+fn lb_handshake(
+    w: &World,
+    lb: &ProductLb,
+    sock: &SeqpacketSocket,
+    path: &std::path::Path,
+    requests: &[proto::Envelope],
+) -> Saw {
+    use std::os::unix::ffi::OsStrExt;
+    let share = CapKeyShare::generate().unwrap();
+    let share_pub = share.public_share();
+    let nonce = [0x6E; 32];
+    let hello_body = proto::Hello {
+        protocol_major_min: 1,
+        protocol_major_max: 1,
+        protocol_minor: 0,
+        schema_bundle_digest: vec![0u8; 32],
+        features_supported: Some(
+            nv_stx_rpc::features::FeatureSet::EMPTY
+                .with(nv_stx_rpc::features::Feature::CORE_V1)
+                .with(nv_stx_rpc::features::Feature::TRANSPORT_LOCAL_OWNED)
+                .with(nv_stx_rpc::features::Feature::PERMIT_SHA256)
+                .into(),
+        ),
+        features_required: Some(
+            nv_stx_rpc::features::FeatureSet::EMPTY
+                .with(nv_stx_rpc::features::Feature::CORE_V1)
+                .into(),
+        ),
+        role: u32::from(super::LB_ROLE),
+        instance: Some(proto::InstanceRef {
+            instance_id: vec![0x1C; 16],
+            generation: 1,
+        }),
+        topology: Some(proto::Topology {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "lb-0".into(),
+            topology_generation: 1,
+        }),
+        admission_result: lb.decision.clone(),
+        admission_ref: Some(proto::AdmissionRef {
+            admission_id: vec![0xA1; 16],
+            generation: 1,
+            service: Some(proto::ServiceInstanceRef {
+                node_id: LB_NODE.to_vec(),
+                role: u32::from(super::LB_ROLE),
+            }),
+        }),
+        authorized_namespaces_generation: 1,
+        max_frame_body: 65_536,
+        max_streams: 64,
+        initial_event_credits: 16,
+        payload_transports: vec![1],
+        nonce: nonce.to_vec(),
+        channel_binding_proof: Vec::new(),
+        trust_bundle_generation: 3,
+        service_cert_chain: lb.chain.clone(),
+        cap_key_share: share_pub.to_vec(),
+        max_early_windows: 0,
+    }
+    .encode_to_vec();
+    send(sock, FrameType::Hello, 0, 0, &hello_body);
+    let (h, body) = recv(sock).expect("an answer to the HELLO");
+    if h.frame_type() == FrameType::SessionError {
+        let e = proto::SessionError::decode(body.as_slice()).unwrap();
+        assert!(recv(sock).is_none(), "closed after the SESSION_ERROR");
+        return Saw::Refused(e.error.map_or(0, |s| s.code));
+    }
+    assert_eq!(h.frame_type(), FrameType::HelloAck);
+    let ack = hello::validate_hello_ack(
+        hello::decode_hello_ack(&body).unwrap(),
+        hello::Transport::Uds,
+        ServiceRole::Lb,
+    )
+    .expect("a valid HELLO_ACK");
+    assert!(
+        ack.permit_key.is_some(),
+        "storage's ack to an lb carries the permit key"
+    );
+    let a = &ack.hello;
+    assert_eq!(a.role, ServiceRole::Storage);
+    // the lb's half (SEAM-13 §3.15a): storage's chain, decision and proof on the product bundle
+    let anchors = trust_anchors(pki::cert_pem(w.svc_ca.cert_der()).as_bytes()).unwrap();
+    let chain: Vec<CertificateDer<'_>> = a
+        .service_cert_chain
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
+    let leaf = verify_chain_to_bundle(&chain, &anchors, at_now().1, KeyUsage::server_auth())
+        .expect("storage's chain verifies to the svc CA");
+    let member_point = w.member.public_key().as_ref().to_vec();
+    let keys = [MemberKey {
+        member_id: MEMBER_ID,
+        public_key: &member_point,
+    }];
+    let never = |_: &[u8; 16], _: u64| false;
+    let v = verify_decision(
+        &a.admission_result,
+        &VerifyContext {
+            trust_domain: TD,
+            cluster_id: CLUSTER,
+            audience: "peers",
+            expected_kind: DecisionKind::Service,
+            now_ms: NOW_MS,
+            member_keys: &keys,
+            require_production: true,
+            is_revoked: &never,
+            presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
+        },
+    )
+    .expect("storage's production decision verifies bound to its leaf");
+    assert_eq!(
+        v.decision.service.as_ref().unwrap().role,
+        u64::from(super::STORAGE_ROLE)
+    );
+    assert_eq!(v.decision.common.node_id, STORAGE_NODE);
+    let storage = sock.peer_cred().unwrap();
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut fields = TranscriptFields {
+        transport: BindingTransport::UnixSeqpacket,
+        initiator: Endpoint {
+            node_id: LB_NODE,
+            role: super::LB_ROLE,
+            instance_generation: 1,
+        },
+        acceptor: Endpoint {
+            node_id: STORAGE_NODE,
+            role: super::STORAGE_ROLE,
+            instance_generation: a.instance.generation.get(),
+        },
+        initiator_nonce: nonce,
+        acceptor_nonce: a.nonce,
+        transport_binding: peer_binding::unix_transport_binding(
+            path_bytes,
+            storage.uid,
+            storage.gid,
+            u32::try_from(storage.pid).unwrap(),
+        ),
+        cap_key_shares_digest: peer_binding::cap_key_shares_digest(&share_pub, &a.cap_key_share)
+            .unwrap(),
+    };
+    peer_binding::verify_proof(
+        &peer_binding::leaf_spki(leaf.as_ref()).unwrap(),
+        &fields,
+        SignerSide::Acceptor,
+        a.trust_bundle_generation.get(),
+        &a.channel_binding_proof,
+    )
+    .expect("storage's proof verifies as the acceptor's");
+    // the lb signs over its own SO_PEERCRED values on the path it dialled (SEAM-13 §3.14)
+    fields.transport_binding = peer_binding::unix_transport_binding(
+        path_bytes,
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+        u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).unwrap(),
+    );
+    let proof =
+        peer_binding::sign_proof(&lb.store, LB_KEY, &fields, SignerSide::Initiator, 3).unwrap();
+    send(
+        sock,
+        FrameType::HelloFinish,
+        0,
+        0,
+        &proto::HelloFinish {
+            channel_binding_proof: proof,
+        }
+        .encode_to_vec(),
+    );
+    // Ready: a PING is answered (storage's own liveness PING, if any, is answered and skipped)
+    send(
+        sock,
+        FrameType::Ping,
+        0,
+        0,
+        &proto::Ping { nonce: 9 }.encode_to_vec(),
+    );
+    loop {
+        let (h, body) = recv(sock).expect("a PONG");
+        match h.frame_type() {
+            FrameType::Pong => break,
+            FrameType::Ping => send(sock, FrameType::Pong, 0, 0, &body),
+            t => panic!("expected PONG, got {t:?}"),
+        }
+    }
+    let mut statuses = Vec::new();
+    for (stream, env) in (1u64..).step_by(2).zip(requests) {
+        send(
+            sock,
+            FrameType::Request,
+            END_STREAM,
+            stream,
+            &env.encode_to_vec(),
+        );
+        let asked = std::time::Instant::now();
+        let (h, body) = loop {
+            let (h, body) = recv(sock).expect("an answer to the REQUEST");
+            if h.frame_type() == FrameType::Ping {
+                send(sock, FrameType::Pong, 0, 0, &body);
+                continue;
+            }
+            break (h, body);
+        };
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "stream {stream}: no prompt answer"
+        );
+        assert_eq!(h.frame_type(), FrameType::Response);
+        assert_eq!(h.stream_id(), stream);
+        statuses.push(
+            proto::ResponseEnvelope::decode(body.as_slice())
+                .unwrap()
+                .status,
+        );
+    }
+    Saw::Ready { statuses }
+}
+
+/// Runs one connection: storage's acceptor half on a thread through [`super::serve_admitted`] (the connection after
+/// [`admit_peer`], whose rule `the_product_peer_rule_admits_the_lb_account_only` proves: in-process both ends share one
+/// uid, which the product rule refuses by design), the lb's half here.
+fn one_session(tag: &str, foreign_ca: bool, lb_role: u16) -> Saw {
+    one_session_with(
+        tag,
+        foreign_ca,
+        lb_role,
+        |w, path| product_ctx(w, path, PeerRule::Account { lb: u32::MAX - 1 }),
+        &[proto::Envelope::default()],
+    )
+}
+
+/// [`one_session`] over the acceptor context `ctx` builds, sending `requests` once Ready.
+fn one_session_with(
+    tag: &str,
+    foreign_ca: bool,
+    lb_role: u16,
+    ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
+    requests: &[proto::Envelope],
+) -> Saw {
+    let w = World::new(tag);
+    let path = w.dir.join("rpc.sock");
+    let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
+    let ctx = Arc::new(ctx(&w, &path));
+    let stop = Arc::new(AtomicBool::new(false));
+    let lb_sock = connect(&path).unwrap();
+    let server = listener.accept().unwrap();
+    let (c, st) = (Arc::clone(&ctx), Arc::clone(&stop));
+    let t = std::thread::spawn(move || {
+        let cred = server.peer_cred().unwrap();
+        let pid = u32::try_from(cred.pid).unwrap();
+        super::serve_admitted(server, cred, pid, &c, &st);
+    });
+    let foreign = pki::new_root(NOW_S - 3600, NOW_S + 86_400)
+        .unwrap()
+        .issue_ca("foreign svc", NOW_S - 3600, NOW_S + 86_400)
+        .unwrap();
+    let ca = if foreign_ca { &foreign } else { &w.svc_ca };
+    let lb = w.product_lb(tag, ca, lb_role);
+    let saw = lb_handshake(&w, &lb, &lb_sock, &path, requests);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(lb_sock);
+    t.join().unwrap();
+    let _ = fs::remove_dir_all(&w.dir);
+    saw
+}
+
+/// S1.23 P3b, storage's counterpart of the lb's product ALLOW start test: a product-identity lb completes HELLO,
+/// HELLO_ACK and HELLO_FINISH against the product acceptor (its identity from `identity.store`, its topology from the
+/// product `[topology]`), each side verifying the other on the signed bundle; the session is Ready (a PING is answered)
+/// and, with no exec server in this context, a REQUEST of no served service is answered `METHOD_UNSUPPORTED` (8), never
+/// OK.
+/// DENY, one input each: an lb leaf from a CA outside the bundle, and an lb presenting a Storage decision: one
+/// SESSION_ERROR, never Ready.
+#[test]
+fn a_product_lb_completes_hello_against_the_product_acceptor() {
+    assert_eq!(
+        one_session("hello-ok", false, super::LB_ROLE),
+        Saw::Ready {
+            statuses: vec![nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()]
+        }
+    );
+    assert!(matches!(
+        one_session("hello-foreign", true, super::LB_ROLE),
+        Saw::Refused(_)
+    ));
+    assert_eq!(
+        one_session("hello-role", false, super::STORAGE_ROLE),
+        Saw::Refused(nv_stx_errors::id::ID_ROLE_MISMATCH.get())
+    );
+}
+
+/// S1.23 P3b, DENY end to end: the real product acceptor ([`super::Acceptor`], `SO_PEERCRED` through [`admit_peer`]
+/// with the product rule) closes an in-process peer with no bytes, since it runs as storage's own uid, and does so
+/// even when the account rule names that uid. PRESERVE pair: [`a_product_lb_completes_hello_against_the_product_acceptor`].
+#[test]
+fn the_product_acceptor_closes_a_peer_of_storages_own_uid() {
+    let own = nv_stx_net::proc_ids::current().unwrap().euid;
+    for (tag, lb) in [("own-uid", own.wrapping_add(1)), ("own-uid-listed", own)] {
+        let w = World::new(tag);
+        let path = w.dir.join("rpc.sock");
+        let listener = Arc::new(SeqpacketListener::bind(&path, 0o660).unwrap());
+        let ctx = Arc::new(product_ctx(&w, &path, PeerRule::Account { lb }));
+        let acceptor = super::Acceptor::spawn(listener, ctx).unwrap();
+        let sock = connect(&path).unwrap();
+        // the HELLO is never read: the connection is closed before any byte, never answered. The oracle that it was
+        // closed (not merely never accepted, which `recv` would also report after its 10 s wait) is the time taken
+        let at = std::time::Instant::now();
+        let _ = sock.send(b"x");
+        assert!(
+            recv(&sock).is_none(),
+            "{tag}: storage answered a peer of its own uid"
+        );
+        assert!(
+            at.elapsed() < Duration::from_secs(5),
+            "{tag}: the connection was not closed (NO DATA: never accepted?)"
+        );
+        drop(acceptor);
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+}
+
+// ---- S1.23 P3b-2 S5: the product acceptor's EXEC and META arms as `serve::product_process_ctx` wires them -----------
+
+/// One C2 META REQUEST (`LookupCredential`, method 4, with a body the adapter would decode).
+fn meta_request() -> proto::Envelope {
+    proto::Envelope {
+        service: nv_stx_rpc::exec::service::META,
+        method: 4,
+        budget_ms: 2_000,
+        ..proto::Envelope::default()
+    }
+}
+
+/// The product acceptor context `serve::product_process_ctx` builds for a product start with no META credential: no
+/// META host and (P3b-2 S5) no exec server, admitting the lb account only.
+fn product_ctx_without_meta(w: &World, path: &std::path::Path) -> ProcessCtx {
+    let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+    crate::serve::product_process_ctx(
+        ident,
+        path,
+        topology(),
+        None,
+        u32::MAX - 1,
+        #[cfg(feature = "data-path")]
+        None,
+    )
+    .unwrap()
+}
+
+/// S1.23 P3b-2 S5, DENY (nv-stx6's LOW-b on S5): a product start without a META credential builds no META host and no
+/// exec server, and its acceptor still answers every request promptly with `METHOD_UNSUPPORTED` (8): an EXEC Dispatch,
+/// a C2 META `LookupCredential` (never a hang or a silent close: each within 5 s, the session still Ready for the next
+/// request), and a request of no service. ALLOW pair: the same product lb's HELLO completes and the session is Ready
+/// (`a_product_lb_completes_hello_against_the_product_acceptor`); with an exec server the Dispatch is served
+/// (`product_acceptor_routes_exec_to_its_exec_host`).
+#[test]
+fn product_acceptor_without_meta_credential_still_answers_exec_8() {
+    let exec = crate::exec::tests::get(0x02, "token-get-a", 7);
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s5-no-meta",
+            false,
+            super::LB_ROLE,
+            product_ctx_without_meta,
+            &[
+                exec.clone(),
+                meta_request(),
+                proto::Envelope::default(),
+                exec
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![unsupported; 4]
+        }
+    );
+}
+
+/// What the fake exec server saw: the instance each session opened as, and the Dispatches it answered.
+#[cfg(feature = "data-path")]
+#[derive(Default)]
+struct ExecSeen {
+    opened: std::sync::Mutex<Vec<([u8; 16], u64)>>,
+    dispatched: std::sync::atomic::AtomicUsize,
+}
+
+/// A fake exec server: every session opens; every Dispatch is answered OK (no body), counted; ReserveCredits is never
+/// expected.
+#[cfg(feature = "data-path")]
+struct FakeExec(Arc<ExecSeen>);
+
+#[cfg(feature = "data-path")]
+struct FakeConn(Arc<ExecSeen>);
+
+#[cfg(feature = "data-path")]
+impl super::ExecServe for FakeExec {
+    fn open(
+        self: Arc<Self>,
+        _lb: super::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        instance: ([u8; 16], u64),
+    ) -> Option<Box<dyn super::ExecConn>> {
+        self.0.opened.lock().unwrap().push(instance);
+        Some(Box::new(FakeConn(Arc::clone(&self.0))))
+    }
+}
+
+#[cfg(feature = "data-path")]
+impl super::ExecConn for FakeConn {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        panic!("no ReserveCredits is sent");
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        _io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        self.0
+            .dispatched
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        proto::ResponseEnvelope {
+            status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// S1.23 P3b-2 S5, ALLOW: the product acceptor context a start with an exec server builds
+/// (`serve::product_process_ctx`, as `ProductReady::into_acceptor` calls it) routes an EXEC Dispatch to that exec
+/// server, which answers it (OK), and its session opens as the instance the catalog's `holders[]` row names for this
+/// node (`with_instance`: ResolveRead's candidate). DENY pair, one input each on the same session: a C2 META request
+/// with no META host, and a request of no service, are still `METHOD_UNSUPPORTED` (8) and never reach the exec server.
+#[cfg(feature = "data-path")]
+#[test]
+fn product_acceptor_routes_exec_to_its_exec_host() {
+    let seen = Arc::new(ExecSeen::default());
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let fake = Arc::new(FakeExec(Arc::clone(&seen)));
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((fake as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    let ok = nv_stx_rpc::status::RpcStatus::Ok.to_wire();
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s5-exec",
+            false,
+            super::LB_ROLE,
+            ctx,
+            &[
+                crate::exec::tests::get(0x02, "token-get-a", 7),
+                meta_request(),
+                proto::Envelope::default(),
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![ok, unsupported, unsupported]
+        }
+    );
+    assert_eq!(
+        seen.dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the Dispatch reached the exec server"
+    );
+    assert_eq!(
+        *seen.opened.lock().unwrap(),
+        vec![([0x49; 16], 3)],
+        "the session opened as the holders[] row's instance"
+    );
+}
+
+/// P3b-2 S5: for the crash replay's product test (`exec::bench_replay_tests`): storage's product exec service (its
+/// `LocalService`, from the product identity's verified decision) and its own admission probe (`OwnAdmission`, what
+/// `serve::product_prestart` hands `ExecHost::product`), once at the injected time and once two days on (the decision
+/// expired).
+#[cfg(feature = "data-path")]
+pub(crate) fn product_replay_admission(
+    tag: &str,
+) -> (
+    nv_stx_kernel::authority::LocalService,
+    super::OwnAdmission,
+    super::OwnAdmission,
+) {
+    let w = World::new(tag);
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let (local, _) = ident.exec_service().unwrap();
+    let current = ident.own_admission();
+    ident.clock = two_days_on;
+    let expired = ident.own_admission();
+    let _ = fs::remove_dir_all(&w.dir);
+    (local, current, expired)
 }

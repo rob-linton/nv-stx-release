@@ -5,5 +5,6 @@
 
 pub(crate) mod reconcile;
 pub(crate) mod request;
+pub(crate) mod sources;
 pub(crate) mod start;
 pub(crate) mod updater_journal;

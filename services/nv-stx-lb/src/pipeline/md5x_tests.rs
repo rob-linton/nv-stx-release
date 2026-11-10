@@ -252,7 +252,7 @@ fn pooled_bodies_equal_md5_crate_under_concurrency() {
             (data, cuts)
         })
         .collect();
-    let got: Vec<[u8; 16]> = crate::session::tests::rt().block_on(async {
+    let got: Vec<[u8; 16]> = crate::session::harness::rt().block_on(async {
         let tasks: Vec<_> = bodies
             .iter()
             .cloned()
@@ -290,7 +290,7 @@ fn pooled_bodies_equal_md5_crate_under_concurrency() {
 fn an_abandoned_body_does_not_stall_the_pool() {
     let mut r = Rng(42);
     let data = r.bytes(300_000);
-    crate::session::tests::rt().block_on(async {
+    crate::session::harness::rt().block_on(async {
         let mut keep = Md5Body::start();
         let mut drop_me = Md5Body::start();
         for w in data.chunks(60 * 1024) {
