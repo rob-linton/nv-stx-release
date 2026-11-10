@@ -168,7 +168,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
             return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
         };
-        let exec = pool.pick();
+        let exec = copy_session(pool, &plan).map_err(at(Stage::Relay))?;
         let bytes = self
             .copy_read(&exec, &c, &src, &plan, (0, plan.logical_length))
             .await
@@ -256,7 +256,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
             return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
         };
-        let exec = pool.pick();
+        let exec = copy_session(pool, &plan).map_err(at(Stage::Relay))?;
         let bytes = self
             .copy_read(&exec, &c, &src, &plan, (first, end))
             .await
@@ -392,6 +392,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the relay writes no response head for a copy
             close: false,
             before_accepted: None,
+            resolved: None,
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
@@ -689,4 +690,19 @@ impl<C: MonotonicClock> Pipeline<C> {
         .await
         .map_err(exec_err)
     }
+}
+
+/// E4b: a COPY's session. One storage target: the least-loaded. Several: the source plan's holder (it reads the source's
+/// bytes, and any node may write the destination: single copy), 503 (retryable) when no session of the pool is it.
+fn copy_session<'a>(
+    pool: &'a super::exec::ExecPool,
+    plan: &nv_stx_metadata::lb_adapter::LbReadPlan,
+) -> Result<super::exec::Picked<'a, super::exec::ExecClient>, S3Error> {
+    // an empty source has no page and no holder; its zero bytes are read on any session
+    if pool.targets() <= 1 || plan.logical_length == 0 {
+        return Ok(pool.pick());
+    }
+    super::relay::plan_holder(plan)
+        .and_then(|w| pool.pick_holder(&w))
+        .ok_or_else(|| S3Error::code(dep::DEP_NOT_READY))
 }

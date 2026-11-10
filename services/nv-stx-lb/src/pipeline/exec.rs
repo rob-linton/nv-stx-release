@@ -587,11 +587,15 @@ impl core::fmt::Debug for ExecClient {
 pub(crate) struct ExecPool<T = ExecClient> {
     members: std::sync::Arc<[Member<T>]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// E4b: how many storage targets (nodes) the members are spread over; 1 on a single-node bed.
+    targets: usize,
 }
 
 /// One place in the pool: its current session, the relays in flight on that place, and whether its session is lost
 /// (set by `main` when the session ends after READY, cleared when [`ExecPool::replace`] fills the place again).
 struct Member<T> {
+    /// E4b: the storage target (configured socket) this place's sessions dial; re-established on the same one.
+    target: usize,
     now: std::sync::RwLock<std::sync::Arc<T>>,
     load: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
@@ -613,6 +617,7 @@ impl<T> Clone for ExecPool<T> {
         ExecPool {
             members: std::sync::Arc::clone(&self.members),
             next: std::sync::Arc::clone(&self.next),
+            targets: self.targets,
         }
     }
 }
@@ -645,22 +650,40 @@ impl<T> Drop for Picked<'_, T> {
 }
 
 impl<T> ExecPool<T> {
-    /// The pool over `members`; `None` when there is none.
+    /// The pool over `members`, all on one storage target; `None` when there is none.
+    #[cfg(test)]
     pub(crate) fn new(members: Vec<T>) -> Option<Self> {
+        Self::with_targets(members.into_iter().map(|m| (0, m)).collect())
+    }
+
+    /// E4b: the pool over `members`, each tagged with the storage target it dials; `None` when there is none.
+    pub(crate) fn with_targets(members: Vec<(usize, T)>) -> Option<Self> {
         if members.is_empty() {
             return None;
         }
+        let targets = members
+            .iter()
+            .map(|(t, _)| *t)
+            .max()
+            .map_or(1, |t| t.saturating_add(1));
         Some(ExecPool {
             members: members
                 .into_iter()
-                .map(|m| Member {
+                .map(|(target, m)| Member {
+                    target,
                     now: std::sync::RwLock::new(std::sync::Arc::new(m)),
                     load: std::sync::atomic::AtomicUsize::new(0),
                     lost: std::sync::atomic::AtomicBool::new(false),
                 })
                 .collect(),
             next: std::sync::Arc::default(),
+            targets,
         })
+    }
+
+    /// E4b: how many storage targets the pool spans (1 on a single-node bed, where nothing routes by holder).
+    pub(crate) fn targets(&self) -> usize {
+        self.targets
     }
 
     /// Puts `m` in place `i` (a re-established session in a lost one's place); relays already holding the old member
@@ -708,30 +731,55 @@ impl<T> ExecPool<T> {
     /// the live sessions, never a 503 from the lost one); only when every place is lost is one picked, and its relay
     /// fails (the 503 a request then deserves).
     pub(crate) fn pick(&self) -> Picked<'_, T> {
+        loop {
+            if let Some(p) = self.pick_among(|_| true) {
+                return p;
+            }
+        }
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places of storage target `t` only (multipart on a multi-target pool stays on
+    /// target 0 until the upload names its node, E4b-2); `None` when the pool has no place on `t`.
+    pub(crate) fn pick_target(&self, t: usize) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| m.target == t)
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places whose current session satisfies `f`; `None` when no place does.
+    pub(crate) fn pick_where(&self, f: impl Fn(&T) -> bool) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| f(&m.current()))
+    }
+
+    /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
+    /// place is eligible.
+    fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
         use std::sync::atomic::Ordering;
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
-            let any_live = self.members.iter().any(|m| !m.lost.load(Ordering::Acquire));
-            let mut best = start;
+            let ok: Vec<bool> = self.members.iter().map(&eligible).collect();
+            let any_live = self
+                .members
+                .iter()
+                .zip(&ok)
+                .any(|(m, ok)| *ok && !m.lost.load(Ordering::Acquire));
+            let mut best = None;
             let mut best_load = usize::MAX;
             for k in 0..n {
                 let i = (start + k) % n;
-                let l = self.members.get(i).map_or(usize::MAX, |m| {
-                    if any_live && m.lost.load(Ordering::Acquire) {
-                        usize::MAX
-                    } else {
-                        m.load.load(Ordering::Acquire)
-                    }
-                });
-                if l < best_load {
-                    best = i;
+                let (Some(m), Some(true)) = (self.members.get(i), ok.get(i)) else {
+                    continue;
+                };
+                let l = if any_live && m.lost.load(Ordering::Acquire) {
+                    usize::MAX
+                } else {
+                    m.load.load(Ordering::Acquire)
+                };
+                if best.is_none() || l < best_load {
+                    best = Some(i);
                     best_load = l;
                 }
             }
-            let Some(member) = self.members.get(best) else {
-                continue;
-            };
+            let member = self.members.get(best?)?;
             let load = &member.load;
             // claimed only if no other relay took it since it was read; otherwise look again
             if load
@@ -743,12 +791,23 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
-                return Picked {
+                return Some(Picked {
                     member: member.current(),
                     load,
-                };
+                });
             }
         }
+    }
+}
+
+impl ExecPool<ExecClient> {
+    /// E4b: the least-loaded place whose admitted storage is `worker`, the holder a C2 `ResolveRead` named; `None` when
+    /// no session of the pool is that instance (the caller answers 503, never another node's read).
+    pub(crate) fn pick_holder(
+        &self,
+        worker: &nv_stx_types::topology::InstanceRef,
+    ) -> Option<Picked<'_, ExecClient>> {
+        self.pick_where(|c| c.peer.storage.instance == *worker)
     }
 }
 
@@ -2810,6 +2869,42 @@ mod pool_tests {
         assert!(
             [10, 21, 12].contains(&*pipeline.pick()),
             "every place lost: one is still picked"
+        );
+    }
+
+    /// E4b (multi-node bed): members tagged by target. ALLOW: a pick by target or by member takes only an eligible
+    /// place, least-loaded among them, and a plain pick spans every target. DENY: no eligible place is `None` (the
+    /// relay's 503), never another node's session; a lost eligible place is still the answer when it is the only one
+    /// (its relay fails), never a live place of another target.
+    #[test]
+    fn e4b_a_pick_by_target_or_holder_never_takes_another_nodes_session() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (0, 11), (1, 20), (1, 21)]).unwrap();
+        assert_eq!(pool.targets(), 2);
+        assert_eq!(ExecPool::new(vec![1_u32, 2]).unwrap().targets(), 1);
+        let held: Vec<_> = (0..2).map(|_| pool.pick_target(1).unwrap()).collect();
+        let mut on1: Vec<u32> = held.iter().map(|p| **p).collect();
+        on1.sort_unstable();
+        assert_eq!(on1, vec![20, 21], "least-loaded within target 1 only");
+        drop(held);
+        assert!(pool.pick_target(2).is_none(), "no place on target 2");
+        for _ in 0..6 {
+            assert_eq!(*pool.pick_where(|m| *m == 11).unwrap(), 11);
+        }
+        assert!(pool.pick_where(|m| *m == 99).is_none(), "no holder: None");
+        let all: Vec<_> = (0..4).map(|_| pool.pick()).collect();
+        let mut any: Vec<u32> = all.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 11, 20, 21], "a PUT spans every target");
+        drop(all);
+        assert!(pool.mark_lost(2));
+        assert!(pool.mark_lost(3));
+        assert!(
+            [20, 21].contains(&*pool.pick_target(1).unwrap()),
+            "target 1 all lost: still its own place, never target 0's"
+        );
+        assert!(
+            [10, 11].contains(&*pool.pick()),
+            "a plain pick skips the lost places"
         );
     }
 }

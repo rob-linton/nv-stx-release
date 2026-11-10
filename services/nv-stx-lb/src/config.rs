@@ -64,6 +64,11 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
+    /// E4b (bed only): the storage nodes' 0x0021 sockets, absolute, one per node (a multi-node bed); absent means the
+    /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    storage_targets: Option<Vec<PathBuf>>,
     /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
     /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -101,6 +106,10 @@ struct Authz {
 /// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`).
 #[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
+
+/// E4b: the most storage targets (nodes) one lb dials.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const MAX_STORAGE_TARGETS: usize = 4;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
 #[cfg(feature = "bed-file-identity")]
@@ -261,6 +270,9 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (`exec_sessions`, 1..=32, default 32).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) exec_sessions: u32,
+    /// E4b (bed only): the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) storage_targets: Vec<PathBuf>,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
@@ -278,6 +290,16 @@ impl LbConfig {
     /// 0x0021's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_rpc_socket(&self) -> PathBuf {
         self.runtime_dir.join(self.storage_rpc_rel)
+    }
+
+    /// E4b: every storage target's 0x0021 socket: `storage_targets`, or the one registry socket.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn storage_rpc_sockets(&self) -> Vec<PathBuf> {
+        if self.storage_targets.is_empty() {
+            vec![self.storage_rpc_socket()]
+        } else {
+            self.storage_targets.clone()
+        }
     }
 
     /// 0x0022's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
@@ -567,6 +589,28 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
+    #[cfg(feature = "bed-file-identity")]
+    let storage_targets = match v.storage_targets {
+        None => Vec::new(),
+        Some(t) => {
+            const K: &str = "storage_targets";
+            if t.is_empty() || t.len() > MAX_STORAGE_TARGETS {
+                return Err(field(K, "must list 1-4 sockets"));
+            }
+            if t.iter().any(|p| {
+                !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir)
+            }) {
+                return Err(field(K, "each must be an absolute path with no `..`"));
+            }
+            if t.iter()
+                .enumerate()
+                .any(|(i, p)| t.iter().skip(i + 1).any(|q| q == p))
+            {
+                return Err(field(K, "must not repeat a socket"));
+            }
+            t
+        }
+    };
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     let cp018_provider = match v.authz {
         None => None,
@@ -613,6 +657,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         topology,
         #[cfg(feature = "bed-file-identity")]
         exec_sessions,
+        #[cfg(feature = "bed-file-identity")]
+        storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]

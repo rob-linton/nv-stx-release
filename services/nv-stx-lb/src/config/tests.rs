@@ -772,3 +772,46 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
         "PRESERVE: no refusal; {lines:#?}"
     );
 }
+
+/// E4b (multi-node bed): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
+/// dialled, in order. DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn e4b_storage_targets_name_each_nodes_socket() {
+    let c = parse_mapped(&file(values("targets-none"), ROLE)).expect("absent");
+    assert_eq!(
+        c.storage_rpc_sockets(),
+        vec![PathBuf::from("/run/nvstx-bed/storage/rpc.sock")]
+    );
+    let mut v = values("targets-two");
+    v["storage_targets"] = json!(["/run/a/storage/rpc.sock", "/run/b/storage/rpc.sock"]);
+    let c = parse_mapped(&file(v, ROLE)).expect("two");
+    assert_eq!(
+        c.storage_rpc_sockets(),
+        vec![
+            PathBuf::from("/run/a/storage/rpc.sock"),
+            PathBuf::from("/run/b/storage/rpc.sock")
+        ]
+    );
+    let five: Vec<String> = (0..5).map(|i| format!("/run/{i}/rpc.sock")).collect();
+    for (tag, bad) in [
+        ("empty", json!([])),
+        ("five", json!(five)),
+        ("relative", json!(["run/a/rpc.sock"])),
+        ("dotdot", json!(["/run/a/../b/rpc.sock"])),
+        ("repeat", json!(["/run/a/rpc.sock", "/run/a/rpc.sock"])),
+    ] {
+        let mut v = values(&format!("targets-{tag}"));
+        v["storage_targets"] = bad;
+        assert!(
+            matches!(
+                refused(v),
+                LbConfigError::Field {
+                    key: "storage_targets",
+                    ..
+                }
+            ),
+            "{tag}"
+        );
+    }
+}

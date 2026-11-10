@@ -1393,6 +1393,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     key: key_provider,
                     close: !keep_alive || last,
                     before_accepted: Some(&before_accepted),
+                    resolved: None,
                 };
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
@@ -1437,9 +1438,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                         return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
                     };
-                    // D9-4c: one session for the whole relay; its capability is minted under that session's key
-                    let exec = pool.pick();
-                    self.relay(&exec, r, body).await
+                    // D9-4c: one session for the whole relay; its capability is minted under that session's key. E4b: on
+                    // a multi-target pool, the session of the key's holder
+                    self.relay_pooled(pool, r, body).await
                 };
                 // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
                 // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
@@ -1551,6 +1552,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             key: a.key,
             close: a.close,
             before_accepted: None,
+            resolved: None,
         };
         let relayed = if a.p.op() == S3OperationId::HeadObject {
             self.head(r).await.map(relay::Relayed::Response)
@@ -1560,8 +1562,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             let Some(pool) = self.exec.as_ref() else {
                 return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
             };
-            let exec = pool.pick();
-            self.relay(&exec, r, body).await
+            self.relay_pooled(pool, r, body).await
         };
         relayed.map_err(|e| (e, Stage::Relay))
     }

@@ -58,7 +58,8 @@ use zeroize::Zeroizing;
 use super::Pipeline;
 use super::authz::Decided;
 use super::exec::{
-    BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW, PutMetadata, PutStream,
+    BODY_IDLE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW, Picked,
+    PutMetadata, PutStream,
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -127,6 +128,10 @@ pub(crate) struct Relay<'r, 'p> {
     /// read and no `100 Continue` sent and the request may be decided again ([`super::Pipeline::redecide`]). `None`:
     /// the caller never decides again (a redecided relay, a COPY, a DeleteObjects entry).
     pub(crate) before_accepted: Option<&'r std::sync::atomic::AtomicBool>,
+    /// E4b: the key's current version as [`Pipeline::route`] resolved it to pick the holder's session on a multi-target
+    /// pool; the relay uses it and resolves nothing again (one snapshot, so no PUT in between can move the holder).
+    /// `None`: the relay resolves as before (a single-target pool keeps B3's unresolved GET).
+    pub(crate) resolved: Option<&'r LbReadPlan>,
 }
 
 /// What a relay produced.
@@ -380,7 +385,75 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
     }
 }
 
+/// E4b: the holder a plan names: page 0's first candidate (a hint from the holder directory, SEAM-03 §3.16).
+pub(crate) fn plan_holder(plan: &LbReadPlan) -> Option<nv_stx_types::topology::InstanceRef> {
+    plan.pages
+        .first()
+        .and_then(|p| p.candidates.first())
+        .map(|c| c.worker)
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
+    /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
+    /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
+    /// - A GET or key DELETE on several targets: C2 `ResolveRead` first, then the least-loaded session of the plan's
+    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. No holder, or a holder no session
+    ///   of the pool is, is 503 (retryable), never another node's miss. A GET's refused resolution is its answer (as the
+    ///   relay's own resolved path); a DELETE's miss or current marker goes on unrouted (the relay answers it with no
+    ///   dispatch). An empty object is answered from the plan alone, so it needs no holder.
+    /// - A multipart step on several targets: target 0 (sticky until the upload names its node, E4b-2).
+    /// - Anything else (a PUT, a lock op): the least-loaded session on any target.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn route<'a>(
+        &self,
+        pool: &'a ExecPool,
+        r: &Relay<'_, '_>,
+        op: S3OperationId,
+        key_bytes: &[u8],
+    ) -> Result<(Picked<'a, ExecClient>, Option<LbReadPlan>), S3Error> {
+        if pool.targets() <= 1 {
+            return Ok((pool.pick(), None));
+        }
+        if super::multipart::operation_code(op).is_some() {
+            return Ok((pool.pick_target(0).unwrap_or_else(|| pool.pick()), None));
+        }
+        let get = match op {
+            S3OperationId::GetObject => true,
+            S3OperationId::DeleteObject => false,
+            _ => return Ok((pool.pick(), None)),
+        };
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let plan = if get {
+            self.resolve_current(r, &eh, scope, key_bytes).await?
+        } else {
+            match self
+                .meta
+                .resolve_read(&eh, &Self::resolve_request(r, scope, key_bytes))
+                .await
+            {
+                Ok(plan) if plan.kind != VersionKind::DeleteMarker => plan,
+                _ => return Ok((pool.pick(), None)),
+            }
+        };
+        if get && plan.logical_length == 0 {
+            return Ok((pool.pick(), Some(plan)));
+        }
+        let Some(picked) = plan_holder(&plan).and_then(|w| pool.pick_holder(&w)) else {
+            tracing::warn!(
+                pages = plan.pages.len(),
+                "E4b: the key's holder is no session of this lb; answered 503"
+            );
+            return Err(code(nv_stx_errors::dep::DEP_NOT_READY));
+        };
+        Ok((picked, Some(plan)))
+    }
+
     /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
     fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
         ResolveRead {
@@ -533,6 +606,28 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
     }
 
+    /// E4b: [`Self::relay`] on the session [`Self::route`] picks from `pool` (one session for the whole relay, D9-4c),
+    /// with the plan it was routed by.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn relay_pooled<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        pool: &ExecPool,
+        r: Relay<'_, '_>,
+        body: &mut R,
+    ) -> Result<Relayed, S3Error> {
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        let r = Relay {
+            resolved: plan.as_ref(),
+            ..r
+        };
+        self.relay(&exec, r, body).await
+    }
+
     /// [`Self::relay`] past normalization: `normalized` is the operation relayed and `key_bytes` its key. A
     /// DeleteObjects entry comes here directly, as the key DELETE CP-021 normalized it to
     /// (`delete::normalize_entry`), so every key DELETE takes this one path.
@@ -672,7 +767,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .render_success(SuccessOutcome::DeleteObject, &r.header.request_id),
                 )
             };
-            let plan = match self.meta.resolve_read(&eh, &resolve).await {
+            // E4b: the plan the session was routed by, when there is one (never a second snapshot)
+            let resolved = match r.resolved {
+                Some(plan) => Ok(plan.clone()),
+                None => self.meta.resolve_read(&eh, &resolve).await,
+            };
+            let plan = match resolved {
                 Ok(plan) => plan,
                 // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
                 // authentication and authorization, with no dispatch
@@ -718,6 +818,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         // which checks the client's region against the resolved length before any transfer and writes the body there;
         // the unresolved read would serve it inline over the connection, a transport the client did not ask for
         let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        // E4b: a GET routed by its holder's plan (a multi-target pool) takes the resolved path with that plan
+        let unresolved_if_match = unresolved_if_match.filter(|_| r.resolved.is_none());
         if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
@@ -864,7 +966,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Some((w, d))
                 }
             };
-            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let plan = match r.resolved {
+                Some(plan) => plan.clone(),
+                None => self.resolve_current(&r, &eh, scope, key_bytes).await?,
+            };
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =
@@ -1536,5 +1641,34 @@ mod md5_lane_tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
+    }
+}
+
+#[cfg(test)]
+mod e4b_route_tests {
+    use super::plan_holder;
+    use nv_stx_metadata::lb_adapter::wire;
+
+    /// E4b: a GET or key DELETE on a multi-target pool runs on page 0's first candidate. ALLOW: the golden plan's
+    /// candidate is the holder. DENY: a plan with no candidate (or no page) names no holder, so `route` answers 503 and
+    /// never picks another node's session.
+    #[test]
+    fn e4b_the_holder_is_page_zeros_first_candidate_and_none_without_one() {
+        let mut plan =
+            wire::decode_lb_read_plan(&super::super::double::md_golden("lb-read-plan"), 4)
+                .expect("the golden plan");
+        let first = plan
+            .pages
+            .first()
+            .and_then(|p| p.candidates.first())
+            .map(|c| c.worker)
+            .expect("the golden plan names a holder");
+        assert_eq!(plan_holder(&plan), Some(first));
+        if let Some(p) = plan.pages.first_mut() {
+            p.candidates.clear();
+        }
+        assert_eq!(plan_holder(&plan), None, "no candidate: no holder");
+        plan.pages.clear();
+        assert_eq!(plan_holder(&plan), None, "no page: no holder");
     }
 }

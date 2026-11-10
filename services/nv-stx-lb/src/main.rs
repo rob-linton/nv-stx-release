@@ -243,9 +243,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         Ok(f) => f,
         Err(e) => return config_refused(&e),
     };
-    let inputs = match session::Inputs::load(cfg) {
-        Ok(i) => i,
+    // E4b: one set of inputs per storage target (node); target 0's also carries the META-only sessions
+    let targets = match session::Inputs::load_targets(cfg) {
+        Ok(t) => t,
         Err(e) => return config_refused(&e),
+    };
+    let Some(inputs) = targets.first() else {
+        return EXIT_SOFTWARE;
     };
     let listener = match serve::Inputs::load(cfg, id.admission_ref.service.node) {
         Ok(l) => l,
@@ -294,7 +298,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let mut meta_only = Vec::new();
         let ready = loop {
             let established = tokio::select! {
-                r = session::establish(&id, &inputs, &start.session) => r,
+                r = session::establish(&id, inputs, &start.session) => r,
                 () = stopped(&mut signals) => {
                     notify_stopping(&notifier);
                     tracing::info!("stop signal before the storage session formed");
@@ -318,19 +322,23 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 permit_key_generation = ?ready.permit_key_generation(),
                 "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
             );
+            // E4b: `exec_sessions` sessions on every target (target 0's first is `ready`)
             #[cfg(feature = "provider-cp-021")]
-            for _ in 1..cfg.exec_sessions {
-                match session::establish(&id, &inputs, &start.session).await {
-                    Ok(r) => more.push(r),
-                    Err(e) => {
-                        e.log("start (exec pool)");
-                        return e.exit_code();
+            for (t, ins) in targets.iter().enumerate() {
+                let n = if t == 0 { 1 } else { 0 };
+                for _ in n..cfg.exec_sessions {
+                    match session::establish(&id, ins, &start.session).await {
+                        Ok(r) => more.push((t, r)),
+                        Err(e) => {
+                            e.log("start (exec pool)");
+                            return e.exit_code();
+                        }
                     }
                 }
             }
             #[cfg(feature = "provider-cp-021")]
             for _ in 0..meta_sessions(cfg.exec_sessions) {
-                match session::establish_as(&id, &inputs, &start.session, session::SessionKind::Meta)
+                match session::establish_as(&id, inputs, &start.session, session::SessionKind::Meta)
                     .await
                 {
                     Ok(r) => meta_only.push(r),
@@ -416,21 +424,24 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 let _ = rx.wait_for(|s| *s).await;
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
-            let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
+            let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             let mut metas = vec![client];
+            // E4b: each session task's target, so a lost session is re-established on its own node
+            let mut task_target = vec![0];
             // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
-            for r in more {
+            for (target, r) in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                members.push(pipeline::exec::ExecClient::new(c.clone(), e));
+                members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push(c);
                 tasks.push(tokio::spawn(t));
+                task_target.push(target);
             }
-            let Some(pool) = pipeline::exec::ExecPool::new(members) else {
+            let Some(pool) = pipeline::exec::ExecPool::with_targets(members) else {
                 return EXIT_SOFTWARE;
             };
-            tracing::info!(sessions = pool.len(), "exec pool serving");
+            tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session
             let n_exec = pool.len();
@@ -442,6 +453,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
+                    task_target.push(0);
                 }
             }
             tracing::info!(sessions = metas.len(), shared, "META sessions serving");
@@ -453,7 +465,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
-            let (me, ins, params) = (&id, &inputs, &start.session);
+            let (me, ins, params) = (&id, &targets, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
@@ -524,7 +536,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         tokio::select! {
                             r = tokio::time::timeout(
                                 SESSION_ATTEMPT_BUDGET,
-                                session::establish_as(me, ins, params, kind),
+                                session::establish_as(
+                                    me,
+                                    task_target.get(i).and_then(|t| ins.get(*t)).unwrap_or(inputs),
+                                    params,
+                                    kind,
+                                ),
                             ) => match r {
                                 Ok(Ok(r)) => break Some(r),
                                 Ok(Err(e)) => e.log("re-establish"),
