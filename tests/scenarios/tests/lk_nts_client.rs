@@ -398,3 +398,125 @@ fn deny_a_tampered_reply_a_foreign_key_a_replay_and_an_unknown_cookie() {
         KeRefusal::Cookie
     );
 }
+
+/// The CA bundle the public run trusts, read as a file into an explicit `RootCertStore` (the shape the policy's
+/// `trust_anchor_ref` will take; no OS-store crate, INV-WS-53). Its SHA-256 goes into the run record.
+const PUBLIC_ROOTS: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// Two independent public NTS operators (the design note's "at least two"): Cloudflare and Netnod.
+const PUBLIC_SERVERS: [(&str, &str); 2] = [
+    ("cloudflare", "time.cloudflare.com"),
+    ("netnod", "nts.netnod.se"),
+];
+const PUBLIC_DRIFT_PPM: u32 = 100;
+
+/// CT-LK-45 evidence against public servers (XO GO, 10 November 2026): one NTS-KE and one NTP query to each
+/// operator, never more (rerun at most once). Ignored by default: run with
+/// `cargo test -p nv-stx-scenarios --test lk_nts_client -- --ignored --nocapture public_`. Prints one JSON line per
+/// server and one for the intersection; the evidence run records them. The process monotonic clock times the
+/// exchange; the host's realtime clock is printed beside the interval for the record only, never used (rule 8).
+#[test]
+#[ignore = "public network: the CT-LK-45 public-NTS evidence run; run once with --ignored"]
+#[allow(clippy::print_stdout)]
+fn public_nts_two_independent_operators() {
+    use rustls::pki_types::pem::PemObject;
+    let bundle = std::fs::read(PUBLIC_ROOTS).unwrap();
+    let bundle_sha = ::aws_lc_rs::digest::digest(&::aws_lc_rs::digest::SHA256, &bundle);
+    let mut roots = RootCertStore::empty();
+    let (mut added, mut skipped) = (0, 0);
+    for c in CertificateDer::pem_slice_iter(&bundle) {
+        match roots.add(c.unwrap()) {
+            Ok(()) => added += 1,
+            Err(_) => skipped += 1,
+        }
+    }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    println!(
+        "{}",
+        serde_json::json!({"roots": PUBLIC_ROOTS, "roots_sha256": hex(bundle_sha.as_ref()), "roots_added": added, "roots_skipped": skipped})
+    );
+    let anchor = std::time::Instant::now();
+    let mono = || u64::try_from(anchor.elapsed().as_nanos()).unwrap();
+    let mut samples = Vec::new();
+    for (operator, host) in PUBLIC_SERVERS {
+        let tcp = TcpStream::connect((host, nts::KE_PORT)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let ke_peer = tcp.peer_addr().unwrap();
+        let ke_start = mono();
+        let session = nts_ke::exchange(
+            nts_ke::client_config(roots.clone()).unwrap(),
+            ServerName::try_from(host.to_owned()).unwrap(),
+            tcp,
+            &ke::request(),
+            ke::end_of_message_len,
+            &C2S_CONTEXT,
+            &S2C_CONTEXT,
+        )
+        .unwrap_or_else(|e| panic!("{operator}: NTS-KE {e:?}"));
+        let ke_ns = mono() - ke_start;
+        let resp = ke::parse_response(&session.response)
+            .unwrap_or_else(|e| panic!("{operator}: KE response {e:?}"));
+        let ntp_host = resp.ntp_server.clone().unwrap_or_else(|| host.to_owned());
+        let ntp_port = resp.ntp_port.unwrap_or(nts::NTP_PORT);
+        let (c2s, s2c) = (SivKey::new(*session.c2s), SivKey::new(*session.s2c));
+        let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        udp.connect((ntp_host.as_str(), ntp_port)).unwrap();
+        let ntp_peer = udp.peer_addr().unwrap();
+        let req = Request::new(&c2s, resp.cookies[0].clone()).unwrap();
+        let t1 = mono();
+        udp.send(&req.bytes).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = udp.recv(&mut buf).unwrap();
+        let t4 = mono();
+        let reply = req
+            .verify(&s2c, &buf[..n])
+            .unwrap_or_else(|e| panic!("{operator}: NTP reply {e:?}"));
+        let s = reply.sample(t1, t4, PUBLIC_DRIFT_PPM).unwrap();
+        // for the record only: where the builder's own clock stood against the qualified interval
+        #[allow(clippy::disallowed_methods)]
+        let host_unix_ns = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        println!(
+            "{}",
+            serde_json::json!({
+                "operator": operator, "ke_host": host, "ke_peer": ke_peer.to_string(), "ke_ms": ke_ns as f64 / 1e6,
+                "ke_response_bytes": session.response.len(), "cookies": resp.cookies.len(),
+                "cookie_lens": resp.cookies.iter().map(Vec::len).collect::<Vec<_>>(),
+                "ntp_server": resp.ntp_server, "ntp_port": resp.ntp_port, "ntp_peer": ntp_peer.to_string(),
+                "request_bytes": req.bytes.len(), "reply_bytes": n, "stratum": reply.stratum,
+                "root_delay_ms": reply.root_delay_ns as f64 / 1e6, "root_dispersion_ms": reply.root_dispersion_ns as f64 / 1e6,
+                "t2_unix_ns": reply.receive_unix_ns, "t3_unix_ns": reply.transmit_unix_ns,
+                "rtt_local_ms": (t4 - t1) as f64 / 1e6, "fresh_cookies": reply.cookies.len(),
+                "lower_unix_ns": s.lower_unix_ns, "upper_unix_ns": s.upper_unix_ns,
+                "width_ms": (s.upper_unix_ns - s.lower_unix_ns) as f64 / 1e6,
+                "host_clock_minus_mid_ms_informational": (host_unix_ns - (s.lower_unix_ns + s.upper_unix_ns) / 2) as f64 / 1e6,
+            })
+        );
+        samples.push(s);
+    }
+    // SEAM-06 §3.15.4 step 3 in miniature: carry the first interval to the second receipt (plus local drift) and
+    // require the two operators to agree
+    let (a, b) = (samples[0], samples[1]);
+    let dt = i64::try_from(b.boottime_ns - a.boottime_ns).unwrap();
+    let drift = dt * i64::from(PUBLIC_DRIFT_PPM) / 1_000_000;
+    let (a_lo, a_hi) = (a.lower_unix_ns + dt - drift, a.upper_unix_ns + dt + drift);
+    let (lo, hi) = (a_lo.max(b.lower_unix_ns), a_hi.min(b.upper_unix_ns));
+    println!(
+        "{}",
+        serde_json::json!({"intersection_lower_unix_ns": lo, "intersection_upper_unix_ns": hi,
+            "intersection_width_ms": (hi - lo) as f64 / 1e6, "carried_ms": dt as f64 / 1e6, "agree": lo <= hi})
+    );
+    assert!(
+        lo <= hi,
+        "the two operators disagree: [{a_lo}, {a_hi}] vs [{}, {}]",
+        b.lower_unix_ns,
+        b.upper_unix_ns
+    );
+}
