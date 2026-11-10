@@ -151,6 +151,43 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
 }
 
 #[test]
+fn quiet_placement_is_off_unless_configured_and_its_rules_refuse() {
+    // PRESERVE: no `placement` table is off; a quiet list with its tunables is carried
+    let c = parse_mapped(&file(values("qp-off"), ROLE)).expect("valid");
+    assert_eq!(c.placement, None);
+    let mut v = values("qp-on");
+    v["placement"] =
+        json!({"quiet_cpus": "0-1,32-33", "quiet_threshold_count": 2, "quiet_settle_ms": 300});
+    let p = parse_mapped(&file(v, ROLE))
+        .expect("valid")
+        .placement
+        .expect("on");
+    assert_eq!(
+        (p.cpus, p.threshold, p.settle_ms),
+        (vec![0, 1, 32, 33], 2, 300)
+    );
+    // DENY: a tunable without quiet_cpus, a bad list, an unknown key in the table
+    for (bad, key) in [
+        (json!({"quiet_settle_ms": 300}), "placement"),
+        (json!({"quiet_cpus": "3,1"}), "placement.quiet_cpus"),
+        (
+            json!({"quiet_cpus": "0", "quiet_threshold_count": 0}),
+            "placement.quiet_threshold_count",
+        ),
+    ] {
+        let mut v = values("qp-bad");
+        v["placement"] = bad;
+        assert!(
+            matches!(refused(v), LbConfigError::Field { key: k, .. } if k == key),
+            "{key}"
+        );
+    }
+    let mut v = values("qp-unknown");
+    v["placement"] = json!({"quiet_cpus": "0", "quiet": 1});
+    assert!(matches!(refused(v), LbConfigError::Effective(_)));
+}
+
+#[test]
 fn every_field_rule_refuses() {
     type M = fn(&mut Value);
     #[rustfmt::skip]
