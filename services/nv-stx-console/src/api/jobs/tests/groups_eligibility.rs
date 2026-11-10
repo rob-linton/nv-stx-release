@@ -640,6 +640,38 @@ fn a_group_of_900_ineligible_members_records_its_job_with_the_list_truncated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A group repeated many times in one request resolves once: the targets and their order are those of naming it once
+/// (MED-cap-1: resolution is linear under the store lock, never one pass per repetition).
+#[test]
+fn a_group_repeated_in_one_request_resolves_once() {
+    let (d, c, admin) = served("jobs-groups-repeated");
+    let gp = group_id(0x54);
+    let mut recs = vec![group(&gp)];
+    for i in 1..=40u16 {
+        recs.push(member(
+            &wide_node(4000 + i),
+            &["observe", "packages"],
+            "revoked",
+            &[&gp],
+        ));
+    }
+    seed(&c, recs);
+    let (once, many) = c
+        .store()
+        .read(|e: &Enrollment| {
+            let many: Vec<String> = std::iter::repeat_n(gp.clone(), 500).collect();
+            (
+                resolve(e, &[], std::slice::from_ref(&gp), &[]).unwrap(),
+                resolve(e, &[], &many, &[]).unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(once.len(), 40);
+    assert_eq!(many, once);
+    let _ = admin;
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The worst case fits one frame: both lists full of the longest reasons, with both totals, encode under
 /// `nv_stx_journal::frame::MAX_PAYLOAD`; and the capping helpers count past the bound for either list.
 #[test]

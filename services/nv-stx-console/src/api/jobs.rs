@@ -183,17 +183,25 @@ pub(crate) fn resolve(
     groups: &[String],
     roles: &[DeploymentRole],
 ) -> Option<Vec<String>> {
+    // linear in the request and the registry, never quadratic, because it runs under the store lock: a set of the
+    // cards already resolved, and each listed group resolved once however often the request repeats it
+    // (task 6 review MED-cap-1)
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut add = |n: String| {
-        if !out.contains(&n) {
+        if seen.insert(n.clone()) {
             out.push(n);
         }
     };
     for d in devices {
         add(d.clone());
     }
+    let mut seen_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for gp in groups {
         e.device_group(gp)?;
+        if !seen_groups.insert(gp.as_str()) {
+            continue;
+        }
         for m in e.device_group_members(gp) {
             add(m);
         }
