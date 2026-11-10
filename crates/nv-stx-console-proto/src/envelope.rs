@@ -1424,15 +1424,22 @@ mod tests {
             assert_eq!(bytes, vec![0xA1, 0x01, byte]);
             assert_eq!(BindingReleased::decode(&bytes).unwrap(), b);
         }
-        // reason 0 and 4, no key 1, an unknown key 2
-        for bad in [
-            vec![0xA1, 0x01, 0x00],
-            vec![0xA1, 0x01, 0x04],
-            vec![0xA0],
-            vec![0xA2, 0x01, 0x03, 0x02, 0x01],
-        ] {
+        // reason 0 and 4, no key 1
+        for bad in [vec![0xA1, 0x01, 0x00], vec![0xA1, 0x01, 0x04], vec![0xA0]] {
             assert!(BindingReleased::decode(&bad).is_err(), "{bad:02x?}");
         }
+        // SEAM-23 INV-CON-41: an unknown key 2 is ignored while unlisted ({1: 3, 2: 1}) and refused once key 0 lists
+        // it ({0: [2], 1: 3, 2: 1})
+        assert_eq!(
+            BindingReleased::decode(&[0xA2, 0x01, 0x03, 0x02, 0x01])
+                .unwrap()
+                .reason,
+            ReleaseReason::Removed
+        );
+        assert_eq!(
+            BindingReleased::decode(&[0xA3, 0x00, 0x81, 0x02, 0x01, 0x03, 0x02, 0x01]),
+            Err(BodyError::UnknownCriticalKey(2))
+        );
         assert_eq!(BINDING_RELEASED_OP, "con.binding.released");
     }
 

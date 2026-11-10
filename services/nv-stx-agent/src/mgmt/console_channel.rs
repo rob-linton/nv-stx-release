@@ -1823,10 +1823,13 @@ mod tests {
         }
     }
 
+    /// The card's two frames after a release: the notice (header, body), then the GOAWAY (header, body).
+    type NoticeFrames = (FrameHeader, Vec<u8>, FrameHeader, Vec<u8>);
+
     /// One session against an h2 console double that answers the POST and HELLO, waits for the card to be connected,
     /// then (with `release`) asks the card's state for a release: the frames the card sent after HELLO (`None` for a
     /// quiet 300 ms) and how the session closed. Without `release` the console ends its body after the quiet wait.
-    fn session(release: bool) -> (Option<(FrameHeader, Vec<u8>, FrameHeader, Vec<u8>)>, Close) {
+    fn session(release: bool) -> (Option<NoticeFrames>, Close) {
         let (_d, keys, renew) = renew_store(if release { "rel" } else { "quiet" });
         let t = target();
         let state = Arc::new(ChannelState::default());
