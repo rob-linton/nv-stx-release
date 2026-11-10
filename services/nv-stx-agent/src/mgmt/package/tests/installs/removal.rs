@@ -5,11 +5,13 @@
 //!
 //! - DENY, each journalling nothing: no session (401), the claim's restricted session (403), no key (400), a bad
 //!   `teardown` (422 `MGT_FIELD_INVALID`), an unknown or malformed ID (the same concealed 404); an installation that is
-//!   active and enabled, pending, revoked, or disabled but with a provider session up from its release, is 409
+//!   active and enabled, pending, or disabled or revoked but with a provider session up from its release, is 409
 //!   `EXT_INSTALLATION_ACTIVE`; a key reused for another installation or teardown is `ERR_IDEMPOTENCY_KEY_REUSED`; a
-//!   removed installation is the concealed 404 to a new key and takes no PATCH.
-//! - ALLOW: a disabled or a failed installation is removed: 200 `InstallationRemoved`, one batch of the `0x8032`
-//!   version-3 `removed` record (principal, key, teardown as given, release kept) and `ext.installation.removed`
+//!   key outside SEAM-17's bound is `ERR_IDEMPOTENCY_KEY_INVALID`; a removed installation is the concealed 404 to a new
+//!   key and takes no PATCH.
+//! - ALLOW: a disabled, a failed or a revoked installation is removed: 200 `InstallationRemoved`, one batch of the
+//!   `0x8032` version-3 `removed` record (principal, key as received, teardown as given, release kept, no key 8: the
+//!   view derives `desired_state: removed`) and `ext.installation.removed`
 //!   (action 76; the installation, the artifact, the prior state and the teardown); the view says `removed` with
 //!   `release_kept_reclaim_pending`; the same key replays the same body after a restart too; the artifact stays staged
 //!   and its staged removal is then 204; the same digest installs again from the generation it had.
@@ -236,6 +238,9 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
         frames[before].payload_version,
         irec::PAYLOAD_VERSION_REMOVED
     );
+    // the SEAM-19 owner's rule (a), read off the raw bytes: a CBOR map head of 9 entries (0xa9: keys 1..5 and 20..23),
+    // so the disabled installation's key 8 was not written; the view's `desired_state: removed` is derived
+    assert_eq!(frames[before].payload[0], 0xa9, "no key 8 in version 3");
     let last = installs(&h).last().cloned().unwrap();
     let removal = last.removal.clone().unwrap();
     assert_eq!(
@@ -249,7 +254,7 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
         ),
         (
             InstallationState::Removed,
-            DesiredState::Disabled,
+            DesiredState::Enabled,
             1,
             "cp-023",
             RM_KEY,
@@ -339,11 +344,13 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
     assert_eq!(s, 204, "{x}");
 }
 
-/// nv-stx6's 5d-a-2. ALLOW: a failed installation is removed (prior `failed`, teardown `drain` by default). DENY, each
-/// journalling nothing: a pending install (activating, its operation awaiting reconciliation) and a revoked
-/// installation, even with its desired state `disabled`, are `EXT_INSTALLATION_ACTIVE`.
+/// nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling. ALLOW: a failed installation is removed (prior `failed`,
+/// teardown `drain` by default), and so is a revoked one with no provider session from its digest (200, prior and
+/// audited `revoked`). DENY, each journalling nothing: a revoked installation whose digest still has an admitted
+/// provider session (the live-session check holds before revoked counts as removable), and a pending install
+/// (activating, its operation awaiting reconciliation), are `EXT_INSTALLATION_ACTIVE`.
 #[test]
-fn a_failed_installation_is_removed_and_a_pending_or_revoked_one_is_not() {
+fn a_failed_or_revoked_installation_is_removed_and_a_pending_or_live_one_is_not() {
     let d = tmp("install-remove-failed");
     stage(&d.0);
     let h = install_host(&d.0, Duration::from_secs(10));
@@ -382,7 +389,7 @@ fn a_failed_installation_is_removed_and_a_pending_or_revoked_one_is_not() {
         )
     );
 
-    // revoked, desired disabled: still 409
+    // revoked, desired disabled: removable, but only with no provider session from its digest
     let helper = FakeHelper::start(&d.0, executes);
     let (s, _, r) = create(
         &h,
@@ -403,6 +410,11 @@ fn a_failed_installation_is_removed_and_a_pending_or_revoked_one_is_not() {
         ..installs(&h).last().cloned().unwrap()
     };
     append_record(&h, &revoked);
+    // DENY: an admitted provider session still runs from the revoked digest: 409, nothing journalled
+    h.packages.as_ref().unwrap().set_providers(vec![
+        (CP023.instance, ProviderStatus::running_from(provider().0)),
+        (CP020.instance, ProviderStatus::not_installed()),
+    ]);
     let journalled = journal_frames(&h).len();
     let (s, _, r) = delete(
         &h,
@@ -416,6 +428,54 @@ fn a_failed_installation_is_removed_and_a_pending_or_revoked_one_is_not() {
         "{r}"
     );
     assert_eq!(journal_frames(&h).len(), journalled);
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Revoked
+    );
+    assert_eq!(removed_audits(&h).len(), 1, "only the failed one's");
+    // ALLOW: no session from it (a restart: the host's provider statuses are set once), 200 InstallationRemoved, prior
+    // revoked in the answer and the audit details
+    drop(h);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let journalled = journal_frames(&h).len();
+    let (s, _, r) = delete(
+        &h,
+        Some(&admin),
+        Some("ik_install_remove_0003"),
+        &revoked_id,
+    );
+    assert_eq!(s, 200, "{r}");
+    let answer: InstallationRemoved = serde_json::from_str(&r).unwrap();
+    assert_eq!(
+        (
+            answer.installation_id.to_text(),
+            answer.state.as_str(),
+            answer.prior_state.as_str(),
+            answer.teardown.as_str()
+        ),
+        (revoked_id.clone(), "removed", "revoked", "drain")
+    );
+    assert_eq!(journal_frames(&h).len(), journalled + 2, "one batch");
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.floor, last.desired),
+        (InstallationState::Removed, None, DesiredState::Enabled)
+    );
+    let audits = removed_audits(&h);
+    assert_eq!(audits.len(), 2);
+    assert_eq!(
+        (
+            audits[1].2.installation_id.as_slice(),
+            audits[1].2.prior_state,
+            audits[1].2.teardown
+        ),
+        (
+            last.installation_id.as_bytes().as_slice(),
+            InstallStateCode::Revoked as i32,
+            ExtTeardownMode::Drain as i32
+        )
+    );
 
     // a pending install: no helper answers, so the record stays activating and its operation is not terminal
     let d = tmp("install-remove-pending");
@@ -442,6 +502,117 @@ fn a_failed_installation_is_removed_and_a_pending_or_revoked_one_is_not() {
     }
     assert_eq!(journal_frames(&h).len(), journalled);
     assert!(removed_audits(&h).is_empty());
+}
+
+/// The SEAM-19 owner's data rules for `0x8032` v3 keys 20 and 21 (as for `0x8030` at 186b9488f), against SEAM-17's
+/// bound (`nv_stx_mgmt_api::operation::{MIN,MAX}_IDEMPOTENCY_KEY_BYTES`, the oracle: the L1 codec cannot import it).
+/// DENY: a key one byte past the bound, and one byte short of it, is `ERR_IDEMPOTENCY_KEY_INVALID`, refused and never
+/// truncated: nothing journalled, the installation unchanged; the codec refuses to write such a key. ALLOW: a key of
+/// exactly the bound, sent with a request body, is journalled byte for byte as received in key 21, and key 20 is the
+/// session's public `PrincipalId` as `GET /v1/me` reports it; neither the body nor its SHA-256 is in the record.
+#[test]
+fn the_removal_record_holds_the_principal_and_the_key_as_received_within_seam_17s_bound() {
+    use nv_stx_mgmt_api::auth::ME_PATH;
+    use nv_stx_mgmt_api::operation::{MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES};
+    let d = tmp("install-remove-key-bound");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (id, _) = installed_and_disabled(&h, &admin);
+    drop(helper);
+    // a key of n bytes, every byte of SEAM-20's alphabet in turn
+    let key_of = |n: usize| -> String {
+        b"ik_AZaz09._~-"
+            .iter()
+            .cycle()
+            .take(n)
+            .map(|b| char::from(*b))
+            .collect()
+    };
+    let before = journal_frames(&h).len();
+    let disabled = installs(&h).last().cloned().unwrap();
+    // DENY: one past the bound, and one short of it
+    for n in [MAX_IDEMPOTENCY_KEY_BYTES + 1, MIN_IDEMPOTENCY_KEY_BYTES - 1] {
+        let (s, _, r) = delete(&h, Some(&admin), Some(&key_of(n)), &id);
+        assert_eq!(
+            (s, detail(&r)),
+            (400, "ERR_IDEMPOTENCY_KEY_INVALID".to_owned()),
+            "{n} bytes"
+        );
+        assert_eq!(journal_frames(&h).len(), before, "{n} bytes");
+        assert_eq!(installs(&h).last(), Some(&disabled), "{n} bytes");
+    }
+    assert!(removed_audits(&h).is_empty());
+    // the codec writes nothing past the bound either, and writes the bound itself
+    let rec_with = |k: String| InstallationRecord {
+        state: InstallationState::Removed,
+        desired: DesiredState::Enabled,
+        removal: Some(irec::Removal {
+            by: PrincipalId::from_bytes([7; 16]).unwrap(),
+            key: k,
+            teardown: Teardown::Drain,
+        }),
+        ..disabled.clone()
+    };
+    for n in [MAX_IDEMPOTENCY_KEY_BYTES + 1, MIN_IDEMPOTENCY_KEY_BYTES - 1] {
+        assert!(
+            matches!(
+                irec::encode(&rec_with(key_of(n))),
+                Err(irec::RecordError::Rule(_))
+            ),
+            "{n} bytes"
+        );
+    }
+    for n in [MIN_IDEMPOTENCY_KEY_BYTES, MAX_IDEMPOTENCY_KEY_BYTES] {
+        assert!(irec::encode(&rec_with(key_of(n))).is_ok(), "{n} bytes");
+    }
+    // ALLOW: exactly the bound, with a body the route reads and ignores
+    let key = key_of(MAX_IDEMPOTENCY_KEY_BYTES);
+    let body = br#"{"reason":"a body that must not reach the record"}"#;
+    let (s, head, r) = ask(
+        &h,
+        request(
+            "DELETE",
+            &format!("{INSTALLATIONS_PATH}/{id}"),
+            Some(&admin),
+            &format!("idempotency-key: {key}\r\n"),
+            body,
+        ),
+    );
+    assert_eq!(s, 200, "{head}{r}");
+    let (s, _, me) = ask(&h, request("GET", ME_PATH, Some(&admin), "", b""));
+    assert_eq!(s, 200, "{me}");
+    let principal = PrincipalId::parse_text(json(&me)["principal_id"].as_str().unwrap()).unwrap();
+    let last = installs(&h).last().cloned().unwrap();
+    let removal = last.removal.as_ref().unwrap();
+    assert_eq!(
+        removal.by, principal,
+        "key 20: the session's public PrincipalId"
+    );
+    assert_eq!(
+        removal.key.as_bytes(),
+        key.as_bytes(),
+        "key 21: as received"
+    );
+    assert_eq!(removal.key.len(), MAX_IDEMPOTENCY_KEY_BYTES);
+    // the raw payload carries neither the body nor its SHA-256
+    let frames = journal_frames(&h);
+    let payload = &frames
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE && f.payload_version == irec::PAYLOAD_VERSION_REMOVED
+        })
+        .unwrap()
+        .payload;
+    let body_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
+    for needle in [&body[..], body_digest.as_ref()] {
+        assert!(
+            !payload.windows(needle.len()).any(|w| w == needle),
+            "the record holds the request body or its digest"
+        );
+    }
 }
 
 /// Condition 3: the release directory is keyed by digest and kept, so a re-install of the same digest after the

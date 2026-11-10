@@ -19,14 +19,18 @@ every field rule.
 Key 8 with any other value but 2 is Rule. A version-1-only reader refuses every version-2 body as
 UnknownPayloadVersion(2) before reading it (the Rust test runs the accept-v2 vectors so).
 
-payload_version 3 (S2.2 task 5d-a, the installation DELETE; the shape is for the SEAM-19 owner's sign-off) is the
-removal record: version 2's key table (key 8 optional, exactly 2 when present) plus key 20 removed_by (bstr 16, a
-public PrincipalId, never all-zero), 21 removal_key (tstr, the Idempotency-Key as received: 16..128 bytes of
-[A-Za-z0-9._~-]), 22 release_files (uint, exactly 1: the release files are kept, their reclaim pending) and 23 teardown
-(uint, 1 drain or 2 cancel), all four required, with key 5 = 4 (removed). Version 2's discipline: keys 20..23 in a
-version-1 or version-2 body are UnknownKey; a version-3 body without one of them, or whose key 5 is anything but 4, is
-RemovalShape, checked before every field rule; a value rule of keys 20..23 is Rule. Versions 1 and 2 are unchanged (their
-state 4 still decodes). A reader of versions 1..2 refuses every version-3 body as UnknownPayloadVersion(3).
+payload_version 3 (S2.2 task 5d-a, the installation DELETE; the shape pinned by the SEAM-19 owner's ruling) is the
+removal record: version 1's keys plus key 20 removed_by (bstr 16, a public PrincipalId, never all-zero), 21 removal_key
+(tstr, the Idempotency-Key as received: 16..128 bytes of [A-Za-z0-9._~-], refused outside the bound, never truncated),
+22 release_files (uint, exactly 1: the release files are kept, their reclaim pending) and 23 teardown (uint, 1 drain or
+2 cancel), all four required, with key 5 = 4 (removed). It carries no key 8: removed implies the desired state, which a
+reader derives and never stores. Version 2's discipline: any one of keys 20, 21, 22 or 23 in a version-1 or version-2
+body is UnknownKey; a version-3 body without one of them, whose key 5 is anything but 4, with key 8 (any value), whose
+key 22 is anything but uint 1 or whose key 23 is anything but uint 1 or 2 (0 included) is RemovalShape, checked right
+after the key table and before every field rule; a value rule of keys 20 and 21 is Rule. Versions 1 and 2 are unchanged
+(their state 4 still decodes). Older readers refuse every version-3 body as UnknownPayloadVersion(3): a reader of
+versions 1..2 and a reader of version 1 only alike (the refuse-reader lines), so a journal holding any removal opens
+ReadOnly on an older core.
 
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
@@ -39,6 +43,8 @@ Lines:
   refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: DesiredShape, UnknownKey, Rule)
   accept-v3 <label> <state-code> <bytes>    decoded as payload_version 3
   refuse-v3 <label> <class> <bytes>         refused as payload_version 3 (class: RemovalShape, UnknownKey, Rule)
+  refuse-reader <label> <max> <bytes>       a payload_version 3 body refused as UnknownPayloadVersion(3) by a reader of
+                                            versions 1..<max> (an older core)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -177,7 +183,6 @@ def removal(upd=None, state=REMOVED):
 ACCEPT_V3 = [
     ("removed-drain", REMOVED, removal()),
     ("removed-cancel", REMOVED, removal({23: CANCEL})),
-    ("removed-desired-disabled", REMOVED, removal({8: DISABLED})),
     ("removed-key-16-bytes", REMOVED, removal({21: KEY_MIN})),
     ("removed-key-128-bytes", REMOVED, removal({21: KEY_MAX})),
     ("removed-cp-023-generation-max", REMOVED, removal({2: "cp-023", 4: MAX_GEN})),
@@ -200,7 +205,21 @@ REFUSE_V3 = [
     ("no-teardown-removed-by-zero", "RemovalShape", removal({20: bytes(16), 23: None})),
     ("state-active-removal-key-short", "RemovalShape", removal({21: "short"}, state=ACTIVE)),
     ("no-release-files-dep-code", "RemovalShape", removal({6: "DEP_HELPER_REFUSED", 22: None})),
-    # value rules of keys 20..23 and the other keys' rules
+    # rule (a): version 3 carries no key 8 (removed implies the desired state), whatever its value
+    ("desired-1-in-v3", "RemovalShape", removal({8: ENABLED})),
+    ("desired-2-in-v3", "RemovalShape", removal({8: DISABLED})),
+    ("desired-3-in-v3", "RemovalShape", removal({8: 3})),
+    ("desired-2-removal-key-short", "RemovalShape", removal({8: DISABLED, 21: "short"})),
+    # rule (c): key 22 is exactly 1 and key 23 exactly 1 or 2; any other value is the shape refusal
+    ("release-files-0", "RemovalShape", removal({22: 0})),
+    ("release-files-2", "RemovalShape", removal({22: 2})),
+    ("release-files-as-text", "RemovalShape", removal({22: "kept"})),
+    ("teardown-0", "RemovalShape", removal({23: 0})),
+    ("teardown-3", "RemovalShape", removal({23: 3})),
+    ("teardown-as-text", "RemovalShape", removal({23: "drain"})),
+    ("release-files-2-removed-by-zero", "RemovalShape", removal({20: bytes(16), 22: 2})),
+    ("teardown-0-generation-0", "RemovalShape", removal({4: 0, 23: 0})),
+    # value rules of keys 20 and 21 and the other keys' rules
     ("removed-by-15-bytes", "Rule", removal({20: BY[:15]})),
     ("removed-by-zero", "Rule", removal({20: bytes(16)})),
     ("removed-by-as-text", "Rule", removal({20: "principal"})),
@@ -208,14 +227,6 @@ REFUSE_V3 = [
     ("removal-key-129-bytes", "Rule", removal({21: KEY_MAX + "x"})),
     ("removal-key-space", "Rule", removal({21: "ik_remove install.01"})),
     ("removal-key-as-bstr", "Rule", removal({21: KEY.encode()})),
-    ("release-files-0", "Rule", removal({22: 0})),
-    ("release-files-2", "Rule", removal({22: 2})),
-    ("release-files-as-text", "Rule", removal({22: "kept"})),
-    ("teardown-0", "Rule", removal({23: 0})),
-    ("teardown-3", "Rule", removal({23: 3})),
-    ("teardown-as-text", "Rule", removal({23: "drain"})),
-    ("desired-1-in-v3", "Rule", removal({8: ENABLED})),
-    ("desired-3-in-v3", "Rule", removal({8: 3})),
     ("dep-code-on-removed-v3", "Rule", removal({6: "DEP_HELPER_REFUSED"})),
     ("floor-on-removed-v3", "Rule", removal({7: 2})),
     ("generation-0-v3", "Rule", removal({4: 0})),
@@ -224,14 +235,27 @@ REFUSE_V3 = [
     ("unknown-key-24-in-v3", "UnknownKey", {**removal(), 24: 0}),
 ]
 
-# keys 20..23 are version 3's only: an older version refuses each as an unknown key
+# keys 20..23 are version 3's only: an older version refuses each one alone (rule (b)), with a valid version-3 value,
+# and all four together, as an unknown key
 REFUSE_REMOVAL_KEYS_V1 = [
     ("removed-by-in-v1", "UnknownKey", rec(REMOVED, {20: BY})),
+    ("removal-key-in-v1", "UnknownKey", rec(REMOVED, {21: KEY})),
+    ("release-files-in-v1", "UnknownKey", rec(REMOVED, {22: KEPT})),
+    ("teardown-in-v1", "UnknownKey", rec(REMOVED, {23: DRAIN})),
     ("removal-in-v1", "UnknownKey", removal()),
 ]
 REFUSE_REMOVAL_KEYS_V2 = [
+    ("removed-by-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 20: BY})),
+    ("removal-key-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 21: KEY})),
+    ("release-files-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 22: KEPT})),
     ("teardown-in-v2", "UnknownKey", rec(ACTIVE, {8: DISABLED, 23: DRAIN})),
     ("removal-in-v2", "UnknownKey", removal({8: DISABLED})),
+]
+
+# rule (d): an older core's reader refuses the version-3 removal record by its version, before reading a byte
+REFUSE_READER = [
+    ("removed-drain-on-a-v2-only-reader", 2, removal()),
+    ("removed-drain-on-a-v1-only-reader", 1, removal()),
 ]
 
 
@@ -300,6 +324,8 @@ def render() -> str:
         lines.append(f"accept-v3 {label} {code} {packed(enc(value))}")
     for label, cls, value in REFUSE_V3:
         lines.append(f"refuse-v3 {label} {cls} {packed(enc(value))}")
+    for label, max_version, value in REFUSE_READER:
+        lines.append(f"refuse-reader {label} {max_version} {packed(enc(value))}")
     return "\n".join(lines) + "\n"
 
 

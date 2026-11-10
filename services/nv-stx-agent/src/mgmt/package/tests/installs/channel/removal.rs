@@ -86,6 +86,9 @@ fn a_binding_removes_only_its_own_disabled_installation() {
         },
     );
     refused(&out, con::CON_ACTION_NOT_DELEGATED);
+    // the SEAM-23 owner's ruling: over the channel a removal is drain-only, so `?teardown=cancel` is refused at card
+    // check 6 (no delegable route takes a query) and nothing is removed
+    let latest = installs(&h).last().cloned().unwrap();
     let i = id.clone();
     let out = session(
         &h,
@@ -105,6 +108,13 @@ fn a_binding_removes_only_its_own_disabled_installation() {
         },
     );
     refused(&out, con::CON_ACTION_NOT_DELEGATED);
+    assert_eq!(journal_frames(&h).len(), before, "no new journal frame");
+    assert!(removed_actors(&h).is_empty(), "no removal audit");
+    let still = installs(&h).last().cloned().unwrap();
+    assert_eq!(still.installation_id.to_text(), id, "still present");
+    assert_eq!(still, latest, "the same record and state");
+    assert_ne!(still.state, InstallationState::Removed);
+    assert!(still.removal.is_none());
     // DENY: another binding's installation, an unknown and a malformed ID
     let (i, unknown) = (
         id.clone(),

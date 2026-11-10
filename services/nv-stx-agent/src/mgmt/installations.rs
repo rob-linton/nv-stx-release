@@ -48,12 +48,14 @@
 //!   or `cancel`, default `drain`; anything else is `MGT_FIELD_INVALID` on `teardown`), the ID (malformed is the
 //!   concealed 404); then under one hold of the store and the journal: a replay of the key (journal-backed: the
 //!   removal record holds the principal and the key), ownership before the lookup, an unknown or already removed
-//!   installation the concealed 404; then the removable check: a `failed` installation, or one whose desired state is
-//!   `disabled` (its effective state `active`: the unit edge is not served, so `active` + desired `disabled` is the
-//!   node's "disabled"), with no provider session up from its release on its instance. Anything else (active and
-//!   enabled, `activating` or an install pending, `revoked`, a live provider) is `409` `EXT_INSTALLATION_ACTIVE`, with
-//!   nothing journalled. One batch: the `0x8032` version-3 `removed` record (the removal: principal, key, teardown,
-//!   release files kept) and `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The release
+//!   installation the concealed 404; then the removable check (nv-stx6's SEAM-16 rulings): a `failed` or `revoked`
+//!   installation, or one whose desired state is `disabled` (its effective state `active`: the unit edge is not served,
+//!   so `active` + desired `disabled` is the node's "disabled"), with nothing pending and no provider session up from
+//!   its release on its instance. Anything else (active and enabled, `activating` or an install pending, a live
+//!   provider, a revoked installation's included) is `409` `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One
+//!   batch: the `0x8032` version-3 `removed` record (the removal: principal, key, teardown, release files kept; no key
+//!   8, since `removed` implies the desired state: the view derives `desired_state: removed` from the removal and never
+//!   reads a stored one) and `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The release
 //!   directory and active link stay (a later slice reclaims them; `state_reason` `release_kept_reclaim_pending` in the
 //!   answer and the view), the artifact stays staged (the staged removal then succeeds), and earlier records are kept.
 
@@ -945,6 +947,7 @@ pub(crate) fn view(
             artifact_digest: ArtifactDigest(latest.artifact),
             generation: DesiredGeneration::new(latest.generation),
             state: latest.state.name().to_owned(),
+            // derived from the removal, never stored: a version-3 record has no key 8
             desired_state: if removed {
                 DESIRED_REMOVED.to_owned()
             } else {
@@ -1081,9 +1084,10 @@ fn removed_body(
 ///    (recomputed from the journal, so after a restart too), anything else is `ERR_IDEMPOTENCY_KEY_REUSED`;
 /// 2. SEAM-17 INV-MGT-09: a delegate's ownership before the lookup; an unknown or already removed installation is the
 ///    concealed 404;
-/// 3. nv-stx6's 5d-a-2: removable only when `failed`, or desired `disabled` (effective `active`), with nothing pending
-///    and no provider session up from its release on its instance; else `EXT_INSTALLATION_ACTIVE`;
-/// 4. one batch: the `0x8032` version-3 record and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
+/// 3. nv-stx6's 5d-a-2 and SEAM-16 owner ruling: removable only when `failed`, `revoked`, or desired `disabled`
+///    (effective `active`), with nothing pending and no provider session up from its release on its instance (a
+///    revoked one with a live session included); else `EXT_INSTALLATION_ACTIVE`;
+/// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state) and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
 ///    after its `fdatasync`; SEAM-18 INV-TEL-02).
 fn remove(
     p: &PackageHost,
@@ -1122,15 +1126,14 @@ fn remove(
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // 3. nv-stx6's 5d-a-2: nothing pending, and only failed or disabled; WaitingForDependencies (desired enabled) never
+    // 3. nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling: nothing pending, and only failed, revoked or
+    // disabled; WaitingForDependencies (desired enabled) never
     let pending = latest.state == InstallationState::Activating
         || latest_op(frames, &installation_path(&a.id)).is_some_and(|o| !o.state.is_terminal());
     let removable = match latest.state {
-        InstallationState::Failed => true,
+        InstallationState::Failed | InstallationState::Revoked => true,
         InstallationState::Active => latest.desired == DesiredState::Disabled,
-        InstallationState::Activating | InstallationState::Removed | InstallationState::Revoked => {
-            false
-        }
+        InstallationState::Activating | InstallationState::Removed => false,
     };
     // ... with no unit running: a provider session up from its release on its instance (the supervisor's state)
     let running = p.running_release(latest.instance.as_str()) == Some(latest.artifact);
@@ -1154,6 +1157,9 @@ fn remove(
         state: InstallationState::Removed,
         dep_code: None,
         floor: None,
+        // the SEAM-19 owner's ruling: version 3 carries no key 8, removed implies the desired state (the view derives
+        // `desired_state: removed` from the removal), so the record keeps none
+        desired: DesiredState::Enabled,
         removal: Some(Removal {
             by: a.owner,
             key: a.key.to_owned(),
