@@ -580,5 +580,6 @@ pub(crate) async fn read_parts<M: MetadataAuthority>(
 }
 
 // the unit tests over the sealer's in-memory metadata double
+#[cfg(feature = "bed-config-source")]
 #[cfg(test)]
 mod tests;

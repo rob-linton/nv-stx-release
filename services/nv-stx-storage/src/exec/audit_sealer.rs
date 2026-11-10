@@ -21,7 +21,8 @@
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
-//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
+//! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
@@ -158,7 +159,9 @@ pub(crate) enum SealFailpoint {
 }
 
 impl SealFailpoint {
-    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's. A bed build
+    /// only: a product host arms none.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Option<Self> {
         let spec = std::env::var(super::failpoint::ENV).ok()?;
         let fp = Self::parse(&spec);
@@ -402,6 +405,8 @@ pub(crate) struct AuditSealer {
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
     reserve: AuditReserve,
+    /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
+    stamp: crate::stamp::TickStamp,
 }
 
 impl core::fmt::Debug for AuditSealer {
@@ -417,6 +422,7 @@ impl AuditSealer {
         node: [u8; 16],
         signer: Option<SealSigner>,
         failpoint: Option<SealFailpoint>,
+        stamp: crate::stamp::StampClock,
     ) -> Self {
         if signer.is_none() {
             // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
@@ -428,6 +434,7 @@ impl AuditSealer {
             failpoint,
             spaces: Mutex::new(HashMap::new()),
             reserve: AuditReserve::default(),
+            stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
@@ -441,6 +448,7 @@ impl AuditSealer {
     /// queues all its partitions (the resume after a restart).
     pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
         // SEAM-18 INV-TEL-02: the reserve's increments come only from this hook
+        #[cfg(feature = "bed-config-source")]
         self.reserve.committed(ctx, bucket, partition);
         self.queue(ctx, bucket, partition);
     }
@@ -485,6 +493,7 @@ impl AuditSealer {
     /// +1 or 0).
     pub(crate) fn committed_somewhere(&self, ctx: &RequestContext, bucket: BucketId) {
         // SEAM-20 INV-ERR-13: an outcome nobody knows is reloaded, never counted by guess
+        #[cfg(feature = "bed-config-source")]
         self.reserve.ambiguous(ctx, bucket);
         self.kick(ctx, bucket);
     }
@@ -501,27 +510,34 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
-        // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
-        // so this pass's seals move a known reading
-        let now = Instant::now();
-        let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
-            Ok(spaces) => spaces
-                .iter()
-                .filter(|(ns, _)| self.reserve.due(**ns, now))
-                .map(|(ns, s)| (*ns, s.ctx.clone()))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        for (ns, ctx) in loads {
-            let Some(epoch) = self.reserve.begin_load(ns) else {
-                continue;
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return SealRun::default();
+        }
+        #[cfg(feature = "bed-config-source")]
+        {
+            // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
+            // so this pass's seals move a known reading
+            let now = Instant::now();
+            let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
+                Ok(spaces) => spaces
+                    .iter()
+                    .filter(|(ns, _)| self.reserve.due(**ns, now))
+                    .map(|(ns, s)| (*ns, s.ctx.clone()))
+                    .collect(),
+                Err(_) => Vec::new(),
             };
-            let scope = MetadataScope::for_maintenance(
-                &ctx,
-                Deadline::after(Instant::now(), STEP_DEADLINE),
-            );
-            let read = super::audit_reserve::read_parts(md, &scope).await;
-            self.reserve.end_load(ns, epoch, read, Instant::now());
+            for (ns, ctx) in loads {
+                let Some(epoch) = self.reserve.begin_load(ns) else {
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(
+                    &ctx,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                let read = super::audit_reserve::read_parts(md, &scope).await;
+                self.reserve.end_load(ns, epoch, read, Instant::now());
+            }
         }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
@@ -558,7 +574,10 @@ impl AuditSealer {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
                             // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else
+                            #[cfg(feature = "bed-config-source")]
                             self.reserve.sealed(ns, p, last_order);
+                            #[cfg(not(feature = "bed-config-source"))]
+                            let _ = last_order;
                             hint = None;
                             self.set_skip(ns, p, None);
                         }
@@ -744,9 +763,7 @@ impl AuditSealer {
             return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
             tenant,
