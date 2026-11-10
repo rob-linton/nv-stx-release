@@ -749,6 +749,26 @@ impl<T> ExecPool<T> {
         self.pick_among(|m| f(&m.current()))
     }
 
+    /// E4b: the session a resolved read runs on. No holder named (a plan with no candidate: SEAM-03 §3.16 lets the lb
+    /// take any eligible worker): the least-loaded of all. A named holder: its least-loaded place (`is` matches a
+    /// member to it), `None` when no place is it (the caller's 503, never another node's read).
+    pub(crate) fn pick_for_holder<W>(
+        &self,
+        holder: Option<W>,
+        is: impl Fn(&T, &W) -> bool,
+    ) -> Option<Picked<'_, T>> {
+        match holder {
+            None => Some(self.pick()),
+            Some(w) => self.pick_where(|m| is(m, &w)),
+        }
+    }
+
+    /// E4b: where a multipart step writes on a multi-target pool: target 0 (sticky until E4b-2 records the upload's
+    /// node); `None` on a single-target pool (the caller keeps the session it has).
+    pub(crate) fn pick_upload_writer(&self) -> Option<Picked<'_, T>> {
+        (self.targets > 1).then(|| self.pick_target(0).unwrap_or_else(|| self.pick()))
+    }
+
     /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
     /// place is eligible.
     fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
@@ -801,13 +821,13 @@ impl<T> ExecPool<T> {
 }
 
 impl ExecPool<ExecClient> {
-    /// E4b: the least-loaded place whose admitted storage is `worker`, the holder a C2 `ResolveRead` named; `None` when
-    /// no session of the pool is that instance (the caller answers 503, never another node's read).
+    /// E4b: [`ExecPool::pick_for_holder`] by the admitted storage instance, the holder a C2 `ResolveRead` named (`None`:
+    /// no candidate, any session); `None` back when no session of the pool is that instance (the caller's 503).
     pub(crate) fn pick_holder(
         &self,
-        worker: &nv_stx_types::topology::InstanceRef,
+        worker: Option<nv_stx_types::topology::InstanceRef>,
     ) -> Option<Picked<'_, ExecClient>> {
-        self.pick_where(|c| c.peer.storage.instance == *worker)
+        self.pick_for_holder(worker, |c, w| c.peer.storage.instance == *w)
     }
 }
 
@@ -2905,6 +2925,45 @@ mod pool_tests {
         assert!(
             [10, 11].contains(&*pool.pick()),
             "a plain pick skips the lost places"
+        );
+    }
+
+    /// E4b-1 review H1/H2. ALLOW: a plan with no candidate (inline, empty, multi-page) is read on any session, never a
+    /// 503; a named holder on its own place. DENY: a holder no place is gives `None` (503). A multipart write (a part
+    /// copy's included) goes to target 0 whichever node held the source; a single-target pool keeps its session.
+    #[test]
+    fn e4b_no_candidate_reads_anywhere_and_a_part_copy_writes_on_target_zero() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
+        let is = |m: &u32, w: &u32| m == w;
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                pool.pick_for_holder(None, is)
+                    .expect("no candidate: any session")
+            })
+            .collect();
+        let mut any: Vec<u32> = held.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 20], "spread over both targets");
+        drop(held);
+        for _ in 0..4 {
+            assert_eq!(*pool.pick_for_holder(Some(20), is).unwrap(), 20);
+        }
+        assert!(
+            pool.pick_for_holder(Some(99), is).is_none(),
+            "unknown holder: 503"
+        );
+        for _ in 0..4 {
+            let _source = pool.pick_for_holder(Some(20), is).unwrap();
+            assert_eq!(
+                *pool.pick_upload_writer().unwrap(),
+                10,
+                "the part is staged on target 0"
+            );
+        }
+        let one = ExecPool::new(vec![7_u32]).unwrap();
+        assert!(
+            one.pick_upload_writer().is_none(),
+            "one target: the reading session writes"
         );
     }
 }

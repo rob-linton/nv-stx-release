@@ -129,9 +129,10 @@ pub(crate) struct Relay<'r, 'p> {
     /// the caller never decides again (a redecided relay, a COPY, a DeleteObjects entry).
     pub(crate) before_accepted: Option<&'r std::sync::atomic::AtomicBool>,
     /// E4b: the key's current version as [`Pipeline::route`] resolved it to pick the holder's session on a multi-target
-    /// pool; the relay uses it and resolves nothing again (one snapshot, so no PUT in between can move the holder).
+    /// pool (a GET's is always `Ok`; a DELETE's miss, marker or refusal is answered from it with no dispatch); the
+    /// relay uses it and resolves nothing again (one snapshot, so no PUT in between can move the holder).
     /// `None`: the relay resolves as before (a single-target pool keeps B3's unresolved GET).
-    pub(crate) resolved: Option<&'r LbReadPlan>,
+    pub(crate) resolved: Option<&'r Result<LbReadPlan, crate::meta::MetaError>>,
 }
 
 /// What a relay produced.
@@ -397,10 +398,11 @@ impl<C: MonotonicClock> Pipeline<C> {
     /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
     /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
     /// - A GET or key DELETE on several targets: C2 `ResolveRead` first, then the least-loaded session of the plan's
-    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. No holder, or a holder no session
-    ///   of the pool is, is 503 (retryable), never another node's miss. A GET's refused resolution is its answer (as the
-    ///   relay's own resolved path); a DELETE's miss or current marker goes on unrouted (the relay answers it with no
-    ///   dispatch). An empty object is answered from the plan alone, so it needs no holder.
+    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
+    ///   is 503 (retryable), never another node's miss. A plan with no candidate (an inline or empty version, which any
+    ///   storage serves from its own snapshot; a multi-page manifest, page-0 hints only, OD-MD-29) goes to any session,
+    ///   as SEAM-03 §3.16 says (E4b-1 review H1). A GET's refused resolution is its answer (as the relay's own resolved
+    ///   path); a DELETE's miss, current marker or refusal is carried to the relay, which answers it with no dispatch.
     /// - A multipart step on several targets: target 0 (sticky until the upload names its node, E4b-2).
     /// - Anything else (a PUT, a lock op): the least-loaded session on any target.
     ///
@@ -412,7 +414,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: &Relay<'_, '_>,
         op: S3OperationId,
         key_bytes: &[u8],
-    ) -> Result<(Picked<'a, ExecClient>, Option<LbReadPlan>), S3Error> {
+    ) -> Result<
+        (
+            Picked<'a, ExecClient>,
+            Option<Result<LbReadPlan, crate::meta::MetaError>>,
+        ),
+        S3Error,
+    > {
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }
@@ -438,20 +446,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
             {
                 Ok(plan) if plan.kind != VersionKind::DeleteMarker => plan,
-                _ => return Ok((pool.pick(), None)),
+                // E4b-1 review M1: the miss, marker or refusal itself goes to the relay (no second snapshot)
+                other => return Ok((pool.pick(), Some(other))),
             }
         };
-        if get && plan.logical_length == 0 {
-            return Ok((pool.pick(), Some(plan)));
-        }
-        let Some(picked) = plan_holder(&plan).and_then(|w| pool.pick_holder(&w)) else {
-            tracing::warn!(
-                pages = plan.pages.len(),
-                "E4b: the key's holder is no session of this lb; answered 503"
-            );
+        let Some(picked) = pool.pick_holder(plan_holder(&plan)) else {
+            tracing::warn!("E4b: the key's holder is no session of this lb; answered 503");
             return Err(code(nv_stx_errors::dep::DEP_NOT_READY));
         };
-        Ok((picked, Some(plan)))
+        Ok((picked, Some(Ok(plan))))
     }
 
     /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
@@ -769,7 +772,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             // E4b: the plan the session was routed by, when there is one (never a second snapshot)
             let resolved = match r.resolved {
-                Some(plan) => Ok(plan.clone()),
+                Some(routed) => routed.clone(),
                 None => self.meta.resolve_read(&eh, &resolve).await,
             };
             let plan = match resolved {
@@ -967,8 +970,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             };
             let plan = match r.resolved {
-                Some(plan) => plan.clone(),
-                None => self.resolve_current(&r, &eh, scope, key_bytes).await?,
+                Some(Ok(plan)) => plan.clone(),
+                _ => self.resolve_current(&r, &eh, scope, key_bytes).await?,
             };
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;

@@ -261,8 +261,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_read(&exec, &c, &src, &plan, (first, end))
             .await
             .map_err(at(Stage::Relay))?;
+        // E4b (E4b-1 review H2): the part is staged where the upload is (target 0 on a multi-target pool, as every other
+        // multipart step), whichever node held the source; one target writes on the session it read on
+        let upload = pool.pick_upload_writer();
+        let writer: &ExecClient = upload.as_deref().unwrap_or(&exec);
         let etag = self
-            .copy_part_write(&exec, &c, &dst, dst_bucket, dst_key, pc, &bytes)
+            .copy_part_write(writer, &c, &dst, dst_bucket, dst_key, pc, &bytes)
             .await
             .map_err(at(Stage::Relay))?;
         // the qualified time after the part was staged
@@ -692,17 +696,18 @@ impl<C: MonotonicClock> Pipeline<C> {
     }
 }
 
-/// E4b: a COPY's session. One storage target: the least-loaded. Several: the source plan's holder (it reads the source's
-/// bytes, and any node may write the destination: single copy), 503 (retryable) when no session of the pool is it.
+/// E4b: a COPY's read session. One storage target: the least-loaded. Several: the source plan's holder (it reads the
+/// source's bytes, and any node may write a CopyObject's destination: single copy), 503 (retryable) when no session of
+/// the pool is it.
 fn copy_session<'a>(
     pool: &'a super::exec::ExecPool,
     plan: &nv_stx_metadata::lb_adapter::LbReadPlan,
 ) -> Result<super::exec::Picked<'a, super::exec::ExecClient>, S3Error> {
-    // an empty source has no page and no holder; its zero bytes are read on any session
-    if pool.targets() <= 1 || plan.logical_length == 0 {
+    // a source with no candidate (inline, empty, or a multi-page manifest's page-0 hints) is read on any session, as
+    // SEAM-03 §3.16 says (E4b-1 review H1); a named holder no session of the pool is, 503
+    if pool.targets() <= 1 {
         return Ok(pool.pick());
     }
-    super::relay::plan_holder(plan)
-        .and_then(|w| pool.pick_holder(&w))
+    pool.pick_holder(super::relay::plan_holder(plan))
         .ok_or_else(|| S3Error::code(dep::DEP_NOT_READY))
 }
