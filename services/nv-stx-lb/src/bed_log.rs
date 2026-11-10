@@ -336,6 +336,7 @@ mod tests {
         let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
         sink.attach(&dir).unwrap();
         let sub = tracing_subscriber::registry().with(crate::log::LogLayer::new(sink));
+        crate::log::hold_a_second_dispatcher();
         tracing::subscriber::with_default(sub, || {
             tracing::error!(
                 err.code = "S3_INCOMPLETE_BODY",
