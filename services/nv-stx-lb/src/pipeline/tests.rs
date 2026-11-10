@@ -7582,6 +7582,51 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     );
 }
 
+/// The defect (nv-stx2's card run, 10 November 2026): DeleteObjects ran its 1,000 entries one after another, each ~32 ms
+/// of round trips, so every warp cleanup call took ~30 s (lb span p50 29.8 s). DENY of the serial shape: 1,000 entries of
+/// 20 ms through the entries' runner finish in well under the serial 20 s, with more than one and at most
+/// [`super::delete_objects::ENTRY_WINDOW`] in flight. ALLOW: every entry's output lands at its own index (the
+/// `DeleteResult` stays in document order), each entry run once.
+#[test]
+fn delete_objects_entries_run_a_window_at_a_time_in_document_order() {
+    use super::delete_objects::{ENTRY_WINDOW, windowed};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 1000;
+    const DELAY: Duration = Duration::from_millis(20);
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let out = rt.block_on(windowed(N, ENTRY_WINDOW, |i| {
+        let (live, peak, runs) = (Arc::clone(&live), Arc::clone(&peak), Arc::clone(&runs));
+        Box::pin(async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(DELAY).await;
+            live.fetch_sub(1, Ordering::SeqCst);
+            i
+        })
+    }));
+    let took = started.elapsed();
+    assert_eq!(out, (0..N).map(Some).collect::<Vec<_>>(), "document order");
+    assert_eq!(runs.load(Ordering::SeqCst), N, "each entry run once");
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= ENTRY_WINDOW,
+        "in flight at once: {peak} (window {ENTRY_WINDOW})"
+    );
+    let serial = DELAY * u32::try_from(N).unwrap();
+    assert!(
+        took < serial / 4,
+        "{N} entries of {DELAY:?} took {took:?}; one at a time takes {serial:?}"
+    );
+}
+
 fn resolve_calls(d: &Double) -> usize {
     d.seen
         .lock()
