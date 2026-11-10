@@ -136,7 +136,10 @@ pub struct Availability {
 pub enum ApiKind {
     Crd,
     Rest,
-    Redfish,
+    /// A BMC management REST API, on the wire as §3.11's `redfish` (SEAM-01 INV-WS-62: the one allowed literal of this
+    /// crate; the identifier carries no banned token).
+    #[serde(rename = "redfish")]
+    BmcRest,
     Grpc,
     JsonRpc,
     Cli,

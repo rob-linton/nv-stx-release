@@ -106,6 +106,7 @@ allowed-literals = [
   { literal = "nv-stx-attest-tpm", packages = ["nv-stx-identity"], reason = "the owner column of SEAM-13's static format table, format 4 (FormatOwner::Provider)" },
   { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
   { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
+  { literal = "redfish", packages = ["nv-stx-platform"], reason = "SEAM-26 §3.11 api.kind wire value; a BMC management API, not an attestation name (ApiKind::BmcRest's serde rename)" },
   { literal = "bmc-redfish", packages = ["nv-stx-types"], reason = "the SEAM-26 §3.6 selector ABNF's `rec/bmc-redfish` recovery-path name (schemas/formats/nvp/resource-id.v1.abnf), matched by the selector grammar: a platform resource ID, not attestation" },
 ]
 
