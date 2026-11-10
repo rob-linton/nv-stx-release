@@ -22,7 +22,8 @@
 //! from the stored one in one optimistic transaction. nv-stx's conditions for 0x18 (11 November 2026): a stored value
 //! is never overwritten unless it decodes at this build's version (an undecodable or newer record, own node included,
 //! is an operator alarm, never self-repaired), and readers fail closed through
-//! `records::time_state::qualified_node_status`, so a stuck record goes stale instead of holding its node Qualified.
+//! `records::time_state::peer_node_status` plus the peer check's observer-local age (a record that stops changing
+//! ages out), so a stuck record never holds its node Qualified.
 
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::MdError;

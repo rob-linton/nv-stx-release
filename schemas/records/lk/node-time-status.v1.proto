@@ -43,7 +43,9 @@ message NodeTimeStatus {
   bytes node_id = 1;
   NodeTimeState state = 2;
   TimeBlockReason block_reason = 3;
-  // The qualified interval, Unix ms (0/0: none).
+  // The evaluator's steps 1-5 interval, Unix ms: its own clock bounds before the §3.15.4 step 6 peer check, published
+  // before step 6 runs so peers compare clock bounds, not final states (0/0: steps 1-5 produced none). `state` is the
+  // final state. A status Blocked by a steps 1-5 alarm is no peer status, whatever its interval.
   int64 lower_ms = 4;
   int64 upper_ms = 5;
   uint32 uncertainty_ms = 6;

@@ -514,30 +514,30 @@ pub fn check_frontier_advance(
     Ok(())
 }
 
-/// A stored NodeTimeStatus as every reader must take it (nv-stx's condition for 0x18, 11 November 2026: readers fail
-/// closed). The answer is `Some` only for a record at `key` that decodes at this build's schema version (an
-/// undecodable or newer-version value counts as not qualified), passes the production rule unless
-/// `allow_test_clock`, is Qualified, and is fresh: the reader's own qualified `now_lower_ms` is at most `max_age_ms`
-/// past the status's `upper_ms`, its interval at publication. Readers pass the policy's `evidence_max_age_ms`. A record
-/// no publisher can replace (a writer refuses to overwrite a stored value it cannot decode) therefore goes stale and
-/// never holds its node Qualified.
+/// A stored NodeTimeStatus as a peer check must take it (nv-stx's condition for 0x18, 11 November 2026: readers fail
+/// closed; the XO's step 6 rulings of the same day: the peer check compares the peer's published steps 1-5 interval,
+/// not its final state). The answer is the status and its `record_revision`, and is `Some` only for a record at `key`
+/// that decodes at this build's schema version (an undecodable or newer-version value counts as no status), passes the
+/// production rule unless `allow_test_clock`, carries an interval, and is not Blocked by a steps 1-5 alarm (only
+/// `PeerDisagreement`, a step 6 outcome, keeps its interval usable).
+///
+/// Freshness is the caller's, observer-local: it ages a status from when it first saw that `record_revision` on its
+/// own `CLOCK_BOOTTIME` (nv-stx-locks `time::peers`, `PeerView::Published::age_ms`, refused past
+/// `evidence_max_age_ms`), never by comparing clocks. A record no publisher replaces (a writer refuses to overwrite a
+/// stored value it cannot decode) keeps its revision, so it ages out and never holds a node Qualified.
 #[must_use]
-pub fn qualified_node_status(
+pub fn peer_node_status(
     key: &[u8],
     stored: Option<&[u8]>,
-    now_lower_ms: i64,
-    max_age_ms: u32,
     allow_test_clock: bool,
-) -> Option<NodeTimeStatus> {
-    let (s, _) = decode_time_record::<NodeTimeStatus>(key, stored?).ok()?;
+) -> Option<(NodeTimeStatus, u64)> {
+    let (s, revision) = decode_time_record::<NodeTimeStatus>(key, stored?).ok()?;
     if !allow_test_clock && s.check_production().is_err() {
         return None;
     }
-    if s.state != NodeTimeState::Qualified as i32 {
-        return None;
-    }
-    let age = now_lower_ms.checked_sub(s.upper_ms)?;
-    (age <= i64::from(max_age_ms)).then_some(s)
+    let steps_alarm = s.state == NodeTimeState::Blocked as i32
+        && s.block_reason != TimeBlockReason::PeerDisagreement as i32;
+    (s.lower_ms != 0 && !steps_alarm).then_some((s, revision))
 }
 
 #[cfg(test)]
@@ -941,28 +941,28 @@ mod tests {
         encode_value(&kh, &d.header, &d.body).unwrap()
     }
 
-    /// nv-stx's reader condition. ALLOW: a fresh Qualified status reads as qualified (up to exactly `max_age_ms`).
-    /// DENY (fail closed): absent, undecodable, a newer schema version, stale, Degraded, Blocked, Unqualified, a test
-    /// clock outside the bed, and a status under another node's key.
+    /// nv-stx's reader condition, as the XO's step 6 ruling reads it. ALLOW: a status carrying a steps 1-5 interval
+    /// is a usable peer status with its revision, whatever its final state (Qualified, Degraded, Unqualified by its
+    /// own step 6, Blocked(PeerDisagreement)). DENY (fail closed): absent, undecodable, a newer schema version, no
+    /// interval, Blocked by a steps 1-5 alarm, a test clock outside the bed, and a status under another node's key.
+    /// (Staleness is observer-local, nv-stx-locks `a_stale_peer_gives_unqualified`.)
     #[test]
-    fn a_stale_or_undecodable_node_status_reads_as_not_qualified() {
+    fn an_undecodable_or_intervalless_node_status_is_no_peer_status() {
         let k7 = node_time_status_key(&[7; 16]).unwrap();
         let s = status(7);
         let v = encode_time_record(&k7, &s, 3).unwrap();
-        let up = s.upper_ms;
-        let q = |stored: Option<&[u8]>, now: i64| {
-            qualified_node_status(&k7, stored, now, 300_000, false)
-        };
-        assert_eq!(q(Some(&v), up + 1_000), Some(s.clone()));
-        assert_eq!(q(Some(&v), up + 300_000), Some(s.clone()));
-        assert_eq!(q(Some(&v), up - 5), Some(s.clone()));
-        assert_eq!(q(Some(&v), up + 300_001), None, "stale");
-        assert_eq!(q(None, up), None);
-        assert_eq!(q(Some(b"junk"), up), None, "undecodable");
-        assert_eq!(q(Some(&newer_version(&k7, &v)), up), None, "newer version");
-        for state in [
+        let q = |stored: Option<&[u8]>| peer_node_status(&k7, stored, false);
+        assert_eq!(q(Some(&v)), Some((s.clone(), 3)));
+        assert_eq!(q(None), None);
+        assert_eq!(q(Some(b"junk")), None, "undecodable");
+        assert_eq!(q(Some(&newer_version(&k7, &v))), None, "newer version");
+        for usable in [
             NodeTimeStatus {
                 state: NodeTimeState::Degraded as i32,
+                ..s.clone()
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Unqualified as i32,
                 ..s.clone()
             },
             NodeTimeStatus {
@@ -970,6 +970,11 @@ mod tests {
                 block_reason: TimeBlockReason::PeerDisagreement as i32,
                 ..s.clone()
             },
+        ] {
+            let sv = encode_time_record(&k7, &usable, 1).unwrap();
+            assert_eq!(q(Some(&sv)), Some((usable.clone(), 1)), "{usable:?}");
+        }
+        for unusable in [
             NodeTimeStatus {
                 state: NodeTimeState::Unqualified as i32,
                 lower_ms: 0,
@@ -977,24 +982,28 @@ mod tests {
                 uncertainty_ms: 0,
                 ..s.clone()
             },
+            NodeTimeStatus {
+                state: NodeTimeState::Blocked as i32,
+                block_reason: TimeBlockReason::Rollback as i32,
+                ..s.clone()
+            },
+            NodeTimeStatus {
+                state: NodeTimeState::Blocked as i32,
+                block_reason: TimeBlockReason::SourceDisagreement as i32,
+                ..s.clone()
+            },
         ] {
-            let sv = encode_time_record(&k7, &state, 1).unwrap();
-            assert_eq!(q(Some(&sv), up), None, "{state:?}");
+            let sv = encode_time_record(&k7, &unusable, 1).unwrap();
+            assert_eq!(q(Some(&sv)), None, "{unusable:?}");
         }
         let tc = NodeTimeStatus {
             test_clock: true,
             ..s.clone()
         };
         let tv = encode_time_record(&k7, &tc, 1).unwrap();
-        assert_eq!(q(Some(&tv), up), None, "test clock in production");
-        assert_eq!(
-            qualified_node_status(&k7, Some(&tv), up, 300_000, true),
-            Some(tc)
-        );
+        assert_eq!(q(Some(&tv)), None, "test clock in production");
+        assert_eq!(peer_node_status(&k7, Some(&tv), true), Some((tc, 1)));
         let k8 = node_time_status_key(&[8; 16]).unwrap();
-        assert_eq!(
-            qualified_node_status(&k8, Some(&v), up, 300_000, false),
-            None
-        );
+        assert_eq!(peer_node_status(&k8, Some(&v), false), None);
     }
 }
