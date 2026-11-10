@@ -87,6 +87,8 @@ message PolicyStateAnswer {
   optional bytes bucket_owner = 4;      // 0.18: PrincipalId, the answered bucket's owner; present exactly when bucket_context is
   optional bytes namespace_owner = 5;   // 0.18: PrincipalId, the namespace's tenant root principal; absent: not held (deny)
   NamespaceAuthorityView namespace_authority = 6; // 0.25: REQUIRED in every answer; absent: the answer is refused
+  optional uint32 bucket_versioning = 7; // S4.6 slice 2: the BucketRecord's Versioning, 1 Unversioned, 2 Enabled,
+                                         // 3 Suspended; present exactly when bucket_context is; 0 and others refused
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope
@@ -144,14 +146,21 @@ message ListObjectsRequest {
   optional bytes continuation = 6;  // 1..=2,169 bytes when present
   uint32 max_keys = 7;
   bool encoding_url = 8;            // encoding-type=url: a query fingerprint input (SEAM-07 §3.13)
+  bool versions = 9;                // S4.6 slice 3b: every version of each key (ObjectVersionOrder 0x19), newest first
+  optional bytes version_marker = 10; // only with versions and start_after: empty = null, else a 16-byte generation
 }
 
-// One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary).
+// One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary), or on a versions page one
+// version of its key.
 message ListEntry {
   bytes key = 1;                    // 1..=1,024 bytes of UTF-8, exact
   uint64 logical_length = 2;
   bytes etag = 3;                   // <= 64 bytes, as stored
   uint64 last_modified_ms = 4;      // Unix milliseconds
+  bytes version = 5;                // versions page only: the version's 16-byte generation; empty otherwise
+  bool null_version = 6;            // the key's null version
+  bool is_latest = 7;               // the key's current version
+  bool delete_marker = 8;           // a delete marker: logical_length 0 and no etag
 }
 
 // One page in key order. At most 1,000 entries plus common prefixes; next_continuation is present exactly when

@@ -116,10 +116,16 @@ pub enum S3OperationId {
     WriterLockHeartbeat,
     /// 60 (S4.6 writer locks, pilot): `POST /{bucket}/{key}?x-nv-stx-lock-release` with the lock token.
     WriterLockRelease,
-    /// 63 (SEAM-21 slice 1, pilot allocation; 61 and 62 are held by an in-flight pilot operation): `GET
-    /// /{bucket}?x-nv-stx-limits`, an nv-stx extension of the S3 surface: the bucket's owner reads its SEAM-21 limits
-    /// (every bucket-scope dimension, configured or default, with the document's ETag). The SEAM-07 §3.8/§3.9 rows are
-    /// owed in lane nv-stx's docs PR.
+    /// 61 (S4.6 writer locks slice 3, pilot allocation): `POST /{bucket}/{key}?x-nv-stx-lock-reconcile` with the old
+    /// lock token: the owner reactivates an orphaned lock (SEAM-06 §3.7, §3.11, `nvstx:WriterLockReconcile`).
+    WriterLockReconcile,
+    /// 62 (S4.6 writer locks slice 3, pilot allocation): `POST /{bucket}/{key}?x-nv-stx-lock-break` with the signed
+    /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason`: the administrative break of an orphaned lock
+    /// (SEAM-06 §3.7, §3.11, `nvstx:WriterLockBreak`).
+    WriterLockBreak,
+    /// 63 (SEAM-21 slice 1, pilot allocation): `GET /{bucket}?x-nv-stx-limits`, an nv-stx extension of the S3
+    /// surface: the bucket's owner reads its SEAM-21 limits (every bucket-scope dimension, configured or default, with
+    /// the document's ETag). The SEAM-07 §3.8/§3.9 rows are owed in lane nv-stx's docs PR.
     GetBucketLimits,
     /// 64 (SEAM-21 slice 1, pilot allocation): `PUT /{bucket}?x-nv-stx-limits`, its typed `set`/`unset` change under
     /// `If-Match`, likewise the bucket owner's alone.
@@ -173,6 +179,8 @@ const CODES: [(S3OperationId, u16); 48] = [
     (S3OperationId::WriterLockAcquire, 58),
     (S3OperationId::WriterLockHeartbeat, 59),
     (S3OperationId::WriterLockRelease, 60),
+    (S3OperationId::WriterLockReconcile, 61),
+    (S3OperationId::WriterLockBreak, 62),
     (S3OperationId::GetBucketLimits, 63),
     (S3OperationId::PutBucketLimits, 64),
 ];

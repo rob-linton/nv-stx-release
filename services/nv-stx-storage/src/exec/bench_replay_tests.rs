@@ -33,9 +33,9 @@ use nv_stx_types::DomainError;
 
 #[cfg(feature = "bed-config-source")]
 use crate::acceptor::{OwnAdmission, bed_system_clock};
-use crate::own_admission::OwnInputs;
+use crate::own_admission::{NotAdmitted, OwnInputs};
 #[cfg(feature = "bed-config-source")]
-use crate::own_admission::{NotAdmitted, Revocation, admitted_at};
+use crate::own_admission::{Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -809,7 +809,7 @@ fn product_replay_mints_nothing_while_own_admission_is_expired() {
         crate::acceptor::product_tests::product_replay_admission("s5-replay");
     let view = |probe: &dyn AdmittedNow| RecoveryLive {
         local,
-        admission: probe.admitted_now(),
+        admission: probe.admitted_now().ok(),
         ..live()
     };
     let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
@@ -1148,6 +1148,7 @@ impl Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }
@@ -2292,8 +2293,8 @@ fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     assert_eq!(pure, Ok(local().admission));
     let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
     let a = probe.admitted_now();
-    assert_eq!(a, Some(local().admission));
-    assert_eq!(mint_under(a), Ok(()));
+    assert_eq!(a, Ok(local().admission));
+    assert_eq!(mint_under(a.ok()), Ok(()));
 }
 
 /// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
@@ -2325,10 +2326,10 @@ fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
         2,
     );
     let (a, log) = logged(|| past.admitted_now());
-    assert_eq!(a, None);
+    assert_eq!(a, Err(NotAdmitted::Expired));
     assert!(log.contains("expired"), "{log}");
     assert!(log.contains("generation=2"), "{log}");
-    assert_eq!(mint_under(a), Err(DomainError::ScopeMismatch));
+    assert_eq!(mint_under(a.ok()), Err(DomainError::ScopeMismatch));
 }
 
 /// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
@@ -2390,6 +2391,167 @@ fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     assert_eq!(mint_under(a), Ok(()));
 }
 
+/// A test double for storage's own admission probe (storage cannot sign a real feed): it answers its current value, which
+/// the test changes (the feed's first snapshot "installs").
+struct Probe(std::sync::Mutex<Result<AdmissionRef, NotAdmitted>>);
+
+impl Probe {
+    fn new(answer: Result<AdmissionRef, NotAdmitted>) -> Self {
+        Self(std::sync::Mutex::new(answer))
+    }
+    fn set(&self, answer: Result<AdmissionRef, NotAdmitted>) {
+        *self.0.lock().unwrap() = answer;
+    }
+}
+
+impl super::bench_replay::AdmittedNow for Probe {
+    fn admitted_now(&self) -> Result<AdmissionRef, NotAdmitted> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// One start attempt as `ExecHost::bench_replay` runs it: the view's admission from ONE probe answer
+/// (`recovery_admission`, as `recovery_live` asks it), then the namespace's replay under that view.
+fn attempt_under(
+    md: &Md,
+    probe: &Probe,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &super::bench_replay::Quarantine,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    let admission = super::bench_replay::recovery_admission(probe)?;
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    super::bench_replay::replay_namespace_quarantining(
+        md,
+        &RecoveryLive {
+            admission,
+            ..live()
+        },
+        metas,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+        &[],
+    )
+}
+
+/// #1754 review MED (SEAM-13 INV-ID-10, fail closed): the start replay runs before the revocation feed's first snapshot
+/// installs. DENY: the first attempt's probe answers `FeedStale`, so the WHOLE attempt fails (no record named, so
+/// never quarantined), mints and publishes nothing, and logs the reason once; it is retried, never opening the data
+/// path with the acked PUT refused (a 200 then a 404 on the writing node). ALLOW: after the snapshot installs (the
+/// double answers admitted) the next attempt publishes the acked PUT exactly once and its head is readable. No double
+/// publish: a further replay publishes nothing.
+#[test]
+fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_acked_put_once() {
+    use super::bench_ack::replay_until_done;
+    let md = Md::default();
+    let probe = Probe::new(Err(NotAdmitted::FeedStale));
+    let mut outcomes = Vec::new();
+    let (n, log) = logged(|| {
+        replay_until_done(
+            |q| {
+                let r = attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q);
+                outcomes.push(
+                    r.as_ref()
+                        .map(|_| (md.published.borrow().len(), md.contexts.borrow().len()))
+                        .map_err(|f| (f.error.code(), f.record)),
+                );
+                r
+            },
+            // the feed's first snapshot installs during the backoff
+            |_| {
+                assert!(
+                    md.published.borrow().is_empty(),
+                    "nothing published before the feed installs"
+                );
+                assert!(
+                    md.contexts.borrow().is_empty(),
+                    "no recovery context minted under a stale feed"
+                );
+                probe.set(Ok(local().admission));
+                Duration::from_micros(50)
+            },
+        )
+    });
+    assert_eq!(
+        outcomes,
+        vec![
+            Err((nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, None)),
+            Ok((1, 1)),
+        ],
+        "the stale-feed attempt failed whole; the next one published once"
+    );
+    assert_eq!((n.published, n.refused), (1, 0));
+    assert!(super::bench_replay::floor_may_advance(&n));
+    assert_eq!(
+        log.matches("revocation feed not yet installed; start replay retried")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains("reason=\"feed stale\"") || log.contains("reason=feed stale"),
+        "{log}"
+    );
+    // readable: the key's head is the acked PUT's generation
+    assert_eq!(
+        md.heads
+            .borrow()
+            .get(&(tid(BUCKET), b"k1".to_vec()))
+            .map(|h| h.generation),
+        Some(gen_id(1))
+    );
+    // no double publish: a further replay of the same mark (the next start) publishes nothing
+    let again = attempt_under(
+        &md,
+        &probe,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &super::bench_replay::Quarantine::new(),
+    )
+    .unwrap();
+    assert_eq!((again.published, again.refused), (0, 0));
+    assert_eq!(md.published.borrow().len(), 1);
+}
+
+/// PRESERVE (#1754 follow-up): only `FeedStale` fails the attempt. An expired or revoked admission keeps its behaviour:
+/// the attempt succeeds at once (never retried, so the data path opens), the acked PUT is refused and not published,
+/// and its segment stays off the replay floor; no feed-retry warning is logged.
+#[test]
+fn an_expired_or_revoked_admission_still_opens_the_data_path_without_retrying() {
+    use super::bench_ack::replay_until_done;
+    for why in [NotAdmitted::Expired, NotAdmitted::Revoked] {
+        let md = Md::default();
+        let probe = Probe::new(Err(why));
+        let mut attempts = 0u32;
+        let (n, log) = logged(|| {
+            replay_until_done(
+                |q| {
+                    attempts += 1;
+                    attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q)
+                },
+                |_| panic!("{why:?}: the attempt must not be retried"),
+            )
+        });
+        assert_eq!(attempts, 1, "{why:?}");
+        assert_eq!((n.refused, n.published), (1, 0), "{why:?}");
+        assert!(!super::bench_replay::floor_may_advance(&n), "{why:?}");
+        assert!(md.published.borrow().is_empty(), "{why:?}");
+        assert!(
+            !log.contains("revocation feed not yet installed"),
+            "{why:?}: {log}"
+        );
+    }
+}
+
 /// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
 /// replaces only an older stamp, as G3 on the locked head; an unconditional one (the two-sync path) replaces any head.
 /// A key's head in [`Heads`]: its generation, stamp and `tso_ordered`.
@@ -2432,6 +2594,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }

@@ -124,14 +124,18 @@ message TargetIdentity {
 
 // S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
 // on one exact key, carrying a SEAM-14 kind 15 WriterLock token with exactly LOCK. The Dispatch's op is the 2-byte
-// big-endian S3OperationId of its operation (58, 59, 60). Unary; answered WriterLockDone. No feature bit: a storage
-// release without this member refuses the unknown target (INV-RPC-05), so every version mix fails closed.
+// big-endian S3OperationId of its operation (58-62). Unary; answered WriterLockDone. No feature bit: a storage
+// release without this member refuses the unknown target (INV-RPC-05), so every version mix fails closed; a storage
+// release without ops 4-5 refuses them as an unknown op code.
 message WriterLockTarget {
-  uint32 op = 1;                              // WriterLockOp: 1 ACQUIRE, 2 HEARTBEAT, 3 RELEASE; 0 and others refused
+  uint32 op = 1;                              // WriterLockOp: 1 ACQUIRE, 2 HEARTBEAT, 3 RELEASE, 4 RECONCILE, 5 BREAK
+                                              // (slice 3); 0 and others refused
   bytes bucket = 2;                           // 16-byte BucketId
   bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
-  bytes lock_token = 4;                       // HEARTBEAT, RELEASE: the SEAM-06 §3.8 token, exactly 210 bytes (secret
-                                              // class: Debug shows the length); ACQUIRE: empty
+  bytes lock_token = 4;                       // HEARTBEAT, RELEASE, RECONCILE: the SEAM-06 §3.8 token, exactly 210
+                                              // bytes (secret class: Debug shows the length); ACQUIRE, BREAK: empty
+  uint64 expected_counter = 5;                // BREAK: the expected fencing counter, >= 1; every other op: 0
+  string reason = 6;                          // BREAK: 1..=1024 printable ASCII bytes; every other op: empty
 }
 
 // S4.6 tagging slice 2 (the SEAM-08 §3.10 row is owed in the docs PR). A write of one resolved version's metadata,
@@ -139,12 +143,24 @@ message WriterLockTarget {
 // 2-byte big-endian S3OperationId of its operation (PutObjectTagging 27, DeleteObjectTagging 28). Unary like
 // DeleteTarget; answered Committed{internal_generation: the tagged version, commit_id, empty etag, empty version id}.
 message MetadataTarget {
-  uint32 op = 1;                              // MetadataOp: 1 PUT_TAGGING, 2 DELETE_TAGGING; 0 and others refused
+  uint32 op = 1;                              // MetadataOp: 1 PUT_TAGGING, 2 DELETE_TAGGING, 3 PUT_LEGAL_HOLD, 4
+                                              // GET_LEGAL_HOLD (S4.6 Object Lock slice 1); 0 and others refused
   bytes bucket = 2;                           // 16-byte BucketId
   bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
   bytes generation = 4;                       // 16-byte InternalGenerationId the token binds (resolved current)
   repeated Tag tags = 5;                      // PUT_TAGGING: 0..=10 tags, keys strictly ascending (empty removes the
-                                              // set); DELETE_TAGGING: none
+                                              // set); every other op: none
+  uint32 legal_hold = 6;                      // PUT_LEGAL_HOLD: 1 OFF, 2 ON; every other op: 0. PUT_LEGAL_HOLD carries a
+                                              // kind 14 token of exactly LEGAL_HOLD and may bind a named version (the
+                                              // SEAM-14 owner's OK, 10 November 2026); GET_LEGAL_HOLD an ObjectRead
+                                              // token, answered LegalHoldDone. No feature bit: an older storage refuses
+                                              // ops 3-4 (BadCode), so every version mix fails closed
+}
+
+// S4.6 Object Lock slice 1: the legal hold of the version a GET_LEGAL_HOLD read.
+message LegalHoldDone {
+  bytes internal_generation = 1;              // 16-byte InternalGenerationId of the version read (the one dispatched)
+  uint32 status = 2;                          // 1 OFF, 2 ON
 }
 
 // S1.14 task 3 (pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR). Carries a SEAM-14 kind 13
@@ -274,6 +290,9 @@ message PutTarget {
   repeated Tag tags = 7;                      // S4.6 (pilot): x-amz-tagging as CP-021 parsed it, strictly ascending by
                                               // key; empty = none; at most 10; key 1..=128 and value 0..=256 Unicode
                                               // characters of UTF-8 (SEAM-03 ObjectTags 0x15 tag_set_rule)
+  bytes lock_token = 8;                       // S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly 210
+                                              // bytes, or empty for none (secret class: Debug shows the length); the
+                                              // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
 }
 
 // S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.
@@ -369,17 +388,20 @@ message Outcome {
     BucketDone bucket = 5;                    // bucket ops: a CreateBucket or DeleteBucket that committed
     PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
     WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
+    LegalHoldDone legal_hold = 8;             // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer
   }
 }
 
 // S4.6 writer locks (pilot): the lock record a committed WriterLockTarget left. The new token is a bearer secret,
 // carried once from storage to the lb: never logged (Debug shows its length), wiped on drop.
 message WriterLockDone {
-  uint32 state = 1;                           // SEAM-06 §3.6 LockState: 1 ACTIVE (acquire, heartbeat), 4 RELEASED
+  uint32 state = 1;                           // SEAM-06 §3.6 LockState: 1 ACTIVE (acquire, heartbeat, reconcile),
+                                              // 4 RELEASED (release, break)
   uint64 fencing_counter = 2;                 // >= 1
   uint64 namespace_epoch = 3;                 // >= 1
   uint64 heartbeat_seq = 4;                   // the record's heartbeat_seq after the operation
-  bytes lock_token = 5;                       // ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty
+  bytes lock_token = 5;                       // ACQUIRE, RECONCILE: the new SEAM-06 §3.8 token, exactly 210 bytes;
+                                              // otherwise empty
   bytes commit_id = 6;                        // 16-byte CommitId, storage-minted for this transaction
 }
 
@@ -420,6 +442,9 @@ message CommittedOutcome {
   bytes public_version_id = 2;                // SEAM-02 text form ("null" or 27 characters); empty = none
   bytes etag = 3;                             // SEAM-02 ETag bytes, 1..=64
   bytes commit_id = 4;                        // 16-byte CommitId
+  bool delete_marker = 5;                     // S4.6 slice 2: a key DELETE wrote a delete marker; field 2 is then the
+                                              // marker's version ("null" or 27 characters), field 1 stays the
+                                              // generation dispatched; false on every other outcome
 }
 
 message ReadDone {

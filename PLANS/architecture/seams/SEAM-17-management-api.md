@@ -11,7 +11,7 @@
 | Owning crates | `crates/nv-stx-mgmt-api/` (route registry, operation IDs, resource envelope, error codes, warnings, pagination and idempotency types, discovery/readiness/footprint schemas, package/upload/upgrade/enrollment/recovery types, PCFG descriptor profile and pure validation engine, product-dispatch bodies of contract family `nv-stx.mgmt-handler.v1`, the complete supervisor-channel (SCC) message set of `schemas/rpc/mgmt/v1/service-control.proto` (§3.21.1; `nv-stx-runtime::supervisor` implements both ends, SEAM-19 §3.7), host-journal payload types, coverage-manifest types, OpenAPI generation; feature `client` = generated HTTP client; feature `dev` = `/dev/v1` types); `services/nv-stx-agent/src/mgmt/` (proposed path; router, listeners, built-in handlers, MGT host-journal payloads, local sockets, dispatcher, agent side of the SCC, read-only development-mode projection, recovery); `tools/nv-stxctl/`. `crates/nv-stx-mgmt-api/` declares `[package.metadata.nv-stx] seams-owned = ["SEAM-17"]` and exposes `pub const SEAM_VERSION: &str = "0.1";` (brief §4). `services/nv-stx-agent` and `tools/nv-stxctl` declare `seams-owned = []` and list "SEAM-17" in `seams-consumed`. Their SEAM-17 enforcement points carry `// SEAM-17 INV-MGT-NN:` comments (SEAM-01 §3.2) |
 | Consuming crates/services | `services/nv-stx-console/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-verifier/`, `providers/cp-023-admin/`, `providers/cp-018-authz/`, `providers/cp-019-tikv-metadata/`, `providers/cp-020-rack-telemetry/`, `providers/cp-021-s3/`, `providers/cp-005-backup/`, `providers/cp-022-kms-adapters/`, `providers/authn-reference/`, `plugins/*` (configuration descriptors and callbacks), `crates/nv-stx-auth/`, `crates/nv-stx-identity/`, `crates/nv-stx-package/`, `crates/nv-stx-extension/`, `crates/nv-stx-extension-api/`, `crates/nv-stx-console-proto/`, `crates/nv-stx-runtime/` (`supervisor` module, SEAM-19 §3.7), `crates/nv-stx-telemetry/`, `crates/nv-stx-config/`, `crates/nv-stx-errors/`, `crates/nv-stx-types/`, `crates/nv-stx-admission/`, `crates/nv-stx-topology/`, `crates/nv-stx-billing/`, `crates/nv-stx-backup/`, `crates/nv-stx-platform/`, `crates/nv-stx-testkit/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tests/scenarios/mgt/`. Crates and providers not in brief §4 (`nv-stx-package`, `nv-stx-extension-api`, `nv-stx-billing`, `nv-stx-backup`, `nv-stx-platform`, `providers/cp-005-backup/`, `providers/cp-022-kms-adapters/`, `providers/authn-reference/`) are SEAM-01 [PROPOSED] additions (SEAM-01 OD-WS-08); each consumer declares `seams-consumed = ["SEAM-17"]` |
 | Machine-readable schemas | `schemas/errors/mgt.v1.toml` (`MGT_*` codes, domain `0x11`; kinds, retry and effect defaults approved by SEAM-20 §3.4), `schemas/records/mgmt/host-journal-mgt.v1.cddl` (MGT payloads of SEAM-19 journal records, §3.13) |
-| Planned schemas (created with the code that first needs them) | `schemas/openapi/nv-stx-management.v1.openapi.json` (generated, committed), `schemas/openapi/nv-stx-dev.v1.openapi.json` (`/dev/v1`), `schemas/openapi/route-registry.v1.json`, `schemas/openapi/coverage-manifest.v1.schema.json` and the release instance `schemas/openapi/coverage-manifest.json`, `schemas/openapi/capabilities.v1.schema.json`, `schemas/openapi/readiness.v1.schema.json`, `schemas/openapi/components/warning.v1.json` (§3.9; referenced by SEAM-16 and SEAM-23), `schemas/config/pcfg/descriptor-profile.v1.schema.json`, `schemas/config/pcfg/exact-number.v1.schema.json`, `schemas/rpc/mgmt/v1/dispatch.proto` (bodies of contract family `nv-stx.mgmt-handler.v1`, §3.2.1), `schemas/rpc/mgmt/v1/config-callback.proto`, `schemas/rpc/mgmt/v1/service-control.proto` (the complete SCC message set and its versioning, §3.21.1; SEAM-19 §3.7 owns only the socket path, direction, peer check and packetization), `schemas/records/mgmt/failpoints.v1.json`, `schemas/records/mgmt/repro-bundle.v1.schema.json`, golden fixtures under `schemas/openapi/fixtures/` and `schemas/config/pcfg/fixtures/` (all to be created; `schemas/config/pcfg/` and `schemas/rpc/mgmt/` are subdirectories this seam adds, OD-MGT-17) |
+| Planned schemas (created with the code that first needs them) | `schemas/openapi/nv-stx-management.v1.openapi.json` (generated, committed), `schemas/openapi/nv-stx-dev.v1.openapi.json` (`/dev/v1`; exists since #1796), `schemas/openapi/route-registry.v1.json`, `schemas/openapi/coverage-manifest.v1.schema.json` and the release instance `schemas/openapi/coverage-manifest.json`, `schemas/openapi/capabilities.v1.schema.json`, `schemas/openapi/readiness.v1.schema.json`, `schemas/openapi/components/warning.v1.json` (§3.9; referenced by SEAM-16 and SEAM-23), `schemas/config/pcfg/descriptor-profile.v1.schema.json` and `schemas/config/pcfg/exact-number.v1.schema.json` (both exist since #1789), `schemas/rpc/mgmt/v1/dispatch.proto` (bodies of contract family `nv-stx.mgmt-handler.v1`, §3.2.1), `schemas/rpc/mgmt/v1/config-callback.proto`, `schemas/rpc/mgmt/v1/service-control.proto` (the complete SCC message set and its versioning, §3.21.1; SEAM-19 §3.7 owns only the socket path, direction, peer check and packetization), `schemas/records/mgmt/failpoints.v1.json`, `schemas/records/mgmt/repro-bundle.v1.schema.json`, golden fixtures under `schemas/openapi/fixtures/` and `schemas/config/pcfg/fixtures/` (all to be created; `schemas/config/pcfg/` and `schemas/rpc/mgmt/` are subdirectories this seam adds, OD-MGT-17) |
 | Architecture sources | MVP §1 (L14, L18, L22-L28), §3 (L140-L146, L170-L173, L181-L256), §4 (L310-L347), §6 (L450-L466), §7 (L524, L564), §10 (L667, L678), §11 (L776-L810), §12 (L856-L868), §15 (L1015-L1081), §16 (L1091, L1157-L1195), §18 (L1282-L1362), §20 (L1414-L1552), §21 (L1554-L1585), §22-§23 (L1621-L1752); ADMIN §1-§10 (L11-L376); PCFG §1-§7 (L11-L213); DIST §2-§6 (L41-L155); PDE §2-§8 (L23-L171); MKT intro, §1, §3, §9, §11, §13, §16-§17 (L5-L774); CPD intro, §1-§7 (L5-L294); COV §0-§11 (L3-L251); CONF preamble, §1, §5.5-§5.6, §7, §12-§15 (L11-L641); NVI §2, §3, §6 (L39-L171); FPC §2-§7 (L32-L128); CHECK (L13-L100); FUTURE-FEATURES (L11-L124); FUTURE-AI-DATA-CENTER-PLAN (L19-L123); AI-DATA-FACTORY-FEATURE-GAPS §3.18 (L201) |
 
 ## 1 Purpose and boundary
@@ -2374,6 +2374,25 @@ pub struct ConsoleBindingView {
 | Card ceiling | `PATCH /{binding_id}/ceiling`, body `{"allow": [ActionGroup], "deny": [ActionGroup]}`, `If-Match` | Local authority only (`agent.mgmt.local`), never over the channel; narrowing applies at once and increments `delegation_revision`; widening also needs the console administrator's `PATCH` (SEAM-23 §3.5.3) [PROPOSED] |
 | Unregister | `DELETE /{binding_id}` | Removes the management relationship only; never erases data, leaves the cluster or removes providers [ARCH] (DIST §3 L96) |
 
+[PROPOSED] (#1664, WP-D1-01 S2.1, lanes nv-stx4 and nv-stx3; on main at f65aba775) **§3.17.2 Unregister as built.**
+`DELETE /v1/system/console-bindings/{binding_id}` is the registry row `system.console_bindings.delete`, `RouteClass::LocalOnly`,
+node authority only, `audit_code` 14, no body and no `Idempotency-Key` (`IdempotencyRule::NotApplicable`). It is served
+only to node-root (uid 0) on `agent.mgmt.local`; the network listener conceals it like every `LocalOnly` row, and the
+console channel refuses it (SEAM-23 §3.12 check 6: not `channel_delegable`). Answers
+(`services/nv-stx-agent/src/mgmt/console.rs` `ConsoleHost::unregister`):
+- an `active` or `revoked` binding: 204 after one batch of the `0x8021` frame at `removed` (every other key kept, so
+  key 6 stays in the floor) and its J1 `con.binding.removed` record, one `fdatasync`;
+- an already `removed` binding: 204 with no state batch and one audit-only `con.binding.removed` with `unchanged`; its
+  audit failure is logged and never changes the answer. The repeat answers 204, not the current view (review LOW-4);
+- a `pending` or `transferring` binding: 409 `ERR_OPERATION_NOT_CANCELLABLE`, nothing journalled (no cancelled-claim
+  state and no transfer route exist on main yet);
+- a malformed or unknown ID: the concealed 404.
+
+§3.13.1: the unregister batch is the teardown class (SEAM-13 §3.3 item 8), so a card at the audit mutation floor can
+still leave its console. §3.24.2: the verb is `sudo nv-stxctl console unregister <cb_…> [--socket <path>]`, sent to
+`agent.mgmt.local`. Not yet as built (review MED-2): a non-root caller's 403 is not audited as `mgt.local_only.refused`
+with action 14.
+
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2 / §3.23, audit_code.** audit_code 10 = `system.console_bindings.create`, the next free row
 after 9 as `console_audit.rs` assigns it. Code 7 is unaccounted for in the current table and stays unused until the
 SEAM-17 owner assigns or retires it (open).
@@ -3328,7 +3347,7 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `development` | `enable`, `disable` (local only, uid 0, `agent.admin.local`), `status` (local, `agent.mgmt.local`) | §3.18.2 |
 | `console` (card side) | `register --url`, `status`, `renew` (re-authorization claim), `transfer --url`, `allow <groups>`, `deny <groups>`, `channel enable\|disable`, `credentials renew\|revoke`, `revoke`, `unregister` | §3.17; SEAM-23 §3.23 |
 | `console` (console authority, `--authority console`) | `devices list\|show\|revoke\|remove\|desired-state`, `authorizations approve\|deny`, `sources`, `packages import\|upload\|import-dir\|cache`, `deploy`, `jobs list\|show\|devices\|cancel\|retry\|pause\|resume` | SEAM-23 §3.22-§3.23 |
-| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
+| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `import-dir <dir>` ((#1613) [PROPOSED]: a card-direct offline bundle over the `system.plugin_packages.uploads.*` routes, pins first and the profile last, the trust envelope not sent, one JSON summary, exit 0 / 15 partial / the failed upload's exit; SEAM-23 §3.16), `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
 | `providers` | `list`, `show`, `select`, `replace` | system installations, `N/provider-selections` |
 | `upgrade` | `plan`, `start`, `cancel`, `status` | §3.15, `S/upgrades` |
 | `config` | `show` (#1356; written `get` before it was built), `export`, `validate`, `apply` | §3.22 |
@@ -3406,6 +3425,11 @@ answer came (never 13, which means nothing was done).
 
 [PROPOSED] (#1193, lane nv-stx3) **§3.24:** CLI rows for `capabilities show`, `readiness show` and `api get <path>`.
 
+[PROPOSED] (#1491, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 8b070d1a7) **§3.24.1:** `nv-stxctl api matrix` prints
+the node's action/role matrix read from `GET /v1/openapi.json` (operation `discovery.openapi.get`): one row per
+operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none)
+(`tools/nv-stxctl/src/remote.rs`). The coverage manifest's discovery entry lists it in `cli_commands` (review L3).
+
 ### 3.25 OpenAPI documents and generated clients
 
 [ARCH] `GET /v1/openapi.json` publishes operation IDs, request/response schemas, authentication, action/scope
@@ -3443,6 +3467,12 @@ LocalOnly rows, through a document of their own, and rule 3 requires every Local
 network document. The `localRoot` security scheme stays in the document with no operation.
 
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
+
+[PROPOSED] (#1505, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 5b8dee251) **§3.25 extension
+`x-nv-stx-max-body-bytes`:** every operation whose registry row takes a body (`Json { max_bytes }` or
+`Chunk { max_bytes }`) publishes its request-body bound, the registry's `max_bytes` exactly, which the host enforces
+(413 above it); a bodiless row publishes none (`tools/xtask/src/route_registry.rs`, test
+`a_body_row_publishes_its_body_bound`).
 
 ### 3.26 API coverage manifest and drift check
 

@@ -58,6 +58,9 @@
 58 = "requests.other"
 59 = "requests.other"
 60 = "requests.other"
+# 61-62 WriterLockReconcile/WriterLockBreak (S4.6 writer locks slice 3, pilot): lock-record requests; SEAM-25 §3.7 rows owed (docs PR)
+61 = "requests.other"
+62 = "requests.other"
 # 63 GetBucketLimits, 64 PutBucketLimits (SEAM-21 slice 1, pilot): admin requests like 9 and 8; SEAM-25 §3.7 rows
 # owed (nv-stx docs PR)
 63 = "requests.other"

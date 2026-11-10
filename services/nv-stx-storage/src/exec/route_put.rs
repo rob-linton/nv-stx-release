@@ -336,7 +336,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         Ok(
             match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
                 // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
-                Resolution::Committed { version } => {
+                Resolution::Committed { version, versioned } => {
                     let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
                     // slice 2c-2: the lost answer named no outbox position, so every partition is queued
                     if let Some(sealer) = self.3 {
@@ -358,6 +358,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                         generation: put.generation,
                         version_seq,
                         commit_ts: 0,
+                        versioned,
                     }
                 }
                 Resolution::Abandoned => Reconciled::Abandoned,

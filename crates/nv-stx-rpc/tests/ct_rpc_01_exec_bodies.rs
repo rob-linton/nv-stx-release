@@ -430,12 +430,20 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "MetadataTarget", "key", 3),
     ("exec", "MetadataTarget", "generation", 4),
     ("exec", "MetadataTarget", "tags", 5),
+    // S4.6 Object Lock slice 1: PutObjectLegalHold / GetObjectLegalHold
+    ("exec", "MetadataTarget", "legal_hold", 6),
+    ("exec", "Outcome", "legal_hold", 8),
+    ("exec", "LegalHoldDone", "internal_generation", 1),
+    ("exec", "LegalHoldDone", "status", 2),
     // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release
     ("exec", "TargetIdentity", "writer_lock", 11),
     ("exec", "WriterLockTarget", "op", 1),
     ("exec", "WriterLockTarget", "bucket", 2),
     ("exec", "WriterLockTarget", "key", 3),
     ("exec", "WriterLockTarget", "lock_token", 4),
+    // S4.6 writer locks slice 3: the break's expected counter and reason
+    ("exec", "WriterLockTarget", "expected_counter", 5),
+    ("exec", "WriterLockTarget", "reason", 6),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),
@@ -455,6 +463,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PutTarget", "content_type", 5),
     ("exec", "PutTarget", "user_metadata", 6),
     ("exec", "PutTarget", "tags", 7),
+    // S4.6 slice 3: the holder's writer-lock token on its own PutObject
+    ("exec", "PutTarget", "lock_token", 8),
     ("exec", "Tag", "key", 1),
     ("exec", "Tag", "value", 2),
     ("exec", "UserMetadataEntry", "name", 1),
@@ -517,6 +527,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CommittedOutcome", "public_version_id", 2),
     ("exec", "CommittedOutcome", "etag", 3),
     ("exec", "CommittedOutcome", "commit_id", 4),
+    ("exec", "CommittedOutcome", "delete_marker", 5),
     ("exec", "ReadDone", "bytes_sent", 1),
     ("exec", "ReadDone", "checksum_verified", 2),
     ("exec", "AuditEvidence", "required", 1),
