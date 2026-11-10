@@ -231,21 +231,25 @@ fn policy_state(guard_keys: Vec<PolicyGuardKey>) -> Vec<u8> {
     .unwrap()
 }
 
+fn verified_ctx() -> LbVerifiedContext {
+    LbVerifiedContext {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        scope: scope(),
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        credential: credential(),
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        guards: PolicyGuardSet::new(vec![(
+            PolicyGuardKey::NsPolicy { stripe: 3 },
+            NonZeroU64::new(4).unwrap(),
+        )])
+        .unwrap(),
+    }
+}
+
 fn resolve_absent() -> Vec<u8> {
     wire::encode_resolve_read(&ResolveRead {
-        ctx: LbVerifiedContext {
-            endpoint: endpoint(),
-            endpoint_generation: EndpointGeneration::new(7).unwrap(),
-            scope: scope(),
-            principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
-            credential: credential(),
-            policy_generation: PolicyGeneration::new(4).unwrap(),
-            guards: PolicyGuardSet::new(vec![(
-                PolicyGuardKey::NsPolicy { stripe: 3 },
-                NonZeroU64::new(4).unwrap(),
-            )])
-            .unwrap(),
-        },
+        ctx: verified_ctx(),
         bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
         key: b"no/such/key".to_vec(),
         version: PublicVersionSelector::Current,
@@ -775,12 +779,61 @@ mod bench {
         }
     }
 
-    /// DENY: a ResolveRead (a GET or HEAD) of a bucket with a background publication is not served until it finishes,
-    /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
-    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile, and the ResolveRead is
-    /// served (by the adapter, whatever it answers) once the publication finished.
+    /// A ListObjects body of bucket `0x42` for `logs/` after `logs/z`, with or without a continuation token.
+    fn list_logs(continuation: Option<Vec<u8>>) -> Vec<u8> {
+        wire::encode_list_objects(&nv_stx_metadata::lb_adapter::ListObjects {
+            ctx: verified_ctx(),
+            bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+            prefix: b"logs/".to_vec(),
+            delimiter: Vec::new(),
+            start_after: b"logs/z".to_vec(),
+            continuation,
+            max_keys: 1000,
+            encoding_url: false,
+        })
+        .unwrap()
+    }
+
+    /// S6.25 review HIGH-1: a continuation token wins over start-after (SEAM-07 §3.13), and the client chooses both.
+    /// DENY: a ListObjects with a token and a start-after past an acked, pending key (`logs/p` < `logs/z`) still waits
+    /// for it, through the decoded wire body the META host reads. PRESERVE: without a token, start-after narrows the
+    /// wait (the pending key cannot be on the page); a key outside the prefix never holds it.
     #[test]
-    fn a_resolve_read_waits_for_the_buckets_background_publication() {
+    fn a_listing_with_a_continuation_token_waits_whatever_start_after_says() {
+        use crate::exec::bench_ack::meta_read;
+        let b = BucketId::from_bytes([0x42; 16]).unwrap();
+        let pending = (b, b"logs/p".to_vec());
+        let with = meta_read(method::LIST_OBJECTS, &list_logs(Some(vec![0xA5; 48])))
+            .expect("a ListObjects names what it reads");
+        assert!(with.covers(&pending), "{with:?}");
+        assert!(!with.covers(&(b, b"data/p".to_vec())), "{with:?}");
+        let without = meta_read(method::LIST_OBJECTS, &list_logs(None)).unwrap();
+        assert!(!without.covers(&pending), "{without:?}");
+        assert!(without.covers(&(b, b"logs/zz".to_vec())), "{without:?}");
+        // and the barrier itself holds the tokened listing behind the pending publication
+        let rt = runtime();
+        let ack = BenchAck::default();
+        let t = ack.admit(b, b"logs/p").unwrap();
+        assert!(!rt.block_on(ack.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(Some(vec![0xA5; 48])),
+            Duration::from_millis(20)
+        )));
+        assert!(rt.block_on(ack.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(None),
+            Duration::ZERO
+        )));
+        ack.finish(&t);
+    }
+
+    /// DENY: a ResolveRead (a GET or HEAD) of a key with a background publication is not served until it finishes,
+    /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
+    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile; S6.25 (q77): so is the
+    /// ResolveRead while only another key of the bucket has one (per key, never bucket-wide); and the ResolveRead is
+    /// served (by the adapter, whatever it answers) once its key's publication finished.
+    #[test]
+    fn a_resolve_read_waits_for_its_keys_background_publication_only() {
         let rt = runtime();
         let fx = fixture(ASSIGNED);
         let h = host(fx, store(fx), &rt);
@@ -789,6 +842,16 @@ mod bench {
         let body = resolve_absent();
         let b = meta_bucket(method::RESOLVE_READ, &body).expect("a ResolveRead names its bucket");
         assert_eq!(b, BucketId::from_bytes([0x42; 16]).unwrap());
+        // PRESERVE: another key's pending publication does not hold the GET of this one: the adapter answers at once
+        // (a bucket-wide barrier would hold it the whole budget, then refuse it MD_AUTHORITY_UNAVAILABLE)
+        let elsewhere = ack.admit(b, b"another/key").unwrap();
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+        ack.finish(&elsewhere);
         let t = ack.admit(b, b"no/such/key").unwrap();
         // DENY: the budget runs out behind the barrier
         match h.serve_meta(
