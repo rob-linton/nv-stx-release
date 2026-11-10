@@ -79,6 +79,11 @@ mod bench_ack_tests;
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod node_window;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod node_window_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
