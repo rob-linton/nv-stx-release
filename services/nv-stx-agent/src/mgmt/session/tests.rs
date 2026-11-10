@@ -937,7 +937,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 42 = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
     // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
     // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
-    assert_eq!(ops.len(), 44, "the routes this host serves: {ops:?}");
+    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
+    assert_eq!(ops.len(), 45, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -3135,7 +3136,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
     // 8 and 9: S2.2 task 5b's installation update (PATCH) and view (GET) need it as well
-    assert_eq!(table.len(), 9);
+    // 10: S2.2 task 5c's staged-artifact removal
+    assert_eq!(table.len(), 10);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
