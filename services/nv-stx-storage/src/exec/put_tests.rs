@@ -6575,14 +6575,17 @@ mod bed_rerun {
                     role: ServiceRole::Storage,
                 };
                 let bucket = ctx.bucket().cloned().unwrap();
-                crate::exec::bench_replay::RecoveryLive {
-                    local: LocalService {
-                        issuer,
-                        admission: AdmissionRef {
-                            service: issuer,
-                            ..*ctx.admission()
-                        },
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
                     },
+                };
+                crate::exec::bench_replay::RecoveryLive {
+                    local,
+                    // the restarted node is admitted now, given explicitly (as the E3a crash tests do)
+                    admission: Some(local.admission),
                     scope: *ctx.scope(),
                     namespace: Some(LiveNamespace {
                         profile: *ctx.profile(),
