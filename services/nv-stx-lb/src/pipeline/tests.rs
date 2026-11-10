@@ -8913,3 +8913,89 @@ fn e4_a_stale_holder_hint_falls_back_to_resolve_read_and_serves_the_right_bytes(
         "ResolveRead: the first GET, the stale hint's fallback, none for the re-hinted third"
     );
 }
+
+/// E4 (a) seeded at the write (run 6): a hint a PutObject seeded is used, and when it is stale it falls back as any hint.
+/// A first GET writes the key's slot; the hint is then re-seeded as a 2xx PutObject on a node with no session here would
+/// seed it (the key "moved" to a node this lb cannot reach), and as a 2xx PutObject on the pool's own node would:
+/// - DENY (stale, unreachable node): the GET drops the seeded hint and is routed by `ResolveRead`, `200` with the
+///   version's bytes, never a 503 or 404;
+/// - DENY (stale, refused): the re-seeded node refuses the read `SOURCE_MOVED` before `Accepted`; the GET falls back to
+///   `ResolveRead` and serves the right bytes;
+/// - PRESERVE: the seed itself is taken (a fresh seed on the holder serves with no `ResolveRead`).
+#[test]
+fn e4_a_a_stale_put_seeded_hint_falls_back_and_serves_the_right_bytes() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-seeded-hint");
+    // read Dispatches: 0 the first GET, 1 the unreachable seed's fallback, 2 the refused seed (moved), 3 its fallback,
+    // 4 the fresh seed's GET
+    let sc = get_serving_script_moving(&storage, &d, Some(2));
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let elsewhere = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0xE4; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(1).unwrap(),
+    };
+    assert_ne!(elsewhere, holder, "harness: another node");
+    let stored = Ok(super::relay::Relayed::Response(
+        nv_stx_s3::adapter::S3Response {
+            status: 200,
+            headers: Vec::new(),
+            meta_headers: Vec::new(),
+            body: Vec::new(),
+        },
+    ));
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for seed in [None, Some(elsewhere), Some(holder), Some(holder)] {
+                if let Some(node) = seed {
+                    let slots = p.holder_hints.slots();
+                    assert_eq!(slots.len(), 1, "harness: one key's slot");
+                    p.holder_hints.seed_put(slots[0], node, &stored);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a,
+                    conn.into_inner().1,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                ));
+            }
+            out
+        });
+    for (i, (a, written, _)) in out.iter().enumerate() {
+        assert_eq!(a.response.status, 200, "GET {i}: {:?}", a.code.name());
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "GET {i}: the version's bytes on the connection"
+        );
+    }
+    let resolves: Vec<usize> = out.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(
+        resolves,
+        [1, 2, 3, 3],
+        "ResolveRead: the first GET, both stale seeds' fallbacks, none for the fresh seed"
+    );
+}

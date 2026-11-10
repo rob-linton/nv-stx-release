@@ -653,11 +653,22 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             self.holder_hints.put(slot, holder);
         }
+        // E4 (a): a PutObject answered 2xx hints its key to the node that stored it (`HolderHints::seed_put`)
+        let seed = (pool.targets() > 1 && r.p.op() == S3OperationId::PutObject).then(|| {
+            (
+                super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes),
+                exec.peer().storage.instance,
+            )
+        });
         let r = Relay {
             resolved: plan.as_ref(),
             ..r
         };
-        self.relay(&exec, r, body).await
+        let answered = self.relay(&exec, r, body).await;
+        if let Some((slot, holder)) = seed {
+            self.holder_hints.seed_put(slot, holder, &answered);
+        }
+        answered
     }
 
     /// [`Self::relay`] past normalization: `normalized` is the operation relayed and `key_bytes` its key. A

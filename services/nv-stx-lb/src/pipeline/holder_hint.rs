@@ -74,4 +74,83 @@ impl HolderHints {
     pub(crate) fn forget(&self, s: &HintSlot) {
         self.holders().remove(s);
     }
+
+    /// E4 (a), seeded at the write (run 6, 10 November 2026: on a two-node bed every key's first GET paid a ~8 ms
+    /// `ResolveRead`, 0.137 ms of a c1 GET's 0.16 ms gap to MinIO): a PutObject the node at `holder` answered 2xx
+    /// stored the key's current version there, so the key is hinted to it. Anything else (a refusal, a 5xx, a relay
+    /// error) leaves the store as it was. Like every hint it is never authority: a later write elsewhere only costs
+    /// one refused Dispatch and the `ResolveRead` fallback.
+    pub(crate) fn seed_put(
+        &self,
+        s: HintSlot,
+        holder: InstanceRef,
+        answered: &Result<super::relay::Relayed, nv_stx_s3::adapter::S3Error>,
+    ) {
+        let status = match answered {
+            Ok(super::relay::Relayed::Response(r)) => r.status,
+            Ok(super::relay::Relayed::Streamed { head, .. }) => head.status,
+            Err(_) => return,
+        };
+        if (200..300).contains(&status) {
+            self.put(s, holder);
+        }
+    }
+
+    /// TEST ONLY: the slots held.
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> Vec<HintSlot> {
+        self.holders().keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::relay::Relayed;
+    use nv_stx_s3::adapter::{S3Error, S3Response};
+    use nv_stx_types::generation::InstanceGeneration;
+    use nv_stx_types::id::InstanceId;
+
+    fn node(b: u8) -> InstanceRef {
+        InstanceRef {
+            id: InstanceId::from_bytes([b; 16]).unwrap(),
+            generation: InstanceGeneration::new(1).unwrap(),
+        }
+    }
+
+    fn answered(status: u16) -> Result<Relayed, S3Error> {
+        Ok(Relayed::Response(S3Response {
+            status,
+            headers: Vec::new(),
+            meta_headers: Vec::new(),
+            body: Vec::new(),
+        }))
+    }
+
+    /// E4 (a) seeded at the write: ALLOW, a PutObject answered 2xx hints (and re-hints) its key to the node that stored
+    /// it; DENY, a refused, failed or unrelayed PutObject leaves the store as it was (an earlier hint stays, none is
+    /// made), so no key is ever hinted to a node that did not take its write.
+    #[test]
+    fn e4_a_a_put_answered_2xx_seeds_its_holder_and_nothing_else_does() {
+        let h = HolderHints::default();
+        let (k, other) = ([1u8; 32], [2u8; 32]);
+        // DENY: nothing seeds on a refusal, a 5xx or a relay error
+        h.seed_put(k, node(0xA1), &answered(403));
+        h.seed_put(k, node(0xA1), &answered(503));
+        h.seed_put(
+            k,
+            node(0xA1),
+            &Err(S3Error::code(nv_stx_errors::err::ERR_NOT_AVAILABLE)),
+        );
+        assert_eq!(h.get(&k), None, "no hint from a PUT that was not stored");
+        // ALLOW: a stored PUT seeds; a later stored PUT on another node moves the hint
+        h.seed_put(k, node(0xA1), &answered(200));
+        assert_eq!(h.get(&k), Some(node(0xA1)));
+        h.seed_put(k, node(0xB2), &answered(200));
+        assert_eq!(h.get(&k), Some(node(0xB2)));
+        // DENY: a failed PUT on a third node leaves the stored holder's hint
+        h.seed_put(k, node(0xC3), &answered(500));
+        assert_eq!(h.get(&k), Some(node(0xB2)));
+        assert_eq!(h.get(&other), None, "one key's seed hints no other key");
+    }
 }
