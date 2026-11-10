@@ -253,22 +253,6 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
-/// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
-/// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
-/// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
-/// #1830, plus the in-transaction `0x1B` check). It is separate from [`cluster_window`] on purpose: q90 (#1830)
-/// removed the single-node rule this used to ride on, and this one must survive that (nv-stx5, 10 November 2026). `true`
-/// means the fallback applies.
-#[cfg(feature = "bed-config-source")]
-pub(crate) fn writer_lock_multi_node_fallback(
-    one_sync: bool,
-    acquire: bool,
-    holders: usize,
-) -> bool {
-    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock it was not drained for
-    one_sync && acquire && holders > 1
-}
-
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
@@ -920,8 +904,9 @@ impl Drop for KeyWriterFence {
 ///
 /// Scope: this storage node. The marks, places and commit clock this gate orders are this process's; with more than
 /// one storage node (q90, [`cluster_window`]) the other nodes' answered PUTs are ordered by [`cross_node_barrier`],
-/// which callers run after this fence, and writer-lock acquire keeps the process two-sync
-/// ([`writer_lock_multi_node_fallback`]) until S6.25 slice 2b. The start's crash replay runs before anything is served ([`replay_write_gate`]), so no writer races it.
+/// which callers run after this fence (a writer-lock change also checks the other nodes' window rows inside its
+/// transaction, S6.25 slice 2b: `super::writer_lock::lock_change`). The start's crash replay runs before anything is
+/// served ([`replay_write_gate`]), so no writer races it.
 ///
 /// `Ok(None)` with no `ack` (no early answers: nothing to order against).
 ///

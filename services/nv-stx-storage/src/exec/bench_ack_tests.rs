@@ -10,8 +10,8 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
-    read_barrier, versioned_buckets, writer_lock_multi_node_fallback,
+    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, lock_window, meta_bucket,
+    object_meta_gate, read_barrier, versioned_buckets,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -54,24 +54,85 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// S6.25 slice 1 is single-node: a lock fences only its own node's answered PUTs. DENY: writer-lock acquire on, with
-/// one-sync on and more than one storage node, sends the whole process to two-sync, on its own (it holds when q90
-/// removes the single-node rule). PRESERVE: one storage node keeps one-sync (slice 1's per-key read and fence), and so
-/// does acquire off or one-sync off.
-#[test]
-fn s625_writer_lock_acquire_on_more_than_one_node_falls_back_to_two_sync() {
-    for holders in [2, 3, 64] {
-        assert!(writer_lock_multi_node_fallback(true, true, holders));
+/// A q90 window port with no rows (this test file never reads them).
+struct NoRows;
+
+impl super::node_window::WindowPort for NoRows {
+    fn tso(&self) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
     }
-    assert!(!writer_lock_multi_node_fallback(true, true, 1));
-    assert!(!writer_lock_multi_node_fallback(true, false, 2));
-    assert!(!writer_lock_multi_node_fallback(false, true, 2));
+    fn read(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: nv_stx_types::id::NodeId,
+    ) -> Result<
+        Option<(nv_stx_metadata::records::node_window::NodeWindow, u64)>,
+        nv_stx_errors::NvStxError,
+    > {
+        Ok(None)
+    }
+    fn rows(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+    ) -> Result<
+        (u64, Vec<nv_stx_metadata::records::node_window::NodeWindow>),
+        nv_stx_errors::NvStxError,
+    > {
+        Ok((1, Vec::new()))
+    }
+    fn write(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: &nv_stx_metadata::records::node_window::NodeWindow,
+        _: Option<u64>,
+    ) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
+    }
+}
+
+/// S6.25 slice 2b lifts slice 1's process-wide fallback (writer-lock acquire on with more than one storage node sent
+/// every PUT to two-sync): a lock change now drains every storage node itself (`writer_lock::lock_change`, driven over
+/// the in-memory store by `put_tests`' `s625_2b_*`). PRESERVE: with more than one storage node the q90 window applies,
+/// a lock change drains every other holder (`lock_window` names exactly them) and an eligible PUT still takes an early
+/// place (one-sync kept). One storage node (no window), or a window whose only holder is this node: no drain.
+#[test]
+fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
+    let node = |n: u8| nv_stx_types::id::NodeId::from_bytes([n; 16]).unwrap();
+    let windowed = || {
+        let ack = object_meta_gate(None, true).expect("on");
+        ack.set_window(Arc::new(super::node_window::NodeWindows::new(
+            node(1),
+            Arc::new(NoRows),
+        )));
+        ack
+    };
+    for n in [2u8, 3, 64] {
+        assert!(cluster_window(true, usize::from(n)));
+        let ack = windowed();
+        let holders: Vec<_> = (1..=n).map(node).collect();
+        let (own, others) = lock_window(&ack, &holders).expect("a lock change drains the others");
+        assert_eq!(own, node(1));
+        assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
+        assert!(
+            ack.admit(bucket(1), b"k").is_some(),
+            "{n} holders: one-sync kept"
+        );
+    }
+    let alone = object_meta_gate(None, true).expect("on");
+    assert!(
+        lock_window(&alone, &[node(1), node(2)]).is_none(),
+        "no window"
+    );
+    assert!(
+        lock_window(&windowed(), &[node(1)]).is_none(),
+        "only this node"
+    );
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
 /// more than one storage node the switch keeps one-sync under the cross-node window; one node needs none, and with the
 /// switch off nothing applies. ALLOW: a process with no fallback set takes an early place. DENY (kept): a process
-/// fallback for another reason (writer-lock acquire, unreadable versioning) still sends every PUT to two-sync.
+/// fallback for another reason (unreadable versioning) still sends every PUT to two-sync.
 #[test]
 fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     for holders in [2, 3, 16] {
