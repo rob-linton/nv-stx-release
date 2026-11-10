@@ -942,6 +942,17 @@ fn deny_the_gates_stop_before_any_host_command() {
             json!({"tiers": t(&["--rps-limit", "10"])}),
             "q4: no cap",
         ),
+        // warp --full drops the "Report: PUT." line parse_warp reads (xfscap2, 10 November 2026)
+        (
+            "full",
+            json!({"tiers": t(&["--noclear", "--full"])}),
+            "warp_flags carry no --full",
+        ),
+        (
+            "fulleq",
+            json!({"tiers": t(&["--full=true"])}),
+            "warp_flags carry no --full",
+        ),
     ];
     for (name, cfg, want) in bad {
         let b = Bed::new(&format!("cfg-{name}"), json!({"config": cfg}));
