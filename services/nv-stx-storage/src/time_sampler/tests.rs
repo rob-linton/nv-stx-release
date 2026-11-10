@@ -228,6 +228,51 @@ fn a_lost_cas_is_retried_from_a_fresh_read() {
     assert!(s.frontier.lock().unwrap().is_some());
 }
 
+/// T2b-3 review M1: a frontier another node writes after this sampler started reaches the rollback check. The node
+/// qualifies and writes its own frontier. Another node then stores one 60 s ahead of the sources (its own certifier,
+/// a later generation). At the next tick the node is `Blocked(Rollback)`, holds the stored frontier, and offers no
+/// write behind it, so it is not refused every tick.
+#[test]
+fn a_frontier_another_node_wrote_after_start_blocks_a_rollback() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec![], &clock);
+    t.tick();
+    assert!(
+        status.text().starts_with("time=qualified"),
+        "{}",
+        status.text()
+    );
+    let ahead_ms = (T0_NS + 1_000_000_000) / 1_000_000 + 60_000;
+    *s.frontier.lock().unwrap() = Some((
+        TimeFrontier {
+            hwm_lower_ms: ahead_ms,
+            certified_by: vec![0x77; 16],
+            generation: 2,
+            test_clock: false,
+        },
+        2,
+    ));
+    clock.0.store(40_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status.text().starts_with("time=blocked:Rollback"),
+        "{}",
+        status.text()
+    );
+    assert!(
+        status.text().ends_with(&format!("frontier_ms={ahead_ms}")),
+        "{}",
+        status.text()
+    );
+    assert_eq!(
+        s.cas.lock().unwrap().len(),
+        1,
+        "only the node's own first write"
+    );
+}
+
 /// The real probe refuses a trust anchor that is not `file:<absolute path>` before any connection (fail closed).
 #[test]
 fn the_probe_refuses_an_unresolvable_anchor_before_dialing() {

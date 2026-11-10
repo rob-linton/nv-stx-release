@@ -144,6 +144,10 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
             self.probe.reset();
             self.generation = Some(policy.generation);
         }
+        // T2b-3 review M1: the stored frontier, whichever node wrote it, holds the rollback check of this tick
+        if let (Some((f, _)), Some(q)) = (&state.frontier, self.evaluator.qualifier_mut()) {
+            q.observe_frontier(UnixMillis::from_millis(f.hwm_lower_ms));
+        }
         let mut sampled = 0usize;
         let nts: Vec<&TimePolicySource> = policy
             .sources
