@@ -258,10 +258,28 @@ fn argv_is_exactly_one_of_the_three_forms() {
         &["--version", "x"],
         &["pin"],
         &["pin", "--state-dir", "/s", "--name", "c.lab"],
+        &["keys"],
+        &["keys", "show"],
+        &["keys", "--state-dir", "/s"],
+        &["keys", "list", "--state-dir", "/s"],
+        &["keys", "show", "--state-dir"],
+        &["keys", "show", "--state-dir", "/s", "--state-dir", "/t"],
+        &["keys", "show", "--state-dir", "/s", "--output", "json"],
+        &["show", "--state-dir", "/s"],
         &[],
     ] {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
     }
+    assert_eq!(
+        parse(&a(&["keys", "show", "--state-dir", "/s"])),
+        Some(Command::KeysShow {
+            state_dir: "/s".into()
+        })
+    );
+    assert!(
+        super::USAGE.contains("nv-stx-console keys show --state-dir <dir>\n"),
+        "the usage names keys show"
+    );
     assert_eq!(
         parse(&a(&[
             "serve",
@@ -377,6 +395,7 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 mod admins;
 mod cache_evict;
 mod channel;
+mod custody;
 mod desired;
 mod dev;
 mod dev_openapi;
