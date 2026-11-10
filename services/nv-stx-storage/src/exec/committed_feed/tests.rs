@@ -78,6 +78,7 @@ fn emitted(mem: &Mem, p: u16, order: u64, class: EventClass, data: Vec<u8>) {
         event: id,
     };
     let e = OutboxEvent {
+        bytes_through: None,
         id: id.as_bytes().to_vec(),
         r#type: event_type(class),
         time_ns: 1,
@@ -1152,6 +1153,7 @@ mod jobs {
         t.put(
             &ck,
             &OutboxConsumer {
+                bytes_acked: None,
                 consumer_id: CONSUMER.into(),
                 mandatory: false,
                 class_filter: vec![EventClass::ObjectCommitted.as_str().into()],

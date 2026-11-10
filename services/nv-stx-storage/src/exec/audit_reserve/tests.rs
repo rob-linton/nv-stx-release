@@ -33,6 +33,7 @@ fn head(mem: &Mem, s: &MetadataScope, partition: u16, next_order: u64) {
         &OutboxPartitionHead {
             next_order,
             last_event_id: vec![7; 16],
+            bytes_emitted: None,
         },
     );
 }
@@ -53,6 +54,7 @@ fn cursor(mem: &Mem, s: &MetadataScope, partition: u16, acked_order: u64) {
             acked_order,
             consumer_fence: 1,
             updated_ns: 1,
+            bytes_acked: None,
         },
     );
 }
