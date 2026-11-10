@@ -22,7 +22,8 @@
 //!
 //! S4.22 S2b-2 adds the optional sink member `export` ([`SinkExportView`]) to `GET`'s answer: the provider's last
 //! report for that sink at the stored generation (`exported_batches`, `failed_batches`, `last_success`). `PUT`'s
-//! answer never carries it, so an export outcome never changes a mutation's answer (SEAM-18 INV-TEL-36).
+//! answer never carries it, so an export outcome never changes a mutation's answer (SEAM-18 INV-TEL-36). S4.22 S3 adds
+//! the outage and backlog members `state`, `backlog_bytes`, `dropped` (per plane) and `next_retry`.
 
 use serde::{Deserialize, Serialize};
 
@@ -104,11 +105,26 @@ pub struct SinkConfigView {
 pub struct SinkExportView {
     /// Batches the collector accepted since the generation was applied, as a decimal string.
     pub exported_batches: String,
-    /// Batches given up (rejected, refused by the egress grant, or failing after the retries), as a decimal string.
+    /// Batches given up (rejected or refused by the egress grant), as a decimal string.
     pub failed_batches: String,
     /// When the last batch was accepted (the provider's clock; display only); `null` while none was.
     pub last_success: Option<crate::meta::Rfc3339Millis>,
+    /// S4.22 S3: [`EXPORT_STATE_OK`], or [`EXPORT_STATE_BACKING_OFF`] while the last attempt failed retryably.
+    pub state: String,
+    /// S4.22 S3: the bytes of this sink's batches waiting in the provider's spool, as a decimal string.
+    pub backlog_bytes: String,
+    /// S4.22 S3: batches the full spool dropped (oldest first), per plane, as decimal strings. The spool holds only the
+    /// metrics plane, so the one key is `metrics`.
+    pub dropped: std::collections::BTreeMap<String, String>,
+    /// S4.22 S3: while backing off, when the next attempt is due (the provider's clock; display only); `null`
+    /// otherwise.
+    pub next_retry: Option<crate::meta::Rfc3339Millis>,
 }
+
+/// [`SinkExportView::state`]: the sink is delivering, or nothing failed yet.
+pub const EXPORT_STATE_OK: &str = "ok";
+/// [`SinkExportView::state`]: the last attempt failed retryably; the batch stays queued until `next_retry`.
+pub const EXPORT_STATE_BACKING_OFF: &str = "backing_off";
 
 /// The export provider process's instance name (S4.22 S2a; SEAM-19 `nv-stx-provider@<instance>`).
 pub const PROVIDER_INSTANCE: &str = "cp-006";
@@ -267,11 +283,20 @@ mod tests {
             exported_batches: "3".to_owned(),
             failed_batches: "0".to_owned(),
             last_success: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
+            state: EXPORT_STATE_BACKING_OFF.to_owned(),
+            backlog_bytes: "4096".to_owned(),
+            dropped: std::collections::BTreeMap::from([("metrics".to_owned(), "2".to_owned())]),
+            next_retry: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_860_000),
         });
         let with = serde_json::to_string(&reported).unwrap();
+        // S4.22 S3: the outage and backlog members, written out
         assert!(
-            with.contains(r#""audit_copy":null,"export":{"exported_batches":"3","failed_batches":"0","last_success":"2025-11-08T12:26:40.000Z"}}"#),
+            with.contains(r#""audit_copy":null,"export":{"exported_batches":"3","failed_batches":"0","last_success":"2025-11-08T12:26:40.000Z","state":"backing_off","backlog_bytes":"4096","dropped":{"metrics":"2"},"next_retry":"2025-11-08T12:27:40.000Z"}}"#),
             "{with}"
+        );
+        assert_eq!(
+            (EXPORT_STATE_OK, EXPORT_STATE_BACKING_OFF),
+            ("ok", "backing_off")
         );
         assert_eq!(
             serde_json::from_str::<ObservabilityConfigView>(&with).unwrap(),

@@ -922,7 +922,11 @@ fn system_metrics(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) ->
     let Some(source) = host.metrics.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let families = source.families();
+    let mut families = source.families();
+    // S4.22 S3: CP-006's export self-metrics, from the report its supervisor left (SEAM-18 ruling Q2)
+    families.extend(super::metrics_read::export_families(
+        host.cp006_export.get().as_ref(),
+    ));
     match super::metrics_read::system_exposition(&families) {
         Ok((text, dropped)) => {
             if dropped > 0 {

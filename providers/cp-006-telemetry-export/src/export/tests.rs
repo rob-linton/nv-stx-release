@@ -123,6 +123,11 @@ fn accept_within(l: &TcpListener, wait: Duration) -> Option<std::net::TcpStream>
 }
 
 fn collector(pki: &Pki, script: Vec<Vec<u8>>) -> Collector {
+    collector_on(pki, TcpListener::bind("127.0.0.1:0").unwrap(), script)
+}
+
+/// A scripted collector on the listener `l` (S4.22 S3: a collector that comes back on the port it was down on).
+fn collector_on(pki: &Pki, l: TcpListener, script: Vec<Vec<u8>>) -> Collector {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -135,7 +140,6 @@ fn collector(pki: &Pki, script: Vec<Vec<u8>>) -> Collector {
         .unwrap();
     cfg.max_early_data_size = 0;
     let cfg = Arc::new(cfg);
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s2 = Arc::clone(&seen);
@@ -229,11 +233,22 @@ impl Resolve for Stub {
     }
 }
 
-/// A test environment: the clock reads `clock` (ns), waits are recorded instead of slept.
+/// A test environment: the wall clock reads `clock` (ns), the monotonic clock `mono` (ms), and waits are recorded
+/// instead of slept.
 struct Env {
     env: ExportEnv,
     clock: Arc<AtomicU64>,
+    mono: Arc<AtomicU64>,
     waits: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl Env {
+    /// Moves both fake clocks on by `d`.
+    fn advance(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap();
+        self.mono.fetch_add(ms, Ordering::SeqCst);
+        self.clock.fetch_add(ms * 1_000_000, Ordering::SeqCst);
+    }
 }
 
 fn test_env(
@@ -242,8 +257,9 @@ fn test_env(
     ca: &CertificateDer<'static>,
 ) -> Env {
     let clock = Arc::new(AtomicU64::new(2_000_000_000_000_000_000));
+    let mono = Arc::new(AtomicU64::new(0));
     let waits = Arc::new(Mutex::new(Vec::new()));
-    let (c, w) = (Arc::clone(&clock), Arc::clone(&waits));
+    let (c, m, w) = (Arc::clone(&clock), Arc::clone(&mono), Arc::clone(&waits));
     Env {
         env: ExportEnv {
             policy,
@@ -252,13 +268,24 @@ fn test_env(
                 .ok()
                 .map(Arc::new),
             wall_ns: Arc::new(move || c.load(Ordering::SeqCst)),
+            mono: Arc::new(move || Duration::from_millis(m.load(Ordering::SeqCst))),
             sleep: Arc::new(move |d| w.lock().unwrap().push(d)),
             backoff: Backoff::PROFILE_V1,
             io_timeout: Duration::from_secs(10),
         },
         clock,
+        mono,
         waits,
     }
+}
+
+/// A loopback port nothing listens on: a collector that is down (every dial is refused).
+fn down_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// The `CONFIG_APPLY` body of one `otlp` metrics sink `otel` at `endpoint`.
@@ -448,8 +475,10 @@ fn ct_net_19_deny_a_redirect_is_not_followed() {
     assert!(t.waits.lock().unwrap().is_empty());
 }
 
-/// Profile v1 §3 (S2b-1 review MED-1): 502 and 504 are retried (with `Retry-After` honoured within the 1 s floor), and
-/// the third attempt is exported; a 400 is rejected at once, never retried.
+/// Profile v1 §3 (S2b-1 review MED-1; S4.22 S3): 502 and 504 are retried and the third attempt is exported. Each
+/// retryable answer keeps the batch queued and puts the sink in `backing_off` until its next retry (`Retry-After`
+/// honoured, then the jittered exponential delay within [1 s, 2 s]); nothing is attempted before it is due, and
+/// nothing sleeps. A 400 is rejected at once, never retried.
 #[test]
 fn retries_502_and_504_then_exports() {
     let pki = pki();
@@ -464,20 +493,46 @@ fn retries_502_and_504_then_exports() {
         Arc::new(Stub(vec![])),
         &pki.ca,
     );
+    let wall_ms = || t.clock.load(Ordering::SeqCst) / 1_000_000;
     let e = exporter(&format!("https://127.0.0.1:{}", c.port), 1);
-    export_snapshot(&e, &t.env, &snapshot(1));
+    assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
+    let s = status(&e);
+    assert_eq!(s.state, STATE_BACKING_OFF);
+    assert_eq!(
+        s.next_retry_unix_ms,
+        wall_ms() + 3000,
+        "Retry-After honoured"
+    );
+    assert!(s.backlog_bytes > 0, "the batch stays queued");
+    assert_eq!((s.retried_batches, s.reconnects), (1, 0));
+    // not due yet: no attempt
+    t.advance(Duration::from_millis(2999));
+    drain(&e, &t.env);
+    assert_eq!(c.seen.lock().unwrap().len(), 1, "nothing before the retry");
+    t.advance(Duration::from_millis(1));
+    drain(&e, &t.env);
+    let s = status(&e);
+    assert_eq!(s.state, STATE_BACKING_OFF);
+    // the second wait is the jittered exponential delay: within [1 s, 2 s]
+    let wait = s.next_retry_unix_ms - wall_ms();
+    assert!((1000..=2000).contains(&wait), "{wait}");
+    t.advance(Duration::from_millis(wait));
+    drain(&e, &t.env);
     c.thread.join().unwrap();
     assert_eq!(c.seen.lock().unwrap().len(), 3, "three attempts");
     let s = status(&e);
     assert_eq!((s.exported_batches, s.failed_batches), (1, 0));
-    let waits = t.waits.lock().unwrap().clone();
-    assert_eq!(waits.len(), 2);
-    assert_eq!(waits[0], Duration::from_secs(3), "Retry-After honoured");
-    // the second wait is the jittered exponential delay: within [1 s, 2 s]
-    assert!(
-        waits[1] >= Duration::from_secs(1) && waits[1] <= Duration::from_secs(2),
-        "{waits:?}"
+    assert_eq!(
+        (
+            s.state.as_str(),
+            s.backlog_bytes,
+            s.next_retry_unix_ms,
+            s.retried_batches,
+            s.reconnects
+        ),
+        (STATE_OK, 0, 0, 2, 2)
     );
+    assert!(t.waits.lock().unwrap().is_empty(), "nothing sleeps");
     // a 400 is rejected without a retry
     let c = collector(&pki, vec![answer("400 Bad Request", "", None, b"")]);
     let t = test_env(
@@ -492,22 +547,179 @@ fn retries_502_and_504_then_exports() {
     assert!(t.waits.lock().unwrap().is_empty());
 }
 
-/// A batch whose retries would pass the budget is given up and counted failed.
+/// S4.22 S3, fake clock: every wait of a sink's retry schedule is within [1 s, 5 min], whatever `Retry-After` says
+/// (0 is raised to 1 s, an hour is cut to 5 min); the delay doubles to its ceiling; an attempt is due exactly at the
+/// next retry and not a millisecond before; a success resets the schedule to 1 s.
 #[test]
-fn a_batch_past_its_retry_budget_is_counted_failed() {
+fn backoff_stays_within_1s_and_5min_on_a_fake_clock() {
+    let b = Backoff::PROFILE_V1;
+    let (floor, cap) = (Duration::from_secs(1), Duration::from_secs(300));
+    let mut r = RetrySchedule::new(&b);
+    assert!(r.due(Duration::ZERO) && !r.backing_off());
+    let mut now = Duration::from_secs(5);
+    let mut waits = Vec::new();
+    for k in 0..40u64 {
+        let after = match k % 5 {
+            0 => Some(Duration::ZERO),
+            1 => Some(Duration::from_secs(3600)),
+            _ => None,
+        };
+        let w = r.fail(&b, now, k.wrapping_mul(0x9e37_79b9_7f4a_7c15), after);
+        assert!(w >= floor && w <= cap, "wait {k}: {w:?}");
+        assert!(r.backing_off());
+        assert!(!r.due(now + w - Duration::from_millis(1)), "{k}");
+        assert!(r.due(now + w), "{k}");
+        waits.push(w);
+        now += w;
+    }
+    assert_eq!(waits[0], floor, "Retry-After 0 is raised to 1 s");
+    assert_eq!(waits[1], cap, "Retry-After 1 h is cut to 5 min");
+    // the jittered delay has reached its ceiling: at least half of 5 min
+    assert!(waits[38] >= cap / 2, "{waits:?}");
+    r.reset(&b);
+    assert!(!r.backing_off() && r.due(now));
+    assert_eq!(r.fail(&b, now, 7, None), floor, "reset to the first wait");
+}
+
+/// The `show` half of S4.22 S3: with the collector down, every round's batch is queued and the sink's reported status
+/// (the `metrics_snapshot` request the agent turns into `GET /v1/system/observability/config`) is `backing_off` with
+/// the backlog and a next retry after now; once the collector is back on its port and the retry is due, the backlog
+/// goes oldest first, the status is `ok` with no backlog and no next retry, and the next round exports at once.
+#[test]
+fn show_reports_backing_off_while_the_collector_is_down_and_ok_after_it_recovers() {
     let pki = pki();
-    let busy = || answer("503 Service Unavailable", "Retry-After: 40\r\n", None, b"");
-    let c = collector(&pki, vec![busy(), busy()]);
+    let port = down_port();
     let t = test_env(
         Arc::new(LoopbackOnly::default()),
         Arc::new(Stub(vec![])),
         &pki.ca,
     );
-    let e = exporter(&format!("https://127.0.0.1:{}", c.port), 1);
-    export_snapshot(&e, &t.env, &snapshot(1));
+    let e = exporter(&format!("https://127.0.0.1:{port}"), 1);
+    for _ in 0..3 {
+        assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
+        t.advance(INTERVAL);
+    }
+    let shown = lock(&e).status_request();
+    assert_eq!(shown.generation, 1);
+    let s = &shown.sinks[0];
+    assert_eq!(s.state, STATE_BACKING_OFF, "DOWN: backing_off");
+    assert_eq!(s.backlog_bytes, lock(&e).spool.bytes());
+    assert_eq!(
+        lock(&e).spool.len_of("otel"),
+        3,
+        "every round's batch is queued"
+    );
+    assert!(s.next_retry_unix_ms > 0);
+    assert_eq!(
+        (s.exported_batches, s.failed_batches, s.dropped_batches),
+        (0, 0, 0)
+    );
+    assert_eq!((s.retried_batches, s.reconnects), (3, 2));
+
+    // the collector comes back on the same port
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let c = collector_on(&pki, l, vec![ok(), ok(), ok(), ok()]);
+    t.advance(Backoff::PROFILE_V1.cap);
+    drain(&e, &t.env);
+    let shown = lock(&e).status_request();
+    let s = &shown.sinks[0];
+    assert_eq!(s.state, STATE_OK, "RECOVERED: ok");
+    assert_eq!(
+        (s.backlog_bytes, s.next_retry_unix_ms, s.exported_batches),
+        (0, 0, 3)
+    );
+    assert_eq!(s.reconnects, 3, "the first dial after the outage");
+    assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
+    assert_eq!(
+        status(&e).exported_batches,
+        4,
+        "the next round goes at once"
+    );
     c.thread.join().unwrap();
-    assert_eq!(status(&e).failed_batches, 1);
-    assert_eq!(*t.waits.lock().unwrap(), [Duration::from_secs(40)]);
+    let times: Vec<u64> = c
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| cpu_times(&r.body).1)
+        .collect();
+    assert!(
+        times.windows(2).all(|w| w[0] < w[1]),
+        "oldest first: {times:?}"
+    );
+    assert!(t.waits.lock().unwrap().is_empty(), "nothing sleeps");
+}
+
+/// S4.22 S3: with a spool that holds two batches and the collector down, every batch queued is accounted for after
+/// every round: queued = acknowledged + given up + dropped + still queued (`sent = acked + dropped + queued`, the
+/// given-up batches counted with the dropped ones). The byte bound holds throughout, and the drops are the oldest.
+/// After recovery a rejected batch (400) and an accepted one leave the spool and the sum still holds.
+#[test]
+fn drop_counting_conserves_sent_acked_dropped_queued() {
+    let pki = pki();
+    let port = down_port();
+    let t = test_env(
+        Arc::new(LoopbackOnly::default()),
+        Arc::new(Stub(vec![])),
+        &pki.ca,
+    );
+    let e = exporter(&format!("https://127.0.0.1:{port}"), 1);
+    let conserved = |e: &Mutex<Exporter>| {
+        let st = lock(e);
+        let s = &st.sinks[0];
+        let queued = st.spool.len_of(&s.name) as u64;
+        assert_eq!(
+            s.enqueued,
+            s.status.exported_batches + s.status.failed_batches + s.status.dropped_batches + queued,
+            "{:?} queued {queued}",
+            s.status
+        );
+        assert!(st.spool.bytes() <= st.spool.cap());
+        (s.enqueued, queued)
+    };
+    // the first batch sets the size; the spool is then cut to two and a half batches
+    export_snapshot(&e, &t.env, &snapshot(1));
+    {
+        let mut st = lock(&e);
+        let first = st.spool.front("otel").unwrap();
+        let len = st.spool.bytes();
+        st.spool = Spool::new(len * 5 / 2);
+        st.spool.push("otel", Plane::Metrics, first).unwrap();
+    }
+    conserved(&e);
+    for _ in 0..9 {
+        t.advance(Backoff::PROFILE_V1.cap);
+        export_snapshot(&e, &t.env, &snapshot(1));
+        conserved(&e);
+    }
+    assert_eq!(conserved(&e), (10, 2));
+    let s = status(&e);
+    assert_eq!(
+        (s.dropped_batches, s.exported_batches, s.failed_batches),
+        (8, 0, 0)
+    );
+    let oldest_kept = cpu_times(&lock(&e).spool.front("otel").unwrap()).1;
+    // recovery: the oldest is rejected, the next accepted
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let c = collector_on(
+        &pki,
+        l,
+        vec![answer("400 Bad Request", "", None, b""), ok()],
+    );
+    t.advance(Backoff::PROFILE_V1.cap);
+    drain(&e, &t.env);
+    c.thread.join().unwrap();
+    assert_eq!(conserved(&e), (10, 0));
+    let s = status(&e);
+    assert_eq!(
+        (s.dropped_batches, s.exported_batches, s.failed_batches),
+        (8, 1, 1)
+    );
+    assert_eq!(
+        cpu_times(&c.seen.lock().unwrap()[0].body).1,
+        oldest_kept,
+        "the drops were the oldest; the oldest kept went first"
+    );
 }
 
 /// S2b-1 review note: a `200` body is read as `partial_success` only under `application/x-protobuf`; another content
@@ -664,8 +876,8 @@ fn ct_net_19_deny_a_refused_generation_revokes_the_old_grants() {
         assert_eq!((st.generation(), st.has_sinks()), (5, false));
     }
     assert_eq!(
-        send(&e, &in_flight[0], &t.env, b"batch"),
-        Err("egress_denied")
+        attempt(&e, &in_flight[0], &t.env, b"batch"),
+        Attempt::Failed("egress_denied")
     );
     assert_eq!(export_snapshot(&e, &t.env, &snapshot(1)), Round::Exported);
     assert_eq!(
@@ -715,8 +927,8 @@ fn ct_net_19_allow_a_valid_newer_generation_still_grants_and_exports() {
         (1, 0)
     );
     assert_eq!(
-        send(&e, &replaced[0], &t.env, b"batch"),
-        Err("egress_denied")
+        attempt(&e, &replaced[0], &t.env, b"batch"),
+        Attempt::Failed("egress_denied")
     );
     assert_eq!(
         accepts(&l),

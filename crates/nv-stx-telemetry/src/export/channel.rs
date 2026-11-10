@@ -96,10 +96,34 @@ pub struct SinkStatus {
     /// The Unix millisecond time of the last accepted batch; 0 when none was accepted.
     #[prost(uint64, tag = "3")]
     pub last_success_unix_ms: u64,
-    /// Batches given up on (rejected, refused by the egress grant, or still failing after the retries).
+    /// Batches given up on (rejected or refused by the egress grant).
     #[prost(uint64, tag = "4")]
     pub failed_batches: u64,
+    /// The sink's delivery state (S4.22 S3): [`STATE_OK`] or [`STATE_BACKING_OFF`]; empty reads as [`STATE_OK`].
+    #[prost(string, tag = "5")]
+    pub state: String,
+    /// The bytes of this sink's batches waiting in the provider's spool.
+    #[prost(uint64, tag = "6")]
+    pub backlog_bytes: u64,
+    /// Metrics-plane batches the spool dropped, oldest first, because it was full (the only plane it holds).
+    #[prost(uint64, tag = "7")]
+    pub dropped_batches: u64,
+    /// While backing off, the Unix millisecond time of the next attempt (the provider's clock; display only); 0 when
+    /// not backing off.
+    #[prost(uint64, tag = "8")]
+    pub next_retry_unix_ms: u64,
+    /// Attempts that failed with a retryable outcome (the batch stayed queued).
+    #[prost(uint64, tag = "9")]
+    pub retried_batches: u64,
+    /// Dials made after a failed attempt, while backing off.
+    #[prost(uint64, tag = "10")]
+    pub reconnects: u64,
 }
+
+/// [`SinkStatus::state`]: the last attempt succeeded, or none failed yet.
+pub const STATE_OK: &str = "ok";
+/// [`SinkStatus::state`]: the last attempt failed retryably; the next is at `next_retry_unix_ms` (SEAM-18 §3.29).
+pub const STATE_BACKING_OFF: &str = "backing_off";
 
 /// The `metrics_snapshot` `REQUEST` body.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -592,6 +616,7 @@ mod tests {
                 exported_batches: 2,
                 last_success_unix_ms: 5,
                 failed_batches: 1,
+                ..SinkStatus::default()
             }],
         };
         // 08 03 | 12 0c { 0a 04 "otel" | 10 02 | 18 05 | 20 01 }

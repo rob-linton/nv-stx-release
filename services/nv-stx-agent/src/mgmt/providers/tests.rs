@@ -1336,6 +1336,7 @@ fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
             exported_batches: 3,
             last_success_unix_ms: 1_762_400_000_123,
             failed_batches: 0,
+            ..SinkStatus::default()
         }],
     };
     let reply = ask(1, &report.encode_to_vec());
