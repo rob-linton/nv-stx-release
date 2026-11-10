@@ -347,11 +347,12 @@ pub enum AdminOutcome {
     },
 }
 
-/// The member's custody rule for a rotation's next version: given the current `Active` version's record, the
-/// [`VersionCreate`] of its successor, or `None` when this member cannot make one for that material (the rotation
-/// is then refused `ERR_UNSUPPORTED` and nothing is written). It never reuses the current version's key: a successor
-/// is fresh material, or, for a member that releases no material, the same decision-only reference.
-pub type RotationMaterial<'a> = &'a dyn Fn(&KeyVersionRecord) -> Option<VersionCreate>;
+/// The member's custody rule for a rotation's next version: given the current `Active` version's record and the
+/// successor's `KeyRef` (which fresh material binds into its wrap context), the [`VersionCreate`] of the successor,
+/// or `None` when this member cannot make one for that material (the rotation is then refused `ERR_UNSUPPORTED` and
+/// nothing is written). It never reuses the current version's key: a successor is fresh material, or, for a member
+/// that releases no material, the same decision-only reference.
+pub type RotationMaterial<'a> = &'a dyn Fn(&KeyVersionRecord, &KeyRef) -> Option<VersionCreate>;
 
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
 ///
@@ -586,9 +587,13 @@ pub fn handle_rotate(
     const NO_SUCCESSOR: &str = "no rotation successor for this material";
     // SEAM-14 INV-AUZ-15: the lineage resolves only under the caller's namespace, so another namespace's or tenant's
     // lineage is the same `AUZ_NOT_FOUND` as an unknown one.
-    match store.rotate_admitted::<AdminRefusal>(&ctx.entry, &ctx.scope, &op.key_id, &nonce, |cur| {
-        rotation(cur).ok_or(StoreError::Unsupported(NO_SUCCESSOR))
-    }) {
+    match store.rotate_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key_id,
+        &nonce,
+        |cur, next| rotation(cur, next).ok_or(StoreError::Unsupported(NO_SUCCESSOR)),
+    ) {
         Ok((key, previous)) => Ok((key, previous)),
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
