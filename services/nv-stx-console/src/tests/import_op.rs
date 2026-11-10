@@ -198,7 +198,7 @@ fn a_long_import_answers_202_at_once_and_its_owner_sees_it_reach_staged() {
         let v = val(&end);
         assert_eq!(
             (v["state"].as_str(), v["result"]["artifact_digest"].as_str()),
-            (Some("staged"), Some(digest.as_str())),
+            (Some("cached"), Some(digest.as_str())),
             "{end}"
         );
         assert!(
@@ -238,10 +238,11 @@ fn rec(i: u64, state: ImportState) -> ImportOperation {
         state,
         created_at_unix_ms: i,
         updated_at_unix_ms: i,
-        result: (state == ImportState::Staged).then(|| ImportResult {
+        result: (state == ImportState::Cached).then(|| ImportResult {
             artifact_digest: format!("sha256:{}", "ab".repeat(32)),
             size: 1,
             stream_sha256: "cd".repeat(32),
+            ..ImportResult::default()
         }),
         failure: (state == ImportState::Failed).then(|| ImportFailure {
             code: "DEP_ARTIFACT_DIGEST_MISMATCH".to_owned(),
@@ -278,7 +279,7 @@ fn with_frame(good: &[u8], payload: Vec<u8>) -> Vec<u8> {
 fn a_pending_operation_found_at_open_fails_and_a_damaged_record_fails_the_open() {
     let d = scratch("import-op-restart");
     init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
-    let (pending, staged) = (rec(1, ImportState::Pending), rec(2, ImportState::Staged));
+    let (pending, staged) = (rec(1, ImportState::Pending), rec(2, ImportState::Cached));
     {
         let s = ConsoleStore::open(&d).unwrap();
         for r in [&pending, &staged] {

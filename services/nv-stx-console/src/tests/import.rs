@@ -45,6 +45,8 @@ use crate::store::tests::scratch;
 use crate::{TLS_CERT_FILE, init, prepare};
 
 pub(super) const R_PASSWORD: &str = "a different long passphrase";
+/// Where a cached import's bytes live under the state directory (slice 3b: `packages/cache/<hex>.nvx`).
+pub(super) const CACHE_DIR: &str = "packages/cache";
 pub(super) const CA: &str = "console-anchor.pem";
 const CRED: &str = "pkg-cred";
 /// The credential's first line (a stand-in, not a secret); it must reach the server and nowhere else.
@@ -308,7 +310,7 @@ where
     loop {
         let (gst, view) = ask(get(&path, Some(tok))).await;
         assert_eq!(gst, 200, "{view}");
-        if matches!(val(&view)["state"].as_str(), Some("staged" | "failed")) {
+        if matches!(val(&view)["state"].as_str(), Some("cached" | "failed")) {
             return (st, view);
         }
         assert!(
@@ -448,16 +450,16 @@ fn an_import_is_admin_only_fetches_through_egress_stages_by_digest_and_refuses_o
         assert!(audits().is_empty() && staged(&d).0.is_empty());
         assert_eq!(operations(), 0, "AUTHZ: no operation record");
 
-        // ALLOW, end to end: 202, then the operation ends staged; the staged file carries the recorded stream_sha256
+        // ALLOW, end to end: 202, then the operation ends cached; the cached file carries the recorded stream_sha256
         let (st, body) = import_to_end(&ask, &admin, &import_body(&po, &digest)).await;
         assert_eq!(st, 202, "{body}");
         let v = val(&body);
         assert_eq!(
             (v["state"].as_str(), v["result"]["artifact_digest"].as_str(), v["result"]["size"].as_u64(), v["source_id"].as_str()),
-            (Some("staged"), Some(digest.as_str()), Some(u64::try_from(nvx.len()).unwrap()), Some(po.as_str()))
+            (Some("cached"), Some(digest.as_str()), Some(u64::try_from(nvx.len()).unwrap()), Some(po.as_str()))
         );
         let hex = digest.trim_start_matches("sha256:");
-        let file = d.join(SOURCES_DIR).join(STAGING_DIR).join(format!("{hex}.nvx"));
+        let file = d.join(CACHE_DIR).join(format!("{hex}.nvx"));
         let bytes = std::fs::read(&file).unwrap();
         assert_eq!(bytes, nvx);
         assert_eq!(
@@ -477,7 +479,7 @@ fn an_import_is_admin_only_fetches_through_egress_stages_by_digest_and_refuses_o
             0o700
         );
         assert_eq!(accepts(), 1);
-        assert_eq!(audits(), vec![format!("staged:{digest}")]);
+        assert_eq!(audits(), vec![format!("cached:{digest}")]);
         std::fs::remove_file(&file).unwrap();
 
         // DENY: a digest mismatch; the part file is removed and nothing is staged
@@ -555,12 +557,12 @@ fn an_import_is_admin_only_fetches_through_egress_stages_by_digest_and_refuses_o
         // restored: the server sees the bearer line, and neither answer carries it
         std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (st, body) = import_to_end(&ask, &admin, &import_body(&with_cred, &digest)).await;
-        assert_eq!((st, val(&body)["state"].as_str()), (202, Some("staged")), "{body}");
+        assert_eq!((st, val(&body)["state"].as_str()), (202, Some("cached")), "{body}");
         assert!(!body.contains(BEARER));
         let last = pkg.heads.lock().unwrap().last().cloned().unwrap();
         assert!(last.contains(&format!("\r\nAuthorization: Bearer {BEARER}\r\n")), "{last}");
         assert!(last.starts_with("GET /pkgs/core-0.1.0.nvx HTTP/1.1\r\n"), "{last}");
-        std::fs::remove_file(d.join(SOURCES_DIR).join(STAGING_DIR).join(format!("{hex}.nvx"))).unwrap();
+        std::fs::remove_file(d.join(CACHE_DIR).join(format!("{hex}.nvx"))).unwrap();
 
         // TRUST AT USE TIME: a second hard link to the CA file fails the operation with no dial
         let trust = d.join(SOURCES_DIR).join(TRUST_DIR);
@@ -573,9 +575,9 @@ fn an_import_is_admin_only_fetches_through_egress_stages_by_digest_and_refuses_o
 
         // the audit trail: one record per import that reached the dial step, never the credential
         let trail = audits();
-        assert_eq!(trail.first(), Some(&format!("staged:{digest}")));
+        assert_eq!(trail.first(), Some(&format!("cached:{digest}")));
         assert!(trail.contains(&"failed:DEP_ARTIFACT_DIGEST_MISMATCH".to_owned()), "{trail:?}");
-        assert_eq!(trail.iter().filter(|o| o.starts_with("staged:")).count(), 2, "{trail:?}");
+        assert_eq!(trail.iter().filter(|o| o.starts_with("cached:")).count(), 2, "{trail:?}");
         assert_eq!(trail.len(), 6, "{trail:?}");
         let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
         assert!(!contains(&journal, BEARER.as_bytes()));

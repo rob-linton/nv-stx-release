@@ -48,12 +48,12 @@ pub(super) fn operation_id(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The exit of a terminal view: `staged` 0; `failed` its `failure.code`'s, as a problem document with that code;
-/// `None` while the operation runs.
+/// The exit of a terminal view: `cached` 0 (slice 3b, D329h-R6); `failed` its `failure.code`'s, as a problem document
+/// with that code; `None` while the operation runs.
 pub(super) fn terminal_exit(body: &[u8]) -> Option<u8> {
     let v = view(body)?;
     match v.get("state")?.as_str()? {
-        "staged" => Some(0),
+        "cached" => Some(0),
         "failed" => Some(
             v.get("failure")
                 .and_then(|f| f.get("code"))

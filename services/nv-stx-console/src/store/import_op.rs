@@ -3,8 +3,8 @@
 //! upserted by `op` (`OperationId`, `op_…`), JSON (serde, `deny_unknown_fields`).
 //!
 //! - Written at exactly three points, each one durable batch: the creation as `pending` (alone in its batch, before the
-//!   202, SEAM-17 INV-MGT-07), the terminal state (`staged` or `failed`, with the slice-2 audit record when the import
-//!   reached the dial step), and the open-time sweep that turns an interrupted `pending` record into `failed`
+//!   202, SEAM-17 INV-MGT-07), the terminal state (`cached` in the cache entry's batch, or `failed`, each with the
+//!   slice-2 audit record when the import reached the dial step), and the open-time sweep that turns an interrupted `pending` record into `failed`
 //!   `CON_IMPORT_UNAVAILABLE`. The intermediate states `downloading` and `verifying` are never journaled.
 //! - The Idempotency-Key is kept only as its SHA-256 (`key_sha256`), bound to the creating principal (`owner`), with
 //!   the SHA-256 of the canonical request body (`body_sha256`), for the life of the record.
@@ -23,8 +23,7 @@ use super::{ConsoleStore, Enrollment, Rec, TxnError};
 /// The most import operation records kept (R3).
 pub(crate) const MAX_IMPORT_OPERATIONS: usize = 64;
 
-/// An import's state (SEAM-23 §3.16.2: Pending → Downloading → Verifying → Cached | Failed; `staged` is slice 3a's
-/// terminal until the cache exists).
+/// An import's state (SEAM-23 §3.16.2: Pending → Downloading → Verifying → Cached | Failed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ImportState {
@@ -33,24 +32,39 @@ pub(crate) enum ImportState {
     Downloading,
     /// In memory only.
     Verifying,
-    Staged,
+    /// In the console cache (slice 3b). Slice 3a's terminal `staged` never shipped and decodes as this (D329h-R5).
+    #[serde(alias = "staged")]
+    Cached,
     Failed,
 }
 
 impl ImportState {
-    /// `staged` or `failed`.
+    /// `cached` or `failed`.
     pub(crate) const fn is_terminal(self) -> bool {
-        matches!(self, Self::Staged | Self::Failed)
+        matches!(self, Self::Cached | Self::Failed)
     }
 }
 
-/// A staged import's outcome.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A cached import's outcome: the cache entry's identity, size, stream digest, release and precheck statuses
+/// (D329h-R5). The release and status fields default to empty for a slice-3a record, which had none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImportResult {
     pub(crate) artifact_digest: String,
     pub(crate) size: u64,
     pub(crate) stream_sha256: String,
+    #[serde(default)]
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) package_id: String,
+    #[serde(default)]
+    pub(crate) release_id: String,
+    #[serde(default)]
+    pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) signature_status: String,
+    #[serde(default)]
+    pub(crate) provenance_status: String,
 }
 
 /// A failed import's registered code.
@@ -102,7 +116,7 @@ impl ImportOperation {
     pub(crate) fn valid(&self) -> bool {
         let outcome = match self.state {
             ImportState::Pending => self.result.is_none() && self.failure.is_none(),
-            ImportState::Staged => self.result.is_some() && self.failure.is_none(),
+            ImportState::Cached => self.result.is_some() && self.failure.is_none(),
             ImportState::Failed => self.result.is_none() && self.failure.is_some(),
             ImportState::Downloading | ImportState::Verifying => false,
         };
@@ -115,12 +129,18 @@ impl ImportOperation {
 
     /// This record ended as `failed` with `code` at `now`.
     pub(crate) fn failed(&self, code: ErrorCode, now: u64) -> Self {
+        self.failed_with(code.name().unwrap_or("ERR_INTERNAL"), now)
+    }
+
+    /// This record ended as `failed` with the code named `code` at `now` (a precheck's `DEP_*` or `CON_*` code is a
+    /// name, as an upload's failure records it).
+    pub(crate) fn failed_with(&self, code: &str, now: u64) -> Self {
         Self {
             state: ImportState::Failed,
             updated_at_unix_ms: now,
             result: None,
             failure: Some(ImportFailure {
-                code: code.name().unwrap_or("ERR_INTERNAL").to_owned(),
+                code: code.to_owned(),
             }),
             ..self.clone()
         }
@@ -245,7 +265,7 @@ fn evict(store: &ConsoleStore) -> Result<(), ErrorCode> {
         })
 }
 
-/// The terminal write: `done` (`staged` or `failed`) with `audit` (the slice-2 record, when the import reached the dial
+/// The `failed` terminal write (a `cached` one is part of the cache entry's batch): `done` with `audit` (the slice-2 record, when the import reached the dial
 /// step), one durable batch.
 ///
 /// # Errors

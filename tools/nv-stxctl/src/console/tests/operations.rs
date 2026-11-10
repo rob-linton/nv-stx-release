@@ -15,7 +15,7 @@ const OP: &str = "op_00000000000000000000000001";
 const PENDING: &str =
     r#"{"operation_id":"op_00000000000000000000000001","kind":"package_import","state":"pending"}"#;
 const DOWNLOADING: &str = r#"{"operation_id":"op_00000000000000000000000001","kind":"package_import","state":"downloading"}"#;
-const STAGED: &str = r#"{"operation_id":"op_00000000000000000000000001","kind":"package_import","state":"staged","result":{"artifact_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":4096,"stream_sha256":"00"}}"#;
+const STAGED: &str = r#"{"operation_id":"op_00000000000000000000000001","kind":"package_import","state":"cached","result":{"artifact_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":4096,"stream_sha256":"00"}}"#;
 const FAILED: &str = r#"{"operation_id":"op_00000000000000000000000001","kind":"package_import","state":"failed","failure":{"code":"CON_IMPORT_SOURCE_POLICY"}}"#;
 /// The problem document a refusal with `CON_IMPORT_SOURCE_POLICY` renders (its kind is `permission_denied`).
 const POLICY_PROBLEM: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\
