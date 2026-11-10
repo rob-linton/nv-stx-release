@@ -11,7 +11,7 @@
 //!   search. A request never carries a role: the broker takes the peer's role from the socket (`SO_PEERCRED`).
 //! - **Answer:** one page, or one registered refusal code. A page carries a count exactly when the request set
 //!   `want_count`, and one facet per requested field in the request's order ([`check_answer_for`]); both are over the
-//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29).
+//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29) in the whole query, on every page.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -186,12 +186,13 @@ pub struct Watermark {
     pub frontier: Vec<u64>,
 }
 
-/// The count of the hits the caller may read, from this page's start (SEAM-03 §3.11 `CountResult`).
+/// The count of the hits the caller may read in the whole query, the same on every page: the cursor moves only the
+/// hits (SEAM-03 §3.11 `CountResult`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CountResult {
     /// The authorized hits counted.
     pub value: u64,
-    /// True only when the scan reached the end of the range inside the §3.11 budget.
+    /// True only when the scan covered the whole range inside the §3.11 budget.
     pub exact: bool,
 }
 
