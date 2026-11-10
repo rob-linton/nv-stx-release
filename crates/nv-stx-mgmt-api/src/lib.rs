@@ -44,11 +44,16 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+// WP-D1-18 slice 1a: the 0x8012 RecoveryPolicy payload and the policy route's wire types (SEAM-17 §3.19)
+pub mod recovery;
 /// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
 /// `GET /v1/system/nodes/{node_id}/resource-policy`.
 pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// The supervisor-channel (SCC) messages of `schemas/rpc/mgmt/v1/service-control.proto` (SEAM-17 §3.21.1), first
+/// slice: `Hello`/`HelloAck` with the per-launch instance-token check, and the `KmsAdmin`/`KmsAdminResult` relay.
+pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.

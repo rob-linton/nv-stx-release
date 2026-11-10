@@ -515,9 +515,14 @@ fn a_newer_register_supersedes_the_older_poller() {
     register_ok(&c, &admin, "ik_console_register_newer");
     assert_eq!(console_host(&c).polling(), Some(2));
     let from = c.double.redeems().len();
+    // a bounded wait for the newer poller's first redeem, never a fixed window: on a loaded builder it can come
+    // after 200 ms (aarch64 ci 20261110T075115Z: `r.len() > from` failed in one of the three runs of this test)
+    wait_for("a redeem after the newer register", || {
+        c.double.redeems().len() > from
+    });
+    // then a window for the older poller to show itself, if it still polled: extra time only strengthens this check
     std::thread::sleep(Duration::from_millis(200));
     let r = c.double.redeems();
-    assert!(r.len() > from);
     assert!(
         r[from..].iter().all(|x| x.pop_ok),
         "the older poller still polls: {r:?}"
