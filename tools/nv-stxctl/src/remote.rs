@@ -9,11 +9,19 @@
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
+//! - `system metrics` (S4.22 step 2): the node's system-scope metrics, `GET /v1/system/metrics` (node administrators
+//!   only); the answer is the Prometheus text exposition, not JSON, and a 2xx body goes to stdout byte for byte in
+//!   both output modes, with no newline added;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
+//!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
+//!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
+//!   credentials in an endpoint), so any readable regular file of at most 65536 bytes is sent; the answer prints as
+//!   any JSON body, and a refusal exits by its problem;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
@@ -107,6 +115,7 @@ use nv_stx_mgmt_api::discovery::{
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::metrics::METRICS_PATH;
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
@@ -138,6 +147,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     system metrics\n          \
+     system observability validate --file <sinks.json>\n          \
      config show\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
@@ -206,6 +217,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("system metrics", "system.metrics.get"),
+    (
+        "system observability validate",
+        "system.observability.config.validate",
+    ),
     ("config show", "system.config.get"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
@@ -314,6 +330,15 @@ pub(crate) enum Command {
         page_size: Option<String>,
         /// `cursor`, the opaque `next_cursor` of an earlier page.
         cursor: Option<String>,
+    },
+    /// `system metrics` (S4.22 step 2): `GET /v1/system/metrics`. A 2xx body is the text exposition, written to stdout
+    /// exactly as received in table and json mode alike.
+    SystemMetrics,
+    /// `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
+    /// /v1/system/observability/config/validate` of the file's exact bytes.
+    ObservabilityValidate {
+        /// The candidate `nv-stx.telemetry-sinks.v1` document.
+        file: PathBuf,
     },
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
@@ -843,6 +868,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
                 format!("{AUDIT_PATH}?{}", q.join("&"))
             })
         }
+        Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
@@ -861,6 +887,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadDelete(_)
         | Command::Install { .. }
         | Command::Search(_)
+        | Command::ObservabilityValidate { .. }
         | Command::Login { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
@@ -1121,19 +1148,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         );
     }
     let update = (file, if_match, key);
-    // S1.7 PR-2: `plugins install` takes the key too, and so do the S0.7 account verbs; --file and --if-match stay
-    // `trust update`'s
+    // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
+    // account verbs take the key
+    let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
     let keyed_verb = installing
         || matches!(
             words.as_slice(),
             ["accounts", "create"] | ["accounts", "disable", _]
         );
     if !matches!(words.as_slice(), ["trust", "update"])
-        && (file.is_some() || if_match.is_some() || (key.is_some() && !keyed_verb))
+        && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--file, --if-match and --idempotency-key belong to `trust update` only (--idempotency-key also to \
-             `plugins install`, `accounts create` and `accounts disable`)"
+            "--if-match belongs to `trust update` only, --file to `trust update` and `system observability validate`, \
+             and --idempotency-key to `trust update`, `plugins install`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
@@ -1152,6 +1180,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--retry belongs to `trust update` only".to_owned());
     }
     let command = match (words.as_slice(), resume) {
+        // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
+        (["system", "observability", "validate"], None) => {
+            let Some(file) = file else {
+                return Err("system observability validate needs --file <sinks.json>".to_owned());
+            };
+            Command::ObservabilityValidate {
+                file: PathBuf::from(file),
+            }
+        }
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -1241,6 +1278,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
             })
         }
+        (["system", "metrics"], None) => Command::SystemMetrics,
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["accounts", "list"], None) => Command::AccountsList,
@@ -1355,7 +1393,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, `accounts list|create|disable`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `system metrics`, \
+                 `system observability validate --file <sinks.json>`, `config show`, `me show`, `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>`, \
@@ -2016,6 +2055,26 @@ pub(crate) fn run_paced(
                 true,
             )
         }
+        // WP-D3-22 task 3: the candidate document's exact bytes; no secret, so no mode check, but the route's bound
+        Command::ObservabilityValidate { file } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            if payload.len() > nv_stx_mgmt_api::observability::MAX_BODY_BYTES {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {} bytes",
+                    file.display(),
+                    nv_stx_mgmt_api::observability::MAX_BODY_BYTES
+                );
+                return EXIT_USAGE;
+            }
+            (client.observability_validate_head(payload.len()), false)
+        }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
             login,
@@ -2136,6 +2195,11 @@ pub(crate) fn run_paced(
                     .and_then(|v| v.next_cursor)
             {
                 let _ = writeln!(err, "next cursor: {c}");
+            }
+            // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
+            if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
+                let _ = out.write_all(&body);
+                return 0;
             }
             match table {
                 Some(t) => {

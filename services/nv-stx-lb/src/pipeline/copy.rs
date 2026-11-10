@@ -186,7 +186,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let now = self
             .clock
             .as_ref()
-            .and_then(super::clock::BedClock::now)
+            .and_then(super::clock::HeadClock::now)
             .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
             .ok_or_else(|| internal(Stage::Served))?;
         let version = (!committed.public_version_id.is_empty())
@@ -273,7 +273,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let now = self
             .clock
             .as_ref()
-            .and_then(super::clock::BedClock::now)
+            .and_then(super::clock::HeadClock::now)
             .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
             .ok_or_else(|| internal(Stage::Served))?;
         Ok(self.adapter.render_success(

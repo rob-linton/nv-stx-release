@@ -723,12 +723,12 @@ fn start_outcome_marked(
     (r, text)
 }
 
-/// P3a of the product data path, on the real binary of a product build: DENY, a config naming `[identity.store]` is
-/// refused (78) naming OD-LK-25 (no SEAM-06 trusted time to check the product identity at, P8), never READY, before
-/// any socket is bound. PRESERVE: the same config without it starts.
+/// P3a/P9 of the product data path, on the real binary of a product build: DENY, a config naming `[identity.store]`
+/// whose files do not exist is refused (78) at the product start check, never READY, before any socket is bound.
+/// PRESERVE: the same config without it starts. The checks themselves are `acceptor::product_tests`' p9_ tests.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
-fn a_product_identity_store_refuses_the_start_until_trusted_time() {
+fn a_product_identity_store_with_no_identity_files_refuses_the_start() {
     let s = scratch("id-store");
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
@@ -741,9 +741,18 @@ fn a_product_identity_store_refuses_the_start_until_trusted_time() {
             "admission_result": "/var/lib/nv-stx/storage/admission.cose"
         }});
     });
+    // S1.23 P9: the start reads the synchronised kernel clock (SEAM-06 OD-LK-25 widened); on a synchronised host the
+    // missing identity files refuse it (78), on an unsynchronised one the clock does (75, restartable); never READY
     let (r, text) = start_outcome(&s.0, &cfg);
-    assert_eq!(r, Err(Some(78)), "{text}");
-    assert!(text.contains("OD-LK-25"), "{text}");
+    if text.contains("unsynchronised") {
+        assert_eq!(r, Err(Some(75)), "{text}");
+    } else {
+        assert_eq!(r, Err(Some(78)), "{text}");
+        assert!(
+            text.contains("product identity refused: identity.store"),
+            "{text}"
+        );
+    }
     let cfg = config(&s.0, &pool);
     let (r, text) = start_outcome(&s.0, &cfg);
     assert_eq!(r, Ok(()), "{text}");

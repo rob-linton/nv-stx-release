@@ -93,6 +93,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
+    /// accepts it; every other build refuses it as an unknown key (exit 78).
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -157,34 +162,114 @@ fn dev_gate(
     if !socket.is_absolute() {
         return Err(field(DEV_GATE_KEY, "socket must be an absolute path"));
     }
-    let hex = v.release_digest.as_bytes();
+    let release_digest = hex_digest(DEV_GATE_KEY, &v.release_digest)?;
+    Ok(Some(nv_stx_dev_gate::DevGateConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
+}
+
+/// A release digest: exactly 64 lower-case hex digits.
+#[cfg(feature = "dev-gate")]
+fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
+    const RULE: &str = "release_digest must be 64 lower-case hex digits";
+    let hex = s.as_bytes();
     let nibble = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut release_digest = [0u8; 32];
+    let mut digest = [0u8; 32];
     if hex.len() != 64 {
-        return Err(field(
-            DEV_GATE_KEY,
-            "release_digest must be 64 lower-case hex digits",
-        ));
+        return Err(field(key, RULE));
     }
-    for (i, out) in release_digest.iter_mut().enumerate() {
+    for (i, out) in digest.iter_mut().enumerate() {
         match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
             (Some(h), Some(l)) => *out = (h << 4) | l,
-            _ => {
-                return Err(field(
-                    DEV_GATE_KEY,
-                    "release_digest must be 64 lower-case hex digits",
-                ));
-            }
+            _ => return Err(field(key, RULE)),
         }
     }
-    Ok(Some(nv_stx_dev_gate::DevGateConfig {
-        socket,
-        release_digest,
-        provider_uid: v.provider_uid,
+    Ok(digest)
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; WP-D1-07 task 2 t2b): the plugin worker executable storage's worker
+/// supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the release
+/// digest its bytes must have. Absent: no supervised worker. Present: every PutObject runs put.admit on that worker,
+/// which the supervisor starts on first use and replaces when it fails; a worker that cannot run refuses the PUT
+/// (SEAM-16 INV-EXT-18). Exclusive with `[dev_gate]`: a process has one put.admit gate.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+    /// WP-D1-07 t2b-2: a worker slot uid. Present: the worker runs as `nvstx-worker@<slot_uid>.service`, started
+    /// through systemd (SEAM-16 §12.2, SEAM-19 §3.5), not under the local-development launch, and `scratch` is not
+    /// used. Absent: the local-development launch.
+    #[serde(default)]
+    slot_uid: Option<u32>,
+}
+
+/// The key path of the supervised worker's table.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+    /// The worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
+}
+
+/// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
+#[cfg(feature = "dev-worker")]
+fn dev_worker(
+    v: Option<&DevWorkerValues>,
+    gate_set: bool,
+) -> Result<Option<DevWorkerConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    if gate_set {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "dev_worker and dev_gate are exclusive: a process has one put.admit gate",
+        ));
+    }
+    let exe = PathBuf::from(&v.exe);
+    let scratch = PathBuf::from(&v.scratch);
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::SlotUid::new(uid).ok_or_else(|| {
+                field(
+                    DEV_WORKER_KEY,
+                    "slot_uid must be a worker slot uid (SEAM-19 §3.4 slot map)",
+                )
+            })?,
+        ),
+    };
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
+        slot,
     }))
 }
 
@@ -288,6 +373,15 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// S1.23 P6: [`CATALOG_KEY`], every build.
+    #[serde(default)]
+    catalog: Option<String>,
+    /// S1.23 P6: [`CATALOG_MIN_GENERATION_KEY`].
+    #[serde(default)]
+    catalog_min_generation: Option<u64>,
+    /// S1.23 P6: [`CATALOG_FLOOR_KEY`].
+    #[serde(default)]
+    catalog_floor: Option<String>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -343,7 +437,61 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
+    #[serde(default)]
+    metadata_trust_bundle: Option<String>,
+    #[serde(default)]
+    metadata_cert_chain: Option<String>,
+    #[serde(default)]
+    metadata_key: Option<String>,
+    /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
+    #[serde(default)]
+    secret_rings: Option<SecretRingValues>,
+    /// P9: the ring-recipient key's name in `key_store` (never the service key).
+    #[serde(default)]
+    ring_key: Option<String>,
+    /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
+    #[serde(default)]
+    bootstrap_statement: Option<String>,
 }
+
+/// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
+/// `nv_stx_identity::meta_identity`), keys `identity.store.metadata_trust_bundle` (the CA file, exactly the bundle's
+/// `meta` plane), `identity.store.metadata_cert_chain` and `identity.store.metadata_key` (0600). All three or none:
+/// without them storage builds no product META host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetaStore {
+    /// `identity.store.metadata_trust_bundle`.
+    pub(crate) ca: PathBuf,
+    /// `identity.store.metadata_cert_chain`.
+    pub(crate) cert_chain: PathBuf,
+    /// `identity.store.metadata_key`.
+    pub(crate) key: PathBuf,
+}
+
+/// `[identity.store.secret_rings]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRingValues {
+    s3_credential_seal: String,
+    cp019_token_root: String,
+}
+
+/// P9 ring delivery (S1.23): the cluster-scope ring envelopes storage installs at start, one per purpose.
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecretRings {
+    /// `identity.store.secret_rings.s3_credential_seal`: the `s3-credential-seal` ring envelope.
+    pub(crate) s3_credential_seal: PathBuf,
+    /// `identity.store.secret_rings.cp019_token_root`: the `cp019-token-root` ring envelope.
+    pub(crate) cp019_token_root: PathBuf,
+}
+
+/// The ring-recipient key's default name, as `provision-identity` creates it.
+pub(crate) const DEFAULT_RING_KEY: &str = "ring-recipient";
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
 /// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
@@ -365,6 +513,14 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
+    pub(crate) meta: Option<MetaStore>,
+    /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
+    pub(crate) secret_rings: Option<SecretRings>,
+    /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
+    pub(crate) ring_key: String,
+    /// `identity.store.bootstrap_statement` (P9): verified at start when present, held for the T1 writer.
+    pub(crate) bootstrap_statement: Option<PathBuf>,
 }
 
 #[cfg_attr(
@@ -397,6 +553,50 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        meta: match (
+            v.metadata_trust_bundle.as_deref(),
+            v.metadata_cert_chain.as_deref(),
+            v.metadata_key.as_deref(),
+        ) {
+            (None, None, None) => None,
+            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
+                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
+                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
+                key: normalized_absolute(key, "identity.store.metadata_key")?,
+            }),
+            _ => {
+                return Err(field(
+                    "identity.store.metadata_trust_bundle",
+                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
+                     not at all",
+                ));
+            }
+        },
+        secret_rings: match &v.secret_rings {
+            None => None,
+            Some(r) => Some(SecretRings {
+                s3_credential_seal: normalized_absolute(
+                    &r.s3_credential_seal,
+                    "identity.store.secret_rings.s3_credential_seal",
+                )?,
+                cp019_token_root: normalized_absolute(
+                    &r.cp019_token_root,
+                    "identity.store.secret_rings.cp019_token_root",
+                )?,
+            }),
+        },
+        ring_key: match &v.ring_key {
+            None => DEFAULT_RING_KEY.to_owned(),
+            Some(k) if k.is_empty() => {
+                return Err(field("identity.store.ring_key", "must not be empty"));
+            }
+            Some(k) => k.clone(),
+        },
+        bootstrap_statement: v
+            .bootstrap_statement
+            .as_deref()
+            .map(|p| normalized_absolute(p, "identity.store.bootstrap_statement"))
+            .transpose()?,
     })
 }
 
@@ -585,15 +785,47 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
+    /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "P5b's product META host reads it at start with the service identity's bundle"
+        )
+    )]
+    pub(crate) catalog: Option<CatalogConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
+
+/// S1.23 P6 (the keys told to nv-stx8 for P10): `[metadata] catalog`, `catalog_min_generation` and `catalog_floor`,
+/// all three or none. The floor in force is max(`min_generation`, the floor file); the file holds the highest
+/// generation storage has accepted, so a restart never lowers it (SEAM-13 INV-ID-12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogConfig {
+    /// The signed catalog file (`provision-identity sign-catalog`), absolute and normalized.
+    pub(crate) path: PathBuf,
+    /// The configured minimum generation, at least 1: never defaulted.
+    pub(crate) min_generation: std::num::NonZeroU64,
+    /// The floor file storage writes, absolute and normalized, never the catalog's own path.
+    pub(crate) floor: PathBuf,
+}
+
+/// S1.23 P6: the key path of the signed metadata catalog ([`CatalogConfig`]).
+pub(crate) const CATALOG_KEY: &str = "metadata.catalog";
+/// S1.23 P6: the key path of the catalog's configured minimum generation.
+pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_generation";
+/// S1.23 P6: the key path of the catalog floor file.
+pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
 
 impl StorageConfig {
     /// `<runtime_dir>/<0x0021's registry socket>` (SEAM-12 0x0021, `storage/rpc.sock`).
@@ -937,6 +1169,25 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
+    let catalog = catalog_config(&v.metadata)?;
+    // S1.23 P5b (#1837 review MED-1): the floor outlives a reboot, so it never sits on the runtime tmpfs (`/run` or
+    // `runtime_dir`), where a reboot would reset it to the configured minimum (SEAM-13 INV-ID-12)
+    if let Some(c) = &catalog
+        && (c.floor.starts_with("/run") || c.floor.starts_with(&runtime_dir))
+    {
+        return Err(field(
+            CATALOG_FLOOR_KEY,
+            "must be on persistent storage, never under /run or runtime_dir",
+        ));
+    }
+    #[cfg(feature = "bed-config-source")]
+    if catalog.is_some() && bed_source.is_some() {
+        return Err(field(
+            CATALOG_KEY,
+            "must not be set with metadata.bed_source",
+        ));
+    }
     #[cfg(feature = "bed-config-source")]
     let get_whole_digest_on = {
         let on = &v.namespace_profiles.get_whole_digest_on;
@@ -1002,12 +1253,44 @@ fn parse_inner(
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-worker")]
+        dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        catalog,
         generation: eff.generation,
     })
+}
+
+/// S1.23 P6: the three catalog keys, all or none; the floor is never defaulted to 0 and never the catalog file.
+fn catalog_config(m: &Metadata) -> Result<Option<CatalogConfig>, StorageConfigError> {
+    match (
+        m.catalog.as_deref(),
+        m.catalog_min_generation,
+        m.catalog_floor.as_deref(),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(min), Some(f)) => {
+            let path = normalized_absolute(p, CATALOG_KEY)?;
+            let floor = normalized_absolute(f, CATALOG_FLOOR_KEY)?;
+            let min_generation = std::num::NonZeroU64::new(min)
+                .ok_or_else(|| field(CATALOG_MIN_GENERATION_KEY, "must be at least 1"))?;
+            if floor == path {
+                return Err(field(CATALOG_FLOOR_KEY, "must not be the catalog file"));
+            }
+            Ok(Some(CatalogConfig {
+                path,
+                min_generation,
+                floor,
+            }))
+        }
+        _ => Err(field(
+            CATALOG_KEY,
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        )),
+    }
 }
 
 /// Reads the file at `path`, bounded (SEAM-19 §3.10), then [`parse`].
