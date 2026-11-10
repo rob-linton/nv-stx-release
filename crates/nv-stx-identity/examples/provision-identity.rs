@@ -447,9 +447,7 @@ fn ring(f: &[(String, String)]) -> Result<(), String> {
     let key_id =
         u32::try_from(num("--key-id", Some(1))?).map_err(|_| "--key-id: a u32".to_owned())?;
     let ttl_s = num("--ttl-s", Some(7 * 86_400))?;
-    let key_name = get(f, "--key-name")
-        .unwrap_or("storage-service")
-        .to_owned();
+    let key_name = get(f, "--key-name").unwrap_or("storage-service").to_owned();
     let ring_key_name = get(f, "--ring-key-name")
         .unwrap_or("ring-recipient")
         .to_owned();
