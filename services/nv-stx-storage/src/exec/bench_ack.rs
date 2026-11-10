@@ -31,10 +31,12 @@
 //! (E3b-2 HIGH fix). Different keys of a bucket publish concurrently; behind the read barrier no reader of this
 //! process can tell that from bucket order.
 //!
-//! Read barrier: a per-bucket count of background publications not yet finished. A GET, DELETE or Complete of the
-//! bucket on this process's exec server ([`read_barrier`]) and the lb's `ResolveRead` and listing META calls
-//! ([`BenchAck::meta_barrier`]) wait until it is 0, at most [`READ_BARRIER`], then refuse with the retryable
-//! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
+//! Read barrier: the background publications not yet finished, per key and per bucket. A read waits only for those
+//! answered before it arrived (E4: steady ingest cannot starve it) of the keys it reads, at most [`READ_BARRIER`], then
+//! is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`: a GET, DELETE or Complete on this process's exec server
+//! ([`read_barrier`]) and the lb's `ResolveRead` (GET, HEAD) wait for their key only, a `ListObjects` for the keys under
+//! its prefix after its `start-after`, and `ListUploads`/`ListParts` for the bucket ([`BenchAck::meta_barrier`], S6.25).
+//! Reads served by any other process do not see it (single node only).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -718,36 +720,74 @@ impl BenchAck {
         })
     }
 
-    /// [`Self::wait_bucket`] for a task on the runtime (no thread is blocked).
-    pub(crate) async fn wait_bucket_async(&self, bucket: BucketId, bound: Duration) -> bool {
-        let epoch = self.epoch();
-        let done = || Self::bucket_done_before(&self.lock(), bucket, epoch);
+    /// Waits on a task on the runtime (no thread is blocked) until `done` holds, at most `bound`; whether it did.
+    async fn wait_async(&self, bound: Duration, done: impl Fn(&State) -> bool) -> bool {
+        let check = || done(&self.lock());
         let deadline = tokio::time::Instant::now() + bound;
         loop {
             // registered before the check: a finish between the check and the wait still wakes it
             let notified = self.cleared.notified();
-            if done() {
+            if check() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return done();
+                return check();
             }
         }
     }
 
-    /// The read barrier of one C2 META call: a `ResolveRead` (GET, HEAD) or listing of a bucket with background
-    /// publications waits for them, at most `bound` (and [`READ_BARRIER`]); `false` when it ran out. Other methods,
-    /// and a body that does not decode (the adapter refuses it), do not wait.
+    /// [`Self::wait_bucket`] for a task on the runtime (no thread is blocked).
+    pub(crate) async fn wait_bucket_async(&self, bucket: BucketId, bound: Duration) -> bool {
+        let epoch = self.epoch();
+        self.wait_async(bound, |s| Self::bucket_done_before(s, bucket, epoch))
+            .await
+    }
+
+    /// S6.25 (q77): the read barrier of what one META call reads, on the runtime: every background publication
+    /// answered before this call (E4: later ones are not waited for, so steady ingest cannot starve it) of a key the
+    /// read can see has finished, at most `bound`; `false` when it ran out. A `ResolveRead` (GET, HEAD) waits for its
+    /// own key only, a listing for the keys it could list, never for the whole bucket to drain (MASTER_PLAN §9.12.4
+    /// item 3: read-after-write per key).
+    pub(crate) async fn wait_read_async(&self, read: &MetaRead, bound: Duration) -> bool {
+        let epoch = self.epoch();
+        let before = |q: &VecDeque<u64>| q.front().is_none_or(|front| *front >= epoch);
+        match read {
+            // a key's queue is in answer order, so its front is its oldest unfinished ticket
+            MetaRead::Key(k) => {
+                self.wait_async(bound, |s| s.keys.get(k).is_none_or(before))
+                    .await
+            }
+            MetaRead::Listing { .. } => {
+                self.wait_async(bound, |s| {
+                    s.keys
+                        .iter()
+                        .filter(|(k, _)| read.covers(k))
+                        .all(|(_, q)| before(q))
+                })
+                .await
+            }
+            MetaRead::Bucket(b) => {
+                self.wait_async(bound, |s| Self::bucket_done_before(s, *b, epoch))
+                    .await
+            }
+        }
+    }
+
+    /// The read barrier of one C2 META call ([`meta_read`]): it waits, at most `bound` (and [`READ_BARRIER`]), for
+    /// the earlier background publications of the keys it reads ([`Self::wait_read_async`]); `false` when it ran out.
+    /// Other methods, and a body that does not decode (the adapter refuses it), do not wait.
     pub(crate) async fn meta_barrier(&self, method: u16, body: &[u8], bound: Duration) -> bool {
-        match meta_bucket(method, body) {
+        match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             #[cfg(feature = "bed-config-source")]
             Some(_) if self.replay_pending() => false,
-            Some(b) => {
+            Some(r) => {
                 let bound = bound.min(READ_BARRIER);
-                if !self.wait_bucket_async(b, bound).await {
+                // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
+                if !self.wait_read_async(&r, bound).await {
                     return false;
                 }
+                let b = r.bucket();
                 // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread)
                 match (self.window.get(), meta_scope(method, body)) {
                     // q90 Q4: a bucket no other node lists, under a live cache lease: no blocking thread, no call
@@ -1044,17 +1084,104 @@ pub(crate) fn replay_write_gate(
     Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build())
 }
 
-/// The bucket a C2 META call reads objects of: `ResolveRead`, `ListObjects`, `ListUploads` and `ListParts`.
-pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
+/// What one C2 META call reads objects of, for its read barrier (S6.25, q77).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum MetaRead {
+    /// `ResolveRead` (GET, HEAD): one key.
+    Key(KeyRef),
+    /// `ListObjects`: the keys under `prefix` after `start_after`, which is empty when the request carries a
+    /// continuation token (the token, not `start_after`, decides where its page starts).
+    Listing {
+        bucket: BucketId,
+        prefix: Vec<u8>,
+        start_after: Vec<u8>,
+    },
+    /// `ListUploads`, `ListParts`: the bucket.
+    Bucket(BucketId),
+}
+
+impl core::fmt::Debug for MetaRead {
+    // SEAM-02 INV-DM-34: keys and prefixes are customer data; only their lengths are rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MetaRead::Key((b, k)) => write!(f, "Key({b:?}, {} B)", k.len()),
+            MetaRead::Listing {
+                bucket,
+                prefix,
+                start_after,
+            } => write!(
+                f,
+                "Listing({bucket:?}, prefix {} B, start_after {} B)",
+                prefix.len(),
+                start_after.len()
+            ),
+            MetaRead::Bucket(b) => write!(f, "Bucket({b:?})"),
+        }
+    }
+}
+
+impl MetaRead {
+    /// The bucket it reads (q90's cross-node barrier holds on it, [`BenchAck::meta_barrier`]).
+    pub(crate) fn bucket(&self) -> BucketId {
+        match self {
+            MetaRead::Key((b, _)) | MetaRead::Bucket(b) => *b,
+            MetaRead::Listing { bucket, .. } => *bucket,
+        }
+    }
+
+    /// Whether a pending publication of `key` can change what it answers.
+    pub(crate) fn covers(&self, key: &KeyRef) -> bool {
+        match self {
+            MetaRead::Key(k) => k == key,
+            MetaRead::Listing {
+                bucket,
+                prefix,
+                start_after,
+            } => {
+                key.0 == *bucket
+                    && key.1.starts_with(prefix)
+                    && key.1.as_slice() > start_after.as_slice()
+            }
+            MetaRead::Bucket(b) => key.0 == *b,
+        }
+    }
+}
+
+/// What a C2 META call reads objects of: `ResolveRead`, `ListObjects`, `ListUploads` and `ListParts`.
+pub(crate) fn meta_read(method: u16, body: &[u8]) -> Option<MetaRead> {
     use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
     use nv_stx_metadata::lb_adapter::wire;
     match method {
-        m::RESOLVE_READ => wire::decode_resolve_read(body).ok().map(|r| r.bucket),
-        m::LIST_OBJECTS => wire::decode_list_objects(body).ok().map(|r| r.bucket),
-        m::LIST_UPLOADS => wire::decode_list_uploads(body).ok().map(|r| r.bucket),
-        m::LIST_PARTS => wire::decode_list_parts(body).ok().map(|r| r.bucket),
+        m::RESOLVE_READ => wire::decode_resolve_read(body)
+            .ok()
+            .map(|r| MetaRead::Key((r.bucket, r.key))),
+        m::LIST_OBJECTS => wire::decode_list_objects(body)
+            .ok()
+            .map(|r| MetaRead::Listing {
+                bucket: r.bucket,
+                prefix: r.prefix,
+                // a continuation token wins over start-after (SEAM-07 §3.13; CP-019 `lb_adapter_list`), and the
+                // client chooses both: with one, the page may resume anywhere under the prefix (S6.25 review HIGH-1)
+                start_after: if r.continuation.is_some() {
+                    Vec::new()
+                } else {
+                    r.start_after
+                },
+            }),
+        m::LIST_UPLOADS => wire::decode_list_uploads(body)
+            .ok()
+            .map(|r| MetaRead::Bucket(r.bucket)),
+        m::LIST_PARTS => wire::decode_list_parts(body)
+            .ok()
+            .map(|r| MetaRead::Bucket(r.bucket)),
         _ => None,
     }
+}
+
+/// The bucket a C2 META call reads objects of ([`meta_read`]).
+#[cfg(test)]
+pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
+    meta_read(method, body).map(|r| r.bucket())
 }
 
 /// q90 Q3: the namespace a bucket-scoped META read names (its verified context's scope), for the cross-node barrier.
@@ -1173,6 +1300,32 @@ pub(crate) trait BgPublish: Send + Sync {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
+
+    /// Option (A): [`Publish::publish_until`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The publication's.
+    #[cfg(feature = "bed-config-source")]
+    fn publish_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError>;
+
+    /// Option (A): [`Publish::marker_until`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The marker read's.
+    #[cfg(feature = "bed-config-source")]
+    fn marker_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
@@ -1203,6 +1356,28 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         rt.block_on(self.marker(ctx, put, commit_id))
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn publish_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<PublishOutcome, NvStxError> {
+        rt.block_on(self.publish_until(req, deadline))
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn marker_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        rt.block_on(self.marker_until(ctx, put, commit_id, deadline))
     }
 }
 
@@ -1279,11 +1454,11 @@ pub(crate) fn seed_commit_clock(
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
-        &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+        &super::bench_replay::Quarantine,
     ) -> Result<T, super::bench_replay::ReplayFailure>,
     pause: impl Fn(u32) -> Duration,
 ) -> T {
-    let mut quarantine = std::collections::BTreeSet::new();
+    let mut quarantine = super::bench_replay::Quarantine::new();
     let mut streak: Option<(super::bench_replay::RecordAt, u32)> = None;
     let mut n = 0u32;
     loop {
@@ -1308,7 +1483,7 @@ pub(crate) fn replay_until_done<T>(
                 if let Some((at, k)) = streak
                     && k >= POISON_ATTEMPTS
                 {
-                    quarantine.insert(at);
+                    quarantine.insert(at, f.error.code());
                     streak = None;
                     tracing::error!(
                         code = %f.error.code(),
@@ -1362,6 +1537,8 @@ pub(crate) fn transient(e: &NvStxError) -> bool {
 /// loss stalls the publication and the process stays up; any other failure ends it once the budget has passed. S6.25
 /// note 1: a writer lock's refusal is never retried; over an absent marker it is an ERROR alarm and the job is dropped
 /// for this process (`Ok`, the marker still absent; the next start's replay retries it).
+/// Each attempt runs within a fresh deadline under the PUT's kernel-minted scope (`Publish::publish_until`): the
+/// PUT's own deadline is spent once a stall outlasts it, and the store refuses a transaction past it.
 ///
 /// # Errors
 /// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent and that
@@ -1453,8 +1630,11 @@ fn settle_with(
             std::thread::sleep(pause(attempt));
         }
         attempt = attempt.saturating_add(1);
+        // the PUT's own deadline is spent once a stall outlasts it (it has answered): each attempt gets a fresh one (a
+        // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
+        let deadline = super::bench_replay::deadline();
         let req = publish_request(job, &guarded);
-        match publisher.publish_on(rt, &req) {
+        match publisher.publish_until_on(rt, &req, deadline) {
             Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
                 settled(stalled, attempt);
                 return Ok(Settled::Committed);
@@ -1529,7 +1709,7 @@ fn settle_with(
             Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
-        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+        match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
             Ok(MarkerState::Committed) => {
                 settled(stalled, attempt);
                 return Ok(Settled::Committed);

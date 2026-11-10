@@ -740,14 +740,16 @@ fn register_against_the_real_console_answers_202_and_the_console_holds_the_same_
     assert_eq!(v["fingerprint"], fp);
     assert_eq!(v["expires_in"], 900);
 
-    // the card's journal: batch 1 (binding, pending claim, audit), then batch 2 (the claim at rev 2, authorized)
+    // the card's journal: batch 1 (binding, pending claim, audit), then batch 2 (the claim at rev 2, authorized, and
+    // the 202's idempotency record)
     assert_eq!(
         card.record_types()[before..],
         [
             BINDING_RECORD_TYPE,
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD,
-            CLAIM_RECORD_TYPE
+            CLAIM_RECORD_TYPE,
+            IDEMPOTENCY_RECORD
         ]
     );
     let claim = card.last_claim();
@@ -983,7 +985,7 @@ fn register_then_admin_approves_then_the_card_activates() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(
         card.record_types().len(),
-        before + 4,
+        before + 5,
         "pending: nothing journalled"
     );
     assert_eq!(
@@ -1001,6 +1003,7 @@ fn register_then_admin_approves_then_the_card_activates() {
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD,
             CLAIM_RECORD_TYPE,
+            IDEMPOTENCY_RECORD,
             BINDING_RECORD_TYPE,
             CONSUMED_RECORD_TYPE,
             AUDIT_RECORD
@@ -1099,6 +1102,7 @@ fn register_then_admin_denies_then_the_claim_fails() {
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD,
             CLAIM_RECORD_TYPE,
+            IDEMPOTENCY_RECORD,
             BINDING_RECORD_TYPE,
             CLAIM_RECORD_TYPE,
             AUDIT_RECORD
@@ -1148,7 +1152,7 @@ fn resume_after_restart_activates_once() {
     console.restart();
     assert_eq!(
         card.record_types().len(),
-        before + 4,
+        before + 5,
         "the first agent never polled"
     );
 
@@ -1168,7 +1172,7 @@ fn resume_after_restart_activates_once() {
     resumed.resume();
     wait_state(&card, &binding_id, BindingState::Active, &console);
     assert_eq!(
-        card.record_types()[before + 4..],
+        card.record_types()[before + 5..],
         [BINDING_RECORD_TYPE, CONSUMED_RECORD_TYPE, AUDIT_RECORD]
     );
     let e = latest_binding(&card, &binding_id).established.unwrap();

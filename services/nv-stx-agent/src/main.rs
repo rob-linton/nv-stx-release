@@ -94,6 +94,8 @@ mod accounts;
 mod release;
 
 mod mgmt;
+// WP-D1-18 slice 1a: the recovery policy (SEAM-17 §3.19)
+mod recovery;
 
 mod build_info {
     //! Build information embedded by `cargo xtask dist` through `option_env!` (SEAM-01 §3.16).
