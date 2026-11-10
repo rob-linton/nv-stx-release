@@ -109,8 +109,23 @@ pub async fn marker_state<Md: MetadataAuthority>(
     target: &CommitTarget<'_>,
 ) -> Result<MarkerState, NvStxError> {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    marker_state_in(md, &scope, commit_id, target).await
+}
+
+/// [`marker_state`] under `scope`, within `scope`'s deadline (for a publication owed after its request answered; see
+/// `publication::publish_in`).
+///
+/// # Errors
+/// As [`marker_state`].
+#[cfg(feature = "object-meta")]
+pub async fn marker_state_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<MarkerState, NvStxError> {
     let mut txn = md
-        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let marker = txn
         .get::<PublicationMarker>(&PublicationMarkerKey::Object {
@@ -157,6 +172,9 @@ pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
         match attempt(md, &scope, ctx, commit_id, target, &mut cas_sent).await {
             Ok(Step::Done(r)) => {
                 tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
+                // SEAM-05 OD-IO-05: a settled commit can no longer commit later, so a policy writer's drain (G2)
+                // stops waiting for it
+                md.commit_settled(commit_id);
                 return Ok(r);
             }
             Ok(Step::Again) => {}

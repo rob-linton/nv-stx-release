@@ -6,6 +6,10 @@
 //! `x-amz-meta-*` (SEAM-08 PutTarget fields 5 and 6) and nothing else: no body (INV-EXT-32). Storage enforces it
 //! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
 //! byte is staged, and none of them is ever a pass (INV-EXT-18).
+//!
+//! On a bed built with `dev-worker` and a `[dev_worker]` table (WP-D1-07 task 2 t2b), the gate is instead the worker
+//! supervisor's (`nv_stx_extension::supervisor`): storage starts the plugin worker itself on first use, pinned to the
+//! release digest, and replaces it when it crashes, misses its deadline or breaks its session (SEAM-16 §3.21, §6.2).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,6 +25,7 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 
+use super::binding_gate::Plan;
 use super::gate_buckets::GateBuckets;
 
 /// How long one `put.admit` may take before the gate fails (closed).
@@ -31,31 +36,76 @@ pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
     Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
 }
 
-/// The PutObject arm's gate step with the bed's bucket list (WP-D1-07 task 3, interim): `put.admit` through `gate`
-/// ([`run`]) when `ctx`'s bucket is listed, nothing when it is not (the empty plan, SEAM-16 INV-EXT-38). The bucket's
-/// name comes from its stored `BucketRecord` in `md`, read under the PUT's own scope ([`GateBuckets::bound`]); a
-/// read that fails or finds nothing, a context with no bucket, or a scope that cannot be built gates the PUT (fail
-/// closed, INV-EXT-18). The arm calls [`run`] directly when no list is configured.
+/// The PutObject arm's gate step (WP-D1-07 task 3). The bucket's stored `PluginBinding` records decide first
+/// ([`super::binding_gate`], step (2b)): the gate runs, the PUT takes the empty plan (SEAM-16 INV-EXT-38), or it is
+/// refused with the plan's code. A bucket with no records keeps the interim rule: with the bed's `list`, `put.admit`
+/// runs when the bucket is listed, its name read from its stored `BucketRecord` ([`GateBuckets::bound`]); with no
+/// list, it always runs. A records read that fails refuses the PUT with its code; a context with no bucket, or a scope
+/// that cannot be built, gates the PUT (fail closed, INV-EXT-18).
 pub(crate) async fn admit<M: MetadataAuthority>(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
-    list: &GateBuckets,
+    list: Option<&GateBuckets>,
     md: &M,
     ctx: &RequestContext,
     t: &px::PutTarget,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
-    let bound = match (
+    let (Some(b), Ok(scope)) = (
         ctx.bucket(),
         MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
-    ) {
-        (Some(b), Ok(scope)) => list.bound(md, &scope, b.bucket).await,
-        _ => true,
+    ) else {
+        return run(gate, package, ctx, t);
+    };
+    let bound = match super::binding_gate::put_admit_plan(md, &scope, b.bucket, package).await {
+        Ok(Plan::NoRecords) => match list {
+            Some(list) => list.bound(md, &scope, b.bucket).await,
+            None => true,
+        },
+        Ok(Plan::Empty) => false,
+        Ok(Plan::Run) => true,
+        Ok(Plan::Refuse(c)) => return Err((RpcStatus::Failed, c)),
+        Err(e) => return Err((RpcStatus::Failed, e.code())),
     };
     if bound {
         run(gate, package, ctx, t)
     } else {
         Ok(())
     }
+}
+
+/// The binding a `[dev_worker]` worker serves: the bed has no PluginBinding record for it in this slice, so the key is
+/// this fixed binding at generation 1 and the configured release digest (SEAM-16 §3.21: one process per key).
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
+
+/// WP-D1-07 task 2 t2b: the supervised gate over the `[dev_worker]` executable, launched locally (development, never
+/// isolation evidence). The worker starts on the first PUT, not here.
+///
+/// # Errors
+/// The launcher's thread could not be started.
+#[cfg(feature = "dev-worker")]
+pub(crate) fn supervised_gate(
+    w: &crate::config::DevWorkerConfig,
+) -> std::io::Result<Arc<dyn HookDispatcher>> {
+    use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
+    let key = WorkerKey {
+        binding: DEV_WORKER_BINDING,
+        generation: 1,
+        digest: w.release_digest,
+    };
+    // WP-D1-07 t2b-2: with a slot, the worker is a systemd unit (SEAM-16 §12.2), otherwise the local-development launch
+    if let Some(slot) = w.slot {
+        use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
+        let launcher = SystemdLauncher::new(
+            WorkerUnits::system(crate::workers::POOL),
+            slot.get(),
+            w.exe.clone(),
+        )
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        return Ok(Arc::new(SupervisedGate::new(launcher, key)));
+    }
+    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
+    Ok(Arc::new(SupervisedGate::new(launcher, key)))
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With
@@ -122,19 +172,20 @@ pub(crate) type GateAnswer = Result<(), (RpcStatus, ErrorCode)>;
 /// included). A Deny or a failed gate answers without calling `put`, so no held window ever reaches a hook, worker or
 /// transform before Continue (nv-stx6's SEAM-16 condition); the refused stream's held windows are wiped when it drops.
 ///
-/// The gate step follows the bed's bucket list (WP-D1-07 task 3, interim): with `list`, [`admit`] (the bucket's name
-/// is read from `md` under the PUT's scope, driven to completion by `block_on`, and only a listed bucket's PUT reaches
-/// the gate); without one, [`run`] for every PUT. Either way `put` runs only after the step answered `Ok`.
+/// The gate step (WP-D1-07 task 3 (2b)): with `bound` (a gate provider is configured), [`admit`] over `md` (the
+/// bucket's stored binding records decide, else the bed's list, else the gate runs), driven to completion by
+/// `block_on`; without it, [`run`] (the zero-plugin host, no metadata read). Either way `put` runs only after the step
+/// answered `Ok`.
 pub(crate) fn then_put<M: MetadataAuthority, R>(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
-    list: Option<(&GateBuckets, &M)>,
+    bound: Option<(Option<&GateBuckets>, &M)>,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
     ctx: &RequestContext,
     t: &px::PutTarget,
     put: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    match list {
+    match bound {
         None => run(gate, package, ctx, t)?,
         Some((list, md)) => block_on(std::pin::pin!(admit(gate, package, list, md, ctx, t)))?,
     }

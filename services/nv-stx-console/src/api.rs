@@ -42,7 +42,10 @@ use nv_stx_auth::session::{
     Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
     VerifiedSession,
 };
-use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+use nv_stx_errors::map::problem::{
+    CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    http_status_for,
+};
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
     CURRENT_SESSION_PATH, LOGIN_CREDENTIALS_PATH, LoginCredentialChange, LoginRequest,
@@ -68,6 +71,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
+pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
@@ -139,6 +143,8 @@ pub(crate) struct Console {
     /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
     change_failed: std::sync::Mutex<audit::RefusalFold>,
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
+    pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -155,6 +161,10 @@ pub(crate) struct Console {
     /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
     /// INV-CON-48; [`crate::release_keys`]).
     release_points: crate::release_keys::ConsolePoints,
+    /// The egress policy and resolver of [`import`]'s dial (WP-D3-29 task 2 slice 2, R6): always nv-stx-net's
+    /// production pair outside tests; no configuration selects another.
+    egress_policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+    resolver: Arc<dyn nv_stx_net::egress::Resolve>,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -230,6 +240,7 @@ impl Console {
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
+            enrollment_polls: crate::metrics::EnrollmentPolls::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -238,9 +249,28 @@ impl Console {
             reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
                 rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
             ),
-            state_dir,
+            // R8: a part file left by an interrupted import is never a staged artifact
+            state_dir: {
+                import::clean_staging(&state_dir);
+                state_dir
+            },
             release_points,
+            // SEAM-12 INV-NET-28: the production policy and resolver, the only pair main can reach
+            egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+            resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
+    }
+
+    /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
+    #[cfg(test)]
+    pub(crate) fn with_egress(
+        mut self,
+        policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+        resolver: Arc<dyn nv_stx_net::egress::Resolve>,
+    ) -> Self {
+        self.egress_policy = policy;
+        self.resolver = resolver;
+        self
     }
 
     /// The wall clock in Unix milliseconds (the console's system clock at start plus its monotonic time since).
@@ -526,6 +556,8 @@ pub(crate) enum Answer {
     Tagged(u16, String, Vec<u8>),
     /// A problem document already rendered (one with `field_errors`, [`trust`]).
     ProblemBody(u16, Vec<u8>),
+    /// `200 OK` with a non-JSON body of the given `content-type` (`GET /v1/system/metrics`).
+    Text(&'static str, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -616,11 +648,17 @@ pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     console: &Arc<Console>,
 ) {
+    // one RequestId per request: every problem document's `request_id` and every C1 record its handler builds
+    let Ok(rq) = RequestId::generate(&mut entropy()) else {
+        let _ = s.shutdown().await;
+        return;
+    };
+    let scope = audit::RequestScope::new(rq);
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source, console).await,
+        Ok(head) => audit::scoped(Arc::clone(&scope), route(s, head, source, console)).await,
         Err(a) => a,
     };
-    if let Some(bytes) = render(answer) {
+    if let Some(bytes) = render(answer, &scope) {
         let _ = s.write_all(&bytes).await;
     }
     let _ = s.shutdown().await;
@@ -796,6 +834,10 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // SEAM-17 INV-MGT-34: a planned D/… row answers unsupported_feature, past the session, action and owner checks
+    if dev::planned(&head.method, &head.target) {
+        return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
+    }
     // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
     if let Some(rest) = head
         .target
@@ -818,7 +860,16 @@ async fn route<S: AsyncRead + Unpin>(
     if let Some(p) = jobs::path(&head.target) {
         return match (head.method.as_str(), p) {
             ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
-                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Ok(key) => {
+                    jobs::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
                 Err(code) => Answer::Problem(code, None),
             },
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
@@ -857,6 +908,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
+    let dev_run = dev::run_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -899,8 +951,19 @@ async fn route<S: AsyncRead + Unpin>(
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
         .filter(|r| !r.is_empty());
+    // `S/audit`'s request_id lookup: the bare path (no query, refused by the handler) or the path and a query
+    let audit_query = head.target.strip_prefix(audit::AUDIT_PATH).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('?')
+        }
+    });
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("GET", _) if audit_query.is_some() => {
+            audit::lookup(audit_query.unwrap_or_default(), console)
+        }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
             change_password(&body, &session, source.clone(), console).await
@@ -1018,6 +1081,8 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
+        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
@@ -1062,6 +1127,9 @@ async fn route<S: AsyncRead + Unpin>(
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
         }
+        // nv-stx3's ruling R1 + A1: the sys-scope Prometheus text (console:administrators.admin, past the gate above);
+        // a read, no audit record
+        ("GET", crate::metrics::SYSTEM_METRICS_PATH) => system_metrics(console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(&session, console),
@@ -1112,6 +1180,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::BuildPath::Collection(ds))) => dev::builds(ds, console),
             ("GET", Some(dev::BuildPath::Item(ds, n))) => dev::build(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/runs routes (SEAM-17 §3.18.5; WP-D1-09)
+        (method, _) if dev_run.is_some() => match (method, dev_run) {
+            ("POST", Some(dev::RunPath::Collection(ds))) => {
+                dev::submit_run(ds, &body, &session, console).await
+            }
+            ("POST", Some(dev::RunPath::Cancel(ds, n))) => {
+                dev::cancel_run(ds, n, &session, console).await
+            }
+            ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
+            ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {
@@ -1226,16 +1306,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
 /// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
-/// not, the session stays ended and the answer is 503 (as the agent's logout).
+/// not, the session stays ended and the answer is 503 (as the agent's logout); when the record's batch may be durable,
+/// `ERR_OUTCOME_UNKNOWN` (SEAM-20 INV-ERR-13), never a 503 that says it was not written.
 async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let (principal, sid) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    let done = audit::blocking(move || {
         match c.sessions.revoke(sid, RevokeReason::Logout) {
             Ok(Some(_)) => {}
             // revoked or expired by another request since this one was verified: nothing to record
             Ok(None) => return Ok(()),
-            Err(_) => return Err(()),
+            Err(_) => return Err(unavailable()),
         }
         let console_id = c.store.console_id_bytes();
         let wall = c.wall_ms();
@@ -1243,7 +1325,13 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
         c.store
             .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
             .map_err(|e| {
-                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written or its outcome is unknown");
+                match e {
+                    crate::store::TxnError::Store(
+                        nv_stx_auth::local::StoreError::OutcomeUnknown,
+                    ) => Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None),
+                    _ => unavailable(),
+                }
             })
     })
     .await;
@@ -1252,7 +1340,8 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
             tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
             Answer::NoContent
         }
-        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Ok(Err(a)) => a,
+        Err(_) => unavailable(),
     }
 }
 
@@ -1286,7 +1375,7 @@ async fn change_password(
     };
     let c = Arc::clone(console);
     let (principal, session) = (v.principal_id, v.session_id);
-    let done = tokio::task::spawn_blocking(move || {
+    let done = audit::blocking(move || {
         let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
         let change = audit::Verifying::CredentialChange {
             principal: *principal.as_bytes(),
@@ -1339,6 +1428,11 @@ async fn change_password(
             Err(crate::store::TxnError::Refused(code)) if code == auz::AUZ_STALE_GENERATION => {
                 Answer::Problem(auz::AUZ_DENIED, None)
             }
+            // the batch may be durable: never a 503 that says nothing happened (SEAM-20 INV-ERR-13)
+            Err(crate::store::TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown)) => {
+                tracing::warn!(f.principal_id = %principal.to_text(), "console password change: the batch's outcome is unknown");
+                Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None)
+            }
             Err(e) => {
                 tracing::warn!(error = ?e, f.principal_id = %principal.to_text(), "console password change not written");
                 Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None)
@@ -1380,6 +1474,19 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
 }
 
+/// `GET /v1/system/metrics` (nv-stx3's ruling R1 + A1; SEAM-18 §3.11, scope class sys): the console's metric families
+/// through `export::prometheus::render` in the system scope, as `text/plain; version=0.0.4`. A render refusal is the
+/// internal 500.
+fn system_metrics(console: &Console) -> Answer {
+    match console.enrollment_polls.render_sys() {
+        Ok(text) => Answer::Text(crate::metrics::CONTENT_TYPE, text.into_bytes()),
+        Err(e) => {
+            tracing::error!(error = ?e, "console metrics: the sys-scope exposition was refused by the renderer");
+            Answer::Problem(err::ERR_INTERNAL, None)
+        }
+    }
+}
+
 const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1413,8 +1520,49 @@ fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8
 /// The SEAM-20 §3.21 problem document of `code`, or `None` (nothing rendered) for an unregistered code or a failed
 /// request-ID mint.
 fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
+    let request_id = RequestId::generate(&mut entropy()).ok()?;
+    problem_of(code, status, &request_id, None)
+}
+
+/// The 422 `MGT_FIELD_INVALID` problem of one field: its `field_errors` names `field` at `pointer` with `constraint`,
+/// and never echoes the value.
+pub(crate) fn field_invalid(field: &str, pointer: String, constraint: &str) -> Answer {
+    let code = mgt::MGT_FIELD_INVALID;
+    let Some((status, body)) = problem(code, None) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let fe = FieldError {
+        code: "MGT_FIELD_INVALID".to_owned(),
+        field_id: field.to_owned(),
+        pointer,
+        schema_digest: String::new(),
+        constraint: constraint.to_owned(),
+        correction: String::new(),
+    };
+    let (Some(obj), Ok(fe)) = (doc.as_object_mut(), serde_json::to_value(vec![fe])) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    obj.insert("field_errors".to_owned(), fe);
+    serde_json::to_vec(&doc).map_or_else(
+        |_| Answer::Problem(err::ERR_INTERNAL, None),
+        |b| Answer::ProblemBody(status, b),
+    )
+}
+
+/// The problem document of `code` answering request `request_id`, with `reconcile` when its effect is unknown, or
+/// `None` when the code is unregistered or the document fails its check (an unknown effect without `reconcile`
+/// included, SEAM-20 INV-ERR-13).
+fn problem_of(
+    code: ErrorCode,
+    status: Option<u16>,
+    request_id: &RequestId,
+    reconcile: Option<ProblemReconcile>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
-    let request_id = RequestId::generate(&mut entropy()).ok()?.to_text();
+    let request_id = request_id.to_text();
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
     let p = Problem {
@@ -1431,7 +1579,7 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
             after_ms: None,
         },
         effect: entry.effect(),
-        reconcile: None,
+        reconcile,
         operation_id: None,
         field_errors: Vec::new(),
         params: None,
@@ -1442,7 +1590,29 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
     Some((status, serde_json::to_vec(&p).ok()?))
 }
 
-fn render(a: Answer) -> Option<Vec<u8>> {
+/// The `reconcile` of an `ERR_OUTCOME_UNKNOWN` answer to the request of `scope`: `{kind: request, id: <its
+/// request_id>}`, only when the failed batch carried a C1 record holding that ID (SEAM-20 owner ruling, 8 November
+/// 2026); otherwise none, and the answer is not rendered (logged).
+fn reconcile_of(code: ErrorCode, scope: &audit::RequestScope) -> Option<ProblemReconcile> {
+    if code != err::ERR_OUTCOME_UNKNOWN {
+        return None;
+    }
+    if scope.audited_unknown() {
+        return Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: scope.request_id().to_text(),
+        });
+    }
+    tracing::error!(
+        f.request_id = %scope.request_id().to_text(),
+        "console: a store batch's outcome is unknown and it carried no C1 record of this request; no reconcile \
+         identity exists, so the connection closes without an answer"
+    );
+    None
+}
+
+fn render(a: Answer, scope: &audit::RequestScope) -> Option<Vec<u8>> {
+    let rq = scope.request_id();
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
         Answer::Tagged(status, tag, body) => Some(response(
@@ -1454,10 +1624,10 @@ fn render(a: Answer) -> Option<Vec<u8>> {
         Answer::ProblemBody(status, body) => {
             Some(response(status, "application/problem+json", "", &body))
         }
-        Answer::Problem(code, status) => {
-            problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
-        }
-        Answer::Unauthenticated(code) => problem(code, Some(401)).map(|(st, b)| {
+        Answer::Text(content_type, body) => Some(response(200, content_type, "", &body)),
+        Answer::Problem(code, status) => problem_of(code, status, rq, reconcile_of(code, scope))
+            .map(|(st, b)| response(st, "application/problem+json", "", &b)),
+        Answer::Unauthenticated(code) => problem_of(code, Some(401), rq, None).map(|(st, b)| {
             response(
                 st,
                 "application/problem+json",

@@ -475,14 +475,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             }
         }
         if l6(layers, &p.name) {
-            for d in p.deps.iter().filter(|d| d.first_party) {
-                if d.name != "nv-stx-plugin-sdk" && d.name != "nv-stx-plugin-sdk-macros" {
-                    f.err(format!(
-                        "INV-WS-17: plugin {} depends on first-party {}",
-                        p.name, d.name
-                    ));
-                }
-            }
+            f.extend(check_plugin_purity(ws, p));
         }
     }
     // 3. cycles
@@ -553,6 +546,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in net_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                for e in catalog_door_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 let rel = Path::new(&path)
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
@@ -599,6 +595,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 for e in net_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in catalog_door_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -678,6 +677,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     for e in net_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    for e in catalog_door_violations(&p.name, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
@@ -760,6 +762,68 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
 
 fn l6(layers: &Layers, name: &str) -> bool {
     layers.layer_of(name) == Some("L6")
+}
+
+/// The only crates a plugin may name (INV-WS-17).
+const PLUGIN_DIRECT: [&str; 2] = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+/// The only first-party crates a plugin's graph may reach: the SDK and its runtime (the SDK depends on no internal
+/// crate, OD-WS-06's working assumption).
+const PLUGIN_REACHABLE: [&str; 3] = [
+    "nv-stx-plugin-sdk",
+    "nv-stx-plugin-sdk-macros",
+    "nv-stx-plugin-sdk-rt",
+];
+
+/// Plugin purity (CT-WS-12).
+/// - Every dependency of a plugin, of every kind (normal, build and dev; a proc macro is a normal edge), that is
+///   first-party or has an `nv-stx*` name from any source (a registry or git crate of that name included) is one of
+///   [`PLUGIN_DIRECT`], taken by path.
+/// - The first-party graph those reach over normal and build edges (what `cargo tree -e normal,build` prints; a
+///   dependency's dev edges are never linked) holds only [`PLUGIN_REACHABLE`]. A reached crate that is not a
+///   workspace package fails closed.
+fn check_plugin_purity(ws: &Workspace, p: &Pkg) -> Findings {
+    let mut f = Findings::default();
+    let internal = |d: &crate::workspace::Dep| d.first_party || d.name.starts_with("nv-stx");
+    let mut todo = Vec::new();
+    for d in p.deps.iter().filter(|d| internal(d)) {
+        if PLUGIN_DIRECT.contains(&d.name.as_str()) && d.first_party {
+            todo.push(d.name.clone());
+        } else {
+            f.err(format!(
+                "INV-WS-17: plugin {} depends on {} ({:?} edge); a plugin names only nv-stx-plugin-sdk and \
+                 nv-stx-plugin-sdk-macros, by path",
+                p.name, d.name, d.kind
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(q) = ws.pkgs.get(&n) else {
+            f.err(format!(
+                "INV-WS-17: plugin {} reaches {n}, which is not a workspace package, so its graph cannot be checked",
+                p.name
+            ));
+            continue;
+        };
+        for d in q
+            .deps
+            .iter()
+            .filter(|d| d.kind != DepKind::Dev && internal(d))
+        {
+            if PLUGIN_REACHABLE.contains(&d.name.as_str()) && d.first_party {
+                todo.push(d.name.clone());
+            } else {
+                f.err(format!(
+                    "INV-WS-17: plugin {} reaches {} through {n} ({:?} edge); the SDK depends on no internal crate",
+                    p.name, d.name, d.kind
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// One `include!` or `#[path]` site of a source file (SEAM-01 0.43, follow-up G).
@@ -1700,12 +1764,29 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
+/// The services that may forward it, each only from a feature whose closure reaches its bed feature (`dev-worker`):
+/// nv-stx-storage (WP-D1-07 task 2 t2b) and nv-stx-lb (S2.7, its put.admit gate; SEAM-16 OD-EXT-04 (a)).
+const LOCAL_LAUNCH_BED_HOLDERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "bed-config-source"),
+    ("nv-stx-lb", "bed-file-identity"),
+];
+
+/// The bed feature `name` may forward the local-development launch from, if it is a bed holder.
+fn local_launch_bed_feature(name: &str) -> Option<&'static str> {
+    LOCAL_LAUNCH_BED_HOLDERS
+        .iter()
+        .find(|(p, _)| *p == name)
+        .map(|(_, f)| *f)
+}
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. The exceptions
+/// ([`LOCAL_LAUNCH_BED_HOLDERS`]): nv-stx-storage may forward it from a feature whose closure includes
+/// `bed-config-source`, and nv-stx-lb from one whose closure includes `bed-file-identity` (each its `dev-worker`, the
+/// supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1736,10 +1817,35 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
+                let bed_only = local_launch_bed_feature(&p.name).is_some_and(|bed| {
+                    feat != "default" && feat != "generic" && feature_closure(p, feat).contains(bed)
+                });
+                if !bed_only {
+                    f.err(format!(
+                        "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
+                         {LOCAL_LAUNCH_HOLDER} may, and a bed holder ({}) from its bed feature",
+                        p.name,
+                        LOCAL_LAUNCH_BED_HOLDERS
+                            .iter()
+                            .map(|(p, b)| format!("{p}: {b}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    // a bed holder's release sets never reach the forward through another feature
+    for (holder, _) in LOCAL_LAUNCH_BED_HOLDERS {
+        let Some(p) = ws.pkgs.get(*holder) else {
+            continue;
+        };
+        for root in ["default", "generic"] {
+            if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
+            {
                 f.err(format!(
-                    "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                     {LOCAL_LAUNCH_HOLDER} may",
-                    p.name
+                    "SEAM-16 §3.21: {holder}'s `{root}` feature set enables nv-stx-extension/{LOCAL_LAUNCH}; the \
+                     local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -5182,6 +5288,57 @@ pub fn net_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
+/// The metadata catalog's two doors that build a `Catalog` from bytes no signature was checked on (SEAM-03 OD-MD-36
+/// C1, S1.23 P11): `from_verified` (the product door, after `trust::verify_catalog`) and `parse_unsigned` (the bed's).
+pub const CATALOG_DOOR_CONSTRUCTORS: &[(&str, &str)] =
+    &[("Catalog", "from_verified"), ("Catalog", "parse_unsigned")];
+
+/// The packages [`CATALOG_DOOR_CONSTRUCTORS`] exempts: the parser's crate, CP-019 (storage's signed door and the bed
+/// source) and nv-stx-lb (its signed door).
+pub const CATALOG_DOOR_HOLDERS: &[&str] = &[
+    "nv-stx-metadata",
+    "nv-stx-cp-019-tikv-metadata",
+    "nv-stx-lb",
+];
+
+/// SEAM-03 OD-MD-36 C1 (S1.23 P11, nv-stx6's condition): no package outside [`CATALOG_DOOR_HOLDERS`] reaches
+/// [`CATALOG_DOOR_CONSTRUCTORS`], by the routes [`net_only_constructor_violations`] refuses (a path with or without a
+/// call, a qualified path, an `impl … for` the type, a rename of the type, the function on a macro metavariable), so a
+/// product catalog is built only behind the one signature verifier. Every other package loads one through CP-019's
+/// `SignedCatalog`.
+pub fn catalog_door_violations(pkg: &str, src: &str) -> Vec<String> {
+    if CATALOG_DOOR_HOLDERS.contains(&pkg) {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in CATALOG_DOOR_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its catalog doors (SEAM-03 OD-MD-36)"
+                )
+            } else {
+                format!(
+                    "{pkg} calls {ty}::{ctor} ({form}; only {CATALOG_DOOR_HOLDERS:?} may, SEAM-03 OD-MD-36)"
+                )
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its catalog doors are checked by name (SEAM-03 OD-MD-36)"
+            ));
+        }
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; a catalog door could hide behind it (SEAM-03 OD-MD-36)"
+            ));
+        }
+    }
+    v.into_iter().collect()
+}
+
 /// The seal `PeerCred::from_socket_peer` takes (SEAM-12 0.8 §3.19): no package outside [`NET_ONLY_HOLDERS`] may name
 /// it, so a package with a manifest edge to `nv-stx-peer-seal` for the `PeerCred` type (S4c-2b's nv-stx-auth) still
 /// cannot build one.
@@ -5861,6 +6018,9 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
     ("bmc-redfish", &["nv-stx-types"]),
+    // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
+    // name (XO ruling (A) on #1570, 10 November 2026)
+    ("redfish", &["nv-stx-platform"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -6808,6 +6968,96 @@ mod tests {
                 "{fwd}: {f:?}"
             );
         }
+        // WP-D1-07 t2b. PRESERVE: storage forwards it from a bed feature (its closure reaches bed-config-source)
+        let bed_storage = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]);
+            p.features
+                .insert("bed-config-source".into(), vec!["bed-file-identity".into()]);
+            p.features
+                .insert("dev-gate".into(), vec!["bed-config-source".into()]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        let ok = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: the same forward from a storage feature that is not bed only, from `default` or `generic` even when
+        // they name the bed feature, a release set that reaches the bed feature, and the same shape in lb
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            ("default", vec!["dev-gate", "nv-stx-extension/local-launch"]),
+            (
+                "generic",
+                vec!["bed-config-source", "nv-stx-extension?/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_storage(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-storage feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        reach
+            .features
+            .insert("default".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
+            "{f:?}"
+        );
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): lb is a bed holder too, from a feature whose closure reaches bed-file-identity
+        let bed_lb = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("bed-file-identity".into(), vec![]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        // PRESERVE: lb's dev-worker, through bed-file-identity
+        let ok = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: an lb feature that does not reach its bed feature, and lb's `default` naming it
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            (
+                "default",
+                vec!["bed-file-identity", "nv-stx-extension/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_lb(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-lb feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        reach
+            .features
+            .insert("generic".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-lb's `generic` feature set enables"),
+            "{f:?}"
+        );
+        // DENY: a service that is no bed holder, with storage's shape
+        let mut kms = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        kms.name = "nv-stx-kms".into();
+        let f = check_local_launch_confined(&ws(vec![kms]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-kms feature `dev-worker` enables"),
+            "{f:?}"
+        );
         // DENY: nv-stx-extension's own `full` chaining to it
         let mut ext = service_from_manifest(
             "nv-stx-extension",
@@ -6915,23 +7165,95 @@ mod tests {
         }
     }
 
+    /// CT-WS-12 plugin purity (WP-D2-01 §3). DENY: a plugin's normal path edge to nv-stx-kernel, its build edge to
+    /// nv-stx-types, its dev edge to nv-stx-testkit, a registry crate named nv-stx-kernel (not a path), and an SDK
+    /// crate that itself reaches nv-stx-types (the `cargo tree | grep` check). PRESERVE: the SDK's real shape, the
+    /// plugin -> sdk + macros, sdk -> sdk-rt + macros, sdk-rt -> prost, with a dev edge of the SDK left unfollowed.
     #[test]
     fn ct_ws_12_plugin_purity() {
+        let plugin = |deps: &[&str], kind: DepKind| {
+            let mut p = test_pkg("nv-stx-cp-007-validator", meta(Some("process")), deps);
+            for d in &mut p.deps {
+                if !PLUGIN_DIRECT.contains(&d.name.as_str()) {
+                    d.kind = kind;
+                }
+            }
+            p
+        };
+        let sdk = |extra: &[&str]| {
+            let mut deps = vec!["nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"];
+            deps.extend_from_slice(extra);
+            test_pkg("nv-stx-plugin-sdk", json!({}), &deps)
+        };
+        let mut rt = test_pkg("nv-stx-plugin-sdk-rt", json!({}), &["prost"]);
+        rt.deps[0].first_party = false;
+        let macros = test_pkg("nv-stx-plugin-sdk-macros", json!({}), &[]);
+        let purity = |pkgs: Vec<Pkg>| {
+            let w = ws(pkgs);
+            check_plugin_purity(&w, &w.pkgs["nv-stx-cp-007-validator"])
+        };
+        let direct = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+        let base = || vec![sdk(&[]), rt.clone(), macros.clone()];
+        // PRESERVE: the real shape passes, and the SDK's own dev edge to an internal crate is not followed
+        let mut sdk_dev = sdk(&["nv-stx-testkit"]);
+        sdk_dev.deps[2].kind = DepKind::Dev;
+        let mut pkgs = vec![sdk_dev, rt.clone(), macros.clone()];
+        pkgs.push(plugin(&direct, DepKind::Normal));
+        let f = purity(pkgs);
+        assert!(f.ok(), "{f:?}");
+        // DENY: each direct kind
+        for (dep, kind) in [
+            ("nv-stx-kernel", DepKind::Normal),
+            ("nv-stx-types", DepKind::Build),
+            ("nv-stx-testkit", DepKind::Dev),
+        ] {
+            let mut pkgs = base();
+            pkgs.push(plugin(&[direct[0], direct[1], dep], kind));
+            let f = purity(pkgs);
+            assert!(
+                f.has(&format!("depends on {dep} ({kind:?} edge)")),
+                "{dep}: {f:?}"
+            );
+        }
+        // DENY: an nv-stx-* name from a registry, not a path, is still refused
+        let mut squat = plugin(&[direct[0], direct[1], "nv-stx-kernel"], DepKind::Normal);
+        squat.deps[2].first_party = false;
+        let mut pkgs = base();
+        pkgs.push(squat);
+        assert!(purity(pkgs).has("depends on nv-stx-kernel"));
+        // DENY: the SDK reaching an internal crate (normal or build edge) taints every plugin
+        for kind in [DepKind::Normal, DepKind::Build] {
+            let mut bad_sdk = sdk(&["nv-stx-types"]);
+            bad_sdk.deps[2].kind = kind;
+            let f = purity(vec![
+                bad_sdk,
+                rt.clone(),
+                macros.clone(),
+                plugin(&direct, DepKind::Normal),
+            ]);
+            assert!(
+                f.has("reaches nv-stx-types through nv-stx-plugin-sdk"),
+                "{f:?}"
+            );
+        }
+        // DENY: a reached crate that is not a workspace package fails closed
+        let f = purity(vec![
+            sdk(&[]),
+            macros.clone(),
+            plugin(&direct, DepKind::Normal),
+        ]);
+        assert!(f.has("reaches nv-stx-plugin-sdk-rt, which is not a workspace package"));
+        // and the rule is wired into check() for every L6 package
         let l = layers();
-        let bad = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-kernel"],
-        )]);
-        let mut f = only_edges(&bad, &l);
-        f.extend(check(&bad, &l));
-        assert!(f.has("nv-stx-kernel"));
-        let good = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-plugin-sdk"],
-        )]);
-        assert!(only_edges(&good, &l).ok());
+        let mut pkgs = base();
+        pkgs.push(plugin(
+            &[direct[0], direct[1], "nv-stx-kernel"],
+            DepKind::Normal,
+        ));
+        assert!(
+            check(&ws(pkgs), &l)
+                .has("INV-WS-17: plugin nv-stx-cp-007-validator depends on nv-stx-kernel")
+        );
     }
 
     #[test]
@@ -8260,6 +8582,50 @@ mod tests {
         }
     }
 
+    /// SEAM-03 OD-MD-36 C1 (S1.23 P11): the catalog's unsigned doors are refused outside nv-stx-metadata, CP-019 and
+    /// nv-stx-lb. DENY: each route in nv-stx-storage, nv-stx-agent and a plugin. PRESERVE: the holders, storage's
+    /// signed door (`SignedCatalog::load_signed`), the accessors, and the names in a comment or a string.
+    #[test]
+    fn catalog_unsigned_doors_refused_outside_their_holders() {
+        let deny = [
+            "let c = Catalog::from_verified(9, &doc, 1, \"prod\", &cluster)?;",
+            "let c = nv_stx_metadata::catalog::Catalog::from_verified(9, &doc, 1, td, &cl);",
+            "let (c, _) = Catalog::parse_unsigned(&bytes, |_| Ok(()))?;",
+            "let f = Catalog::from_verified;",
+            "use nv_stx_metadata::catalog::Catalog as C;\nlet c = C::from_verified(9, &d, 1, td, &cl);",
+            "type C = nv_stx_metadata::catalog::Catalog;",
+            "macro_rules! forge { ($t:ident) => { $t::parse_unsigned(&b, |_| Ok(())) } }",
+        ];
+        for src in deny {
+            for pkg in [
+                "nv-stx-storage",
+                "nv-stx-agent",
+                "nv-stx-cp-001-notifications",
+            ] {
+                let v = catalog_door_violations(pkg, src);
+                assert!(
+                    v.iter().any(|m| m.contains("OD-MD-36")),
+                    "{pkg}: {src}: {v:?}"
+                );
+            }
+            for pkg in CATALOG_DOOR_HOLDERS {
+                assert!(catalog_door_violations(pkg, src).is_empty(), "{pkg}: {src}");
+            }
+        }
+        for src in [
+            "use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, SignedCatalog};\nlet c = Catalog::load_signed(&p, &b, f)?;",
+            "fn rows(c: &Catalog) -> usize { c.pools().len() + c.front_endpoints().len() }",
+            "let g = catalog.generation();",
+            "// Catalog::from_verified is the lb's and CP-019's\nlet s = \"Catalog::parse_unsigned\";",
+            "let v = serde_json::from_slice::<V>(&b)?; let n: u64 = s.parse()?;",
+        ] {
+            assert!(
+                catalog_door_violations("nv-stx-storage", src).is_empty(),
+                "{src}"
+            );
+        }
+    }
+
     /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,
     /// including the lb probe nv-stx2 compiled through feature unification. PRESERVE: the kernel's own call, an
     /// `nv-stx-types` test, the safe accessors and mentions in comments or strings pass.
@@ -8635,16 +9001,112 @@ mod tests {
         assert!(f.has("kernel feature object"));
     }
 
-    /// A temporary package directory with `files` written (path relative to it, text).
-    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-23-g-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    /// A temporary package directory with `files` written (path relative to it, text). The package is `pkg/` inside a
+    /// directory of this run's own, so its parent (where a test puts an out-of-package target such as `elsewhere.rs`)
+    /// is private to the run: never the shared temp root, where another lane's run on the same builder could write or
+    /// delete the same name mid-test.
+    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> PkgDir {
+        let root = RunDir::new(&format!("nvstx-ct-ws-23-g-{tag}"));
+        let path = root.0.join("pkg");
         for (rel, text) in files {
-            let p = d.join(rel);
+            let p = path.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
         }
-        d
+        PkgDir { _root: root, path }
+    }
+
+    /// A directory this run created (`create_dir`, which fails on an existing path, so it is never another run's) and
+    /// the only path it ever removes: on drop, its own stored path, never one derived from a parent.
+    struct RunDir(PathBuf);
+
+    /// The suffix counter of [`RunDir::new`] (one per process).
+    static RUN_DIR_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    impl RunDir {
+        /// A fresh directory under the temp root. A leftover of an earlier process with the same pid (pid wrap on a
+        /// long-lived builder /tmp) is never adopted or removed: the next suffix is tried, up to 64 times, then it fails.
+        fn new(prefix: &str) -> RunDir {
+            for _ in 0..64 {
+                let n = RUN_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return RunDir(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
+            panic!(
+                "no free {prefix}-{}-<n> under the temp root in 64 tries",
+                std::process::id()
+            )
+        }
+
+        fn create(p: PathBuf) -> RunDir {
+            std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            RunDir(p)
+        }
+    }
+
+    impl Drop for RunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A `pkg_dir` package: `pkg/` inside its own `RunDir`, removed with it.
+    struct PkgDir {
+        _root: RunDir,
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for PkgDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl PkgDir {
+        /// The package path for a caller that keeps it past this value (stored in a `Pkg`): the run directory is then
+        /// left in place (still private to the run, never the temp root), as these callers did before.
+        fn keep(self) -> PathBuf {
+            std::mem::ManuallyDrop::new(self).path.clone()
+        }
+    }
+
+    impl AsRef<Path> for PkgDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// A leftover directory with the next suffix (an earlier process with the same pid) is skipped, neither adopted
+    /// nor removed, and `new` still returns a fresh directory (review M1 of #1904).
+    #[test]
+    fn ct_ws_23_run_dir_skips_a_leftover_name() {
+        let prefix = "nvstx-ct-ws-23-g-wrap";
+        let next = RUN_DIR_N.load(std::sync::atomic::Ordering::Relaxed);
+        // the leftovers are this test's own directories (create, never adopt), removed by their own drop
+        let leftovers: Vec<RunDir> = (next..next + 4)
+            .map(|n| {
+                RunDir::create(
+                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+                )
+            })
+            .collect();
+        let fresh = RunDir::new(prefix);
+        assert!(fresh.0.is_dir());
+        assert!(leftovers.iter().all(|l| l.0 != fresh.0 && l.0.is_dir()));
+    }
+
+    /// DENY: a `RunDir` never adopts an existing directory, the shared temp root included: creating one there panics
+    /// before a `RunDir` exists, so nothing is owned and nothing is removed.
+    #[test]
+    #[should_panic(expected = "File exists")]
+    fn ct_ws_23_run_dir_never_adopts_an_existing_directory() {
+        // ManuallyDrop: even if creation ever succeeded, this RunDir must never drop and remove the temp root
+        let _never_dropped = std::mem::ManuallyDrop::new(RunDir::create(std::env::temp_dir()));
     }
 
     /// What `check-layers` reports for `entry` of a package at `dir` (SEAM-01 0.43): the follow refusals plus the
@@ -8726,8 +9188,37 @@ mod tests {
             let e = scan_with_includes(&d, entry, true);
             assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
         }
-        let _ = std::fs::remove_file(&elsewhere);
-        let _ = std::fs::remove_dir_all(&d);
+        // `d`'s RunDir removes the package and `elsewhere.rs` with it on drop
+    }
+
+    /// The out-of-package target of CT-WS-23 is private to the run. Two lanes' runs share one builder and one temp
+    /// root, and the target once sat at `<temp root>/elsewhere.rs`, where another run's cleanup deleted it mid-test
+    /// (the refusal then read "names no readable file"). Deleting that shared name, as another run does, must leave
+    /// this run's target and its "reaches outside the package" refusal untouched.
+    #[test]
+    fn ct_ws_23_out_of_package_target_is_private_to_the_run() {
+        let d = pkg_dir(
+            "private",
+            &[(
+                "src/outside.rs",
+                "#[path = \"../../elsewhere.rs\"]\nmod m;\n",
+            )],
+        );
+        let parent = d.parent().unwrap();
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "the package's parent is the shared temp root"
+        );
+        let elsewhere = parent.join("elsewhere.rs");
+        // never the shared name another lane's run writes and deletes (this test touches nothing outside its RunDir)
+        assert_ne!(elsewhere, std::env::temp_dir().join("elsewhere.rs"));
+        std::fs::write(&elsewhere, "fn clean() {}\n").unwrap();
+        let e = scan_with_includes(&d, "src/outside.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:?}"
+        );
     }
 
     /// PRESERVE: a clean included file, an out-of-package `#[path]` from test code, `include_str!` of text naming the
@@ -10801,7 +11292,7 @@ mod tests {
                 walked.push((rel, text));
             }
         }
-        (d, walked)
+        (d.keep(), walked)
     }
 
     /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
@@ -11346,7 +11837,7 @@ mod tests {
     /// (`test_pkg` has no source directory; plan-check L5).
     fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
         let mut p = test_pkg(name, meta(None), &[]);
-        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files).keep();
         p
     }
 
@@ -11824,7 +12315,7 @@ mod tests {
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
         );
-        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]).keep();
         let topology = src_pkg(
             "nv-stx-topology",
             "p-topology",
@@ -11851,6 +12342,15 @@ mod tests {
                 "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
             )],
         );
+        // the SEAM-26 §3.11 api.kind wire value, in its one listed package (a serde rename; the identifier is clean)
+        let platform = src_pkg(
+            "nv-stx-platform",
+            "p-platform",
+            &[(
+                "src/descriptor.rs",
+                "pub enum ApiKind {\n    Rest,\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11871,7 +12371,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format, types,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types, platform,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11884,6 +12384,7 @@ mod tests {
             "nv-stx-kms-proto",
             "nv-stx-verifier",
             "nv-stx-topology",
+            "nv-stx-platform",
         ] {
             assert!(scan.scope.contains(p), "{p}");
         }
@@ -12029,7 +12530,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 6);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -12072,6 +12573,16 @@ mod tests {
                 )],
             )
         };
+        let platform = || {
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform",
+                &[(
+                    "src/descriptor.rs",
+                    "pub enum ApiKind {\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -12085,6 +12596,7 @@ mod tests {
             identity("s-identity", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -12093,6 +12605,7 @@ mod tests {
             identity("s-identity2", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(in_test),
         ]);
         assert!(
@@ -12104,6 +12617,7 @@ mod tests {
             identity("s-agent", "nv-stx-agent"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -12126,6 +12640,7 @@ mod tests {
                     "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
                 )],
             ),
+            platform(),
             verifier(product),
         ]);
         assert!(
@@ -12133,6 +12648,55 @@ mod tests {
             "{f:?}"
         );
         assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
+        // DENY (XO ruling (A) on #1570): "redfish" is allowed in nv-stx-platform only. With nv-stx-platform's own site
+        // present (the entry satisfied), the same literal in another core package is still refused, and so is the
+        // `Redfish` identifier, in nv-stx-platform itself too (the allowance covers the literal, never an identifier)
+        let f = run(vec![
+            identity("s-identity4", "nv-stx-identity"),
+            kms(),
+            types(),
+            platform(),
+            src_pkg(
+                "nv-stx-agent",
+                "s-agent-redfish",
+                &[("src/lib.rs", "pub const KIND: &str = \"redfish\";\n")],
+            ),
+            src_pkg(
+                "nv-stx-net",
+                "s-net-redfish",
+                &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        assert!(
+            !f.has("allowed literal \"redfish\" matches no product site"),
+            "{f:?}"
+        );
+        let f = run(vec![
+            identity("s-identity5", "nv-stx-identity"),
+            kms(),
+            types(),
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform-ident",
+                &[("src/descriptor.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-platform: src/descriptor.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        // and with the literal only outside nv-stx-platform, the entry is stale
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"redfish\" matches no product site of [\"nv-stx-platform\"]"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -12480,7 +13044,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 5, "the committed allowlist");
+        assert_eq!(listed.len(), 6, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(

@@ -1,0 +1,43 @@
+{
+  "schema": "nv-stx.platform.integration-descriptor/1",
+  "required_features": [],
+  "integration": "nvi-06-dts",
+  "nvi_area": 6,
+  "families": ["nv-stx.telemetry.v1"],
+  "product": { "vendor": "fixture vendor", "name": "fixture telemetry service", "component": "fixture-exporter" },
+  "artifact": {
+    "kind": "container",
+    "version": "fixture-1.0",
+    "immutable_ref": { "kind": "digest", "value": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+    "license": { "spdx": "LicenseRef-fixture", "redistribution": "unknown" }
+  },
+  "availability": { "status": "ga", "source_ref": "fixture: no vendor fact is stated by this file", "source_date": "2026-11-08" },
+  "api": {
+    "kind": "prometheus",
+    "schema_version": "fixture-1",
+    "schema_digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "discovery": "configured"
+  },
+  "platforms": [
+    {
+      "bf_generation": "bf3",
+      "sku": "fixture-sku",
+      "mode": "dpu",
+      "bsp": "fixture-bsp",
+      "kernel": "fixture-kernel",
+      "firmware": "fixture-fw",
+      "doca": ">=3.0,<4",
+      "deployment": { "kind": "standalone" },
+      "status": "unknown"
+    }
+  ],
+  "placement": "bluefield_resident",
+  "deployment": "standalone",
+  "privileges": [],
+  "owned_resources": [],
+  "operations": [],
+  "budget": { "status": "proposed" },
+  "coverage": { "cadence": { "declared_ms": 1000 } },
+  "security": { "plaintext_exposure": "none", "confidential_compatibility": "unassessed", "privileged_observer": false },
+  "evidence": []
+}

@@ -81,6 +81,41 @@ fn preserve_a_fresh_project_checks_and_the_extension_reads_back() {
     std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
 }
 
+/// WP-D2-01 task 2: the checked-in first-party CP-007 validator, a member of the nested `plugins/` workspace, checks
+/// with its workspace's lockfile and toolchain pin, and its extension reads back with both template hooks.
+#[test]
+fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
+    let p = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/cp-007-validator"
+    ));
+    assert!(
+        p.join("nv-stx-plugin.toml").is_file(),
+        "harness: {} has no nv-stx-plugin.toml (NO DATA)",
+        p.display()
+    );
+    let had_target = p.join("target").exists();
+    let (code, out, err) = check(p);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let ext = nv_stx_package::extension::manifest::ExtensionManifest::from_value(&v["extension"])
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(ext.privileges()).unwrap(),
+        v["privileges"]
+    );
+    let text = v["extension"].to_string();
+    assert!(
+        text.contains("\"put.admit\"") && text.contains("\"head.admit\""),
+        "{text}"
+    );
+    assert_eq!(
+        p.join("target").exists(),
+        had_target,
+        "--check writes nothing"
+    );
+}
+
 #[test]
 fn deny_an_unknown_author_manifest_key_exits_2() {
     let p = scaffold("typo");
