@@ -2,7 +2,7 @@
 //! [`stand_ins`] turns `[metadata] catalog` ([`CatalogConfig`]) into CP-019's [`ProductStandIns`]:
 //! - no catalog configured is [`ProductStandIns::None`], exactly CP-019's `NoStandIns`: the adapter answers
 //!   `MD_VALUE_MALFORMED` before any snapshot;
-//! - a catalog CP-019's [`Catalog::load_signed`] refuses (another root or pin, another trust domain or cluster, a
+//! - a catalog CP-019's [`SignedCatalog::load_signed`] refuses (another root or pin, another trust domain or cluster, a
 //!   generation below the floor, a missing, oversized or malformed file) is `None` too, logged once at error with its
 //!   rule, with no fallback to another source and nothing served partly;
 //! - an accepted catalog is [`ProductStandIns::Catalog`].
@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, ProductStandIns, SourceError};
+use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, ProductStandIns, SignedCatalog, SourceError};
 use nv_stx_identity::trust::VerifiedTrustBundle;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;

@@ -1539,6 +1539,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             disabled: false,
         },
         runtime_dir: PathBuf::from("/run/nvstx-bed"),
+        placement: None,
         storage_rpc_rel: crate::config::storage_socket(crate::config::STORAGE_RPC)
             .expect("registry row 0x0021"),
         storage_payload_rel: crate::config::storage_socket(crate::config::STORAGE_PAYLOAD)
