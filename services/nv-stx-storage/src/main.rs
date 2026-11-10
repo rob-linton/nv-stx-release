@@ -10,13 +10,23 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "bed-file-identity")]
+// P3a of the product data path: built in every build. A product build checks the product identity (`[identity.store]`)
+// at start (P9, `product_start`) but starts no acceptor yet (P3b): it keeps D9-1a's accept-and-close
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no acceptor until P3b")
+)]
 mod acceptor;
+// S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
+mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
 mod config;
 mod engines;
+// P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
+#[cfg(feature = "first-tenant")]
+mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
@@ -24,9 +34,9 @@ mod meta_host;
 mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
-// D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
-// source), unit-tested in every build that links CP-014
-#[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
+// D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
+// pool rows are the bed's registration source, the P6 catalog's (a stub that refuses until q88) the product's
+#[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
 // session passes it from E4, the production session peer arrives with D9-4, and an admitted Dispatch has no engine
@@ -37,6 +47,10 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
+// wired with the extension host's worker pool, unit-tested here
+#[allow(dead_code, reason = "wired with the worker pool")]
+mod workers;
 
 use std::process::ExitCode;
 

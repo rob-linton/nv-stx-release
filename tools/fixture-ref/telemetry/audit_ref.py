@@ -507,6 +507,10 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name in ("mgt_account_created", "mgt_account_disabled"):
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(m.get("role_set", 0) in (1, 2, 3), "details.role_set")
     elif name == "tel_audit_refusal_ceiling_reached":
         need(m.get("ceiling", 0) >= 1, "details.ceiling")
     elif name == "tel_audit_reserve_tier_changed":
@@ -518,6 +522,15 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        code = m.get("code", "")
+        if name == "ext_installation_failed":
+            need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None, "details.code")
+        else:
+            need(code == "", "details.code")
     elif name == "con_binding_requested":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -684,11 +697,24 @@ K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused 
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
+# S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
+# 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
+K_ACCOUNT_CREATED, K_ACCOUNT_DISABLED = 0x0007000D, 0x0007000E
+SYSTEM_ACCOUNTS_CREATE, SYSTEM_ACCOUNTS_DISABLE = 39, 40
+# role_set bit 0 = node.operator, bit 1 = node.read-only (SEAM-18 §3.5: no repeated field)
+ROLE_OPERATOR, ROLE_READ_ONLY = 1, 2
+ACCOUNT = bytes.fromhex("70720000000000000000000000000017")
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
+# POST /v1/system/plugin-installations (SEAM-18 owner ruling; SEAM-16's ExtInstallationChange): the J1 records of the
+# Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
+K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
+PLUGIN_INSTALLATIONS_CREATE = 25
+INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
+ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
@@ -866,6 +892,25 @@ def goldens():
                   outcome=outcome, request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
         g[name] = ev
+    # a plugin installation's activation states, by the agent in the batch of its 0x8032 InstallationRecord; the
+    # node.admin principal as the actor, the installation as the target, RuntimeObserved, ExtInstallationChange
+    for n, kind, name, member, outcome, code in (
+            (62, K_INST_ACTIVATING, "kind-ext-installation-activating", "ext_installation_activating",
+             {"succeeded": {}}, ""),
+            (63, K_INST_ACTIVATED, "kind-ext-installation-activated", "ext_installation_activated",
+             {"succeeded": {}}, ""),
+            (64, K_INST_FAILED, "kind-ext-installation-failed", "ext_installation_failed",
+             {"failed": {"error_code": "DEP_HELPER_REFUSED"}}, "DEP_HELPER_REFUSED")):
+        ev = base(n, kind)
+        change = {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2}
+        if code:
+            change["code"] = code
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+                  action=PLUGIN_INSTALLATIONS_CREATE, outcome=outcome, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation",
+                          "resource_id": INSTALLATION},
+                  details={member: change})
+        g[name] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -989,6 +1034,24 @@ def goldens():
         "common": common("local.trust.reprovision", origin=3), "from_generation": 5, "to_generation": 7,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release", "unreadable_skipped": 1}}
     g["kind-mgt-trust-reprovisioned"] = ev
+    # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
+    # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
+    # details, never its login, password or verifier
+    ev = base(48, K_ACCOUNT_CREATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_created": {
+        "common": common("system.accounts.create", origin=1), "principal_id": ACCOUNT,
+        "role_set": ROLE_OPERATOR | ROLE_READ_ONLY}}
+    g["kind-mgt-account-created"] = ev
+    ev = base(49, K_ACCOUNT_DISABLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_DISABLE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_disabled": {
+        "common": common("system.accounts.disable", origin=1), "principal_id": ACCOUNT, "role_set": ROLE_READ_ONLY}}
+    g["kind-mgt-account-disabled"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -1214,6 +1277,9 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
+    mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
+           lambda e: e["details"]["mgt_account_created"].update(role_set=4))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
@@ -1230,6 +1296,21 @@ def refusals(g):
            lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    act, fail = "kind-ext-installation-activating", "kind-ext-installation-failed"
+    mutate("refuse-installation-instance-empty", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance=""))
+    mutate("refuse-installation-instance-uppercase", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance="CP-023"))
+    mutate("refuse-installation-artifact-31", act, "Invalid(details.artifact)",
+           lambda e: e["details"]["ext_installation_activating"].update(artifact=ARTIFACT[:31]))
+    mutate("refuse-installation-generation-zero", act, "Invalid(details.generation)",
+           lambda e: e["details"]["ext_installation_activating"].update(generation=0))
+    mutate("refuse-installation-code-on-activating", act, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
+    mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].pop("code"))
+    mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].update(code="dep_helper_refused"))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
