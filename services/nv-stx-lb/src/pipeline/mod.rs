@@ -85,7 +85,15 @@ pub(crate) mod double;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clock::{BedClock, BoottimeClock};
+#[cfg_attr(
+    not(test),
+    allow(
+        unused_imports,
+        reason = "the product front end constructs it (nv-stx7's lb ungating on #1759); the tests do now"
+    )
+)]
+pub(crate) use clock::SyncedClock;
+pub(crate) use clock::{BedClock, BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
@@ -222,7 +230,7 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bed's endpoint view (D5).
     pub(crate) endpoints: EndpointDirectory,
     /// The qualified-time producer (D6); `None`: no producer, every request 503.
-    pub(crate) clock: Option<BedClock>,
+    pub(crate) clock: Option<HeadClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
@@ -267,6 +275,10 @@ pub(crate) struct Probe {
     pub(crate) facts_missing: std::sync::atomic::AtomicUsize,
     /// `from_s3` built an authority.
     pub(crate) authorities: std::sync::atomic::AtomicUsize,
+    /// DeleteObjects entries in flight now, and the most at once (#1855: a serial handler peaks at 1).
+    pub(crate) entries_live: std::sync::atomic::AtomicUsize,
+    /// See `entries_live`.
+    pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -819,7 +831,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
-        let Some(now) = self.clock.as_ref().and_then(BedClock::now) else {
+        let Some(now) = self.clock.as_ref().and_then(HeadClock::now) else {
             return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
         };
         if let Err(e) = self.adapter.precheck_time(&p, &now) {

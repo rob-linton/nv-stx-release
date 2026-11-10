@@ -593,6 +593,16 @@ impl Identity {
         clock: Clock,
         clock_label: &'static str,
     ) -> Result<Self, IdentityRefused> {
+        Self::load_product_with_source(store, clock, clock_label).map(|(ident, _)| ident)
+    }
+
+    /// [`Identity::load_product`], also returning the verified `ServiceIdentity` it was built from (P9: the secret rings
+    /// install against it, and the bootstrap statement verifies under its bundle).
+    pub(crate) fn load_product_with_source(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+    ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
         let (now_ms, _) = clock();
         let src = ServiceIdentitySource {
             root_spki_sha256: store.root_spki_sha256,
@@ -655,7 +665,7 @@ impl Identity {
             clock = clock_label,
             "storage product identity verified at load (refusal-only precheck)"
         );
-        Ok(Self {
+        let ident = Self {
             anchors,
             service_anchors: ServiceAnchors(live(Plane::Svc)),
             meta_anchors: MetaAnchors(live(Plane::Meta)),
@@ -672,7 +682,8 @@ impl Identity {
             service_key_spki_sha256: si.service_key_spki_sha256(),
             feed: None,
             chain,
-        })
+        };
+        Ok((ident, si))
     }
 
     /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with

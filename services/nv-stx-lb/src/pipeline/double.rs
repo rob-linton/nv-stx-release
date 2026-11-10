@@ -167,6 +167,8 @@ pub(crate) struct Double {
     /// (S4.6 slice 3b review H2) The storage serving this double offers no bit 21 `meta.list-versions` (a storage
     /// before slice 3b, which would answer a versions request with a head page).
     pub(crate) no_list_versions: bool,
+    /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
+    pub(crate) not_after_ms: Option<u64>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -453,6 +455,7 @@ impl Double {
             resolved_versions: Mutex::new(Vec::new()),
             list_versions_mode: Mutex::new(Vec::new()),
             no_list_versions: false,
+            not_after_ms: None,
         }
     }
 
@@ -680,7 +683,7 @@ impl Double {
                         actions.clone(),
                     )
                 }),
-            not_after_ms: NOT_AFTER_MS,
+            not_after_ms: self.not_after_ms.unwrap_or(NOT_AFTER_MS),
             // the principal's facts (#719): the double's membership (Active unless a test says otherwise), read at
             // PrincipalMirror generation 1, which ReadPolicyState below answers unless `mirror_generation` moved it
             principal_kind: PrincipalKind::LocalUser,

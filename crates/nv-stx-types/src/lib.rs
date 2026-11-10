@@ -42,6 +42,7 @@ pub mod guard;
 pub mod handle;
 pub mod id;
 pub mod io_capability;
+pub mod lifecycle;
 pub mod name;
 pub mod platform;
 pub mod principal;
