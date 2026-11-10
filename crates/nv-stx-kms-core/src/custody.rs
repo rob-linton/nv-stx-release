@@ -17,9 +17,10 @@
 //!   provider, and no caller can skip it: the provider methods take a [`CustodyCall`] only this module can make. A
 //!   provider supplies only the [`ProviderSession`] half, and
 //!   [`NamespaceSession::open`] binds it to the scope the KMS asked for, so a provider cannot mislabel a session.
-//! * [`ProviderOperation`] has only the variants this slice implements (`GenerateKek`, `Wrap`, `Unwrap`); the wrap
-//!   context is the typed `WorkingKeyWrapContext` (`NXK1` 0x0302, KEK → working key), not raw context bytes, and
-//!   `GenerateKek` names no NRK parent. Root, working-key, pool-DEK, signing and destroy operations, `health` and the
+//! * [`ProviderOperation`] has only the variants built so far (`GenerateKek`, `GenerateKekUnderRoot`, `Wrap`,
+//!   `Unwrap`); the wrap contexts are typed (`KekWrapContext` `NXK1` 0x0301, NRK → KEK; `WorkingKeyWrapContext`
+//!   0x0302, KEK → working key), not raw context bytes. `GenerateKek` names no NRK parent; `GenerateKekUnderRoot`
+//!   (S4.14 CP-022 slice 2) is lent the NRK's locked slot for the one call and returns the KEK's persistence form. Root, working-key, pool-DEK, signing and destroy operations, `health` and the
 //!   capability fields they need arrive with their slices.
 //! * Sessions are in memory only: encrypted private persistence lands with the store wiring.
 
@@ -33,7 +34,8 @@ pub use nv_stx_types::id::{
 pub use nv_stx_types::scope::NamespaceScope;
 
 pub use crate::hierarchy::{
-    HierarchyError, Id16, KEY_LEN, WorkingKeyWrapContext, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+    HierarchyError, Id16, KEY_LEN, KekWrapContext, WorkingKeyWrapContext, kwp_ctx_v1_unwrap,
+    kwp_ctx_v1_wrap,
 };
 pub use crate::secret_memory::{ArenaError, SecretArena, SecretSlot};
 
@@ -101,6 +103,19 @@ pub enum ProviderOperation<'a> {
         /// The KEK version to create.
         key: KeyRef,
     },
+    /// Generate a KEK as [`ProviderOperation::GenerateKek`] does (it stays in the session) and return its persistence
+    /// form, `kms-kwp-ctx-v1(NRK, KekWrapContext, KEK)` (SEAM-22 §3.4: a software KEK is wrapped under its NRK; S4.14
+    /// CP-022 slice 2). The NRK is read in place from its locked slot and never copied into the session.
+    GenerateKekUnderRoot {
+        /// The KEK version to create.
+        key: KeyRef,
+        /// The namespace's NRK version (the domain record's `nrk`).
+        root: KeyRef,
+        /// The NRK, in the unsealed member's locked slot.
+        nrk: &'a SecretSlot,
+        /// The `NXK1` 0x0301 context; it must bind `key` and `root`'s version.
+        ctx: KekWrapContext,
+    },
     /// Wrap a 32-byte secret under a KEK with `kms-kwp-ctx-v1`.
     Wrap {
         /// The wrapping KEK.
@@ -125,7 +140,8 @@ impl ProviderOperation<'_> {
     /// The `KeyRef` the operation acts on.
     pub const fn key(&self) -> &KeyRef {
         match self {
-            ProviderOperation::GenerateKek { key } => key,
+            ProviderOperation::GenerateKek { key }
+            | ProviderOperation::GenerateKekUnderRoot { key, .. } => key,
             ProviderOperation::Wrap { wrapping, .. }
             | ProviderOperation::Unwrap { wrapping, .. } => wrapping,
         }
@@ -140,6 +156,13 @@ pub enum ProviderResult {
     KekGenerated {
         /// The KEK.
         key: KeyRef,
+    },
+    /// The KEK exists in custody and `blob` is its persistence form under the NRK (not secret).
+    KekWrapped {
+        /// The KEK.
+        key: KeyRef,
+        /// `kms-kwp-ctx-v1(NRK, KekWrapContext, KEK)`.
+        blob: Vec<u8>,
     },
     /// The wrapped bytes.
     Wrapped {
@@ -161,7 +184,7 @@ impl ProviderResult {
     /// The `KeyRef` the result was produced for.
     pub const fn key(&self) -> &KeyRef {
         match self {
-            ProviderResult::KekGenerated { key } => key,
+            ProviderResult::KekGenerated { key } | ProviderResult::KekWrapped { key, .. } => key,
             ProviderResult::Wrapped { wrapping, .. }
             | ProviderResult::Unwrapped { wrapping, .. } => wrapping,
         }
@@ -171,6 +194,10 @@ impl ProviderResult {
         matches!(
             (self, op),
             (ProviderResult::KekGenerated { .. }, OpKind::GenerateKek)
+                | (
+                    ProviderResult::KekWrapped { .. },
+                    OpKind::GenerateKekUnderRoot
+                )
                 | (ProviderResult::Wrapped { .. }, OpKind::Wrap)
                 | (ProviderResult::Unwrapped { .. }, OpKind::Unwrap)
         )
@@ -180,6 +207,7 @@ impl ProviderResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
     GenerateKek,
+    GenerateKekUnderRoot,
     Wrap,
     Unwrap,
 }
@@ -373,6 +401,7 @@ impl NamespaceSession {
         let expected = *op.key();
         let kind = match op {
             ProviderOperation::GenerateKek { .. } => OpKind::GenerateKek,
+            ProviderOperation::GenerateKekUnderRoot { .. } => OpKind::GenerateKekUnderRoot,
             ProviderOperation::Wrap { .. } => OpKind::Wrap,
             ProviderOperation::Unwrap { .. } => OpKind::Unwrap,
         };
@@ -398,8 +427,43 @@ fn check_operation(scope: &NamespaceScope, op: &ProviderOperation<'_>) -> Result
     }
     match op {
         ProviderOperation::GenerateKek { .. } => Ok(()),
+        ProviderOperation::GenerateKekUnderRoot { key, root, ctx, .. } => {
+            kek_context_binds(scope, key, root, ctx)
+        }
         ProviderOperation::Wrap { wrapping, ctx, .. }
         | ProviderOperation::Unwrap { wrapping, ctx, .. } => context_binds(scope, wrapping, ctx),
+    }
+}
+
+/// A KEK's wrap context binds exactly the KEK's `KeyRef` and the NRK version, and the NRK is of the same namespace
+/// and authority (SEAM-22 INV-KMS-04: a KEK is bound to one namespace, domain and purpose).
+fn kek_context_binds(
+    scope: &NamespaceScope,
+    key: &KeyRef,
+    root: &KeyRef,
+    ctx: &KekWrapContext,
+) -> Result<(), CustodyError> {
+    if root.domain().scope() != scope
+        || ctx.tenant_id.0 != *scope.tenant.as_bytes()
+        || ctx.namespace_id.0 != *scope.namespace.as_bytes()
+    {
+        return Err(CustodyError::NamespaceMismatch);
+    }
+    let domain = key.domain();
+    let sd = domain
+        .security_domain()
+        .map_or(Id16::ZERO, |d| Id16(*d.as_bytes()));
+    let binds = root.authority() == key.authority()
+        && ctx.authority_id.0 == *key.authority().as_bytes()
+        && ctx.security_domain_id == sd
+        && ctx.purpose == domain.purpose().code()
+        && ctx.kek_key_id.0 == *key.key_id().as_bytes()
+        && ctx.kek_version == key.version().get()
+        && ctx.nrk_version == root.version().get();
+    if binds {
+        Ok(())
+    } else {
+        Err(CustodyError::ContextMismatch)
     }
 }
 
@@ -498,6 +562,10 @@ mod tests {
                 ProviderOperation::GenerateKek { .. } => {
                     ProviderResult::KekGenerated { key: self.answer }
                 }
+                ProviderOperation::GenerateKekUnderRoot { .. } => ProviderResult::KekWrapped {
+                    key: self.answer,
+                    blob: vec![0; 40],
+                },
                 ProviderOperation::Wrap { .. } => ProviderResult::Wrapped {
                     wrapping: self.answer,
                     blob: vec![0; 40],
