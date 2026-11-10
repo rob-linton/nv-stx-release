@@ -620,6 +620,7 @@ impl Flat {
                     f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
                     f.e(&format!("{p}prior_state"), x.prior_state);
                     f.u(&format!("{p}revocation_floor"), x.revocation_floor);
+                    f.e(&format!("{p}mode"), x.mode);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

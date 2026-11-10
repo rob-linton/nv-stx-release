@@ -1290,6 +1290,9 @@ pub struct ExtInstallationRevoked {
     /// The node-scope revocation floor the record holds (key 7), at least 1.
     #[prost(uint64, tag = "4")]
     pub revocation_floor: u64,
+    /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
+    #[prost(enumeration = "ExtTeardownMode", tag = "5")]
+    pub mode: i32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

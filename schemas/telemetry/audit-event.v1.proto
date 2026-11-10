@@ -665,6 +665,7 @@ message ExtInstallationRevoked {
   bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
   InstallStateCode prior_state = 3;             // the effective state read in the revoking transaction (ACTIVE)
   uint64 revocation_floor = 4;                  // >= 1: the node-scope floor the record holds, never lowered
+  ExtTeardownMode mode = 5;                     // DRAIN or CANCEL, as asked for (recorded only: no stop path yet)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

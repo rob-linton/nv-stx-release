@@ -368,8 +368,9 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADM
 # plugin_installation operation (A1, J1; no answer before the batch is durable, INV-TEL-02). `action` 77 =
 # `system.plugin_installations.revoke`; the actor is the caller (the node.admin principal, or a binding's console
 # delegate); the target is the installation (resource_kind "plugin_installation", resource_id its 16-byte ID); claim
-# class RuntimeObserved. Details: the installation ID, the artifact digest, the prior effective state and the revocation
-# floor the record holds (key 7); nothing else. A refused revoke (409 or 404) writes no event.
+# class RuntimeObserved. Details: the installation ID, the artifact digest, the prior effective state, the revocation
+# floor the record holds (key 7) and the mode asked for (drain or cancel); nothing else: the request's free-text reason
+# stays in the record (key 25), never in the audit stream. A refused revoke (4xx) writes no event.
 [[kind]]
 code           = 0x0008000B
 name           = "ext.installation.revoked"

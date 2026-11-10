@@ -847,7 +847,8 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
 }
 
 /// `ExtInstallationRevoked` (the revoke writer): a 16-byte installation ID that is not all-zero, a 32-byte digest, a
-/// prior state of `Active` (the only revocable state) and a revocation floor of at least 1. Nothing else.
+/// prior state of `Active` (the only revocable state), a revocation floor of at least 1 and a mode of `Drain` or
+/// `Cancel`. Nothing else.
 fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), AuditCodecError> {
     ensure(id16(&r.installation_id), "details.installation_id")?;
     ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
@@ -858,7 +859,14 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
         ),
         "details.prior_state",
     )?;
-    ensure(r.revocation_floor >= 1, "details.revocation_floor")
+    ensure(r.revocation_floor >= 1, "details.revocation_floor")?;
+    ensure(
+        matches!(
+            proto::ExtTeardownMode::try_from(r.mode),
+            Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
+        ),
+        "details.mode",
+    )
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
