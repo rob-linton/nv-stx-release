@@ -82,9 +82,10 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020", "authn-reference"]
 /// same order (interim, S1.7; replaced by the system installation record). The one table the admitted-release reader
 /// (`nv-stx-helper`'s `release.rs`, the agent's `mgmt::providers`) and the helper's `ActivateGeneration` both read,
 /// so the writer links exactly the entrypoint the reader admits.
-pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 2] = [
+pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 3] = [
     ("cp-023", "nv-stx-cp-023-admin"),
     ("cp-020", "nv-stx-cp-020-rack-telemetry"),
+    ("authn-reference", "nv-stx-authn-reference"),
 ];
 
 /// The entrypoint [`INTERIM_PROVIDER_ENTRYPOINTS`] lists for exactly `instance`, or `None`.

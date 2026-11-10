@@ -187,7 +187,10 @@ fn a_never_entered_card_starts_its_hosted_provider_under_epoch_1() {
                 op,
                 expected_release,
                 instance_token,
-            } = &r.action;
+            } = &r.action
+            else {
+                panic!("not a unit_control request: {:?}", r.action);
+            };
             assert!(instance_token.is_none());
             assert_eq!(r.node_id, NodeId::from_bytes(NODE).unwrap());
             (
@@ -308,7 +311,9 @@ fn no_answer_within_the_wait_ends_the_pass_with_one_request_queued() {
         &std::fs::read(b.0.join("run/helper/queue").join(&queued[0])).unwrap(),
     )
     .unwrap();
-    let HelperAction::UnitControl { unit, op, .. } = &req.action;
+    let HelperAction::UnitControl { unit, op, .. } = &req.action else {
+        panic!("not a unit_control request: {:?}", req.action);
+    };
     assert_eq!(
         (unit.as_str(), op.as_str()),
         ("nv-stx-provider@cp-023.socket", "start")
