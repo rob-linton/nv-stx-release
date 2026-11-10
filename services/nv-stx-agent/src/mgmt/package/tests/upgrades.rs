@@ -1168,3 +1168,29 @@ fn the_upgrade_records_over_the_channel_name_the_console_delegate() {
         assert_eq!(origin, MgtOrigin::ConsoleChannel as i32);
     }
 }
+
+/// SEAM-20 INV-ERR-13: a journal I/O error during a plan or start may have left the batch durable, so it is answered
+/// `ERR_OUTCOME_UNKNOWN`, never a definite failure a retry would repeat; a refusal before any write stays definite, and
+/// a full audit reserve on an audited request is `TEL_AUDIT_RESERVE_FULL` (review MED-1, XO 10 November 2026).
+#[test]
+fn a_journal_io_error_on_plan_or_start_is_outcome_unknown() {
+    use crate::journal::store::PersistError;
+    use nv_stx_errors::tel;
+    let io = || PersistError::Io(std::io::Error::other("sync failed"));
+    for audited in [true, false] {
+        assert_eq!(
+            upgrade_persist_refusal(&io(), audited),
+            CoreUpdateRefusal::Code(err::ERR_OUTCOME_UNKNOWN),
+            "audited {audited}"
+        );
+        assert_eq!(
+            upgrade_persist_refusal(&PersistError::Budget, audited),
+            CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED),
+            "audited {audited}"
+        );
+    }
+    assert_eq!(
+        upgrade_persist_refusal(&PersistError::AuditReserveFull, true),
+        CoreUpdateRefusal::Code(tel::TEL_AUDIT_RESERVE_FULL)
+    );
+}

@@ -402,6 +402,11 @@ fn upgrade_persist_refusal(
     if audited && matches!(e, PersistError::AuditReserveFull) {
         return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
     }
+    // SEAM-20 INV-ERR-13: a failed write or sync may have left the batch durable, so the answer is unknown, never a
+    // definite failure (a retry would otherwise plan or start twice); the trust and upload paths answer the same
+    if matches!(e, PersistError::Io(_)) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
     CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED)
 }
 
