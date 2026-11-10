@@ -76,6 +76,11 @@ serde_json = { workspace = true }
 name = "crypto-probe"
 test = true
 
+# crypto-bench carries the SEAM-15 OD-KEY-11 known-answer and case tests (S0.19); `test = true` for the same reason.
+[[example]]
+name = "crypto-bench"
+test = true
+
 # SEAM-13 §3.15a (0.22): the bed's admission fixtures (test tooling for the D36 loopback bed; never packaged). Its own
 # tests run under `cargo test --all-features`.
 [[example]]
