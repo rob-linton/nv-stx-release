@@ -1,0 +1,12 @@
+//! Telemetry export (SEAM-18 §3.11, §3.29 "Sink configuration", §3.32): pure mappings and configuration-time types
+//! for the CP-006 export sinks. No I/O, no connection: the callers own sockets, routes and scheduling, and the
+//! exporter, its spool and its reconnects belong to CP-006 (WP-D3-22 tasks 1, 2 and 4).
+//!
+//! - [`prometheus`]: one scope's descriptors and samples → text exposition format 0.0.4 (owner ruling S422-R6;
+//!   CP-006's published Prometheus mapping, CPD §3 L127).
+//! - [`stage`]: the §3.12.1 stage meters as samples of the registered `nvstx_io_stage_*` rows.
+//! - [`sink`]: the sink-document types and the configuration-time audit-sink gate.
+
+pub mod prometheus;
+pub mod sink;
+pub mod stage;

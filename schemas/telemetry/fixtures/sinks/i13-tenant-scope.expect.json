@@ -1,0 +1,1 @@
+{"scope":"tenant","outcome":"refused","code":"MGT_FIELD_INVALID","path":"scope","basis":"S6: one sink, one scope (SEAM-18 §3.29 S/ or N/observability/config); only System and Namespace routes configure sinks"}

@@ -21,6 +21,7 @@ pub mod devmode;
 pub mod devmode_record;
 pub mod effective;
 pub mod helper;
+pub mod installation_record;
 pub mod ip_accounting;
 pub mod layering;
 pub mod placement;

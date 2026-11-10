@@ -48,6 +48,8 @@ pub(crate) enum StartError {
     Config(String),
     /// A start step failed and a restart would not fix it (a live socket at the path, a bind failure): exit 70.
     Internal(String),
+    /// A condition a restart can clear (the kernel clock not yet synchronised at a product start): exit 75.
+    Temporary(String),
 }
 
 impl StartError {
@@ -55,6 +57,7 @@ impl StartError {
         match self {
             StartError::Config(_) => 78,
             StartError::Internal(_) => 70,
+            StartError::Temporary(_) => nv_stx_runtime::exit::TEMPORARY,
         }
     }
 }
@@ -62,7 +65,9 @@ impl StartError {
 impl core::fmt::Display for StartError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            StartError::Config(s) | StartError::Internal(s) => f.write_str(s),
+            StartError::Config(s) | StartError::Internal(s) | StartError::Temporary(s) => {
+                f.write_str(s)
+            }
         }
     }
 }
@@ -475,10 +480,47 @@ async fn start_and_serve(
         time = %time.status_text(),
         "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
     );
+    // S1.23 P9: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06 OD-LK-25
+    // widened to storage's start-up identity checks), its two secret rings installed and its bootstrap statement
+    // verified, before anything is written; an unsynchronised clock is 75 (restarted until it syncs, XO ruling of 10
+    // November 2026) and any other refusal 78, never on the system clock and never READY
+    let _product = match &cfg.identity_store {
+        None => None,
+        Some(store) => {
+            let p = crate::product_start::check(store, crate::product_start::synced_clock)
+                .map_err(|e| match e {
+                    crate::product_start::Refused::Unsynced(e) => {
+                        tracing::error!(
+                            od = "OD-LK-25",
+                            reason = %e,
+                            "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
+                        );
+                        StartError::Temporary(e)
+                    }
+                    crate::product_start::Refused::Config(e) => {
+                        // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+                        tracing::error!(
+                            rule = "DEP_CONFIG_INVALID",
+                            od = "OD-LK-25",
+                            reason = %e,
+                            "identity.store: the product start was refused; storage is not started"
+                        );
+                        StartError::Config(e)
+                    }
+                })?;
+            tracing::info!(
+                rings = p.rings.len(),
+                bootstrap = p.bootstrap.is_some(),
+                clock = "kernel-synced",
+                "storage: product identity, secret rings and bootstrap statement verified at start (P9)"
+            );
+            Some(p)
+        }
+    };
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let mut ident = crate::acceptor::BedIdentity::load(&cfg.identity)
+    let mut ident = crate::acceptor::Identity::load(&cfg.identity)
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
     #[cfg(feature = "bed-file-identity")]
@@ -500,6 +542,13 @@ async fn start_and_serve(
                 StartError::Internal(format!("META host: {s}"))
             }
         })?;
+    // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
+    // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
+    #[cfg(feature = "bed-config-source")]
+    let bench = crate::exec::bench_ack::reader_only(
+        bench,
+        bed.as_ref().map_or(0, |b| b.source.source().holder_count()),
+    );
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
@@ -589,6 +638,20 @@ async fn start_and_serve(
                         None => host,
                     }
                 }
+                None => host,
+            };
+            // WP-D1-07 task 2 t2b (bed `dev-worker` builds): put.admit on a plugin worker this process starts and
+            // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
+            #[cfg(feature = "dev-worker")]
+            let host = match &cfg.dev_worker {
+                Some(w) => match crate::exec::put_admit::supervised_gate(w) {
+                    Ok(gate) => host.with_gate(gate, w.release_digest, None),
+                    Err(e) => {
+                        rpc.unlink();
+                        payload.file.unlink();
+                        return Err(internal("dev_worker launcher thread", e));
+                    }
+                },
                 None => host,
             };
             Some(Arc::new(host))
@@ -707,7 +770,17 @@ async fn start_and_serve(
         )),
         _ => None,
     };
-    #[cfg(not(feature = "bed-config-source"))]
+    // P7: a product build opens its configured pools against the P6 catalog's rows (a stub that refuses until q88) on
+    // the main runtime: while it stands, every mount is refused before the host is read
+    #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
+    let mut open = {
+        drop(read);
+        Some(crate::pools::product_opening(
+            &cfg.pools,
+            tokio::runtime::Handle::current(),
+        ))
+    };
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]
     let mut open: Option<engines::NoOpen> = {
         drop(read);
         None
