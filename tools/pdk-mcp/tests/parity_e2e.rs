@@ -8,15 +8,23 @@
 //! `tools/call`), with `--nv-stxctl` naming the same built binary and the same HOME/XDG environment. Parity is:
 //! `structuredContent.exit_code` equals the CLI's exit status; `kinds` equals the row of
 //! `schemas/errors/cli-exit-codes.v1.toml` for that code (the file, not the adapter's table, is the oracle) and `kind`
-//! is that row's kind; `isError` equals (exit != 0); on exit 0, `stdout_json` equals the CLI's stdout parsed as JSON;
-//! on a refusal, the problem document's code, status and detail agree. A read is also compared with the console's own
-//! answer to the same request over this test's pinned client (an independent oracle, as nv-stxctl's console_e2e does).
+//! is that row's kind; `isError` equals (exit != 0); the child's JSON sits under `untrusted_stdout_json` beside
+//! `stdout_is_untrusted: true`, and on exit 0 it equals the CLI's stdout parsed as JSON; on a refusal, the problem
+//! document's code, status and detail agree. A read is also compared with the console's own answer to the same request
+//! over this test's pinned client (an independent oracle, as nv-stxctl's console_e2e does).
 //!
 //! - ALLOW `dev_sessions_list` = `console dev sessions list`: exit 0, the same JSON, equal to GET /dev/v1/sessions.
 //! - DENY `dev_sessions_show` of a well-formed unknown `ds_`: the console's concealed 404 both ways.
 //! - DENY `dev_sessions_create` on a card the console never registered: refused both ways, and the console's session
 //!   list is unchanged afterwards.
-//! - DENY `dev_builds_list` and `dev_artifacts_list` on the unknown `ds_`: the same exit and kind both ways.
+//! - DENY every records family's `list` on the unknown `ds_` (`dev_os_actions_list`, `dev_artifacts_list`,
+//!   `dev_bundles_list`, `dev_core_bootstraps_list`, `dev_builds_list`, `dev_runs_list`) and every record `show`
+//!   (`dev_artifacts_show` by digest; `dev_bundles_show`, `dev_core_bootstraps_show`, `dev_builds_show`,
+//!   `dev_runs_show` by seq): the same exit and kind both ways, equal to the console's own answer.
+//!
+//! The record writes (`dev_sessions_stop`, `dev_os_actions_report`, `dev_artifacts_record`, `dev_bundles_create`,
+//! `dev_core_bootstraps_record`, `dev_builds_request`, `dev_builds_cancel`, `dev_runs_submit`, `dev_runs_cancel`) and
+//! the five node-authority tools are not cases here.
 //!
 //! There is no ALLOW write here: a live session needs a registered card whose binding delegates `dev`, which this test
 //! cannot enroll without a card (the real-card half of the parity suite covers it).
@@ -32,12 +40,12 @@
     clippy::arithmetic_side_effects
 )] // an integration-test file; SEAM-01 §3.11
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
@@ -62,6 +70,9 @@ const PROFILE: &str = "e2e";
 const UNKNOWN_DS: &str = "ds_00000000000000000000000001";
 /// A well-formed node ID the console never registered.
 const UNKNOWN_CARD: &str = "nd_00000000000000000000000001";
+/// A well-formed artifact digest no session recorded.
+const UNKNOWN_DIGEST: &str =
+    "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 /// Reads a child's pipe to its end on its own thread.
 fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -425,24 +436,51 @@ impl Env {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let out_t = drain(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel::<String>();
+        let stdout_pipe = child.stdout.take().unwrap();
+        let out_t = std::thread::spawn(move || {
+            for l in BufReader::new(stdout_pipe).lines() {
+                let Ok(l) = l else { break };
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
         let err_t = drain(child.stderr.take().unwrap());
-        // dropping stdin after the three lines is EOF: the server answers them and exits 0
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        // EOF cancels every call still in flight and suppresses its answer, so stdin stays open until both answers
+        // (the notification is never answered: one line per request) have come
+        let deadline = Instant::now() + MCP_TIMEOUT;
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(l) => got.push(l),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "{tool}: response {} of 2 never came within {MCP_TIMEOUT:?}: {got:?}; stderr: {}",
+                        got.len() + 1,
+                        String::from_utf8_lossy(&err_t.join().unwrap_or_default())
+                    );
+                }
+            }
+        }
+        // EOF now: nothing is in flight, so the server exits 0
+        drop(stdin);
         let status = wait_bounded(&mut child, MCP_TIMEOUT, "the MCP session");
-        let stdout = String::from_utf8(out_t.join().unwrap()).unwrap();
+        out_t.join().unwrap();
         let stderr = String::from_utf8_lossy(&err_t.join().unwrap()).into_owned();
         assert_eq!(status.code(), Some(0), "{tool}: {stderr}");
-        let lines: Vec<Value> = stdout
-            .lines()
+        // the server has closed stdout, so the reader has ended: anything left is an extra line
+        got.extend(rx.iter());
+        let stdout = got.join("\n");
+        let lines: Vec<Value> = got
+            .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        // the notification is never answered: one line per request, in order
+        // one line per request, in order, and nothing more
         assert_eq!(lines.len(), 2, "{tool}: {stdout}");
         assert_eq!(lines[0]["id"], 1, "{tool}: {stdout}");
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
@@ -514,6 +552,7 @@ fn assert_parity(
     assert_eq!(sc["timed_out"], false, "{case}: {mcp}");
     assert_eq!(sc["stdout_truncated"], false, "{case}: {mcp}");
     assert_eq!(mcp["isError"], json!(exit != 0), "{case}: {mcp}");
+    assert_eq!(sc["stdout_is_untrusted"], true, "{case}: {mcp}");
     let (_, kinds) = oracle
         .iter()
         .find(|(c, _)| *c == exit)
@@ -543,12 +582,12 @@ fn assert_parity(
         let cli_json =
             cli_json.unwrap_or_else(|| panic!("{case}: the CLI's stdout is no JSON: {stderr}"));
         assert_eq!(
-            sc["stdout_json"], cli_json,
-            "{case}: MCP stdout_json vs the CLI's stdout"
+            sc["untrusted_stdout_json"], cli_json,
+            "{case}: MCP untrusted_stdout_json vs the CLI's stdout"
         );
     } else if let Some(ours) = cli_json {
         // a refusal's problem document: the same code, status and detail both ways, and its code is the kind
-        let theirs = &sc["stdout_json"];
+        let theirs = &sc["untrusted_stdout_json"];
         assert_eq!(
             (&ours["code"], &ours["status"], &ours["detail"]),
             (&theirs["code"], &theirs["status"], &theirs["detail"]),
@@ -599,7 +638,7 @@ fn one_operation_through_the_cli_and_the_mcp_adapter_gives_the_same_result_and_k
     assert_eq!(st, 200, "{before}");
     assert_eq!(String::from_utf8(cli.stdout).unwrap(), before);
     assert_eq!(
-        mcp["structuredContent"]["stdout_json"],
+        mcp["structuredContent"]["untrusted_stdout_json"],
         serde_json::from_str::<Value>(&before).unwrap()
     );
 
@@ -648,8 +687,12 @@ fn one_operation_through_the_cli_and_the_mcp_adapter_gives_the_same_result_and_k
 
     // 4. DENY: a records family on the session the console does not hold, both ways, equal to the console's own
     for (tool, family) in [
-        ("dev_builds_list", "builds"),
+        ("dev_os_actions_list", "os-actions"),
         ("dev_artifacts_list", "artifacts"),
+        ("dev_bundles_list", "bundles"),
+        ("dev_core_bootstraps_list", "core-bootstraps"),
+        ("dev_builds_list", "builds"),
+        ("dev_runs_list", "runs"),
     ] {
         let cli = env.cli(&["console", "dev", family, "list", UNKNOWN_DS]);
         let mcp = env.mcp(tool, json!({"session_id": UNKNOWN_DS}));
@@ -659,6 +702,43 @@ fn one_operation_through_the_cli_and_the_mcp_adapter_gives_the_same_result_and_k
             tool,
             &cli,
             console.get(&format!("/dev/v1/sessions/{UNKNOWN_DS}/{family}"), &token),
+        );
+    }
+
+    // 5. DENY: one record of a family on the session the console does not hold, by digest or by seq, both ways, equal
+    // to the console's own
+    let artifacts_show = [(
+        "dev_artifacts_show",
+        "artifacts",
+        UNKNOWN_DIGEST,
+        json!({"session_id": UNKNOWN_DS, "artifact_digest": UNKNOWN_DIGEST}),
+    )];
+    let seq_shows = [
+        ("dev_bundles_show", "bundles"),
+        ("dev_core_bootstraps_show", "core-bootstraps"),
+        ("dev_builds_show", "builds"),
+        ("dev_runs_show", "runs"),
+    ]
+    .map(|(tool, family)| {
+        (
+            tool,
+            family,
+            "1",
+            json!({"session_id": UNKNOWN_DS, "seq": 1}),
+        )
+    });
+    for (tool, family, which, arguments) in artifacts_show.into_iter().chain(seq_shows) {
+        let cli = env.cli(&["console", "dev", family, "show", UNKNOWN_DS, which]);
+        let mcp = env.mcp(tool, arguments);
+        let (exit, kind) = assert_parity(tool, &cli, &mcp, &oracle);
+        assert_eq!((exit, kind.as_str()), (5, "not_found"), "{tool}");
+        assert_same_problem(
+            tool,
+            &cli,
+            console.get(
+                &format!("/dev/v1/sessions/{UNKNOWN_DS}/{family}/{which}"),
+                &token,
+            ),
         );
     }
     assert_eq!(sessions(), (200, before), "nothing created");
