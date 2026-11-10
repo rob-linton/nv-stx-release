@@ -387,6 +387,7 @@ mod keys;
 mod local;
 mod password;
 mod registry;
+mod release_keys;
 mod restart;
 mod role;
 mod roles;

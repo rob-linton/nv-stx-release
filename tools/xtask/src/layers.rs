@@ -8073,6 +8073,8 @@ mod tests {
             "ConsoleBindingId",
             // the operation ID (S1.6 task 3, nv-stx ruling (a) of 8 November 2026, code first)
             "OperationId",
+            // the installation ID (S1.7 PR-2, nv-stx ruling of 10 November 2026, code first)
+            "InstallationId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -8107,13 +8109,48 @@ mod tests {
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
                 [
-                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
-                    "0x00D0"
+                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
+                    "0x00A3", "0x00D0"
                 ]
                 .map(String::from)
                 .to_vec()
             )
         );
+    }
+
+    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
+    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
+    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    #[test]
+    fn ct_ws_23_only_the_agent_mints_installation_ids() {
+        let l = layers();
+        let grants = |kinds: &[String]| {
+            kinds.iter().any(|k| match k.split_once('-') {
+                Some((lo, hi)) => {
+                    let n = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                    (n(lo)..=n(hi)).contains(&0x0042)
+                }
+                None => k == "0x0042",
+            })
+        };
+        let rows = l.mint_kinds();
+        assert!(rows.len() >= 3, "{rows:?}");
+        for (pkg, kinds) in &rows {
+            assert_eq!(grants(kinds), pkg == "nv-stx-agent", "{pkg}: {kinds:?}");
+        }
+        for src in [
+            "fn install() { let id = InstallationId::generate(&mut e); }",
+            "fn install() { let id = TypedId::<InstallationKind>::generate(&mut e); }",
+        ] {
+            for pkg in ["nv-stx-console", "nv-stx-verifier"] {
+                let v = mint_call_violations(pkg, src, &l);
+                assert!(
+                    v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                    "{pkg}: {v:?}"
+                );
+            }
+            assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
+        }
     }
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,

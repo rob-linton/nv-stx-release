@@ -25,6 +25,8 @@ pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
+pub mod installation;
 pub mod meta;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;
@@ -48,6 +50,8 @@ pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
 pub mod trust;
 pub mod upgrade;
+/// The structured plugin-change warning (SEAM-17 §3.9, INV-MGT-21): the fixed MVP §20 L1456 text.
+pub mod warning;
 
 pub use route::{REGISTRY_VERSION, ROUTES};
 

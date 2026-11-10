@@ -166,11 +166,14 @@ fn ct_dm_30_deny_bytes_on_decode() {
     assert_eq!(&b[190..192], &[0x02, 0x02]);
     b[191] = 0x03;
     assert_eq!(BucketContext::from_cbe_slice(&b), Err(unknown(0x0203)));
-    // a codec code of 0x0000
+    // a codec code of 0x0000: missing, never unknown or `none` (SEAM-02 §3.11; CT-DM-07)
     let mut b = full.clone();
     b[168] = 0;
     b[169] = 0;
-    assert_eq!(BucketContext::from_cbe_slice(&b), Err(unknown(0)));
+    assert_eq!(
+        BucketContext::from_cbe_slice(&b),
+        Err(DomainError::MissingRepresentation)
+    );
     // selection and mode variant codes 0x0000 and 0x0003
     for (at, v) in [(32usize, 0u8), (32, 3), (188, 0), (188, 3)] {
         let mut b = full.clone();
