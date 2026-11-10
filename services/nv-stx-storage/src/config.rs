@@ -365,6 +365,11 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// SEAM-05 OD-IO-05 (option 3, owner ruling of 10 November 2026): the key path of the PUT version publication's
+/// TiKV transaction model: `pessimistic` (the default) or `optimistic`. The default flips only on a card A/B that
+/// saves at least 0.5 ms CPU per PUT with no hot-key regression.
+pub(crate) const PUT_PUBLICATION_TXN_KEY: &str = "metadata.put_publication_txn";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -376,6 +381,9 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// SEAM-05 OD-IO-05: [`PUT_PUBLICATION_TXN_KEY`]; absent is `pessimistic`.
+    #[serde(default)]
+    put_publication_txn: Option<String>,
     /// S1.23 P6: [`CATALOG_KEY`], every build.
     #[serde(default)]
     catalog: Option<String>,
@@ -744,6 +752,10 @@ pub(crate) struct StorageConfig {
     /// `pd_endpoints` entry is a loopback IP. Mutual TLS otherwise.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) tikv_loopback_plaintext: bool,
+    /// SEAM-05 OD-IO-05: CP-019 runs the PUT version publication optimistic ([`PUT_PUBLICATION_TXN_KEY`] =
+    /// `optimistic`); pessimistic otherwise.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) optimistic_put_publication: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
@@ -1086,6 +1098,16 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    let optimistic_put_publication = match v.metadata.put_publication_txn.as_deref() {
+        None | Some("pessimistic") => false,
+        Some("optimistic") => true,
+        Some(_) => {
+            return Err(field(
+                PUT_PUBLICATION_TXN_KEY,
+                "must be pessimistic or optimistic",
+            ));
+        }
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1243,6 +1265,7 @@ fn parse_inner(
         pd_endpoints,
         tikv_connections_per_store,
         tikv_loopback_plaintext,
+        optimistic_put_publication,
         runtime_dir,
         rpc_rel,
         payload_rel,

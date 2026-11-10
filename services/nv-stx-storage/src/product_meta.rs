@@ -228,7 +228,7 @@ pub(crate) async fn build(
     )
     .await
     {
-        Ok(Ok(a)) => a,
+        Ok(Ok(a)) => a.with_optimistic_publication(cfg.optimistic_put_publication),
         Ok(Err(e)) => {
             return Err(ProductRefused::Internal(format!(
                 "metadata.pd_endpoints: the meta-plane connection is refused ({})",

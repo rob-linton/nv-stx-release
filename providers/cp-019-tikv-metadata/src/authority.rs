@@ -52,7 +52,7 @@ use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey,
-    ScanRows, ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
+    ScanRows, ScopedRange, TxnMode, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
     ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, conflict,
     heads_after_range, index_definitions_after_range, outbox_after_range,
 };
@@ -1527,6 +1527,10 @@ pub struct TikvAuthority {
     /// SEAM-03 §3.14: this broker instance's MVCC lease (storage's build); `None` for tests and bed tools, whose
     /// transactions live far below `min_mvcc_history`.
     gc: Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>>,
+    /// SEAM-05 OD-IO-05 (option 3, owner ruling of 10 November 2026): a transaction whose `TxnOptions` ask for
+    /// `TxnMode::Optimistic` (only the PUT version publication does) runs optimistic. False (the default): every
+    /// guarded transaction stays pessimistic, whatever it asks.
+    optimistic: bool,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1918,7 +1922,22 @@ impl TikvAuthority {
             leases: None,
             lease_wait: crate::read_lease::WRITER_WAIT,
             gc: None,
+            optimistic: false,
         }
+    }
+
+    /// SEAM-05 OD-IO-05: whether a transaction that asks for `TxnMode::Optimistic` gets it (storage config
+    /// `metadata.put_publication_txn`; default off, pessimistic).
+    ///
+    /// Optimistic, a locking read buffers a lock (the client's `lock_keys`) and reads at the start timestamp, with no
+    /// lock request; TiKV's prewrite then refuses the commit with a write conflict if any locked, read or written key
+    /// was committed after the start timestamp. That refusal is a definite non-commit (`MD_CONFLICT`, rolled back,
+    /// effect none), and the caller's retry begins a new transaction that re-reads every guard (SEAM-05 INV-IO-52).
+    /// Every other commit failure keeps its pessimistic-mode class (an undetermined one stays ambiguous, INV-MD-60).
+    #[must_use]
+    pub fn with_optimistic_publication(mut self, on: bool) -> Self {
+        self.optimistic = on;
+        self
     }
 
     /// SEAM-03 §3.14: every transaction and snapshot of this authority runs inside `lease`'s active set, and none
@@ -2063,8 +2082,9 @@ impl TikvAuthority {
             .map_err(|e| map_client_error(&e, None))
     }
 
-    fn txn_options(one_pc: bool) -> TransactionOptions {
-        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process.
+    fn txn_options(one_pc: bool, optimistic: bool) -> TransactionOptions {
+        // SEAM-05 OD-IO-05: pessimistic unless `optimistic` (with_optimistic_publication); a dropped transaction is
+        // logged, never a panic in the storage process.
         // D37 (XO GO, 7 November 2026): one-phase commit. A write set that one prewrite request carries whole (one
         // region, one batch) commits in that prewrite: no commit TSO, no commit RPC, one raft write instead of two.
         // Any other write set is sent with 1PC off on every shard (the client's per-shard gate) and commits in 2PC.
@@ -2076,9 +2096,13 @@ impl TikvAuthority {
         // over the vendored client's gate (256 keys, 4 KiB of keys) or a region that falls back commits in 2PC; an
         // unknown prewrite outcome is undetermined (INV-MD-60, reconciled by CommitId), and a reader resolves an
         // expired async-commit lock through its secondaries (vendored patch 0006)
-        let o = TransactionOptions::new_pessimistic()
-            .drop_check(CheckLevel::Warn)
-            .use_async_commit();
+        let o = if optimistic {
+            TransactionOptions::new_optimistic()
+        } else {
+            TransactionOptions::new_pessimistic()
+        }
+        .drop_check(CheckLevel::Warn)
+        .use_async_commit();
         if one_pc { o.try_one_pc() } else { o }
     }
 }
@@ -2128,6 +2152,8 @@ struct Phases {
     read_n: u32,
     read_us: u64,
     apply_us: u64,
+    /// SEAM-05 OD-IO-05: an optimistic transaction (its locking reads buffer a lock and read at the start timestamp).
+    optimistic: bool,
 }
 
 /// `fenced_keys`' answer: `k`'s key, the NamespaceFence key, and the read set.
@@ -2189,6 +2215,7 @@ impl Phases {
             read_n = self.read_n,
             read_us = self.read_us,
             apply_us = self.apply_us,
+            optimistic = self.optimistic,
             commit_us,
             muts,
             ok,
@@ -2226,9 +2253,11 @@ impl MetadataAuthority for TikvAuthority {
             // SEAM-05 OD-IO-05: a guarded transaction can publish, so a policy writer's drain (G2) waits for it
             a.writes();
         }
+        // SEAM-05 OD-IO-05: optimistic only when the caller asks and this broker's switch allows it
+        let optimistic = self.optimistic && opts.mode == TxnMode::Optimistic;
         let txn = self
             .client
-            .begin_with_options(Self::txn_options(self.one_pc.allows()))
+            .begin_with_options(Self::txn_options(self.one_pc.allows(), optimistic))
             .await
             .map_err(|e| map_client_error(&e, None))?;
         if let Some(a) = &active {
@@ -2244,6 +2273,7 @@ impl MetadataAuthority for TikvAuthority {
             one_pc: &self.one_pc,
             phases: Phases {
                 begin_us: us_since(t),
+                optimistic,
                 ..Phases::default()
             },
             lease_rows: Vec::new(),
@@ -2263,7 +2293,7 @@ impl MetadataAuthority for TikvAuthority {
         refuse_grant_scope(scope)?;
         let (t, n) = owner(scope)?;
         let (ts, _active) = self.gc_tso().await?;
-        let mut snap = self.client.snapshot(ts, Self::txn_options(true));
+        let mut snap = self.client.snapshot(ts, Self::txn_options(true, false));
         let head_key = ObjectHeadKey {
             bucket: sel.bucket,
             key: sel.key.clone(),

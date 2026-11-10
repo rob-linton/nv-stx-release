@@ -160,6 +160,25 @@ fn the_tikv_connection_count_defaults_to_four_and_is_bounded() {
     }
 }
 
+/// SEAM-05 OD-IO-05: the PUT publication stays pessimistic unless the configuration says `optimistic`; any other
+/// value is refused at parse.
+#[test]
+fn the_put_publication_txn_defaults_to_pessimistic() {
+    let c = parse_t(&file(values("put-txn-absent"), ROLE)).expect("valid");
+    assert!(!c.optimistic_put_publication);
+    for (mode, want) in [("pessimistic", false), ("optimistic", true)] {
+        let mut v = values("put-txn");
+        v["metadata"]["put_publication_txn"] = json!(mode);
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(got.optimistic_put_publication, want, "{mode}");
+    }
+    for bad in [json!("Optimistic"), json!(""), json!(true), json!(1)] {
+        let mut v = values("put-txn-bad");
+        v["metadata"]["put_publication_txn"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
 /// F DENY (operator ruling q40): a plaintext TiKV link with any PD endpoint off this host is refused at parse, as is an
 /// unknown link mode; mutual TLS stays the default.
 #[test]

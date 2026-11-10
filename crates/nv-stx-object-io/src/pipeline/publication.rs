@@ -51,7 +51,7 @@ use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
     ObjectVersionOrderKey, OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey,
-    RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
+    RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnMode, TxnOptions,
     VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
@@ -1632,7 +1632,14 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     };
     let mut retries = 0u32;
     loop {
-        let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        // SEAM-05 OD-IO-05: the version publication asks for an optimistic transaction (option 3, owner ruling of 10
+        // November 2026); the broker grants it only behind its switch, default pessimistic. Each retry begins a new
+        // transaction and `attempt` re-reads every guard and rebuilds the write set at its start timestamp (INV-IO-52)
+        let opts = TxnOptions {
+            mode: TxnMode::Optimistic,
+            ..TxnOptions::publication(deadline)
+        };
+        let mut txn = md.begin(&scope, opts).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit)) => {
                 // D37 K1: the publication's marker is grouped under its object

@@ -70,7 +70,7 @@ use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut, MdError, MetadataAuthority,
     MetadataScope, ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
-    RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned, WriterLockKey,
+    RecordDirectoryKey, RecordKey, TestScopeParts, TxnMode, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::KeyBuf;
@@ -1837,6 +1837,183 @@ async fn stage<'a>(
     Ok(t)
 }
 
+/// S33's publication, staged and not committed: begun asking for `TxnMode::Optimistic` (the PUT version publication's
+/// options), a locking read of the head at `k` and of the head at `guard` (read only, as a policy-generation guard key
+/// is), then the version written expected absent and the head at the next revision.
+#[allow(clippy::too_many_arguments)]
+async fn stage_optimistic<'a>(
+    auth: &'a TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    guard: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+) -> Result<<TikvAuthority as MetadataAuthority>::Txn<'a>, MdError> {
+    let opts = TxnOptions {
+        mode: TxnMode::Optimistic,
+        ..TxnOptions::publication(s.deadline())
+    };
+    let mut t = auth.begin(s, opts).await?;
+    let ok = |n: &str| key(n).map_err(|_| md_malformed());
+    let staged = async {
+        let hk = ObjectHeadKey {
+            bucket,
+            key: ok(k)?,
+        };
+        let gk = ObjectHeadKey {
+            bucket,
+            key: ok(guard)?,
+        };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok(k)?,
+            generation: *g,
+        };
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let _guard: Option<Versioned<ObjectHead>> = t.get_for_update(&gk).await?;
+        let base = cur.as_ref().map(|h| h.revision);
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put_if_revision(&vk, &version(g, seq, commit), None)?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    Ok(t)
+}
+
+/// The locks under namespace `namespace` of tenant 1 (S33's census).
+async fn namespace_lock_count(raw: &TransactionClient, namespace: u8) -> Result<usize, String> {
+    let header = [&[0x01u8, 0x30][..], &[1u8; 16], &[namespace; 16]].concat();
+    let hi = nv_stx_metadata::key::strinc(&header).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    raw.scan_locks(&ts, header..hi, 1024)
+        .await
+        .map(|l| l.len())
+        .map_err(|e| format!("scan_locks: {e}"))
+}
+
+/// S33 (SEAM-05 OD-IO-05 option 3, owner ruling of 10 November 2026): the PUT version publication optimistic, behind
+/// CP-019's switch, in its own namespace (tenant 1, namespace 0x33) so the lock census sees only its own locks.
+/// - DENY (switch off): a transaction asking for `TxnMode::Optimistic` on an authority without the switch still
+///   takes pessimistic locks before its commit.
+/// - ALLOW: with the switch, the staged publication holds no lock before its commit; it commits and resolves.
+/// - DENY (write skew): a publication that only read a guard key is refused with `MD_CONFLICT` at prewrite when
+///   another writer committed to that key after its start; nothing it wrote is visible and no lock is left.
+/// - Race: two publications of one key, both staged before either commits: exactly one commits, the other is
+///   `MD_CONFLICT`, the key resolves to the winner at head revision 1, and no lock is left.
+async fn s33_optimistic_publication(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    bucket: BucketId,
+) -> Result<(), String> {
+    const NS: u8 = 0x33;
+    let s = scope(1, NS)?;
+    let opt = TikvAuthority::new(raw.clone()).with_optimistic_publication(true);
+    let code = |e: MdError| format!("{:?}", e.code());
+
+    // DENY (switch off): asking is not enough
+    let (g, c) = (generation(0x71)?, run_bytes(0xD1)?);
+    let t = stage_optimistic(auth, &s, bucket, "s33-off", "s33-off-guard", &g, &c)
+        .await
+        .map_err(|e| format!("off: stage: {}", code(e)))?;
+    let n = namespace_lock_count(raw, NS).await?;
+    let r = t
+        .commit(Some(marker(&c, bucket, "s33-off", &g).map_err(code)?))
+        .await;
+    if n == 0 {
+        return Err("S33 off: no lock before the commit: the switch is not honoured".to_owned());
+    }
+    step_ok(r, "S33 off: commit")?;
+
+    // ALLOW: no lock before the commit, then a committed publication
+    let (g, c) = (generation(0x72)?, run_bytes(0xD2)?);
+    let t = stage_optimistic(&opt, &s, bucket, "s33-allow", "s33-allow-guard", &g, &c)
+        .await
+        .map_err(|e| format!("allow: stage: {}", code(e)))?;
+    let n = namespace_lock_count(raw, NS).await?;
+    let r = t
+        .commit(Some(marker(&c, bucket, "s33-allow", &g).map_err(code)?))
+        .await;
+    if n != 0 {
+        return Err(format!(
+            "S33 allow: {n} lock(s) before an optimistic commit"
+        ));
+    }
+    step_ok(r, "S33 allow: commit")?;
+    same(
+        resolve(auth, &s, bucket, "s33-allow").await?,
+        &g,
+        "S33 allow: resolve",
+    )?;
+
+    // DENY (write skew): the guard key changes after the read
+    let (g, c) = (generation(0x73)?, run_bytes(0xD3)?);
+    let t = stage_optimistic(&opt, &s, bucket, "s33-skew", "s33-skew-guard", &g, &c)
+        .await
+        .map_err(|e| format!("skew: stage: {}", code(e)))?;
+    let (gg, gc) = (generation(0x74)?, run_bytes(0xD4)?);
+    step_ok(
+        publish(auth, &s, bucket, "s33-skew-guard", &gg, &gc, None).await,
+        "S33 skew: the guard writer",
+    )?;
+    expect_code(
+        t.commit(Some(marker(&c, bucket, "s33-skew", &g).map_err(code)?))
+            .await,
+        md::MD_CONFLICT,
+    )
+    .map_err(|e| format!("S33 skew: {e}"))?;
+    expect_code(
+        resolve(auth, &s, bucket, "s33-skew").await?,
+        err::ERR_CONCEALED_NOT_FOUND,
+    )
+    .map_err(|e| format!("S33 skew: the refused publication is visible: {e}"))?;
+    let n = namespace_lock_count(raw, NS).await?;
+    if n != 0 {
+        return Err(format!(
+            "S33 skew: {n} lock(s) left after the refused commit"
+        ));
+    }
+
+    // Race: both staged before either commits
+    let (g1, c1) = (generation(0x75)?, run_bytes(0xD5)?);
+    let (g2, c2) = (generation(0x76)?, run_bytes(0xD6)?);
+    let t1 = stage_optimistic(&opt, &s, bucket, "s33-race", "s33-race-guard", &g1, &c1)
+        .await
+        .map_err(|e| format!("race: stage 1: {}", code(e)))?;
+    let t2 = stage_optimistic(&opt, &s, bucket, "s33-race", "s33-race-guard", &g2, &c2)
+        .await
+        .map_err(|e| format!("race: stage 2: {}", code(e)))?;
+    step_ok(
+        t1.commit(Some(marker(&c1, bucket, "s33-race", &g1).map_err(code)?))
+            .await,
+        "S33 race: first commit",
+    )?;
+    expect_code(
+        t2.commit(Some(marker(&c2, bucket, "s33-race", &g2).map_err(code)?))
+            .await,
+        md::MD_CONFLICT,
+    )
+    .map_err(|e| format!("S33 race: second commit: {e}"))?;
+    same(
+        resolve(auth, &s, bucket, "s33-race").await?,
+        &g1,
+        "S33 race: resolve",
+    )?;
+    match head_revision(auth, &s, bucket, "s33-race").await? {
+        Some(1) => {}
+        r => return Err(format!("S33 race: head revision {r:?}, want Some(1)")),
+    }
+    let n = namespace_lock_count(raw, NS).await?;
+    if n != 0 {
+        return Err(format!("S33 race: {n} lock(s) left"));
+    }
+    Ok(())
+}
+
 /// The fewest timestamp requests PD served across up to three publications of `prefix-0..2` (each a fresh key and
 /// generation), stopping at the first that took exactly `want`. Other timestamp users on the run's PD (TiKV's own
 /// resolved-ts) can only add to a window, so the minimum is the publication's own count. Every publication must
@@ -2839,6 +3016,10 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
+    out.push((
+        "s33_optimistic_publication",
+        s33_optimistic_publication(auth, raw, bucket).await,
+    ));
     out.push(("s21_abandon_race", s21_abandon_race(auth, &a, bucket).await));
     out.push((
         "s22_writer_lock_ahead",
