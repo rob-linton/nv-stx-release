@@ -418,6 +418,98 @@ fn a_production_build_takes_the_identity_store() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S1.23 P5b, `identity.store`'s meta-plane keys (#1834's names). ALLOW: all three parse to [`MetaStore`]; absent,
+/// there is none. DENY: each key alone, each pair, and a relative path are refused (78), never half a credential.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn the_identity_store_takes_the_three_meta_keys_together() {
+    let meta = [
+        ("metadata_trust_bundle", "/etc/nv-stx/identity/meta-ca.pem"),
+        ("metadata_cert_chain", "/etc/nv-stx/identity/meta-chain.pem"),
+        ("metadata_key", "/var/lib/nv-stx/storage/meta-key.pem"),
+    ];
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    let mut v = values("meta");
+    v["identity"] = json!({ "store": st });
+    let s = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .identity_store
+        .expect("store");
+    assert_eq!(
+        s.meta,
+        Some(MetaStore {
+            ca: PathBuf::from(meta[0].1),
+            cert_chain: PathBuf::from(meta[1].1),
+            key: PathBuf::from(meta[2].1),
+        })
+    );
+    let mut v = values("meta-none");
+    v["identity"] = json!({ "store": store_values() });
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .identity_store
+            .expect("store")
+            .meta,
+        None
+    );
+    for keep in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]] {
+        let mut st = store_values();
+        for i in keep {
+            st[meta[*i].0] = json!(meta[*i].1);
+        }
+        let mut v = values("meta-part");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{keep:?}");
+    }
+    let mut st = store_values();
+    for (k, p) in meta {
+        st[k] = json!(p);
+    }
+    st["metadata_key"] = json!("meta-key.pem");
+    let mut v = values("meta-rel");
+    v["identity"] = json!({ "store": st });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
+/// S1.23 P5b (#1837 review MED-1), DENY: a catalog floor under `/run` or under `runtime_dir` is refused (78), since a
+/// reboot would reset it to the minimum. PRESERVE pair: a floor on persistent storage, and a `/runx` sibling, load.
+#[test]
+fn a_catalog_floor_on_the_runtime_tmpfs_is_refused() {
+    for bad in [
+        "/run/nv-stx/storage/catalog.floor",
+        "/run/catalog.floor",
+        "/run/nvstx-bed/catalog.floor",
+    ] {
+        assert_eq!(
+            refused(with_catalog("floor-run", json!(1), bad)),
+            StorageConfigError::Field {
+                key: CATALOG_FLOOR_KEY,
+                rule: "must be on persistent storage, never under /run or runtime_dir",
+            },
+            "{bad}"
+        );
+    }
+    let mut v = with_catalog("floor-rt", json!(1), "/srv/rt/catalog.floor");
+    v["runtime_dir"] = json!("/srv/rt");
+    assert!(matches!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            ..
+        }
+    ));
+    for ok in ["/var/lib/nv-stx/catalog.floor", "/runx/catalog.floor"] {
+        assert!(
+            parse_t(&file(with_catalog("floor-ok", json!(1), ok), ROLE)).is_ok(),
+            "{ok}"
+        );
+    }
+}
+
 /// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
 /// config without it ([`valid_config`]).
 #[cfg(feature = "bed-file-identity")]
