@@ -580,6 +580,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // S2.2 task 5d-b: a failed, removed or revoked installation's provider whose socket still listens is stopped
+        // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
+        provider_set.set_stopper(mgmt::installations::stopper(p));
         // a journal-started instance whose socket is missing gets its Start re-issued: a tick after start, then at
         // most once per RESTART_INTERVAL (fsp01, 10 November 2026: a refused Start was never re-issued)
         provider_set.start_restarts(

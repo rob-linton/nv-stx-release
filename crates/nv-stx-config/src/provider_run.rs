@@ -163,6 +163,29 @@ impl Fold {
         }
         set
     }
+
+    /// The instances the agent's reconcile stops (S2.2 task 5d-b, the shared stop slice of 5d-b-2 and 5d-b-3), each
+    /// with the seq of its latest `0x8032` record, the Stop's `journal_seq`: an instance whose latest record does not
+    /// run and is `failed`, `removed` or `revoked` (a desired-disabled `active` record, 5b, joins once it decodes). The
+    /// helper allows that Stop on its own reading (A2: Stop needs only that the latest record does not run).
+    ///
+    /// Never in it: an instance with no record (node.toml's fallback decides for it, and this path never stops what
+    /// node.toml hosts), and one whose latest record is `activating` (the installation worker owns it until its
+    /// outcome is journalled, and its helper requests are serialized with that worker's).
+    #[must_use]
+    pub fn stop_set(&self) -> BTreeMap<&'static str, u64> {
+        let mut set = BTreeMap::new();
+        for &instance in HOSTABLE_PROVIDERS {
+            // SEAM-16 INV-EXT-13: an instance the journal says must not run is fenced; only a record decides
+            if let Some((seq, rec)) = self.latest(instance)
+                && !runs(rec)
+                && rec.state != InstallationState::Activating
+            {
+                set.insert(instance, seq);
+            }
+        }
+        set
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +288,47 @@ mod tests {
             );
             assert_eq!(f.latest("cp-023").map(|(s, _)| s), Some(9));
         }
+    }
+
+    /// S2.2 task 5d-b, the stop set. ALLOW: a latest `failed`, `removed` or `revoked` record is stopped at its own
+    /// seq, node.toml hosting the instance or not. DENY: an instance with no record (node.toml's fallback), a latest
+    /// `active` record and a latest `activating` record are never in it.
+    #[test]
+    fn s22_5db_the_stop_set_is_the_latest_record_that_does_not_run() {
+        let both = hosted(&["cp-023", "cp-020"]);
+        assert!(folded(&frames(&[])).unwrap().stop_set().is_empty());
+        for (later, stopped) in [
+            (InstallationState::Failed, true),
+            (InstallationState::Removed, true),
+            (InstallationState::Revoked, true),
+            (InstallationState::Activating, false),
+            (InstallationState::Active, false),
+        ] {
+            let f = folded(&frames(&[
+                (4, rec("cp-023", InstallationState::Active)),
+                (9, rec("cp-023", later)),
+            ]))
+            .unwrap();
+            let want = if stopped {
+                BTreeMap::from([("cp-023", 9)])
+            } else {
+                BTreeMap::new()
+            };
+            assert_eq!(f.stop_set(), want, "{later:?}");
+            // node.toml hosts cp-020, which has no record: never stopped, still run
+            assert_eq!(
+                f.run_set(&both).get("cp-020"),
+                Some(&RunSource::NodeToml),
+                "{later:?}"
+            );
+        }
+        // a stopped instance is in no run set, and a later active record takes it out of the stop set
+        let f = folded(&frames(&[
+            (5, rec("cp-023", InstallationState::Revoked)),
+            (7, rec("cp-023", InstallationState::Active)),
+        ]))
+        .unwrap();
+        assert!(f.stop_set().is_empty());
     }
 
     /// A1. DENY: one undecodable `0x8032` frame refuses the whole journal, so no run set exists (never the node.toml

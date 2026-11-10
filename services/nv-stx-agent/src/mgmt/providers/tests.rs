@@ -1334,3 +1334,200 @@ fn s22_5db1_no_start_for_a_node_toml_instance_or_an_unreadable_journal() {
     assert_eq!(asked.lock().unwrap()[0].1, 4);
     set.stop_all();
 }
+
+// S2.2 task 5d-b: the reconcile-driven Stop (cancel semantics).
+
+/// A starter that never starts anything (the Stop tests start the ticker through it).
+fn no_starts() -> Starter {
+    Arc::new(|_: HostedInstance, _: u64| false)
+}
+
+/// A stopper that records what it was asked and answers `executed`.
+fn stopper(asked: &Asked, executed: bool) -> Stopper {
+    let a = Arc::clone(asked);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        a.lock().unwrap().push((instance, seq));
+        executed
+    })
+}
+
+/// A listening socket at `instance`'s socket unit path in the bed, as systemd's socket start leaves it.
+fn unit_socket(b: &Bed, instance: &str) -> UnixListener {
+    let path = b.0.join(format!("run/providers/{instance}/nvpv.sock"));
+    let _ = std::fs::remove_file(&path);
+    UnixListener::bind(path).unwrap()
+}
+
+/// ALLOW: CP-023 runs from its active record (seq 4), its provider up. A revoked record (seq 9) ends its supervision
+/// (`not_installed`) and queues one Stop bound to seq 9; the executed Stop is not asked again for that record, though
+/// the socket path stays (no `RemoveOnStop=`). A later failed record (seq 12) is a new record: one Stop at seq 12.
+#[test]
+fn s22_5db_a_revoked_or_failed_record_with_a_live_socket_is_stopped_and_unsupervised() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Failed, Revoked};
+    let b = bed("stop");
+    let uid = own_uid(&b);
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let interval = Duration::from_millis(300);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(10)),
+    );
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    let [s23, s20] = set.statuses();
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // DENY: active and enabled, socket live: never stopped
+    std::thread::sleep(interval);
+    assert!(asked.lock().unwrap().is_empty());
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    set.reconcile(&journal);
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    assert_eq!(asked.lock().unwrap()[..], [(cp023, 9)]);
+    // executed for seq 9: the ticker and reconcile ask nothing more for it, the socket path still there
+    std::thread::sleep(interval.saturating_mul(3));
+    set.reconcile(&journal);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    // a newer record that does not run is stopped in turn, bound to its own seq
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(12, "cp-023", Failed, 1));
+    set.reconcile(&journal);
+    assert!(asked_at_least(&asked, 2, Duration::from_secs(5)) >= 2);
+    assert_eq!(asked.lock().unwrap()[..], [(cp023, 9), (cp023, 12)]);
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    set.stop_all();
+    assert!(p23.finish() >= 1);
+}
+
+/// DENY: a Stop the helper keeps refusing is asked at most once per Stop interval, never spun, and always bound to the
+/// latest (removed) record.
+#[test]
+fn s22_5db_a_persistent_stop_refusal_is_rate_limited() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Removed};
+    let b = bed("stop-limit");
+    let uid = own_uid(&b);
+    let _live = unit_socket(&b, "cp-023");
+    let interval = Duration::from_millis(300);
+    let set = Arc::new(
+        provider_set(&b, uid, &[]).with_restart_timing(interval, Duration::from_millis(5)),
+    );
+    let journal = journal_of(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(7, "cp-023", Removed, 1),
+        ],
+        false,
+    );
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, false));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    let window = Duration::from_millis(1300);
+    std::thread::sleep(window);
+    let n = asked.lock().unwrap().len();
+    // one at once, then at most one per interval: 1 + 1300/300 = 5 at the very most
+    assert!((2..=5).contains(&n), "{n} stops in {window:?}");
+    // reconcile itself respects the same limit
+    for _ in 0..20 {
+        set.reconcile(&journal);
+    }
+    assert!(asked.lock().unwrap().len() <= n + 1);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert!(asked.lock().unwrap().iter().all(|a| *a == (cp023, 7)));
+    set.stop_all();
+}
+
+/// DENY: with every socket unit path live, nothing is stopped for an instance with no `0x8032` record (node.toml
+/// hosting it or not), one whose latest record is active and enabled, or one whose latest is `activating`; and A1
+/// mirror: a journal that is read-only, or holds an undecodable `0x8032` frame, stops nothing, revoked record or not.
+/// PRESERVE: the same set, the journal clean again, stops the revoked instance at its record's seq.
+#[test]
+fn s22_5db_no_stop_for_a_node_toml_or_active_instance_or_an_unreadable_journal() {
+    use nv_stx_config::installation_record::InstallationState::{Activating, Active, Revoked};
+    let b = bed("stop-deny");
+    let uid = own_uid(&b);
+    let (_l23, _l20) = (unit_socket(&b, "cp-023"), unit_socket(&b, "cp-020"));
+    let tick = Duration::from_millis(10);
+    let window = Duration::from_millis(500);
+    // no record at all: node.toml hosts CP-023, not CP-020; both sockets live
+    let set =
+        Arc::new(provider_set(&b, uid, &["cp-023"]).with_restart_timing(Duration::ZERO, tick));
+    let empty = journal_of(Vec::new(), false);
+    let asked: Asked = Arc::default();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&empty), no_starts());
+    set.reconcile(&empty);
+    std::thread::sleep(window);
+    set.reconcile(&empty);
+    assert!(asked.lock().unwrap().is_empty());
+    set.stop_all();
+
+    // CP-023 active and enabled, CP-020's latest activating: neither is stopped
+    let set = Arc::new(provider_set(&b, uid, &[]).with_restart_timing(Duration::ZERO, tick));
+    let journal = journal_of(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(5, "cp-020", Active, 1),
+            install_frame(6, "cp-020", Activating, 1),
+        ],
+        false,
+    );
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    std::thread::sleep(window);
+    set.reconcile(&journal);
+    assert!(asked.lock().unwrap().is_empty());
+    set.stop_all();
+
+    // A1 mirror: CP-023 revoked at seq 9, but the journal is read-only, then holds an undecodable frame
+    let set = Arc::new(provider_set(&b, uid, &[]).with_restart_timing(Duration::ZERO, tick));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(9, "cp-023", Revoked, 1),
+        ],
+        true,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.set_stopper(stopper(&asked, true));
+    set.start_restarts(Arc::clone(&journal), no_starts());
+    set.reconcile(&journal);
+    std::thread::sleep(window);
+    set.reconcile(&journal);
+    assert!(asked.lock().unwrap().is_empty());
+    let mut bad = install_frame(10, "cp-020", Active, 1);
+    bad.payload = vec![0xff];
+    {
+        let mut f = frames.lock().unwrap();
+        f.1 = false;
+        f.0.push(bad);
+    }
+    std::thread::sleep(window);
+    set.reconcile(&journal);
+    assert!(asked.lock().unwrap().is_empty());
+    // PRESERVE: the journal clean again, the ticker stops the revoked instance at seq 9
+    frames.lock().unwrap().0.pop();
+    assert!(asked_at_least(&asked, 1, Duration::from_secs(5)) >= 1);
+    let cp023: HostedInstance = "cp-023".parse().unwrap();
+    assert_eq!(asked.lock().unwrap()[0], (cp023, 9));
+    set.stop_all();
+}

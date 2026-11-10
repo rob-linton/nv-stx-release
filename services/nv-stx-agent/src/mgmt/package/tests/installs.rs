@@ -778,6 +778,125 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
     drop(helper);
 }
 
+/// S2.2 task 5d-b, the reconcile-driven Stop over the real store and journal. CP-023 is installed and its socket
+/// listens; a `revoked` record is then journalled (the record a revoke writes; this branch has no revoke writer yet, so
+/// the test appends one the codec accepts) and the store reconciles. The provider set ends CP-023's supervision and
+/// queues one helper `UnitControl Stop` of `nv-stx-provider@cp-023.socket`, bound to the revoked record's seq, with
+/// the installed artifact, the node and the persisted epoch. Once executed it is not asked again for that record.
+#[test]
+fn s22_5db_a_revoked_installation_gets_a_helper_stop_bound_to_its_record() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-stop");
+    stage(&d.0);
+    crate::release::tests::lay_out(&d.0, &[]);
+    fs::create_dir_all(d.0.join("run/providers/cp-023")).unwrap();
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = h.packages.as_ref().unwrap();
+    let uid = fs::metadata(&d.0).unwrap().uid();
+    let dir = d.0.clone();
+    let set = Arc::new(
+        ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(20)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(p),
+    );
+    // the socket unit listens throughout, as the executed Start leaves it (so no Start is re-issued); with no record,
+    // then an `activating` one, nothing is stopped
+    let _live =
+        std::os::unix::net::UnixListener::bind(d.0.join("run/providers/cp-023/nvpv.sock")).unwrap();
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") == ProviderState::NotInstalled && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(set.state("cp-023"), ProviderState::NotInstalled);
+    // revoked: the latest record of CP-023 no longer runs
+    let mut revoked = installs(&h).last().unwrap().clone();
+    assert_eq!(revoked.state, InstallationState::Active);
+    revoked.state = InstallationState::Revoked;
+    revoked.floor = Some(revoked.generation);
+    p.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            irec::PAYLOAD_VERSION,
+            irec::encode(&revoked).unwrap(),
+        )])
+        .unwrap();
+    // the oracle is the journal's own frame, not the appender's answer
+    let revoked_seq = journal_frames(&h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version).unwrap().state
+                    == InstallationState::Revoked
+        })
+        .unwrap()
+        .seq;
+    p.reconcile_providers();
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    assert_eq!(
+        helper.verbs_after(4),
+        [
+            "install_release",
+            "activate_generation",
+            "unit_control",
+            "unit_control"
+        ]
+    );
+    {
+        let seen = helper.seen.lock().unwrap();
+        let stop = &seen[3];
+        assert_eq!(stop.journal_seq, revoked_seq);
+        assert_eq!(stop.node_id, seen[0].node_id);
+        assert_eq!(
+            stop.expected_development_epoch,
+            seen[0].expected_development_epoch
+        );
+        match &stop.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                assert_eq!(*op, nv_stx_config::helper::UnitOp::Stop);
+                assert_eq!(*expected_release, provider());
+                assert_eq!(*instance_token, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // executed: neither the ticker nor another reconcile asks again for the same record
+    std::thread::sleep(Duration::from_millis(300));
+    p.reconcile_providers();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(helper.verbs().len(), 4);
+    set.stop_all();
+    drop(helper);
+}
+
 fn refuses_install(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
     match req.action {
         HelperAction::InstallRelease { .. } => {

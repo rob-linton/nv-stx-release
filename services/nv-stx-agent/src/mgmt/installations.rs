@@ -6,7 +6,9 @@
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
 //! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
 //! instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the latest
-//! active record and rate-limited.
+//! active record and rate-limited. An instance whose latest record is failed, removed or revoked and whose socket unit
+//! still listens gets the helper's `UnitControl Stop` the same way, bound to that record ([`stopper`]; S2.2 task 5d-b,
+//! `super::providers::ProviderSet::stop_unwanted`).
 //!
 //! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13); the cluster listener never
 //!   reaches here (`session::route` answers it first).
@@ -684,6 +686,97 @@ fn restart_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
             Step::Refused(name(code))
         }
     }
+}
+
+/// The [`Stopper`](super::providers::Stopper) the provider set queues an owed Stop through (S2.2 task 5d-b: a revoked,
+/// removed or failed installation's provider kept running). It holds the store weakly (the store holds the set).
+pub(crate) fn stopper(p: &Arc<PackageHost>) -> super::providers::Stopper {
+    let weak = Arc::downgrade(p);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        weak.upgrade()
+            .is_some_and(|p| stop_unit(&p, instance, seq) == Step::Executed)
+    })
+}
+
+/// Queues `instance`'s `UnitControl Stop` bound to the `0x8032` record at `seq`, only while that record is still in
+/// the journal's stop set (the instance's latest record, failed, removed or revoked: `Fold::stop_set`), with its
+/// artifact as `expected_release` and the persisted epoch and node ID read now, under the store's hold. The helper
+/// stops the socket, then the service. Anything else queues nothing (an unreadable journal included: A1 mirror).
+/// Blocking (the helper wait).
+fn stop_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
+    let read = p.install_txn(|t| {
+        let fold = provider_run::fold(t.journal.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        // SEAM-19 INV-DEP-34: the Stop is bound to the instance's latest record, and only one that does not run (A2)
+        if fold.stop_set().get(instance.as_str()) != Some(&seq) {
+            return Err(err::ERR_FAILED_PREREQUISITE);
+        }
+        let (installation_id, artifact) = fold
+            .at(seq)
+            .map(|r| (r.installation_id, r.artifact))
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        Ok((
+            Bound {
+                installation_id,
+                node,
+                epoch: t.mode.epoch,
+                seq,
+            },
+            ArtifactDigest(artifact),
+        ))
+    });
+    let (b, artifact) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
+                "installations: the provider stop is no longer owed; nothing queued");
+            return Step::Refused(name(code));
+        }
+    };
+    let unit = provider_run::provider_socket(instance);
+    let Ok(unit) = unit.parse() else {
+        tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");
+        return Step::Refused(name(err::ERR_INTERNAL));
+    };
+    let step = ask(
+        p,
+        &b,
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Stop,
+            expected_release: artifact,
+            // SEAM-19 INV-DEP-34: a provider unit takes no instance token
+            instance_token: None,
+        },
+    );
+    match &step {
+        Step::Executed => tracing::info!(
+            f.installation_id = %b.installation_id.to_text(),
+            f.instance = instance.as_str(),
+            f.journal_seq = seq,
+            "installations: the provider socket and service stopped"
+        ),
+        other => tracing::warn!(
+            f.installation_id = %b.installation_id.to_text(),
+            f.instance = instance.as_str(),
+            f.journal_seq = seq,
+            outcome = ?other,
+            "installations: the provider stop did not execute; it is asked again after the stop interval"
+        ),
+    }
+    step
 }
 
 /// Queues one helper request bound to `s` and waits for its result, through [`helper::submit`]: one request in the

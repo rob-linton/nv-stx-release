@@ -1,7 +1,10 @@
 //! The agent's supervisor of hosted provider processes (S1.18 slice 1; WP-D3-21 slice 3), one small table entry per
 //! instance ([`ProviderSpec`], [`HOSTED`]). Which instances are supervised is the run set ([`run_set`], [`ProviderSet`];
 //! S2.2 task 5d-b-1): an instance whose latest `0x8032` installation record is active and enabled, or, with no record
-//! ever, one node.toml's interim `[providers]` names; an unreadable journal starts nothing new (A1). For each, a dedicated
+//! ever, one node.toml's interim `[providers]` names; an unreadable journal starts nothing new (A1). An instance whose
+//! latest record is failed, removed or revoked leaves supervision and, while its socket unit still listens, gets the
+//! helper's `UnitControl Stop` bound to that record (S2.2 task 5d-b; [`ProviderSet::stop_unwanted`]); an unreadable
+//! journal stops nothing, and an instance with no record is never stopped by this path. For each run-set instance, a dedicated
 //! thread derives the instance's admitted release `<d>` (S1.18 slice 2a, R-D: the name of the `releases/<d>`
 //! directory `installations/<instance>/active` resolves to, by the one rule shared with the helper,
 //! `bin/nv-stx-helper/release.rs`; the executable is never hashed), connects to the instance's socket (SEAM-19 §3.9),
@@ -58,6 +61,10 @@ pub(crate) struct ProviderSpec {
     pub(crate) release: (&'static str, &'static str),
     /// The socket the agent connects to, below the runtime directory (`/run/nv-stx`, or `<bed state>/run`).
     pub(crate) socket: &'static str,
+    /// The instance's own socket unit's listening path below the runtime directory, `providers/<instance>/nvpv.sock`
+    /// (`nv-stx-provider@.socket`'s `ListenStream=`): the agent only looks at it, to tell whether a Stop is owed
+    /// ([`ProviderSet::stop_unwanted`]); for CP-020 it is never dialled (SEAM-16 CT-EXT-80).
+    pub(crate) unit_socket: &'static str,
     /// Whether the provider's `HELLO` may list only [`ProviderSpec::family`]: true on a data-service-hosted
     /// provider's `mgmt.sock` (SEAM-16 §3.19.5), where any other family is a `protocol_violation`.
     pub(crate) exclusive: bool,
@@ -72,6 +79,7 @@ pub(crate) const CP023: ProviderSpec = ProviderSpec {
     family: ("nv-stx.mgmt-handler.v1", 1),
     release: crate::release::CP023,
     socket: "providers/cp-023/nvpv.sock",
+    unit_socket: "providers/cp-023/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp023-supervisor",
 };
@@ -89,6 +97,7 @@ pub(crate) const CP020: ProviderSpec = ProviderSpec {
     family: ("nv-stx.mgmt-handler.v1", 1),
     release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[1],
     socket: "provider-mgmt/cp-020/mgmt.sock",
+    unit_socket: "providers/cp-020/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp020-supervisor",
 };
@@ -211,6 +220,8 @@ impl Backoff {
 pub(crate) struct SupervisorConfig {
     pub(crate) spec: &'static ProviderSpec,
     pub(crate) socket: PathBuf,
+    /// The instance's socket unit's listening path ([`ProviderSpec::unit_socket`] below the runtime directory).
+    pub(crate) unit_socket: PathBuf,
     /// Where the admitted-release walk starts: `/` on a card, the state root on a bed.
     pub(crate) release_root: PathBuf,
     /// The directories from `release_root` to the state directory: `var/lib/nv-stx` on a card, none on a bed.
@@ -229,6 +240,7 @@ impl SupervisorConfig {
         Self {
             spec,
             socket: runtime_dir.join(spec.socket),
+            unit_socket: runtime_dir.join(spec.unit_socket),
             release_root: PathBuf::from(PRODUCTION_ROOT),
             release_state: &crate::release::CARD_STATE,
             release_owner: 0,
@@ -244,6 +256,7 @@ impl SupervisorConfig {
         Self {
             spec,
             socket: state_root.join("run").join(spec.socket),
+            unit_socket: state_root.join("run").join(spec.unit_socket),
             release_root: state_root.to_path_buf(),
             release_state: &[],
             release_owner: uid,
@@ -367,7 +380,23 @@ pub(crate) type RunSet = BTreeMap<&'static str, RunSource>;
 /// # Errors
 /// A1: a journal that is read-only (damaged at open, or after an I/O failure) or holds a `0x8032` frame that does not
 /// decode yields no run set, never the node.toml fallback; the text names why.
+#[cfg(test)]
 pub(crate) fn run_set(journal: &dyn Journal, hosted: &Providers) -> Result<RunSet, String> {
+    desired(journal, hosted).map(|(run, _)| run)
+}
+
+/// The instances the agent stops, each with its latest `0x8032` record's seq (S2.2 task 5d-b;
+/// `nv_stx_config::provider_run::Fold::stop_set`).
+pub(crate) type StopSet = BTreeMap<&'static str, u64>;
+
+/// The run set and the stop set of one fold of `journal` (S2.2 task 5d-b).
+///
+/// # Errors
+/// As [`run_set`] (A1): no run set and no stop set, so nothing new starts and nothing is stopped.
+pub(crate) fn desired(
+    journal: &dyn Journal,
+    hosted: &Providers,
+) -> Result<(RunSet, StopSet), String> {
     // SEAM-17 INV-MGT-32: only a cleanly replayed journal yields a run set
     if journal.read_only() {
         return Err(
@@ -382,7 +411,7 @@ pub(crate) fn run_set(journal: &dyn Journal, hosted: &Providers) -> Result<RunSe
             f.payload.as_slice(),
         )
     }))
-    .map(|f| f.run_set(hosted))
+    .map(|f| (f.run_set(hosted), f.stop_set()))
     .map_err(|e| e.to_string())
 }
 
@@ -409,11 +438,38 @@ struct Restart {
     last: Option<Instant>,
 }
 
+/// Queues the helper's `UnitControl Stop` of `instance`'s socket (then its service, the helper's order) bound to the
+/// `0x8032` record at `seq`, and waits for its result; true when the helper executed it. Blocking: [`ProviderSet`]
+/// runs it on its own short-lived thread (S2.2 task 5d-b).
+pub(crate) type Stopper = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>;
+
+/// The least time between two `UnitControl Stop` requests for one instance ([`ProviderSet::stop_unwanted`]), so that a
+/// persistent refusal cannot spin the helper queue.
+pub(crate) const STOP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// One instance's owed Stop: whether one is in flight, when the last one was queued, and the seq of the record a Stop
+/// was executed for. The socket unit's path outlives a stop (`nv-stx-provider@.socket` sets no `RemoveOnStop=`), so
+/// an executed Stop is not asked again for the same record; a newer record clears it.
+#[derive(Default)]
+struct Stopping {
+    in_flight: Arc<AtomicBool>,
+    last: Option<Instant>,
+    done: Arc<Mutex<Option<u64>>>,
+}
+
+/// Whether the socket unit's listening path is a socket: what the agent sees of a provider socket unit that was
+/// started (S2.2 task 5d-b). A path that is not there, or not a socket, is not live.
+fn socket_live(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
 /// The agent's provider supervisors, matched to the run set (S2.2 task 5d-b-1, plan decision 1): one fixed status per
 /// [`HOSTED`] instance, shared with the routes, and a running [`Supervisor`] for each instance in the run set. The run
 /// set is computed at start and after every `0x8032` append ([`ProviderSet::reconcile`]); supervisors are added and
 /// removed to match it. A journal-started instance whose socket is missing gets its `UnitControl Start` re-issued
-/// ([`ProviderSet::restart_missing`]).
+/// ([`ProviderSet::restart_missing`]). An instance whose latest `0x8032` record is failed, removed or revoked, and
+/// whose socket unit still listens, gets a `UnitControl Stop` ([`ProviderSet::stop_unwanted`]; S2.2 task 5d-b).
 pub(crate) struct ProviderSet {
     hosted: Providers,
     statuses: [ProviderStatus; 2],
@@ -424,6 +480,11 @@ pub(crate) struct ProviderSet {
     restart_interval: Duration,
     restart_tick: Duration,
     ticker: Mutex<Option<(Arc<Control>, JoinHandle<()>)>>,
+    stopper: OnceLock<Stopper>,
+    stops: Mutex<[Stopping; 2]>,
+    stop_interval: Duration,
+    /// When an unreadable journal last kept the ticker from stopping anything (logged at most once per interval).
+    stop_blocked_logged: Mutex<Option<Instant>>,
 }
 
 impl ProviderSet {
@@ -442,20 +503,32 @@ impl ProviderSet {
             restart_interval: RESTART_INTERVAL,
             restart_tick: RESTART_TICK,
             ticker: Mutex::new(None),
+            stopper: OnceLock::new(),
+            stops: Mutex::new([Stopping::default(), Stopping::default()]),
+            stop_interval: STOP_INTERVAL,
+            stop_blocked_logged: Mutex::new(None),
         }
     }
 
-    /// The same set with a test's restart interval and tick.
+    /// The same set with a test's restart interval (the Stop interval too) and tick.
     #[cfg(test)]
     pub(crate) fn with_restart_timing(mut self, interval: Duration, tick: Duration) -> Self {
         self.restart_interval = interval;
+        self.stop_interval = interval;
         self.restart_tick = tick;
         self
     }
 
+    /// Sets how an owed Stop is queued (once; S2.2 task 5d-b). Set it before [`Self::start_restarts`], whose ticker
+    /// also looks for owed Stops; without it nothing is ever stopped.
+    pub(crate) fn set_stopper(&self, stopper: Stopper) {
+        let _ = self.stopper.set(stopper);
+    }
+
     /// Sets how a missing socket's Start is re-issued (once), then starts the restart ticker: every
-    /// [`RESTART_TICK`] it re-runs [`Self::restart_missing`] over `journal`'s run set, on its own thread, until
-    /// [`Self::stop_all`]. The ticker holds the set weakly.
+    /// [`RESTART_TICK`] it re-runs [`Self::restart_missing`] over `journal`'s run set, and [`Self::stop_unwanted`]
+    /// over its stop set once a stopper is set ([`Self::set_stopper`]), on its own thread, until [`Self::stop_all`].
+    /// The ticker holds the set weakly.
     pub(crate) fn start_restarts(
         self: &Arc<Self>,
         journal: Arc<Mutex<dyn Journal>>,
@@ -495,19 +568,135 @@ impl ProviderSet {
             .map_or(ProviderState::NotInstalled, |(_, st)| st.get())
     }
 
-    /// The run set of `journal` (read under its lock, released before any supervisor changes), applied, then any
-    /// owed Start re-issued ([`Self::restart_missing`]).
+    /// The run set and stop set of `journal` (read under its lock, released before any supervisor changes); the run
+    /// set applied, then any owed Start re-issued ([`Self::restart_missing`]) and any owed Stop queued
+    /// ([`Self::stop_unwanted`]: after `apply` has ended the instance's supervision).
     pub(crate) fn reconcile(&self, journal: &Mutex<dyn Journal>) {
-        let run = self.read_run_set(journal);
+        let (run, stop) = self.read_desired(journal);
         self.apply(&run);
         self.restart_missing(&run);
+        self.stop_unwanted(&stop);
     }
 
-    fn read_run_set(&self, journal: &Mutex<dyn Journal>) -> Result<RunSet, String> {
-        match journal.lock() {
-            Ok(j) => run_set(&*j, &self.hosted),
+    /// One fold of `journal`, as the run set and the stop set; on an error both carry it (A1).
+    #[allow(clippy::type_complexity)] // two results of one fold
+    fn read_desired(
+        &self,
+        journal: &Mutex<dyn Journal>,
+    ) -> (Result<RunSet, String>, Result<StopSet, String>) {
+        let d = match journal.lock() {
+            Ok(j) => desired(&*j, &self.hosted),
             Err(_) => Err("the host journal's lock is poisoned".to_owned()),
+        };
+        match d {
+            Ok((run, stop)) => (Ok(run), Ok(stop)),
+            Err(e) => (Err(e.clone()), Err(e)),
         }
+    }
+
+    /// Whether a Stop may be owed, without reading the journal (the ticker reads it only then): a stopper is set, and
+    /// some instance has no supervisor, a live socket unit path, and no executed Stop on record.
+    fn any_stop_owed(&self) -> bool {
+        if self.stopper.get().is_none() {
+            return false;
+        }
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        HOSTED
+            .iter()
+            .zip(running.iter())
+            .zip(stops.iter())
+            .any(|((spec, slot), st)| {
+                slot.is_none()
+                    && st
+                        .done
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_none()
+                    && socket_live(&(self.cfg)(spec).unit_socket)
+            })
+    }
+
+    /// Queues the `UnitControl Stop` of every instance in `stop` (its latest `0x8032` record is failed, removed or
+    /// revoked: `Fold::stop_set`) whose socket unit's path is live, bound to that record's seq, unless one is in
+    /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
+    /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
+    /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
+    /// fallback is not in `stop`), and nothing on `Err` (A1 mirror: an unreadable journal stops nothing).
+    pub(crate) fn stop_unwanted(&self, stop: &Result<StopSet, String>) {
+        let Some(stopper) = self.stopper.get() else {
+            return;
+        };
+        let stop = match stop {
+            Ok(s) => s,
+            Err(why) => {
+                self.log_stop_blocked(why);
+                return;
+            }
+        };
+        let mut stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        for (spec, st) in HOSTED.iter().zip(stops.iter_mut()) {
+            let mut done = st.done.lock().unwrap_or_else(PoisonError::into_inner);
+            // SEAM-19 INV-DEP-07: only a 0x8032 record stops a provider; node.toml's hosted never does
+            let Some(&seq) = stop.get(spec.instance) else {
+                *done = None;
+                continue;
+            };
+            if *done == Some(seq) {
+                continue;
+            }
+            *done = None;
+            drop(done);
+            if st.in_flight.load(Ordering::SeqCst)
+                || st.last.is_some_and(|t| t.elapsed() < self.stop_interval)
+                || !socket_live(&(self.cfg)(spec).unit_socket)
+            {
+                continue;
+            }
+            let Ok(instance) = spec.instance.parse::<HostedInstance>() else {
+                continue;
+            };
+            st.in_flight.store(true, Ordering::SeqCst);
+            st.last = Some(Instant::now());
+            // SEAM-16 INV-EXT-13: the provider of a revoked, removed or failed installation is fenced (cancel: at once)
+            tracing::warn!(
+                provider = spec.instance,
+                f.journal_seq = seq,
+                "providers: the latest installation record does not run and the provider socket is live; stopping it"
+            );
+            let (stop_fn, flag, done) = (
+                Arc::clone(stopper),
+                Arc::clone(&st.in_flight),
+                Arc::clone(&st.done),
+            );
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-provider-stop".to_owned())
+                .spawn(move || {
+                    let executed = stop_fn(instance, seq);
+                    if executed {
+                        *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(seq);
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                    executed
+                });
+            if let Err(e) = spawned {
+                st.in_flight.store(false, Ordering::SeqCst);
+                tracing::warn!(provider = spec.instance, error = %e, "providers: the stop thread did not start");
+            }
+        }
+    }
+
+    /// A1 mirror: an unreadable journal stops nothing; said at most once per Stop interval.
+    fn log_stop_blocked(&self, why: &str) {
+        let mut last = self
+            .stop_blocked_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < self.stop_interval) {
+            return;
+        }
+        *last = Some(Instant::now());
+        tracing::error!(error = %why, "providers: no stop set (the host journal is not cleanly readable); nothing is stopped");
     }
 
     /// Whether any supervised instance's socket is missing (the ticker reads the journal only then).
@@ -634,7 +823,8 @@ impl Drop for Supervisor {
 }
 
 /// The restart ticker ([`ProviderSet::start_restarts`]): every `tick`, while the set lives and is not stopped, the
-/// owed Starts of the journal's run set. The journal is read only when some socket is missing.
+/// owed Starts of the journal's run set and the owed Stops of its stop set (S2.2 task 5d-b). The journal is read only
+/// when some socket is missing, or some unsupervised instance's socket unit path is live with no Stop executed.
 fn restart_ticker(
     set: &Weak<ProviderSet>,
     journal: &Mutex<dyn Journal>,
@@ -645,9 +835,15 @@ fn restart_ticker(
         let Some(set) = set.upgrade() else {
             return;
         };
-        if set.any_missing() {
-            let run = set.read_run_set(journal);
-            set.restart_missing(&run);
+        let (missing, stop_owed) = (set.any_missing(), set.any_stop_owed());
+        if missing || stop_owed {
+            let (run, stop) = set.read_desired(journal);
+            if missing {
+                set.restart_missing(&run);
+            }
+            if stop_owed {
+                set.stop_unwanted(&stop);
+            }
         }
     }
 }
