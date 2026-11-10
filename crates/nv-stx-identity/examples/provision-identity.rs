@@ -6,16 +6,27 @@
 //! Whoever holds the PKI directory holds the cluster's trust root: keep it offline, and keep its keys in SSM.
 //!
 //! ```text
-//! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- init \
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- init \
 //!   --pki <new dir> --trust-domain <prod|dev-…> --cluster-id <32 hex> --now-ms "$(date +%s%3N)"
-//! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- issue \
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
 //!   [--key-name service] [--ttl-s 86400]
-//! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- ring \
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
 //!   --pki <dir> --identity <issue's --out> --key-store <dir> --purpose <s3-credential-seal|cp019-token-root> \
 //!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name service] \
 //!   [--ring-key-name ring-recipient] [--key-id 1] [--ttl-s 604800]
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- endpoint-ca \
+//!   --ca <new dir> --now-ms "$(date +%s%3N)"
+//! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- endpoint \
+//!   --ca <dir> --alias <dns name> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
+//!   [--key-name endpoint] [--ttl-s 86400]
 //! ```
+//!
+//! - `endpoint-ca` and `endpoint` (P4, interim `EndpointIdentity`, SEAM-13 §3.18): `endpoint-ca` makes a self-signed
+//!   P-256 endpoint CA, the stand-in for the customer's PKI, outside the cluster root and the trust bundle (rule 8),
+//!   and writes `endpoint-ca.p8`, `endpoint-ca.der`, `endpoint-ca.pem` and `endpoint-ca-pin.hex`. `endpoint` generates
+//!   key `--key-name` in the key store, issues a serverAuth leaf naming `--alias`, writes `endpoint-ca.pem` and
+//!   `endpoint-chain.pem` into `--out`, and loads them with `endpoint::EndpointResolver::load` before it returns.
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
 //!   `trust-bundle.cbor` (generation 1, the `svc` plane, the member with `admission-sign` and `feed-sign`) and
@@ -59,6 +70,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_identity::decision::codec::{NamespaceScope, Separation, ServiceScope, ServiceTerms};
 use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode, sign_decision};
+use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
 use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
@@ -87,6 +99,9 @@ fn usage(msg: &str) -> ExitCode {
          --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]\n       \
          provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
          --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
+         provision-identity endpoint-ca --ca <dir> --now-ms <ms>\n       \
+         provision-identity endpoint --ca <dir> --alias <dns> --key-store <dir> --out <dir> --now-ms <ms> \
+         [--key-name <name>] [--ttl-s <n>]\n       \
          (init also takes --tenant-bootstrap-member, with no value)"
     );
     ExitCode::from(2)
@@ -546,6 +561,75 @@ fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// `endpoint-ca`: a new interim endpoint CA in `--ca` (the customer-PKI stand-in, outside the cluster root).
+fn endpoint_ca(f: &[(String, String)]) -> Result<(), String> {
+    let dir = PathBuf::from(get(f, "--ca")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let now = now_ms / 1000;
+    fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let ca = pki::new_endpoint_ca(now - SKEW_S, now + CA_LIFETIME_S)?;
+    let pin = cert_spki_sha256(ca.cert_der()).ok_or("endpoint CA certificate")?;
+    write_new(&dir.join("endpoint-ca.p8"), &ca.pkcs8())?;
+    write_new(&dir.join("endpoint-ca.der"), ca.cert_der())?;
+    write_new(
+        &dir.join("endpoint-ca.pem"),
+        pki::cert_pem(ca.cert_der()).as_bytes(),
+    )?;
+    write_new(
+        &dir.join("endpoint-ca-pin.hex"),
+        format!("{}\n", hex(&pin)).as_bytes(),
+    )?;
+    println!("endpoint CA pin {}", hex(&pin));
+    Ok(())
+}
+
+/// `endpoint`: the endpoint key in `--key-store` and its leaf for `--alias` from the endpoint CA in `--ca`.
+fn endpoint(f: &[(String, String)]) -> Result<(), String> {
+    let ca_dir = PathBuf::from(get(f, "--ca")?);
+    let alias = get(f, "--alias")?.to_owned();
+    let store_dir = PathBuf::from(get(f, "--key-store")?);
+    let out = PathBuf::from(get(f, "--out")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let key_name = get(f, "--key-name").unwrap_or("endpoint").to_owned();
+    let ttl_s: u64 = match get(f, "--ttl-s") {
+        Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
+        Err(_) => 86_400,
+    };
+    let now = now_ms / 1000;
+    let ca_der = read(&ca_dir.join("endpoint-ca.der"))?;
+    let ca = pki::load_endpoint_ca(&read(&ca_dir.join("endpoint-ca.p8"))?, &ca_der)?;
+    let store = if store_dir.exists() {
+        FileKeyStore::open(&store_dir)
+    } else {
+        FileKeyStore::create(&store_dir)
+    }
+    .map_err(|e| format!("{}: {e}", store_dir.display()))?;
+    let spki = store
+        .generate(&key_name)
+        .map_err(|e| format!("{}: key {key_name}: {e}", store_dir.display()))?;
+    let leaf =
+        ca.issue_endpoint_leaf(pki::p256_point(&spki)?, &alias, now - SKEW_S, now + ttl_s)?;
+    fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let src = EndpointSource {
+        endpoint_ca_spki_sha256: cert_spki_sha256(&ca_der).ok_or("endpoint-ca.der")?,
+        endpoint_ca: out.join("endpoint-ca.pem"),
+        endpoint_cert_chain: out.join("endpoint-chain.pem"),
+        key_store: store_dir,
+        endpoint_key_name: key_name,
+        endpoint_alias: alias,
+    };
+    write_new(&src.endpoint_ca, pki::cert_pem(&ca_der).as_bytes())?;
+    write_new(&src.endpoint_cert_chain, pki::cert_pem(&leaf).as_bytes())?;
+    // the same check the lb runs before it serves the alias
+    let r = EndpointResolver::load(&src, now_ms).map_err(|e| format!("self-check refused: {e}"))?;
+    println!("endpoint certificate for {}", r.alias());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -560,6 +644,8 @@ fn main() -> ExitCode {
         "issue" => issue(&f),
         "ring" => ring(&f),
         "bootstrap" => bootstrap(&f),
+        "endpoint-ca" => endpoint_ca(&f),
+        "endpoint" => endpoint(&f),
         c => return usage(&format!("unknown command {c}")),
     };
     match r {
@@ -797,6 +883,51 @@ mod tests {
             )
             .is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// ALLOW: endpoint-ca then endpoint yields a certificate `EndpointResolver::load` accepts for its alias (the
+    /// tool's self-check plus a load here). DENY: the same files for another alias, and a second issue into the
+    /// same output (no overwrite).
+    #[test]
+    fn endpoint_ca_then_endpoint_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-provision-endpoint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca");
+        let now = "1800000000000";
+        endpoint_ca(&s(&["--ca", ca.to_str().unwrap(), "--now-ms", now])).unwrap();
+        let out = dir.join("out");
+        let keys = dir.join("keys");
+        let args = s(&[
+            "--ca",
+            ca.to_str().unwrap(),
+            "--alias",
+            "ns-a.s3.example.test",
+            "--key-store",
+            keys.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--now-ms",
+            now,
+        ]);
+        endpoint(&args).unwrap();
+        assert!(endpoint(&args).is_err(), "never overwrites");
+        let mut src = EndpointSource {
+            endpoint_ca_spki_sha256: cert_spki_sha256(
+                &fs::read(ca.join("endpoint-ca.der")).unwrap(),
+            )
+            .unwrap(),
+            endpoint_ca: out.join("endpoint-ca.pem"),
+            endpoint_cert_chain: out.join("endpoint-chain.pem"),
+            key_store: keys,
+            endpoint_key_name: "endpoint".to_owned(),
+            endpoint_alias: "ns-a.s3.example.test".to_owned(),
+        };
+        EndpointResolver::load(&src, 1_800_000_000_000).unwrap();
+        src.endpoint_alias = "ns-b.s3.example.test".to_owned();
+        assert!(EndpointResolver::load(&src, 1_800_000_000_000).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
