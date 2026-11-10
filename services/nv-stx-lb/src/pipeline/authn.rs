@@ -157,7 +157,7 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
     };
     let first = pinned(grant);
     // D37 item C: CP-021's `verify` alone, as the child span `lb.sigv4` (bed_spans)
-    let timer = crate::bed_spans::Timer::start();
+    let timer = crate::spans::Timer::start();
     let checked = adapter.verify(req, ctx, &first, now);
     timer.end("lb.sigv4", checked.is_ok());
     let v = match checked {
@@ -169,7 +169,7 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
                     .await
                     .map_err(|e| S3Error::new(e.0))?,
             );
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let checked = adapter.verify(req, ctx, &fresh, now);
             timer.end("lb.sigv4", checked.is_ok());
             checked.map(|ev| verified(ev, fresh))?
