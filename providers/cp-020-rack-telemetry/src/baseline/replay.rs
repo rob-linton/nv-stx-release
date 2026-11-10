@@ -73,12 +73,6 @@ impl Ring {
         }
     }
 
-    /// Records that every interval up to `through` that the ring does not hold is gone: the baseline skipped them
-    /// without views, so a cursor at or below `through` resets as expired.
-    pub fn mark_skipped(&mut self, through: u64) {
-        self.evicted_through = Some(self.evicted_through.map_or(through, |e| e.max(through)));
-    }
-
     /// The `[from_seq, to_seq]` the ring actually holds; `None` when empty.
     #[must_use]
     pub fn range(&self) -> Option<(u64, u64)> {
@@ -104,6 +98,25 @@ impl Ring {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// One page of the retained views whose seq is `from` or more, oldest first: views are taken while their encoded
+    /// sizes, each plus one separator byte, stay within `budget` (slice 2, S1). Returns the page and, when it stopped
+    /// before the ring's end, the seq of the first view not returned. The intake keeps every view within a page, so
+    /// a page holds at least one view whenever one is retained.
+    #[must_use]
+    pub fn page(&self, from: u64, budget: usize) -> (Vec<Arc<View>>, Option<u64>) {
+        let mut used = 0usize;
+        let mut out = Vec::new();
+        for s in self.slots.iter().filter(|s| s.view.seq >= from) {
+            let cost = s.bytes.saturating_add(1);
+            if used.saturating_add(cost) > budget {
+                return (out, Some(s.view.seq));
+            }
+            used = used.saturating_add(cost);
+            out.push(Arc::clone(&s.view));
+        }
+        (out, None)
     }
 
     /// The retained views whose seq is `from` or more, oldest first.

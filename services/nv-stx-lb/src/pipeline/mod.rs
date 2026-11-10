@@ -76,13 +76,22 @@ pub(crate) mod render;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
+mod writer_lock;
 
 #[cfg(test)]
 pub(crate) mod double;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clock::{BedClock, BoottimeClock};
+#[cfg_attr(
+    not(test),
+    allow(
+        unused_imports,
+        reason = "the product front end constructs it (nv-stx7's lb ungating on #1759); the tests do now"
+    )
+)]
+pub(crate) use clock::SyncedClock;
+pub(crate) use clock::{BedClock, BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
@@ -128,7 +137,12 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectTagging and DeleteObjectTagging likewise (S4.6 tagging slice 2): their oracles are CP-021's
 /// `put_object_tagging_args` and `delete_object_tagging_args`; the current version is resolved, then the write is
 /// dispatched as a `Metadata` target under a kind 14 `ObjectMetadata` token (`tag_write`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 30] = [
+/// CreateDestinationGrant and RevokeDestinationGrant likewise (WP-D2-05 task 2 PR-2, pilot): their oracles are CP-021's
+/// `create_destination_grant_args` and `revoke_destination_grant_args`, authorized on the bucket target for its owner
+/// alone, and dispatched as `Bucket` targets whose storage mints a create's grant ID.
+/// The three writer-lock operations likewise (S4.6 writer locks): their oracle is CP-021's `writer_lock_args`; each is
+/// dispatched as a `WriterLock` target under a kind 15 `WriterLock` token (`writer_lock`), never normalized.
+pub(crate) const SERVED: [S3OperationId; 35] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -159,6 +173,11 @@ pub(crate) const SERVED: [S3OperationId; 30] = [
     S3OperationId::DeleteBucketPolicy,
     S3OperationId::CreateTenantPrincipal,
     S3OperationId::ListObjectVersions,
+    S3OperationId::CreateDestinationGrant,
+    S3OperationId::RevokeDestinationGrant,
+    S3OperationId::WriterLockAcquire,
+    S3OperationId::WriterLockHeartbeat,
+    S3OperationId::WriterLockRelease,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -201,7 +220,7 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bed's endpoint view (D5).
     pub(crate) endpoints: EndpointDirectory,
     /// The qualified-time producer (D6); `None`: no producer, every request 503.
-    pub(crate) clock: Option<BedClock>,
+    pub(crate) clock: Option<HeadClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
@@ -246,6 +265,10 @@ pub(crate) struct Probe {
     pub(crate) facts_missing: std::sync::atomic::AtomicUsize,
     /// `from_s3` built an authority.
     pub(crate) authorities: std::sync::atomic::AtomicUsize,
+    /// DeleteObjects entries in flight now, and the most at once (#1855: a serial handler peaks at 1).
+    pub(crate) entries_live: std::sync::atomic::AtomicUsize,
+    /// See `entries_live`.
+    pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -688,6 +711,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Err(e) = tagging_args {
             return fail(e, Stage::Parse);
         }
+        // S4.6 writer locks: target, no body, refused headers and the token rule, before any lookup
+        if matches!(
+            p.op(),
+            S3OperationId::WriterLockAcquire
+                | S3OperationId::WriterLockHeartbeat
+                | S3OperationId::WriterLockRelease
+        ) && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
         if p.op() == S3OperationId::ListBuckets
             && let Err(e) = nv_stx_cp_021_s3::bucket::list_buckets_args(&p)
@@ -706,6 +739,23 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // WP-D2-05 task 2 PR-2: a destination-grant write has DeleteBucket's head and its one argument (the release
+        // digest, the grant's text), each malformed one 400 before any lookup
+        let grant_write = match p.op() {
+            S3OperationId::CreateDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::create_destination_grant_args(&p) {
+                    Ok(digest) => Some(create_bucket::BucketWrite::CreateGrant(digest)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::RevokeDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(&p) {
+                    Ok(grant) => Some(create_bucket::BucketWrite::RevokeGrant(grant)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            _ => None,
+        };
         // WP-D0-17 PR-2: a policy operation's name, refused headers and body (PUT: 1..=20 KiB; GET, DELETE: none),
         // before any lookup
         let policy_args = match p.op() {
@@ -761,7 +811,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
-        let Some(now) = self.clock.as_ref().and_then(BedClock::now) else {
+        let Some(now) = self.clock.as_ref().and_then(HeadClock::now) else {
             return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
         };
         if let Err(e) = self.adapter.precheck_time(&p, &now) {
@@ -1284,6 +1334,34 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                if let Some(write) = grant_write {
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    let w = create_bucket::Delete {
+                        p: &p,
+                        ev,
+                        decided: &decided,
+                        authority: &authority,
+                        header: &header,
+                    };
+                    return match Box::pin(self.bucket_write(&exec, w, write)).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::Relay),
+                    };
+                }
                 // 8c. DeleteBucket (bucket ops PR2c): authorization found the bucket and its owner allowed; one unary
                 // `Bucket` dispatch, never relayed as an object operation
                 if p.op() == S3OperationId::DeleteBucket {
@@ -1346,6 +1424,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.tag_write(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::WriterLockAcquire
+                        | S3OperationId::WriterLockHeartbeat
+                        | S3OperationId::WriterLockRelease
+                ) {
+                    // S4.6 writer locks: one unary WriterLock dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.writer_lock(&exec, r))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     if let Err(e) = self.cuobject_precheck(&p) {
@@ -1376,6 +1469,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // `from_cache` is false for it and this arm is never reached; storage re-reads its carried guards
                     // before step 6 (`rereads_carried_guards`), so a revocation after the decision refuses it
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
+                    // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
+                    S3OperationId::WriterLockAcquire
+                    | S3OperationId::WriterLockHeartbeat
+                    | S3OperationId::WriterLockRelease => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

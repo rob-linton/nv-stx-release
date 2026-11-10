@@ -272,7 +272,8 @@ impl HostFacts {
 }
 
 /// The host dependency a registry row's handler needs (S4-R4): exactly the operations whose agent handler answers
-/// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes and the trust update).
+/// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes, the trust update and, since
+/// S1.7 PR-2, the installation create).
 #[must_use]
 pub fn row_dependency(operation: &str) -> Option<HostDependency> {
     match operation {
@@ -281,7 +282,8 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_packages.uploads.delete"
         | "system.plugin_packages.uploads.chunks.update"
         | "system.plugin_packages.uploads.complete"
-        | "system.trust.update" => Some(HostDependency::PackagesStore),
+        | "system.trust.update"
+        | "system.plugin_installations.create" => Some(HostDependency::PackagesStore),
         _ => None,
     }
 }
@@ -726,7 +728,8 @@ mod tests {
         let f = features(&HostFacts::default()).unwrap();
         let state = |id: &str| f.iter().find(|x| x.feature_id == id).map(|x| x.state);
         assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
-        assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+        // WP-D1-03 T6a: the plan, view and start rows are served (the list stays Reserved)
+        assert_eq!(state("API-B28"), Some(FeatureState::ImplementedUnqualified));
         // S6-R7: API-B01's node view row is served
         assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
         // a manifest feature with no registry row and no provider role is not reported
@@ -882,7 +885,8 @@ mod tests {
             .filter(|r| row_dependency(r.operation.0).is_some())
             .map(|r| r.operation.0)
             .collect();
-        assert_eq!(named.len(), 6, "{named:?}");
+        // 7: S1.7 PR-2 adds system.plugin_installations.create
+        assert_eq!(named.len(), 7, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(
@@ -984,8 +988,12 @@ mod tests {
             "{:?}",
             paths.keys()
         );
-        // a path whose only operation is Reserved is dropped, not left empty
-        assert!(doc["paths"].get("/v1/system/upgrades").is_none());
+        // a Reserved operation is dropped from its path (WP-D1-03 T6a: the list's path keeps only the served plan)
+        assert!(doc["paths"]["/v1/system/upgrades"].get("get").is_none());
+        assert_eq!(
+            doc["paths"]["/v1/system/upgrades"]["post"]["operationId"],
+            "system.upgrades.create"
+        );
         assert_eq!(
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"

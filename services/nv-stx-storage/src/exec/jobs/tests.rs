@@ -17,12 +17,17 @@ use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope};
 const A: [u8; 16] = [0xA1; 16];
 const B: [u8; 16] = [0xB2; 16];
 
+/// A job input with a key of its own (each call a new version's delivery).
 fn input() -> JobInput {
+    static N: AtomicU64 = AtomicU64::new(1);
+    let mut idempotency = [0x1D; 32];
+    idempotency[..8].copy_from_slice(&N.fetch_add(1, Ordering::SeqCst).to_be_bytes());
     JobInput {
         hook: "object.committed",
         partition: 9,
         order: 3,
         commit_id: Some([0x21; 16]),
+        idempotency,
     }
 }
 
@@ -271,4 +276,93 @@ fn a_refused_or_exhausted_job_is_dead_lettered_with_its_outcome() {
         ("EXT_PROVIDER_UNAVAILABLE", 5)
     );
     fenced_code(block_on(jobs.claim(&mem, &s, bucket(), e)));
+}
+
+/// Slice 5: an enqueue with a key a job already holds resolves to that job, whatever its state, with nothing written;
+/// a different key is a new job.
+#[test]
+fn an_enqueue_with_a_held_idempotency_key_resolves_to_its_job() {
+    static NOW: AtomicU64 = AtomicU64::new(13_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let jobs = Jobs::with_holder(A, now);
+    let i = input();
+    let first = block_on(jobs.enqueue(&mem, &s, bucket(), i)).unwrap();
+    let lease = block_on(jobs.claim(&mem, &s, bucket(), first)).unwrap();
+    block_on(jobs.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Done)).unwrap();
+    let done = job(&mem, &s, first);
+    let again = JobInput { order: 9, ..i };
+    assert_eq!(
+        block_on(jobs.enqueue(&mem, &s, bucket(), again)).unwrap(),
+        first
+    );
+    assert_eq!(job(&mem, &s, first), done, "nothing written");
+    assert_eq!(jobs.enqueued.lock().unwrap().len(), 1);
+    let other = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    assert_ne!(other, first);
+}
+
+/// Slice 5: only an exhausted dead-letter job with an availability outcome is replayed, and only once its revive time
+/// passed: DENY a refused one, a not-yet-due one and a running one, each with nothing written; ALLOW the due one, which
+/// is queued again with its attempts restarted and claimable.
+#[test]
+fn only_an_exhausted_availability_dead_letter_is_replayed_and_only_when_due() {
+    static NOW: AtomicU64 = AtomicU64::new(15_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let jobs = Jobs::with_holder(A, now);
+    let refused = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let l = block_on(jobs.claim(&mem, &s, bucket(), refused)).unwrap();
+    block_on(jobs.heartbeat(&mem, &s, bucket(), &l)).unwrap();
+    block_on(jobs.finish(&mem, &s, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+    let e = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    for _ in 0..5 {
+        let l = block_on(jobs.claim(&mem, &s, bucket(), e)).unwrap();
+        block_on(jobs.heartbeat(&mem, &s, bucket(), &l)).unwrap();
+        block_on(jobs.finish(
+            &mem,
+            &s,
+            bucket(),
+            &l,
+            Finish::Retry("EXT_PROVIDER_UNAVAILABLE"),
+        ))
+        .unwrap();
+        NOW.store(job(&mem, &s, e).next_due_ms.max(now()), Ordering::SeqCst);
+    }
+    let running = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let lr = block_on(jobs.claim(&mem, &s, bucket(), running)).unwrap();
+    block_on(jobs.heartbeat(&mem, &s, bucket(), &lr)).unwrap();
+    let je = job(&mem, &s, e);
+    assert!(je.exhausted);
+    assert!(
+        entry(&mem, &s, JobState::DeadLetter, je.next_due_ms, e).is_some(),
+        "kept for replay"
+    );
+    let listed = block_on(jobs.replayable(&mem, &s, 16)).unwrap();
+    assert_eq!(listed.iter().map(|(j, _)| *j).collect::<Vec<_>>(), vec![e]);
+    // DENY
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), e)));
+    assert_eq!(job(&mem, &s, e), je, "not due: nothing written");
+    NOW.store(revive_due_ms(&je), Ordering::SeqCst);
+    let jr = job(&mem, &s, refused);
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), refused)));
+    assert_eq!(job(&mem, &s, refused), jr);
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), running)));
+    // ALLOW
+    block_on(jobs.replay(&mem, &s, bucket(), e)).unwrap();
+    let j = job(&mem, &s, e);
+    assert_eq!(
+        (j.job_state(), j.attempts, j.replays, j.exhausted),
+        (Some(JobState::Queued), 0, 1, false)
+    );
+    assert!(entry(&mem, &s, JobState::DeadLetter, je.next_due_ms, e).is_none());
+    let l = block_on(jobs.claim(&mem, &s, bucket(), e)).unwrap();
+    assert_eq!(l.attempt, 1);
 }
