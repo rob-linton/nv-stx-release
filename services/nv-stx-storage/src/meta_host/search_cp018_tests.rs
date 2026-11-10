@@ -389,6 +389,7 @@ fn search(h: &FxHost, who: u8, prefix: &str) -> BrokerAnswer {
             page_size: NonZeroU16::new(1000).unwrap(),
             cursor: None,
             content_type: None,
+            size_range: None,
             want_count: true,
             facets: vec!["content_type".to_owned()],
         }),
