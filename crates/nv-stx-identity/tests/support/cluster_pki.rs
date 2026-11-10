@@ -136,6 +136,36 @@ pub(crate) fn load_root(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
     Ca::reload(ROOT_CN, pkcs8, cert_der)
 }
 
+/// The interim endpoint CA's common name: the stand-in for the customer's PKI (SEAM-13 §3.18 rule 8), self-signed
+/// and outside the cluster root.
+pub(crate) const ENDPOINT_CA_CN: &str = "nv-stx interim endpoint CA";
+
+/// A fresh P-256 endpoint CA, self-signed, valid `[not_before_s, not_after_s]`; it issues endpoint leaves directly.
+///
+/// # Errors
+/// A message when the key or certificate cannot be made.
+pub(crate) fn new_endpoint_ca(not_before_s: u64, not_after_s: u64) -> Result<Ca, String> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(err)?;
+    let mut params = ca_params(ENDPOINT_CA_CN);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    validity(&mut params, not_before_s, not_after_s)?;
+    params.serial_number = Some(serial()?);
+    let der = params.self_signed(&key).map_err(err)?.der().to_vec();
+    Ok(Ca {
+        key,
+        params: ca_params(ENDPOINT_CA_CN),
+        der,
+    })
+}
+
+/// The endpoint CA reloaded from its PKCS#8 key and certificate.
+///
+/// # Errors
+/// A message when the key does not load.
+pub(crate) fn load_endpoint_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
+    Ca::reload(ENDPOINT_CA_CN, pkcs8, cert_der)
+}
+
 /// The svc CA reloaded from its PKCS#8 key and certificate.
 ///
 /// # Errors
@@ -208,6 +238,39 @@ impl Ca {
                 Ia5String::try_from(u.to_owned()).map_err(err)?,
             )];
         }
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
+
+    /// An endpoint server certificate for the P-256 point `point`, naming `alias` as its CN and one DNS SAN, signed by
+    /// this issuer. Extended key usage serverAuth only (SEAM-13 §3.18).
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_endpoint_leaf(
+        &self,
+        point: &[u8],
+        alias: &str,
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, alias);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        p.subject_alt_names = vec![SanType::DnsName(
+            Ia5String::try_from(alias.to_owned()).map_err(err)?,
+        )];
         let issuer = Issuer::from_params(&self.params, &self.key);
         Ok(p.signed_by(&P256Point(point), &issuer)
             .map_err(err)?
