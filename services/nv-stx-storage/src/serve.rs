@@ -640,6 +640,20 @@ async fn start_and_serve(
                 }
                 None => host,
             };
+            // WP-D1-07 task 2 t2b (bed `dev-worker` builds): put.admit on a plugin worker this process starts and
+            // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
+            #[cfg(feature = "dev-worker")]
+            let host = match &cfg.dev_worker {
+                Some(w) => match crate::exec::put_admit::supervised_gate(w) {
+                    Ok(gate) => host.with_gate(gate, w.release_digest, None),
+                    Err(e) => {
+                        rpc.unlink();
+                        payload.file.unlink();
+                        return Err(internal("dev_worker launcher thread", e));
+                    }
+                },
+                None => host,
+            };
             Some(Arc::new(host))
         }
         (Some(_), None) => {
