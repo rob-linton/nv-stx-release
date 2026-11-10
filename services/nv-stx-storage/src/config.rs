@@ -11,14 +11,15 @@ use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
-/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, relative to the runtime directory.
-pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
-/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
-pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_RPC: ListenerId = ListenerId(0x0021);
+/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`; its socket path is the generated registry row's.
+pub(crate) const STORAGE_PAYLOAD: ListenerId = ListenerId(0x0022);
 /// SEAM-12 §3.3 listener 0x0026 `storage.broker.local` (SEAM-19 §3.9: in `mdbroker/`, never under `storage/`),
 /// relative to the runtime directory.
 pub(crate) const STORAGE_BROKER_SOCKET: &str = "mdbroker/broker.sock";
@@ -34,6 +35,23 @@ pub(crate) enum LocalKind {
 pub(crate) const STORAGE_RPC_KIND: LocalKind = LocalKind::Seqpacket;
 /// 0x0022's socket type.
 pub(crate) const STORAGE_PAYLOAD_KIND: LocalKind = LocalKind::Stream;
+
+/// A storage local listener's socket path, relative to the runtime directory, from nv-stx-net's generated `LISTENERS`
+/// table (SEAM-12 §3.3, WP-D0-16 P4a-2). `None` unless the row exists, nv-stx-storage binds it and its transport is
+/// the socket type `kind` this binder opens: a registry row storage cannot serve refuses the configuration.
+pub(crate) fn registry_socket(id: ListenerId, kind: LocalKind) -> Option<&'static str> {
+    let l = nv_stx_net::registry::listener(id)?;
+    let same_kind = matches!(
+        (l.transport, kind),
+        (ListenerTransport::UnixSeqpacket, LocalKind::Seqpacket)
+            | (ListenerTransport::UnixStream, LocalKind::Stream)
+    );
+    if same_kind && l.service == ServiceKind::Storage {
+        l.default_socket
+    } else {
+        None
+    }
+}
 /// The longest Unix socket path `bind` takes: `sun_path` is 108 bytes on Linux, one of them the NUL.
 pub(crate) const MAX_SOCKET_PATH: usize = 107;
 /// The pool root inside each configured mount (SEAM-04 §3.4: `<mount_ref>/nv-stx/`, owner storage, mode 0700, holding
@@ -75,6 +93,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
+    /// accepts it; every other build refuses it as an unknown key (exit 78).
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -83,8 +106,8 @@ pub(crate) struct Values {
     bench_ack_before_publish: bool,
     /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
     /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
-    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
+    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
@@ -185,34 +208,114 @@ fn dev_gate(
     if !socket.is_absolute() {
         return Err(field(DEV_GATE_KEY, "socket must be an absolute path"));
     }
-    let hex = v.release_digest.as_bytes();
+    let release_digest = hex_digest(DEV_GATE_KEY, &v.release_digest)?;
+    Ok(Some(nv_stx_dev_gate::DevGateConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
+}
+
+/// A release digest: exactly 64 lower-case hex digits.
+#[cfg(feature = "dev-gate")]
+fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
+    const RULE: &str = "release_digest must be 64 lower-case hex digits";
+    let hex = s.as_bytes();
     let nibble = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut release_digest = [0u8; 32];
+    let mut digest = [0u8; 32];
     if hex.len() != 64 {
-        return Err(field(
-            DEV_GATE_KEY,
-            "release_digest must be 64 lower-case hex digits",
-        ));
+        return Err(field(key, RULE));
     }
-    for (i, out) in release_digest.iter_mut().enumerate() {
+    for (i, out) in digest.iter_mut().enumerate() {
         match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
             (Some(h), Some(l)) => *out = (h << 4) | l,
-            _ => {
-                return Err(field(
-                    DEV_GATE_KEY,
-                    "release_digest must be 64 lower-case hex digits",
-                ));
-            }
+            _ => return Err(field(key, RULE)),
         }
     }
-    Ok(Some(nv_stx_dev_gate::DevGateConfig {
-        socket,
-        release_digest,
-        provider_uid: v.provider_uid,
+    Ok(digest)
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; WP-D1-07 task 2 t2b): the plugin worker executable storage's worker
+/// supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the release
+/// digest its bytes must have. Absent: no supervised worker. Present: every PutObject runs put.admit on that worker,
+/// which the supervisor starts on first use and replaces when it fails; a worker that cannot run refuses the PUT
+/// (SEAM-16 INV-EXT-18). Exclusive with `[dev_gate]`: a process has one put.admit gate.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+    /// WP-D1-07 t2b-2: a worker slot uid. Present: the worker runs as `nvstx-worker@<slot_uid>.service`, started
+    /// through systemd (SEAM-16 §12.2, SEAM-19 §3.5), not under the local-development launch, and `scratch` is not
+    /// used. Absent: the local-development launch.
+    #[serde(default)]
+    slot_uid: Option<u32>,
+}
+
+/// The key path of the supervised worker's table.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+    /// The worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
+}
+
+/// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
+#[cfg(feature = "dev-worker")]
+fn dev_worker(
+    v: Option<&DevWorkerValues>,
+    gate_set: bool,
+) -> Result<Option<DevWorkerConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    if gate_set {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "dev_worker and dev_gate are exclusive: a process has one put.admit gate",
+        ));
+    }
+    let exe = PathBuf::from(&v.exe);
+    let scratch = PathBuf::from(&v.scratch);
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::SlotUid::new(uid).ok_or_else(|| {
+                field(
+                    DEV_WORKER_KEY,
+                    "slot_uid must be a worker slot uid (SEAM-19 §3.4 slot map)",
+                )
+            })?,
+        ),
+    };
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
+        slot,
     }))
 }
 
@@ -376,7 +479,40 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// P9 ring delivery: the two sealed ring envelopes (`provision-identity ring`).
+    #[serde(default)]
+    secret_rings: Option<SecretRingValues>,
+    /// P9: the ring-recipient key's name in `key_store` (never the service key).
+    #[serde(default)]
+    ring_key: Option<String>,
+    /// P9 bootstrap: the signed first-tenant statement (`provision-identity bootstrap`).
+    #[serde(default)]
+    bootstrap_statement: Option<String>,
 }
+
+/// `[identity.store.secret_rings]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRingValues {
+    s3_credential_seal: String,
+    cp019_token_root: String,
+}
+
+/// P9 ring delivery (S1.23): the cluster-scope ring envelopes storage installs at start, one per purpose.
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build refuses identity.store")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecretRings {
+    /// `identity.store.secret_rings.s3_credential_seal`: the `s3-credential-seal` ring envelope.
+    pub(crate) s3_credential_seal: PathBuf,
+    /// `identity.store.secret_rings.cp019_token_root`: the `cp019-token-root` ring envelope.
+    pub(crate) cp019_token_root: PathBuf,
+}
+
+/// The ring-recipient key's default name, as `provision-identity` creates it.
+pub(crate) const DEFAULT_RING_KEY: &str = "ring-recipient";
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
 /// Keys `identity.store.*` (SEAM-19 rows owed in the docs PR). The key's name in the store is fixed (`storage-service`).
@@ -398,6 +534,12 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// `identity.store.secret_rings` (P9): required at start with a product identity; `None` refuses the start.
+    pub(crate) secret_rings: Option<SecretRings>,
+    /// `identity.store.ring_key` (P9; default [`DEFAULT_RING_KEY`]).
+    pub(crate) ring_key: String,
+    /// `identity.store.bootstrap_statement` (P9): verified at start when present, held for the T1 writer.
+    pub(crate) bootstrap_statement: Option<PathBuf>,
 }
 
 #[cfg_attr(
@@ -430,6 +572,31 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        secret_rings: match &v.secret_rings {
+            None => None,
+            Some(r) => Some(SecretRings {
+                s3_credential_seal: normalized_absolute(
+                    &r.s3_credential_seal,
+                    "identity.store.secret_rings.s3_credential_seal",
+                )?,
+                cp019_token_root: normalized_absolute(
+                    &r.cp019_token_root,
+                    "identity.store.secret_rings.cp019_token_root",
+                )?,
+            }),
+        },
+        ring_key: match &v.ring_key {
+            None => DEFAULT_RING_KEY.to_owned(),
+            Some(k) if k.is_empty() => {
+                return Err(field("identity.store.ring_key", "must not be empty"));
+            }
+            Some(k) => k.clone(),
+        },
+        bootstrap_statement: v
+            .bootstrap_statement
+            .as_deref()
+            .map(|p| normalized_absolute(p, "identity.store.bootstrap_statement"))
+            .transpose()?,
     })
 }
 
@@ -574,6 +741,10 @@ pub(crate) struct StorageConfig {
     pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) rpc_rel: &'static str,
+    /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
+    pub(crate) payload_rel: &'static str,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
@@ -618,6 +789,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
+    /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -633,14 +807,14 @@ pub(crate) struct StorageConfig {
 }
 
 impl StorageConfig {
-    /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
+    /// `<runtime_dir>/<0x0021's registry socket>` (SEAM-12 0x0021, `storage/rpc.sock`).
     pub(crate) fn rpc_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_RPC_SOCKET)
+        self.runtime_dir.join(self.rpc_rel)
     }
 
-    /// `<runtime_dir>/storage/payload.sock` (SEAM-12 0x0022).
+    /// `<runtime_dir>/<0x0022's registry socket>` (SEAM-12 0x0022, `storage/payload.sock`).
     pub(crate) fn payload_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
+        self.runtime_dir.join(self.payload_rel)
     }
 
     /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root, written only after `PoolLifecycle::open` verified the pool;
@@ -879,12 +1053,17 @@ fn parse_inner(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // SEAM-12 INV-NET-05: storage binds only its registry rows, at the registry's socket paths
+    let rpc_rel = registry_socket(STORAGE_RPC, STORAGE_RPC_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage seqpacket socket 0x0021",
+    ))?;
+    let payload_rel = registry_socket(STORAGE_PAYLOAD, STORAGE_PAYLOAD_KIND).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage stream socket 0x0022",
+    ))?;
     // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
-    for rel in [
-        STORAGE_RPC_SOCKET,
-        STORAGE_PAYLOAD_SOCKET,
-        STORAGE_BROKER_SOCKET,
-    ] {
+    for rel in [rpc_rel, payload_rel, STORAGE_BROKER_SOCKET] {
         if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
             return Err(field(
                 "runtime_dir",
@@ -1016,6 +1195,8 @@ fn parse_inner(
         tikv_connections_per_store,
         tikv_loopback_plaintext,
         runtime_dir,
+        rpc_rel,
+        payload_rel,
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
@@ -1042,6 +1223,8 @@ fn parse_inner(
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-worker")]
+        dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]

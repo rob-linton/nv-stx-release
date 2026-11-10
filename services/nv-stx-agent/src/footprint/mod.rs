@@ -32,7 +32,7 @@ pub(crate) use report::{
     CoreArtifact, FootprintError, FootprintReport, ReportContext, WallQuality, report,
 };
 pub(crate) use serve::FootprintHost;
-pub(crate) use sources::{FootprintSources, Sample, locate};
+pub(crate) use sources::{FootprintSources, Sample, locate, parse_smaps_bytes};
 
 /// The systemd slice the core runs in (SEAM-19 §3.5); every cgroup and IP accounting source reads it.
 pub(crate) const CORE_SLICE: &str = "nvstx-core.slice";
