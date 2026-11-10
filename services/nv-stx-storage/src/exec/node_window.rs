@@ -24,11 +24,28 @@
 //!   bucket waits while this node's row lists it and has not settled past the request's arrival, then is refused
 //!   (retryable 503), never served stale data.
 //!
+//! - **The read cache** (q90 Q4, [`NodeWindows::refresh`], [`NodeWindows::fast_pass`]). Invariant I-Q4: a writer
+//!   stamps a one-sync write in a bucket it newly listed only after every other node's cache holds the listing or that
+//!   node has provably stopped serving reads from its cache. Every [`REFRESH`] the tick thread takes `t0` on
+//!   CLOCK_BOOTTIME, reads every row of the namespace at one snapshot `C`, keeps the buckets other rows list, then
+//!   writes this node's row with `seen = C`. Only once that write commits, and only if the snapshot already held this
+//!   node's own row (so the row was created at or before `C`), is the lease extended to `t0 + LEASE`. A read of a
+//!   bucket no other row lists, under a live lease, passes with no metadata call; anything else takes the barrier
+//!   below.
+//!   - **The handshake** ([`NodeWindows::ensure_listed`]). After the listing commits, the writer reads a TSO `L′` and
+//!     re-reads the rows until every other row shows `seen >= L′`, or until `LEASE + MARGIN` has passed on its own
+//!     CLOCK_BOOTTIME since `L′` returned. A refresh with `C < L′` took its `t0` before `L′`, so its lease ran out
+//!     before that time. A refresh with `C >= L′` lists the bucket. A node whose row is not visible at the re-read
+//!     (snapshot `>= L′`) can lease only from a later snapshot, which lists the bucket. A down or stalled node
+//!     therefore costs a new listing about one second, never a stale read.
+//!   - **Confirmed buckets.** A bucket skips the handshake only after one finished while it stayed listed. A drop
+//!     clears it.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
 //! keep waiting elsewhere); a writer that is down holds its buckets on every other node until it restarts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -42,6 +59,41 @@ use nv_stx_types::id::{BucketId, NodeId};
 pub(crate) const ROW_PERIOD: Duration = Duration::from_millis(100);
 /// The longest a row that lists buckets goes without a rewrite.
 pub(crate) const ROW_HEARTBEAT: Duration = Duration::from_secs(2);
+
+/// q90 Q4: how often the tick thread refreshes the read cache and publishes `seen`.
+pub(crate) const REFRESH: Duration = Duration::from_millis(50);
+/// q90 Q4: how long a published refresh lets reads pass from the cache, from the refresh's `t0`.
+pub(crate) const LEASE: Duration = Duration::from_millis(500);
+/// q90 Q4: what a writer waits beyond [`LEASE`] for a node that has not seen its listing (clock rate drift).
+pub(crate) const MARGIN: Duration = Duration::from_millis(500);
+/// q90 Q4: the handshake's re-read interval.
+pub(crate) const POLL: Duration = Duration::from_millis(10);
+
+/// q90 Q4 (XO plan-check F3): the clock of the read lease and the handshake. CLOCK_BOOTTIME keeps counting through a
+/// suspend or a VM pause, so a resumed node never believes a stale lease is live.
+pub(crate) trait WindowClock: Send + Sync {
+    /// The clock's reading.
+    fn now(&self) -> Duration;
+    /// Blocks the calling thread for `d`.
+    fn sleep(&self, d: Duration);
+}
+
+/// [`WindowClock`] on this node's CLOCK_BOOTTIME (as nv-stx-lb's `BoottimeClock`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Boottime;
+
+impl WindowClock for Boottime {
+    fn now(&self) -> Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        Duration::new(
+            u64::try_from(t.tv_sec).unwrap_or(0),
+            u32::try_from(t.tv_nsec).unwrap_or(0),
+        )
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
 
 /// The newest raw TSO this process has seen completed (every order stamp, every row write's `S`).
 static LATEST_TSO: AtomicU64 = AtomicU64::new(0);
@@ -110,6 +162,26 @@ struct Row {
     /// claimant's write): every one still holding pending places is written back by the next write.
     owed: BTreeSet<BucketId>,
     written: Option<Instant>,
+    /// q90 Q4: the `seen` of the stored row as last read or committed (only ever grows).
+    seen: u64,
+    /// q90 Q4: listed buckets whose handshake finished while they stayed listed.
+    confirmed: BTreeSet<BucketId>,
+}
+
+/// q90 Q4: one namespace's read cache.
+#[derive(Debug, Default)]
+struct Cache {
+    /// The buckets other nodes' rows listed at the last refresh's snapshot.
+    others: HashSet<[u8; 16]>,
+    /// Reads may pass from the cache until this [`WindowClock`] reading.
+    lease_until: Option<Duration>,
+}
+
+/// What a listing check found (q90 Q4).
+enum Listing {
+    Confirmed,
+    Unconfirmed,
+    Failed,
 }
 
 /// This node's NodeWindow rows (one per namespace it writes one-sync in).
@@ -123,6 +195,10 @@ pub(crate) struct NodeWindows {
     ready: AtomicBool,
     two_sync: AtomicU64,
     refusals: AtomicU64,
+    clock: Arc<dyn WindowClock>,
+    cache: Mutex<HashMap<NamespaceScope, Cache>>,
+    refresh_failures: AtomicU64,
+    leased: AtomicBool,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -139,8 +215,17 @@ impl NodeWindows {
         self.node
     }
 
-    /// The rows of `node`, kept through `port`.
+    /// The rows of `node`, kept through `port`, on CLOCK_BOOTTIME.
     pub(crate) fn new(node: NodeId, port: Arc<dyn WindowPort>) -> Self {
+        Self::with_clock(node, port, Arc::new(Boottime))
+    }
+
+    /// The rows of `node`, kept through `port`, with `clock` for the read lease and the handshake.
+    pub(crate) fn with_clock(
+        node: NodeId,
+        port: Arc<dyn WindowPort>,
+        clock: Arc<dyn WindowClock>,
+    ) -> Self {
         Self {
             node,
             port,
@@ -149,11 +234,19 @@ impl NodeWindows {
             ready: AtomicBool::new(false),
             two_sync: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
+            clock,
+            cache: Mutex::new(HashMap::new()),
+            refresh_failures: AtomicU64::new(0),
+            leased: AtomicBool::new(false),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<NamespaceScope, Row>> {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cache(&self) -> MutexGuard<'_, HashMap<NamespaceScope, Cache>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One-sync writes that took two-sync because their bucket could not be listed.
@@ -172,29 +265,21 @@ impl NodeWindows {
     }
 
     /// Lists `bucket` in this node's row of `ns` before its write's order TSO is read; `true` when it is listed in a
-    /// committed row (already, or by the row write this call made). `false` sends the write to two-sync (counted).
+    /// committed row (already, or by the row write this call made) and every other node's cache holds the listing or
+    /// has lapsed (q90 Q4 handshake, module doc). `false` sends the write to two-sync (counted).
     pub(crate) fn ensure_listed(
         &self,
         ns: &NamespaceScope,
         bucket: BucketId,
         pending: &dyn PendingPlaces,
     ) -> bool {
-        let listed = self.ready.load(Ordering::Acquire) && {
-            let mut rows = self.lock();
-            let row = rows.entry(*ns).or_default();
-            // the fast path trusts only a listing read or committed by this process (review HIGH-2)
-            if row.loaded && row.listed.contains(&bucket) {
-                true
-            } else if self.load(ns, row).is_err() || row.listed.len() >= MAX_WINDOW_BUCKETS {
-                false
-            } else if row.listed.contains(&bucket) && row.owed.is_empty() {
-                true
-            } else {
-                let mut buckets = row.listed.clone();
-                buckets.insert(bucket);
-                self.write(ns, row, buckets, pending, false).is_ok()
-            }
-        };
+        let listed = self.ready.load(Ordering::Acquire)
+            && match self.list(ns, bucket, pending) {
+                Listing::Confirmed => true,
+                // outside the rows' mutex: the wait never holds this node's row writes
+                Listing::Unconfirmed => self.handshake(ns, bucket),
+                Listing::Failed => false,
+            };
         if !listed {
             let n = self
                 .two_sync
@@ -208,6 +293,146 @@ impl NodeWindows {
             }
         }
         listed
+    }
+
+    fn list(&self, ns: &NamespaceScope, bucket: BucketId, pending: &dyn PendingPlaces) -> Listing {
+        let mut rows = self.lock();
+        let row = rows.entry(*ns).or_default();
+        let found = |row: &Row| {
+            if row.confirmed.contains(&bucket) {
+                Listing::Confirmed
+            } else {
+                Listing::Unconfirmed
+            }
+        };
+        // the fast path trusts only a listing read or committed by this process (review HIGH-2)
+        if row.loaded && row.listed.contains(&bucket) {
+            return found(row);
+        }
+        if self.load(ns, row).is_err() || row.listed.len() >= MAX_WINDOW_BUCKETS {
+            return Listing::Failed;
+        }
+        if row.listed.contains(&bucket) && row.owed.is_empty() {
+            return found(row);
+        }
+        let mut buckets = row.listed.clone();
+        buckets.insert(bucket);
+        match self.write(ns, row, buckets, pending, false, None) {
+            Ok(()) => Listing::Unconfirmed,
+            Err(_) => Listing::Failed,
+        }
+    }
+
+    /// q90 Q4, the writer's handshake for a listing committed before this call (I-Q4, module doc): `L′` is read now,
+    /// then the rows are re-read every [`POLL`] until every other node's row shows `seen >= L′`, or until `LEASE +
+    /// MARGIN` has passed on this node's clock since `L′` returned (XO plan-check F1, F2). `true` once the bucket is
+    /// still listed in this process's committed row; it is then confirmed and skips the handshake until dropped.
+    fn handshake(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
+        let Ok(l) = self.port.tso() else {
+            return false;
+        };
+        saw_tso(l);
+        let start = self.clock.now();
+        let lapse = LEASE.saturating_add(MARGIN);
+        let own = self.node.as_bytes().as_slice();
+        loop {
+            // a re-read that fails proves nothing; the clock still runs out
+            if let Ok((_, rows)) = self.port.rows(ns)
+                && rows
+                    .iter()
+                    .filter(|w| w.node.as_slice() != own)
+                    .all(|w| w.seen >= l)
+            {
+                break;
+            }
+            let waited = self.clock.now().saturating_sub(start);
+            if waited >= lapse {
+                break;
+            }
+            self.clock.sleep(POLL.min(lapse.saturating_sub(waited)));
+        }
+        let mut rows = self.lock();
+        match rows.get_mut(ns) {
+            Some(row) if row.loaded && row.listed.contains(&bucket) => {
+                row.confirmed.insert(bucket);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// q90 Q4: refreshes the read cache of `ns` and publishes `seen` (module doc). A failed read or write leaves the
+    /// lease as it is, so it lapses and reads take the barrier; a new cache is used under the old lease, because a
+    /// later snapshot never lacks a bucket that still needs the barrier.
+    pub(crate) fn refresh(&self, ns: &NamespaceScope, pending: &dyn PendingPlaces) {
+        if !self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        // F3: t0 before the snapshot's TSO, so the lease never outlives `real(C) + LEASE`
+        let t0 = self.clock.now();
+        let Ok((c, read)) = self.port.rows(ns) else {
+            self.refresh_failed();
+            return;
+        };
+        let own = self.node.as_bytes().as_slice();
+        // F2: a lease only from a snapshot that already holds this node's row, so a writer re-reading the rows at or
+        // after its L′ sees this node
+        let present = read.iter().any(|w| w.node.as_slice() == own);
+        let others: HashSet<[u8; 16]> = read
+            .iter()
+            .filter(|w| w.node.as_slice() != own)
+            .flat_map(|w| w.buckets.iter())
+            .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+            .collect();
+        // the cache before the publish: a writer that reads `seen >= L′` finds the listing already cached here
+        self.cache().entry(*ns).or_default().others = others;
+        let published = {
+            let mut rows = self.lock();
+            let row = rows.entry(*ns).or_default();
+            self.load(ns, row).is_ok() && {
+                let all = row.listed.clone();
+                self.write(ns, row, all, pending, true, Some(c)).is_ok()
+            }
+        };
+        if !published {
+            self.refresh_failed();
+            return;
+        }
+        if present {
+            let until = t0.saturating_add(LEASE);
+            let mut cache = self.cache();
+            let e = cache.entry(*ns).or_default();
+            e.lease_until = Some(e.lease_until.map_or(until, |u| u.max(until)));
+            drop(cache);
+            if !self.leased.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "q90: the window read cache holds its first lease; reads of buckets no other node lists skip \
+                     the barrier's metadata calls"
+                );
+            }
+        }
+    }
+
+    fn refresh_failed(&self) {
+        let n = self
+            .refresh_failures
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(1000) {
+            tracing::warn!(
+                failures = n,
+                "q90: the window read cache was not refreshed; its lease lapses and reads take the barrier"
+            );
+        }
+    }
+
+    /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live and no
+    /// other node's row listed the bucket at its snapshot.
+    pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
+        let now = self.clock.now();
+        self.cache().get(ns).is_some_and(|c| {
+            c.lease_until.is_some_and(|u| now < u) && !c.others.contains(bucket.as_bytes())
+        })
     }
 
     /// Rewrites every row of this process that lists buckets and is due (module doc); a row that fails stays as it is
@@ -238,7 +463,7 @@ impl NodeWindows {
                 continue;
             }
             let all = row.listed.clone();
-            if self.write(ns, row, all, pending, true).is_err() {
+            if self.write(ns, row, all, pending, true, None).is_err() {
                 retry = true;
             }
         }
@@ -262,7 +487,7 @@ impl NodeWindows {
                 continue;
             }
             let all = row.listed.clone();
-            let _ = self.write(ns, row, all, pending, true);
+            let _ = self.write(ns, row, all, pending, true, None);
         }
     }
 
@@ -281,7 +506,7 @@ impl NodeWindows {
             tracing::warn!(code = %e.code(), "q90: this node's window row could not be read");
         })?;
         let mut listed = BTreeSet::new();
-        let (revision, epoch) = match stored {
+        let (revision, epoch, seen) = match stored {
             Some((w, revision)) => {
                 for b in &w.buckets {
                     let b = <[u8; 16]>::try_from(b.as_slice())
@@ -292,21 +517,26 @@ impl NodeWindows {
                         })?;
                     listed.insert(b);
                 }
-                (Some(revision), w.epoch.saturating_add(1))
+                (Some(revision), w.epoch.saturating_add(1), w.seen)
             }
-            None => (None, 1),
+            None => (None, 1, 0),
         };
         let lost: Vec<BucketId> = row.listed.difference(&listed).copied().collect();
         row.owed.extend(lost);
         row.listed = listed;
         row.revision = revision;
         row.epoch = row.epoch.max(epoch);
+        row.seen = row.seen.max(seen);
+        // q90 Q4: a bucket the stored row lacks was dropped (or lost): listing it again needs a new handshake
+        let kept = &row.listed;
+        row.confirmed.retain(|b| kept.contains(b));
         row.loaded = true;
         Ok(())
     }
 
     /// Writes `row` with `buckets` (with `drop`, only those that still hold pending places), `S` a fresh TSO and the
-    /// mark rule, over the revision this process last wrote.
+    /// mark rule, over the revision this process last wrote; `seen` is the refresh snapshot being published (q90 Q4),
+    /// else the row keeps the one last published.
     fn write(
         &self,
         ns: &NamespaceScope,
@@ -314,6 +544,7 @@ impl NodeWindows {
         buckets: BTreeSet<BucketId>,
         pending: &dyn PendingPlaces,
         drop: bool,
+        seen: Option<u64>,
     ) -> Result<(), NvStxError> {
         let s = self.port.tso()?;
         saw_tso(s);
@@ -333,10 +564,15 @@ impl NodeWindows {
             mark: window_mark(s, floor),
             buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
             epoch: row.epoch,
+            // read before S, so never above it (a body rule)
+            seen: seen.map_or(row.seen, |c| c.max(row.seen)),
         };
         match self.port.write(ns, &window, row.revision) {
             Ok(revision) => {
                 row.revision = Some(revision);
+                row.seen = window.seen;
+                // q90 Q4: a dropped bucket's handshake no longer holds
+                row.confirmed.retain(|b| buckets.contains(b));
                 row.listed = buckets;
                 row.owed.clear();
                 row.written = Some(Instant::now());
@@ -371,6 +607,10 @@ impl NodeWindows {
         bound: Duration,
         sleep: &dyn Fn(Duration),
     ) -> bool {
+        // q90 Q4: no other node lists the bucket in the leased cache: no metadata call
+        if self.fast_pass(ns, bucket) {
+            return true;
+        }
         let key = *bucket.as_bytes();
         let own = self.node.as_bytes().as_slice();
         let Ok((t_r, mut rows)) = self.port.rows(ns) else {
@@ -424,7 +664,8 @@ pub(crate) fn window_mark(s: u64, floor: Option<u64>) -> u64 {
     floor.map_or(s, |f| f.min(s)).max(1)
 }
 
-/// Runs `windows.tick` every [`ROW_PERIOD`] for the life of the process, on a thread of its own.
+/// Runs `windows.tick`, then `windows.refresh` of every namespace in `settle` (q90 Q4), every [`REFRESH`] for the
+/// life of the process, on a thread of its own.
 ///
 /// The thread first settles `settle` ([`NodeWindows::settle`]): the metadata calls block on the runtime, which the
 /// start's caller may be inside (pilot review HIGH-1), so they never run on the caller's thread.
@@ -438,8 +679,11 @@ pub(crate) fn spawn_ticks(
         .spawn(move || {
             windows.settle(&settle, &*pending);
             loop {
-                std::thread::sleep(ROW_PERIOD);
+                std::thread::sleep(REFRESH);
                 windows.tick(&*pending, Instant::now());
+                for ns in &settle {
+                    windows.refresh(ns, &*pending);
+                }
             }
         })
         .map(|_| ())

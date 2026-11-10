@@ -178,7 +178,11 @@ fn q90_a_bucket_is_listed_in_a_committed_row_before_its_writes_order_tso() {
     // the write's own order TSO, read now, lies above the row that lists its bucket
     let t = port.tso().unwrap();
     assert!(row.s < t);
-    assert_eq!(port.0.lock().unwrap().log, vec!["tso", "write", "tso"]);
+    // the listing write, then q90 Q4's handshake (L′ and one re-read of the rows: no other node), then the order TSO
+    assert_eq!(
+        port.0.lock().unwrap().log,
+        vec!["tso", "write", "tso", "tso", "tso"]
+    );
     // the mark is the pending place's floor (95), below S (110)
     assert_eq!((row.s, row.mark), (110, 95));
     // ALLOW: the same bucket again, and the row is not written
@@ -291,6 +295,7 @@ fn q90_the_start_settles_the_crashed_processs_row_at_the_next_epoch() {
         mark: 40,
         buckets: vec![vec![7; 16]],
         epoch: 3,
+        seen: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -331,6 +336,7 @@ fn q90_a_row_another_process_moved_is_never_overwritten_blind() {
         mark: 400,
         buckets: vec![vec![9; 16]],
         epoch: 8,
+        seen: 0,
     };
     port.0
         .lock()
@@ -398,6 +404,7 @@ fn q90_a_failed_settle_is_retried_by_the_ticks() {
         mark: 40,
         buckets: vec![vec![7; 16]],
         epoch: 3,
+        seen: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -495,6 +502,7 @@ fn q90_a_namespace_read_that_cannot_be_whole_fails_the_barrier_closed() {
                 mark: 90,
                 buckets: vec![vec![1; 16]],
                 epoch: 1,
+                seen: 0,
             }],
         );
     }));
