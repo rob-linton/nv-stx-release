@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nv_stx_auth::assertion::AssertionRefusal;
 use nv_stx_identity::signing::SignerRefusal;
 use nv_stx_kms_proto::frame::FrameError;
-use nv_stx_kms_proto::keyref::KeyVersion;
+use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
 use nv_stx_locks::UnixMillis;
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
 use nv_stx_types::scope::NamespaceScope;
@@ -40,8 +40,12 @@ use crate::destroy::{
     evaluate_except_approvals,
 };
 use crate::policy::{KeyVersionState, RevocationSeq};
-use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef, RevocationReason};
-use crate::state::store::{AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed};
+use crate::state::records::{
+    DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
+};
+use crate::state::store::{
+    AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed, VersionCreate,
+};
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
 /// The §3.19 op code of `RequestKeyDestruction` / `CancelKeyDestruction`.
@@ -273,6 +277,17 @@ pub struct RevokeOp {
     pub reason: RevocationReason,
 }
 
+/// The §3.19 op code of `GenerateKey` / `RotateKey` (the rotate step only).
+pub const OP_ROTATE_KEY: u16 = 0x0220;
+
+/// One op `0x0220` rotate request (SEAM-22 §3.7 "Generate / Rotate": the lineage's next version becomes `Active`, the
+/// previous `Active` one `DecryptOnly`; no approval).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotateOp {
+    /// The lineage, resolved only under the caller's namespace.
+    pub key_id: KeyId,
+}
+
 /// The op a verified request's assertion bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
@@ -280,6 +295,8 @@ pub enum AdminAction {
     Destroy(DestroyOp),
     /// Op `0x0222`.
     Revoke(RevokeOp),
+    /// Op `0x0220`.
+    Rotate(RotateOp),
 }
 
 impl From<DestroyOp> for AdminAction {
@@ -294,12 +311,19 @@ impl From<RevokeOp> for AdminAction {
     }
 }
 
+impl From<RotateOp> for AdminAction {
+    fn from(op: RotateOp) -> Self {
+        AdminAction::Rotate(op)
+    }
+}
+
 impl AdminAction {
     /// The §3.19 op code.
     pub const fn code(&self) -> u16 {
         match self {
             AdminAction::Destroy(_) => OP_KEY_DESTRUCTION,
             AdminAction::Revoke(_) => OP_REVOKE_KEY,
+            AdminAction::Rotate(_) => OP_ROTATE_KEY,
         }
     }
 }
@@ -314,7 +338,20 @@ pub enum AdminOutcome {
         /// The authority's `RevocationSeq` after this revocation.
         revocation_seq: RevocationSeq,
     },
+    /// Op `0x0220`: `active` is the lineage's new `Active` version; `previous` is now `DecryptOnly`.
+    Rotated {
+        /// The new version.
+        active: KeyRef,
+        /// The version that was `Active` before.
+        previous: KeyVersion,
+    },
 }
+
+/// The member's custody rule for a rotation's next version: given the current `Active` version's record, the
+/// [`VersionCreate`] of its successor, or `None` when this member cannot make one for that material (the rotation
+/// is then refused `ERR_UNSUPPORTED` and nothing is written). It never reuses the current version's key: a successor
+/// is fresh material, or, for a member that releases no material, the same decision-only reference.
+pub type RotationMaterial<'a> = &'a dyn Fn(&KeyVersionRecord) -> Option<VersionCreate>;
 
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
 ///
@@ -425,6 +462,9 @@ pub enum AdminRefusal {
     /// Slice 3b: the admitted assertion's nonce could not be persisted (`AUZ_DEPENDENCY_UNAVAILABLE`); the op was not
     /// applied (fail closed: an unrecorded nonce could be replayed after a restart).
     NonceUnavailable,
+    /// This member cannot perform the op for that key (`ERR_UNSUPPORTED`): a rotation whose current material the
+    /// member's [`RotationMaterial`] makes no successor for.
+    Unsupported(&'static str),
 }
 
 impl From<StoreError> for AdminRefusal {
@@ -455,6 +495,7 @@ impl AdminRefusal {
             AdminRefusal::Signer(s) => s.code(),
             AdminRefusal::Assertion(a) => a.code(),
             AdminRefusal::NonceUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
+            AdminRefusal::Unsupported(_) => Some("ERR_UNSUPPORTED"),
         }
     }
 
@@ -472,23 +513,92 @@ impl AdminRefusal {
                 "the authorization assertion was refused"
             }
             AdminRefusal::NonceUnavailable => "replay state unavailable",
+            AdminRefusal::Unsupported(d) => d,
         }
     }
 }
 
 /// Handles one verified request by the op its assertion bound: op `0x0225` by [`handle_destroy`], op `0x0222` by
-/// [`handle_revoke`].
+/// [`handle_revoke`], op `0x0220` by [`handle_rotate`] with the member's `rotation` rule.
 ///
 /// # Errors
 /// The handler's [`AdminRefusal`].
 pub fn handle_admin(
     store: &mut Store,
     verified: VerifiedAdminRequest,
+    rotation: RotationMaterial<'_>,
 ) -> Result<AdminOutcome, AdminRefusal> {
     match verified.op {
         AdminAction::Destroy(_) => handle_destroy(store, verified).map(AdminOutcome::Destroy),
         AdminAction::Revoke(_) => handle_revoke(store, verified)
             .map(|revocation_seq| AdminOutcome::Revoked { revocation_seq }),
+        AdminAction::Rotate(_) => handle_rotate(store, verified, rotation)
+            .map(|(active, previous)| AdminOutcome::Rotated { active, previous }),
+    }
+}
+
+/// Handles one verified op `0x0220` rotate (SEAM-22 §3.7 "Generate / Rotate") in one store transaction, consuming it:
+/// the lineage's next version is `Active` and the previous `Active` version `DecryptOnly` (INV-KMS-20: it stays
+/// readable), with the admitted nonce. No approval (§3.7 transition table).
+///
+/// Order: expiry on trusted time, the role, then the lineage, read only under the caller's namespace, and its current
+/// `Active` version, whose record `rotation` turns into the successor's [`VersionCreate`].
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::NotFound`] for an
+/// unknown lineage and another namespace's or tenant's alike; [`AdminRefusal::StateConflict`] when the lineage has no
+/// `Active` version; [`AdminRefusal::Unsupported`] when `rotation` makes no successor. For each refusal the versions
+/// are unchanged and only the admitted nonce is written, or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_rotate(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+    rotation: RotationMaterial<'_>,
+) -> Result<(KeyRef, KeyVersion), AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::Rotate(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: key administration needs `namespace.key-admin` (§3.7 "Generate / Rotate"); checked before
+    // any read, so it tells nothing about the key.
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // a successor this member cannot make: refused, nothing of the rotation written (the marker is never stored)
+    const NO_SUCCESSOR: &str = "no rotation successor for this material";
+    // SEAM-14 INV-AUZ-15: the lineage resolves only under the caller's namespace, so another namespace's or tenant's
+    // lineage is the same `AUZ_NOT_FOUND` as an unknown one.
+    match store.rotate_admitted::<AdminRefusal>(&ctx.entry, &ctx.scope, &op.key_id, &nonce, |cur| {
+        rotation(cur).ok_or(StoreError::Unsupported(NO_SUCCESSOR))
+    }) {
+        Ok((key, previous)) => Ok((key, previous)),
+        Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(_))) => Err(refuse(
+            AdminRefusal::StateConflict("the lineage has no Active version"),
+        )),
+        Err(AdminRefusal::Store(StoreError::Unsupported(NO_SUCCESSOR))) => Err(refuse(
+            AdminRefusal::Unsupported("this member makes no successor for the current material"),
+        )),
+        Err(r) => Err(refuse(r)),
     }
 }
 

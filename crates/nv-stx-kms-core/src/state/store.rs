@@ -1563,10 +1563,63 @@ impl Store {
         key_id: &KeyId,
         c: &VersionCreate,
     ) -> Result<KeyRef, StoreError> {
+        self.write(e, |txn| self.add_version_in(txn, e, scope, key_id, c))
+    }
+
+    /// `RotateKey` through `KmsAdmin` (SEAM-22 §3.7 "Generate / Rotate", op 0x0220), in one write transaction: reads
+    /// the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown one), requires
+    /// a current `Active` version, asks `material` for the next version's [`VersionCreate`] given that version's
+    /// record, then [`Store::add_version`]'s step (the previous version becomes `DecryptOnly`, INV-KMS-20) and the
+    /// admitted `nonce`. Returns the new version's reference and the previous version.
+    ///
+    /// # Errors
+    /// `NotFound("lineage")`; `Conflict("no Active version")`; `material`'s error (nothing is written);
+    /// [`Store::add_version`]'s; [`NonceWriteFailed`], and then nothing commits. On any `Err` nothing is written.
+    pub(crate) fn rotate_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        nonce: &AdmittedNonce,
+        material: impl FnOnce(&KeyVersionRecord) -> Result<VersionCreate, StoreError>,
+    ) -> Result<(KeyRef, KeyVersion), E> {
+        self.write_or(e, |txn| {
+            let current = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let lineage: KeyLineageRecord = self
+                    .get_in(&lt, &lineage_key(scope, key_id))?
+                    .ok_or(StoreError::NotFound("lineage"))?;
+                let v = lineage
+                    .current_active
+                    .ok_or(StoreError::Conflict("no Active version"))?;
+                let vt = Self::open_table(txn, Family::Version)?;
+                let rec: KeyVersionRecord = self
+                    .get_in(&vt, &version_key(scope, key_id, v.get()))?
+                    .ok_or(StoreError::NotFound("current version"))?;
+                (v, rec)
+            };
+            let c = material(&current.1)?;
+            let key = self.add_version_in(txn, e, scope, key_id, &c)?;
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok((key, current.0))
+        })
+    }
+
+    /// The body of [`Store::add_version`] inside `txn`.
+    fn add_version_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        c: &VersionCreate,
+    ) -> Result<KeyRef, StoreError> {
         if matches!(c.material, KeyMaterialRef::Destroyed { .. }) {
             return Err(StoreError::Invalid("material"));
         }
-        self.write(e, |txn| {
+        {
             let mut lt = Self::open_table(txn, Family::Lineage)?;
             let mut vt = Self::open_table(txn, Family::Version)?;
             let lkey = lineage_key(scope, key_id);
@@ -1615,7 +1668,7 @@ impl Store {
             lineage.next_version = next;
             self.put_in(&mut lt, &lkey, &lineage)?;
             Ok(key)
-        })
+        }
     }
 
     /// `TransitionVersion` (SEAM-22 §3.7). Revoke (`Active`/`DecryptOnly` → `Revoked`, with a reason) commits a

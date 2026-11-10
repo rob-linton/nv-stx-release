@@ -65,8 +65,9 @@ pub mod verify;
 
 pub use handlers::{
     AdminAction, AdminContext, AdminOutcome, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome,
-    ErasureState, KeyVersionTarget, OP_KEY_DESTRUCTION, OP_REVOKE_KEY, RevokeOp,
-    VerifiedAdminRequest, handle_admin, handle_destroy, handle_revoke,
+    ErasureState, KeyVersionTarget, OP_KEY_DESTRUCTION, OP_REVOKE_KEY, OP_ROTATE_KEY, RevokeOp,
+    RotateOp, RotationMaterial, VerifiedAdminRequest, handle_admin, handle_destroy, handle_revoke,
+    handle_rotate,
 };
 pub use nv_stx_auth::assertion::ReplayCache;
 pub use verify::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
