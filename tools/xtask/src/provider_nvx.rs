@@ -298,6 +298,8 @@ pub fn extension(inst: &Instance, bin: &str, inventory: &[u8]) -> Result<Extensi
         unsafe_inventory: unsafe_inventory(inventory)?,
         integration: None,
         upgrade_guidance: None,
+        // a product service emits no plugin metrics (WP-D2-02 slice 7's `metrics[]` is for plugins)
+        metrics: None,
         extensions: None,
     };
     // the shape V3 checks at step 3, so a field change here that breaks the schema fails at packaging
