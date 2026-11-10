@@ -314,6 +314,7 @@ mod cache_evict;
 mod channel;
 mod desired;
 mod dev;
+mod dev_openapi;
 mod enroll;
 mod grants;
 mod groups;

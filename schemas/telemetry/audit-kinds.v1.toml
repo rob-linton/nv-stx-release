@@ -404,6 +404,31 @@ details_schema = "none"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
 
+# `POST /v1/system/accounts` (`system.accounts.create`, MGT audit_code 39; S0.7 WP-M0-07 task 7): a node.admin created a
+# node-local account holding node.operator and/or node.read-only, written in the one batch of its 0x8060 record. Actor
+# the node.admin principal; target the node; details the new principal and its role set, never the login, the password or
+# its verifier. 0x0007000A/B are held by nv-stx4's open #1290 and 0x0007000C by PR/recovery-policy, so these are D and E.
+[[kind]]
+code           = 0x0007000D
+name           = "mgt.account.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
+
+# `POST /v1/system/accounts/{principal_id}/disable` (`system.accounts.disable`, MGT audit_code 40): a node.admin
+# disabled a node-local account (its next 0x8060 generation, state disabled), in the one batch of that record; its
+# sessions stop at their next use. Details as mgt.account.created: the principal and the roles it held.
+[[kind]]
+code           = 0x0007000E
+name           = "mgt.account.disabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
