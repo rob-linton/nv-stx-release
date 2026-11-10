@@ -3830,7 +3830,8 @@ mod policy_state {
                     },
                 }],
             });
-            let (cat, _) = Catalog::parse(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+            let (cat, _) =
+                Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
             ProductStandIns::Catalog(std::sync::Arc::new(cat))
         }
 
