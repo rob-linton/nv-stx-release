@@ -454,6 +454,30 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
+/// The product start's first-tenant step (S1.23 P6): `crate::first_tenant::start` on `authority`, the product META
+/// host's one shared store, as the instance the own-admission probe `own` answers for at the claim. An admission no
+/// longer held at the claim and a latch of another statement (or an expired statement no latch records) are 78; PD
+/// unreached or any other store failure is 70.
+#[cfg(feature = "first-tenant")]
+async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
+    authority: &A,
+    own: &crate::acceptor::OwnAdmission,
+    checked: &crate::product_start::Checked,
+) -> Result<(), StartError> {
+    // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
+    crate::first_tenant::start(authority, &|| own.admitted_now(), checked)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            tracing::error!(reason = %e, "storage: the first-tenant step refused the start");
+            match e {
+                // SEAM-19 INV-DEP-30: a decision a restart cannot change is 78, never restarted
+                crate::first_tenant::StartRefused::Config(s) => StartError::Config(s),
+                crate::first_tenant::StartRefused::Internal(s) => StartError::Internal(s),
+            }
+        })
+}
+
 /// S1.23 P3b: what a product start verified and built before anything is written, in [`product_prestart`]'s order.
 #[cfg_attr(
     feature = "bed-file-identity",
@@ -602,7 +626,10 @@ fn product_refused(e: String) -> StartError {
 ///    unreachable or of another layout 70), served over the process runtime with its lease keeper; and (P3b-2 S5, a
 ///    `data-path` build) the product exec server over the same authority and rings, as the instance the catalog's
 ///    `holders[]` row names for this node (no row is 78, checked before the dial), with option (A) one-sync on unless
-///    `object_meta_one_sync = false` (P3b-2 S6), its two-sync fallbacks read from the catalog and the authority.
+///    `object_meta_one_sync = false` (P3b-2 S6), its two-sync fallbacks read from the catalog and the authority;
+/// 5. (S1.23 P6, `first-tenant`) between the META build and the exec server, a configured bootstrap statement claims or
+///    resumes the first-tenant latch on the META host's one shared store ([`first_tenant_step`]: 78 for a decision a
+///    restart cannot change, 70 otherwise); a statement without a meta-plane credential is 78.
 pub(crate) async fn product_prestart(
     cfg: &StorageConfig,
     store: &crate::config::IdentityStore,
@@ -656,6 +683,15 @@ pub(crate) async fn product_prestart(
     #[cfg(feature = "provider-cp-019")]
     let meta = match &start.meta {
         None => {
+            // S1.23 P6: a configured statement is claimed through the META host's store, so it needs one (78)
+            #[cfg(feature = "first-tenant")]
+            if start.bootstrap.is_some() {
+                return Err(product_refused(
+                    "identity.store.bootstrap_statement: the first-tenant latch is written through the product META \
+                     host, and identity.store names no meta-plane credential"
+                        .into(),
+                ));
+            }
             tracing::warn!(
                 "identity.store names no meta-plane credential: no product META host (C2 META is refused) and no exec \
                  server (EXEC is refused)"
@@ -690,6 +726,16 @@ pub(crate) async fn product_prestart(
                     StartError::Internal(format!("META host: {s}"))
                 }
             })?;
+            // one own-admission probe for the first-tenant claim and the exec server's crash replay
+            #[cfg(any(feature = "first-tenant", feature = "data-path"))]
+            let own = Arc::new(start.identity.own_admission());
+            // S1.23 P6: a configured statement claims or resumes the first tenant on this host's one shared store,
+            // after the META build and the holders-row check, before the exec server, the acceptor and READY; a
+            // refusal never reports READY
+            #[cfg(feature = "first-tenant")]
+            if let Some(checked) = &start.bootstrap {
+                first_tenant_step(adapter.ports().store.authority(), &own, checked).await?;
+            }
             // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
             // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator
             // (R-GC)
@@ -704,7 +750,7 @@ pub(crate) async fn product_prestart(
                     service,
                     // SEAM-13 INV-ID-09: (#1745 M4) the crash replay mints only while storage's own decision verifies
                     // now, on the synchronised kernel clock, re-verified on every call
-                    Arc::new(start.identity.own_admission()),
+                    own,
                     digest,
                     tokio::runtime::Handle::current(),
                     start.identity.audit_seal_key(),

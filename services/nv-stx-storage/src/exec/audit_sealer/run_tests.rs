@@ -680,7 +680,11 @@ impl GuardedTxn for MemTxn<'_> {
                     return Err(conflict());
                 }
             }
-            assert!(marker.is_some(), "a sealing commit carries its marker");
+            // as CP-019's commit: a marker is required unless the scope is self-marked (the first-tenant latch, P6)
+            assert!(
+                marker.is_some() || self.scope.self_marked_commit().is_some(),
+                "a sealing commit carries its marker"
+            );
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();

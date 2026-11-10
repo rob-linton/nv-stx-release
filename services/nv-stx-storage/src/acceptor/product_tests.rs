@@ -1,7 +1,12 @@
 //! P3a of the product data path: storage's [`Identity`] from the product `identity.store` (the signed SEAM-13 §3.4
 //! trust bundle) and the lb checks on it, at an injected clock (SEAM-06 trusted time is P8). Every DENY departs from
 //! its ALLOW by one input.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
@@ -476,7 +481,9 @@ fn p9_a_signed_bootstrap_and_delivered_rings_start() {
     assert_eq!(p.rings.len(), 2);
     assert_eq!(p.rings[0].ring().purpose, RingPurpose::S3CredentialSeal);
     assert_eq!(p.rings[1].ring().purpose, RingPurpose::Cp019TokenRoot);
-    let v = p.bootstrap.expect("statement held");
+    let Some(crate::product_start::Checked::Current(v)) = p.bootstrap else {
+        panic!("a statement in its window is held verified")
+    };
     assert_eq!(v.statement().tenant_name, "acme");
     // a restart with the same rings is Unchanged, and still starts
     assert!(check(&s, None, at_now).is_ok());
@@ -560,6 +567,209 @@ fn p9_a_missing_ring_or_an_unsigned_or_foreign_bootstrap_refuses_the_start() {
         check(&none, None, at_now).err().unwrap(),
         crate::product_start::Refused::Config(_)
     ));
+}
+
+// ---- S1.23 P6 wiring: the product start's first-tenant step and `check-front`, on one store ----
+
+/// The product start's checked statement and storage's product identity (whose own-admission probe the start asks at
+/// the claim) from the same store, and the admission `check-front` reads as.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn p6_bed(
+    name: &str,
+) -> (
+    World,
+    crate::product_start::Checked,
+    Identity,
+    nv_stx_types::context::AdmissionRef,
+) {
+    let w = World::new(name);
+    let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
+    let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
+    let admission = crate::first_tenant::own_admission(&si).unwrap();
+    (w, checked, ident, admission)
+}
+
+/// ALLOW over the in-memory metadata double (TEST-ONLY, never integration evidence; a fresh bed's store): the start
+/// claims the latch once, writing exactly one row; a restart with the same statement (another CommitId) and one with the
+/// statement since expired both answer the latched pair and write nothing; `check-front` for that pair exits 0.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{front, front_report, start};
+    use crate::product_start::Checked;
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let (_w, checked, ident, admission) = p6_bed("p6-allow");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now();
+    let mem = Mem::default();
+    // read-latch (nv-stx8's launcher contract) on a fresh store: nothing latched, 3
+    assert_eq!(
+        crate::first_tenant::latch_report(&block_on(crate::first_tenant::latched(
+            &mem, admission, &checked
+        ))),
+        ("latch: none".to_owned(), 3)
+    );
+    assert!(matches!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Claimed
+    ));
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch row alone");
+    let StartOutcome::Resumed { tenant, namespace } =
+        block_on(start(&mem, &probe, &checked)).unwrap()
+    else {
+        panic!("a restart resumes the latched pair")
+    };
+    let expired = Checked::Expired(checked.digest());
+    assert_eq!(
+        block_on(start(&mem, &probe, &expired)).unwrap(),
+        StartOutcome::AlreadyLatched { tenant, namespace }
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "nothing more written");
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, tenant, namespace
+        ))),
+        ("front: ok".to_owned(), 0)
+    );
+    // read-latch after the claim: the latched pair the start resumed, 0, and still nothing written
+    assert_eq!(
+        crate::first_tenant::latch_report(&block_on(crate::first_tenant::latched(
+            &mem, admission, &checked
+        ))),
+        (format!("latch: {tenant} {namespace}"), 0)
+    );
+    assert_eq!(
+        mem.rows.lock().unwrap().len(),
+        1,
+        "read-latch writes nothing"
+    );
+}
+
+/// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
+/// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
+/// does not record is refused 78 (`MD_CONFLICT`: no restart changes it; #1834 parses the start's exit).
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, front, front_report, start};
+    use crate::product_start::Checked;
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+    use nv_stx_types::id::{NamespaceId, TenantId};
+
+    let (_w, checked, ident, admission) = p6_bed("p6-deny");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now();
+    let mem = Mem::default();
+    let other_t = TenantId::from_bytes([0x0D; 16]).unwrap();
+    let other_n = NamespaceId::from_bytes([0x0C; 16]).unwrap();
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, other_t, other_n
+        ))),
+        ("front: refused NotLatched".to_owned(), 3)
+    );
+    assert!(
+        matches!(
+            block_on(start(&mem, &probe, &Checked::Expired(checked.digest()))),
+            Err(StartRefused::Config(_))
+        ),
+        "an expired statement never claims (78)"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty());
+    block_on(start(&mem, &probe, &checked)).unwrap();
+    let StartOutcome::Resumed { tenant, namespace } =
+        block_on(start(&mem, &probe, &checked)).unwrap()
+    else {
+        panic!("the latched pair")
+    };
+    assert!(
+        matches!(
+            block_on(start(&mem, &probe, &Checked::Expired([0xEE; 32]))),
+            Err(StartRefused::Config(_))
+        ),
+        "another statement's digest against the latch is MD_CONFLICT: 78"
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch unchanged");
+    assert_ne!(tenant, other_t);
+    assert_eq!(
+        front_report(&block_on(front(
+            &mem, admission, &checked, other_t, namespace
+        ))),
+        ("front: refused OtherTenant".to_owned(), 4)
+    );
+    assert_eq!(
+        front_report(&block_on(front(&mem, admission, &checked, tenant, other_n))),
+        ("front: refused OtherNamespace".to_owned(), 5)
+    );
+}
+
+/// MED-1 (XO ruling): the latch write is irreversible, so the start re-verifies its own admission immediately before
+/// the claim. DENY: the start's decision revoked since the identity check (the revocation source covers exactly this
+/// admission and generation), or expired since it (the identity's clock two days on), refuses the claim 78 and writes
+/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the one row.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+    use crate::own_admission::{OwnInputs, Revocation, admitted_at};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let (_w, checked, ident, _) = p6_bed("p6-revoked");
+    let own = ident.own_admission();
+    let target = (ident.admission_id, ident.admission_generation);
+    // the probe's own check (`admitted_at` over the start's decision and inputs) under revocation source `revoked`
+    let probe_under = |revoked: &dyn Fn(&[u8; 16], u64) -> bool| {
+        let keys = own.peers.member_keys();
+        let inputs = OwnInputs {
+            trust_domain: &own.peers.trust_domain,
+            cluster_id: own.peers.cluster_id,
+            member_keys: &keys,
+            require_production: own.peers.require_production,
+            presented_spki_sha256: own.presented_spki_sha256,
+        };
+        admitted_at(
+            &own.admission_result,
+            &inputs,
+            NOW_MS,
+            Revocation::ById(revoked),
+        )
+        .ok()
+    };
+    let covers_it = |id: &[u8; 16], g: u64| (*id, g) == target;
+    let mem = Mem::default();
+    assert!(
+        matches!(
+            block_on(start(&mem, &|| probe_under(&covers_it), &checked)),
+            Err(StartRefused::Config(_))
+        ),
+        "revoked since the start: 78"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let mut expired_ident = ident;
+    expired_ident.clock = two_days_on;
+    let expired = expired_ident.own_admission();
+    assert!(
+        matches!(
+            block_on(start(&mem, &|| expired.admitted_now(), &checked)),
+            Err(StartRefused::Config(_))
+        ),
+        "expired since the start: 78"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let covers_none = |_: &[u8; 16], _: u64| false;
+    assert_eq!(
+        block_on(start(&mem, &|| probe_under(&covers_none), &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), 1);
 }
 
 // ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------

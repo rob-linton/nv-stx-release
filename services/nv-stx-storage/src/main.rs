@@ -137,6 +137,21 @@ fn install_bed_log() {
 /// A refusal is a `tracing::error!` event naming the rule and the key path, plus one stderr line for the launcher
 /// (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere).
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // S1.23 P6: the `check-front` subcommand (#1834's phase-2 contract), the one argv besides `--config <path>`
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::CHECK_FRONT
+    {
+        return check_front(rest);
+    }
+    // S1.23 P6: `read-latch --config <path>` (nv-stx8's launcher contract): the latched first pair, read through CP-019
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::READ_LATCH
+    {
+        return read_latch(rest);
+    }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
@@ -175,6 +190,74 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             EXIT_CONFIG
         }
     }
+}
+
+/// `nv-stx-storage check-front --config <path> --tenant <tn_…> --namespace <ns_…>` (S1.23 P6): one stdout line and
+/// the exit code of `first_tenant::front_report` (0 the latched pair, 3 not latched, 4 another tenant, 5 another
+/// namespace, 1 unchecked). It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "check-front's one output line is its contract with the launcher (#1834)"
+)]
+fn check_front(args: &[std::ffi::OsString]) -> u8 {
+    let checked = check_front_checked(args);
+    let (line, code) = first_tenant::front_report(&checked);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn check_front_checked(
+    args: &[std::ffi::OsString],
+) -> Result<Result<(), nv_stx_cp_019_tikv_metadata::first_tenant::FrontRefusal>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let a = first_tenant::parse_check_front(&args)?;
+    let cfg = config::load(&a.config)
+        .map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-check-front",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::check_front_run(&cfg, a.tenant, a.namespace))
+}
+
+/// `nv-stx-storage read-latch --config <path>` (S1.23 P6, nv-stx8's launcher contract): one stdout line and the exit
+/// code of `first_tenant::latch_report` (`latch: <tn_…> <ns_…>` 0, `latch: none` 3, `latch: unchecked <reason>` 1).
+/// It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "read-latch's one output line is its contract with the launcher"
+)]
+fn read_latch(args: &[std::ffi::OsString]) -> u8 {
+    let read = read_latch_read(args);
+    let (line, code) = first_tenant::latch_report(&read);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn read_latch_read(
+    args: &[std::ffi::OsString],
+) -> Result<Option<nv_stx_cp_019_tikv_metadata::first_tenant::BootstrapLatch>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let path = first_tenant::parse_read_latch(&args)?;
+    let cfg =
+        config::load(&path).map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-read-latch",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::read_latch_run(&cfg))
 }
 
 /// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
@@ -220,6 +303,52 @@ mod cli {
             run(&["--config", "/nonexistent/nvstx/storage.json"]),
             super::EXIT_CONFIG
         );
+    }
+
+    /// S1.23 P6: `check-front` is recognised only as the first argument, and a check that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never a verdict code and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn check_front_is_the_one_subcommand() {
+        let (t, n) = (
+            nv_stx_types::id::TenantId::from_bytes([0x0A; 16])
+                .unwrap()
+                .to_string(),
+            nv_stx_types::id::NamespaceId::from_bytes([0x0B; 16])
+                .unwrap()
+                .to_string(),
+        );
+        assert_eq!(run(&["check-front"]), 1);
+        assert_eq!(run(&["check-front", "--config", "/c", "--tenant", &t]), 1);
+        assert_eq!(
+            run(&[
+                "check-front",
+                "--config",
+                "/nonexistent/nvstx/storage.json",
+                "--tenant",
+                &t,
+                "--namespace",
+                &n
+            ]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "check-front"]), super::EXIT_USAGE);
+    }
+
+    /// S1.23 P6: `read-latch` is recognised only as the first argument, and a read that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never 0 or 3 and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    fn read_latch_is_a_subcommand_and_unrunnable_reads_are_unchecked() {
+        assert_eq!(run(&["read-latch"]), 1);
+        assert_eq!(run(&["read-latch", "--config"]), 1);
+        assert_eq!(run(&["read-latch", "--config", "/c", "--tenant", "x"]), 1);
+        assert_eq!(
+            run(&["read-latch", "--config", "/nonexistent/nvstx/storage.json"]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "read-latch"]), super::EXIT_USAGE);
     }
 }
 

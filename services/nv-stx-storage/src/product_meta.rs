@@ -211,6 +211,33 @@ pub(crate) async fn build(
     stand_ins: ProductStandIns,
     rings: Arc<ProductRings>,
 ) -> Result<ProductAdapter<SharedAuthority>, ProductRefused> {
+    let authority = connect(cfg, id).await?;
+    tracing::info!(
+        catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
+        "product C2 META host built over the signed metadata catalog"
+    );
+    // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
+    // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
+    Ok(adapter(
+        stand_ins,
+        SharedAuthority(Arc::new(authority)),
+        id.cluster,
+        rings,
+        SyncedUpper::PRODUCT,
+    ))
+}
+
+/// The product META host's store alone, for identity `id`: the meta-plane credential re-checked, CP-019's PD
+/// connection, the metadata layout check and a registered MVCC broker lease, with no adapter, ring or keeper. The
+/// start builds the adapter over it ([`build`]); the one-shot `check-front` and `read-latch` (S1.23 P6) read the
+/// first-tenant latch through it and exit, so they need neither the start's rings nor a lease keeper.
+///
+/// # Errors
+/// [`build`]'s.
+pub(crate) async fn connect(
+    cfg: &StorageConfig,
+    id: &ProductIdentity,
+) -> Result<TikvAuthority, ProductRefused> {
     // #1845 review MED-3 (option: re-run the check): CP-019 reads the CA, chain and key by path when it dials, so the
     // meta-plane credential is checked again immediately before, at the start's time; a CA file that gained a CA (or
     // any other change step 2 would refuse) since the check refuses the start (78), never a dial
@@ -280,19 +307,7 @@ pub(crate) async fn build(
             "storage: MVCC broker lease not registered in time; metadata requests wait for the lease keeper"
         ),
     }
-    tracing::info!(
-        catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
-        "product C2 META host built over the signed metadata catalog"
-    );
-    // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
-    // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
-    Ok(adapter(
-        stand_ins,
-        SharedAuthority(Arc::new(authority)),
-        id.cluster,
-        rings,
-        SyncedUpper::PRODUCT,
-    ))
+    Ok(authority)
 }
 
 /// The product META host the acceptor serves C2 through.
