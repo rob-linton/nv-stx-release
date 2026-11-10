@@ -33,9 +33,9 @@ use nv_stx_types::DomainError;
 
 #[cfg(feature = "bed-config-source")]
 use crate::acceptor::{OwnAdmission, bed_system_clock};
-use crate::own_admission::OwnInputs;
+use crate::own_admission::{NotAdmitted, OwnInputs};
 #[cfg(feature = "bed-config-source")]
-use crate::own_admission::{NotAdmitted, Revocation, admitted_at};
+use crate::own_admission::{Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -809,7 +809,7 @@ fn product_replay_mints_nothing_while_own_admission_is_expired() {
         crate::acceptor::product_tests::product_replay_admission("s5-replay");
     let view = |probe: &dyn AdmittedNow| RecoveryLive {
         local,
-        admission: probe.admitted_now(),
+        admission: probe.admitted_now().ok(),
         ..live()
     };
     let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
@@ -2413,7 +2413,7 @@ fn attempt_under(
     md: &Md,
     probe: &Probe,
     metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
-    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+    quarantine: &super::bench_replay::Quarantine,
 ) -> Result<Replayed, super::bench_replay::ReplayFailure> {
     let admission = super::bench_replay::recovery_admission(probe)?;
     let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
@@ -2437,6 +2437,7 @@ fn attempt_under(
         &mut ids,
         &mut |_| false,
         quarantine,
+        &[],
     )
 }
 
@@ -2511,7 +2512,7 @@ fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_ack
         &md,
         &probe,
         vec![meta(BUCKET, b"k1", 1, 100)],
-        &BTreeSet::new(),
+        &super::bench_replay::Quarantine::new(),
     )
     .unwrap();
     assert_eq!((again.published, again.refused), (0, 0));
